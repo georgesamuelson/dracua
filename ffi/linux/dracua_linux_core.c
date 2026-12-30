@@ -92,6 +92,43 @@ static uint64_t dracua_fnv1a64(uint64_t basis, const uint8_t *bytes, size_t len)
 
 /* ---------------------------------------------------------------- session classifier */
 
+static int32_t dracua_x11_is_isolated_display(const char *display) {
+    if (!dracua_non_empty(display)) {
+        return 0;
+    }
+    const char *colon = strrchr(display, ':');
+    if (colon == NULL || colon[1] == '\0') {
+        return 0;
+    }
+    const char *p = colon + 1;
+    if (*p < '0' || *p > '9') {
+        return 0;
+    }
+    uint32_t num = 0u;
+    while (*p >= '0' && *p <= '9') {
+        uint32_t digit = (uint32_t)(*p - '0');
+        if (num > 65535u) {
+            return 0;
+        }
+        num = num * 10u + digit;
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        while (*p >= '0' && *p <= '9') {
+            p++;
+        }
+    }
+    if (*p != '\0') {
+        return 0;
+    }
+    /* Display :0 / :0.0 is the primary host display and is never an isolated Xvfb display. */
+    return (num > 0u) ? 1 : 0;
+}
+
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_classify_session(const char *wayland_display,
                                                             const char *x11_display,
                                                             const char *xdg_session_type,
@@ -99,7 +136,7 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_classify_session(const char *wayland_
     int32_t has_wayland = dracua_non_empty(wayland_display);
     int32_t has_x11 = dracua_non_empty(x11_display);
 
-    if (is_xvfb != 0 && has_x11) {
+    if (is_xvfb != 0 && has_x11 && dracua_x11_is_isolated_display(x11_display)) {
         return DRACUA_LINUX_SESSION_XVFB;
     }
 
@@ -702,7 +739,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_abi_version(void) {
     return DRACUA_LINUX_ABI_VERSION;
 }
 
-#ifndef __linux__
+#if !defined(__linux__) && !defined(DRACUA_LINUX_TEST_POSIX_MOCK)
 /*
  * Non-Linux host entrypoints (e.g., macOS arm64 builds and Tier 1 tests).
  * Validate caller arguments strictly and fail closed with DRACUA_LINUX_ERR_UNSUPPORTED (-14).
@@ -861,4 +898,4 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_close(uint64_t session_handle) {
     }
     return DRACUA_LINUX_ERR_UNSUPPORTED;
 }
-#endif /* !__linux__ */
+#endif /* !__linux__ && !DRACUA_LINUX_TEST_POSIX_MOCK */

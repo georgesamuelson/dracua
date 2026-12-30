@@ -718,6 +718,15 @@ pub fn input_dispatch(
     }
 }
 
+/// Refuses input dispatch whenever no live Linux human-input monitor is active so
+/// `ladder.blood` user-interference detection is never blinded by a fake zero count.
+pub fn verify_human_monitor(probe: Result<u64, i32>) -> Result<(), dracua.core.RefusalCode> {
+    match probe {
+        .Ok(_) => .Ok(()),
+        .Err(status) => .Err(refusal_for(status, .UnsupportedAction)),
+    }
+}
+
 priv fn send_input(
     route: dracua.core.Route,
     foreground: bool,
@@ -725,6 +734,15 @@ priv fn send_input(
     window_id: u64,
     action: dracua.core.InputAction
 ) -> dracua.core.Dispatch needs { Native } {
+    let monitor_probe: Result<u64, i32> = try {
+        .Ok(count_human_events(window_id)?)
+    } catch {
+        NativeError { status } => .Err(status),
+    }
+    match verify_human_monitor(monitor_probe) {
+        .Err(code) => return not_sent(route, code),
+        .Ok(_) => {}
+    }
     let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
     if w.pid != pid { return not_sent(route, .WindowChanged) }
     match plan_event(pid, window_id, action, w.window_bounds) {

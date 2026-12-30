@@ -16,9 +16,11 @@
  */
 #include "dracua_linux_internal.h"
 
-#ifdef __linux__
+#if defined(__linux__) || defined(DRACUA_LINUX_TEST_POSIX_MOCK)
 
+#ifndef DRACUA_LINUX_TEST_POSIX_MOCK
 #include <dlfcn.h>
+#endif
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,6 +28,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef DRACUA_LINUX_TEST_POSIX_MOCK
+#ifndef RTLD_NOW
+#define RTLD_NOW 2
+#endif
+#ifndef RTLD_LOCAL
+#define RTLD_LOCAL 4
+#endif
+static void *dracua_mock_dlopen(const char *filename, int flag);
+static void *dracua_mock_dlsym(void *handle, const char *symbol);
+static const char *dracua_mock_getenv(const char *name);
+#define dlopen dracua_mock_dlopen
+#define dlsym dracua_mock_dlsym
+#define getenv dracua_mock_getenv
+#endif
 
 /* ---------------------------------------------------------------- opaque external handles */
 
@@ -160,6 +177,8 @@ typedef struct dracua_x11_api {
                                X11Atom *, int *, unsigned long *, unsigned long *,
                                unsigned char **);
     int (*get_window_attributes)(X11Display *, X11Window, X11WindowAttributes *);
+    int (*translate_coordinates)(X11Display *, X11Window, X11Window, int, int, int *, int *,
+                                 X11Window *);
     int (*move_resize_window)(X11Display *, X11Window, int, int, unsigned int, unsigned int);
     int (*flush)(X11Display *);
     int (*sync)(X11Display *, int);
@@ -195,6 +214,8 @@ static dracua_pw_api_t g_pw;
 static dracua_linux_portal_lifecycle_t g_portal_lc;
 static dracua_linux_id_table_t g_id_table;
 static int32_t g_state_initialized = 0;
+static int32_t g_human_monitor_active = 0;
+static uint64_t g_human_event_counter = 0u;
 static volatile int32_t g_x11_last_error = 0;
 
 static int dracua_x11_nonfatal_error_handler(X11Display *dpy, void *ev) {
@@ -272,6 +293,8 @@ static void dracua_load_libs_once(void) {
         *(void **)&g_x11.get_window_property = dracua_sym(g_x11.handle_x11, "XGetWindowProperty");
         *(void **)&g_x11.get_window_attributes =
             dracua_sym(g_x11.handle_x11, "XGetWindowAttributes");
+        *(void **)&g_x11.translate_coordinates =
+            dracua_sym(g_x11.handle_x11, "XTranslateCoordinates");
         *(void **)&g_x11.move_resize_window = dracua_sym(g_x11.handle_x11, "XMoveResizeWindow");
         *(void **)&g_x11.flush = dracua_sym(g_x11.handle_x11, "XFlush");
         *(void **)&g_x11.sync = dracua_sym(g_x11.handle_x11, "XSync");
@@ -282,8 +305,9 @@ static void dracua_load_libs_once(void) {
         if (g_x11.open_display && g_x11.close_display && g_x11.set_error_handler &&
             g_x11.default_root_window && g_x11.default_screen && g_x11.display_width &&
             g_x11.display_height && g_x11.intern_atom && g_x11.get_window_property &&
-            g_x11.get_window_attributes && g_x11.move_resize_window && g_x11.flush &&
-            g_x11.sync && g_x11.free_mem && g_x11.string_to_keysym && g_x11.keysym_to_keycode) {
+            g_x11.get_window_attributes && g_x11.translate_coordinates &&
+            g_x11.move_resize_window && g_x11.flush && g_x11.sync && g_x11.free_mem &&
+            g_x11.string_to_keysym && g_x11.keysym_to_keycode) {
             g_x11.loaded_x11 = 1;
         }
     }
@@ -685,7 +709,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_list_windows_json(uint32_t include_offs
             unsigned char *pp = NULL;
             if (g_x11.get_window_property(dpy, win, a_pid, 0l, 1l, 0, 0ul, &pt, &pf, &pn, &pa,
                                           &pp) == 0 &&
-                pp != NULL && pn >= 1ul) {
+                pp != NULL && pf == 32 && pn >= 1ul) {
                 pid_val = *(const long *)pp;
             }
             if (pp != NULL) {
@@ -695,12 +719,20 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_list_windows_json(uint32_t include_offs
         if (pid_val <= 0) {
             continue;
         }
+        int root_x = 0;
+        int root_y = 0;
+        X11Window child = 0ul;
+        g_x11_last_error = 0;
+        if (g_x11.translate_coordinates(dpy, win, root, 0, 0, &root_x, &root_y, &child) == 0 ||
+            g_x11_last_error != 0) {
+            continue;
+        }
         int n = snprintf(tmp + pos, buf_cap - pos,
                          "%s{\"window_id\":%llu,\"pid\":%ld,\"layer\":0,\"display_id\":1,"
                          "\"is_on_screen\":%s,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,"
                          "\"bundle_id\":\"\",\"title\":\"\"}",
                          first ? "" : ",", (unsigned long long)win, pid_val,
-                         (attrs.map_state == 2) ? "true" : "false", attrs.x, attrs.y, attrs.width,
+                         (attrs.map_state == 2) ? "true" : "false", root_x, root_y, attrs.width,
                          attrs.height);
         if (n < 0 || pos + (size_t)n + 2u >= buf_cap) {
             break;
@@ -750,7 +782,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_frontmost_pid(int32_t *out_pid) {
     unsigned long n = 0ul, a = 0ul;
     unsigned char *p = NULL;
     if (g_x11.get_window_property(dpy, root, a_active, 0l, 1l, 0, 0ul, &t, &f, &n, &a, &p) != 0 ||
-        p == NULL || n == 0ul) {
+        p == NULL || f != 32 || n == 0ul) {
         if (p != NULL) {
             g_x11.free_mem(p);
         }
@@ -766,7 +798,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_frontmost_pid(int32_t *out_pid) {
     }
     if (g_x11.get_window_property(dpy, active_win, a_pid, 0l, 1l, 0, 0ul, &t, &f, &n, &a, &p) !=
             0 ||
-        p == NULL || n == 0ul) {
+        p == NULL || f != 32 || n == 0ul) {
         if (p != NULL) {
             g_x11.free_mem(p);
         }
@@ -868,6 +900,35 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_perform(int32_t pid, uint64_t window
     return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
 }
 
+static int32_t dracua_x11_resolve_modifiers(X11Display *dpy, uint32_t modifiers,
+                                            unsigned int out_kcs[4], int *out_count) {
+    *out_count = 0;
+    if ((modifiers & ~DRACUA_LINUX_MODIFIER_MASK) != 0u) {
+        return DRACUA_LINUX_ERR_UNSUPPORTED;
+    }
+    static const struct {
+        uint32_t bit;
+        const char *sym;
+    } MOD_TABLE[4] = {
+        {DRACUA_LINUX_MODIFIER_SUPER, "Super_L"},
+        {DRACUA_LINUX_MODIFIER_SHIFT, "Shift_L"},
+        {DRACUA_LINUX_MODIFIER_ALT, "Alt_L"},
+        {DRACUA_LINUX_MODIFIER_CONTROL, "Control_L"},
+    };
+    for (int i = 0; i < 4; i++) {
+        if ((modifiers & MOD_TABLE[i].bit) != 0u) {
+            unsigned long ks = g_x11.string_to_keysym(MOD_TABLE[i].sym);
+            unsigned int kc = (ks != 0ul) ? g_x11.keysym_to_keycode(dpy, ks) : 0u;
+            if (kc == 0u) {
+                return DRACUA_LINUX_ERR_UNSUPPORTED;
+            }
+            out_kcs[*out_count] = kc;
+            (*out_count)++;
+        }
+    }
+    return DRACUA_LINUX_OK;
+}
+
 static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
                                          const uint8_t *text_utf8, size_t text_len) {
     if (!g_x11.loaded_x11 || !g_x11.loaded_xtst) {
@@ -880,48 +941,135 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
     g_x11.set_error_handler(dracua_x11_nonfatal_error_handler);
     g_x11_last_error = 0;
 
+    X11Window target = (X11Window)event->window_id;
+    X11Window root = g_x11.default_root_window(dpy);
     X11WindowAttributes attrs;
     memset(&attrs, 0, sizeof(attrs));
-    if (g_x11.get_window_attributes(dpy, (X11Window)event->window_id, &attrs) == 0 ||
-        g_x11_last_error != 0) {
+    if (g_x11.get_window_attributes(dpy, target, &attrs) == 0 || g_x11_last_error != 0) {
         g_x11.close_display(dpy);
         return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+    }
+
+    /* Verify target window PID via _NET_WM_PID (requiring 32-bit format to avoid over-read). */
+    X11Atom a_pid = g_x11.intern_atom(dpy, "_NET_WM_PID", 1);
+    if (a_pid == 0ul) {
+        g_x11.close_display(dpy);
+        return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+    }
+    {
+        X11Atom pt = 0ul;
+        int pf = 0;
+        unsigned long pn = 0ul, pa = 0ul;
+        unsigned char *pp = NULL;
+        g_x11_last_error = 0;
+        int prc = g_x11.get_window_property(dpy, target, a_pid, 0l, 1l, 0, 0ul, &pt, &pf, &pn, &pa,
+                                            &pp);
+        long pid_val = 0;
+        if (prc == 0 && pp != NULL && pf == 32 && pn >= 1ul && g_x11_last_error == 0) {
+            pid_val = *(const long *)pp;
+        }
+        if (pp != NULL) {
+            g_x11.free_mem(pp);
+        }
+        if (pid_val <= 0 || pid_val != (long)event->pid) {
+            g_x11.close_display(dpy);
+            return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+        }
+    }
+
+    /* Verify target window is frontmost via _NET_ACTIVE_WINDOW (requiring 32-bit format). */
+    X11Atom a_active = g_x11.intern_atom(dpy, "_NET_ACTIVE_WINDOW", 1);
+    if (a_active == 0ul) {
+        g_x11.close_display(dpy);
+        return DRACUA_LINUX_ERR_NOT_IN_FRONT;
+    }
+    {
+        X11Atom at = 0ul;
+        int af = 0;
+        unsigned long an = 0ul, aa = 0ul;
+        unsigned char *ap = NULL;
+        g_x11_last_error = 0;
+        int arc = g_x11.get_window_property(dpy, root, a_active, 0l, 1l, 0, 0ul, &at, &af, &an,
+                                            &aa, &ap);
+        X11Window active_win = 0ul;
+        if (arc == 0 && ap != NULL && af == 32 && an >= 1ul && g_x11_last_error == 0) {
+            active_win = *(const X11Window *)ap;
+        }
+        if (ap != NULL) {
+            g_x11.free_mem(ap);
+        }
+        if (active_win != target) {
+            g_x11.close_display(dpy);
+            return DRACUA_LINUX_ERR_NOT_IN_FRONT;
+        }
+    }
+
+    /* Pre-resolve coordinates and keycodes BEFORE pressing any modifier keys. */
+    int root_x = 0;
+    int root_y = 0;
+    unsigned int target_kc = 0u;
+    if (event->kind == DRACUA_LINUX_EVENT_MOUSE_CLICK) {
+        X11Window child = 0ul;
+        g_x11_last_error = 0;
+        if (g_x11.translate_coordinates(dpy, target, root, 0, 0, &root_x, &root_y, &child) == 0 ||
+            g_x11_last_error != 0) {
+            g_x11.close_display(dpy);
+            return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+        }
+    } else if (event->kind == DRACUA_LINUX_EVENT_KEY_CODE) {
+        target_kc = event->button;
+    } else if (event->kind == DRACUA_LINUX_EVENT_KEY_NAME && text_len == 1u) {
+        char sym[2];
+        sym[0] = (char)text_utf8[0];
+        sym[1] = '\0';
+        unsigned long ks = g_x11.string_to_keysym(sym);
+        target_kc = (ks != 0ul) ? g_x11.keysym_to_keycode(dpy, ks) : 0u;
+        if (target_kc == 0u) {
+            g_x11.close_display(dpy);
+            return DRACUA_LINUX_ERR_UNSUPPORTED;
+        }
+    } else {
+        g_x11.close_display(dpy);
+        return DRACUA_LINUX_ERR_UNSUPPORTED;
+    }
+
+    unsigned int mod_kcs[4];
+    int mod_count = 0;
+    int32_t mod_rc = dracua_x11_resolve_modifiers(dpy, event->modifiers, mod_kcs, &mod_count);
+    if (mod_rc != DRACUA_LINUX_OK) {
+        g_x11.close_display(dpy);
+        return mod_rc;
+    }
+
+    g_x11_last_error = 0;
+    int pressed_mods = 0;
+    for (int i = 0; i < mod_count; i++) {
+        g_x11.xtest_fake_key_event(dpy, mod_kcs[i], 1, 0ul);
+        pressed_mods++;
     }
 
     int32_t rc = DRACUA_LINUX_OK;
     if (event->kind == DRACUA_LINUX_EVENT_MOUSE_CLICK) {
         unsigned int xbtn = (event->button == 0u) ? 1u : (event->button == 1u ? 3u : 2u);
         uint32_t count = (event->click_count == 0u) ? 1u : event->click_count;
-        int abs_x = attrs.x + (int)event->local_x;
-        int abs_y = attrs.y + (int)event->local_y;
+        int abs_x = root_x + (int)event->local_x;
+        int abs_y = root_y + (int)event->local_y;
         g_x11.xtest_fake_motion_event(dpy, -1, abs_x, abs_y, 0ul);
         for (uint32_t i = 0; i < count; i++) {
             g_x11.xtest_fake_button_event(dpy, xbtn, 1, 0ul);
             g_x11.xtest_fake_button_event(dpy, xbtn, 0, 0ul);
         }
-    } else if (event->kind == DRACUA_LINUX_EVENT_KEY_CODE) {
+    } else {
         uint32_t count = (event->click_count == 0u) ? 1u : event->click_count;
         for (uint32_t i = 0; i < count; i++) {
-            g_x11.xtest_fake_key_event(dpy, event->button, 1, 0ul);
-            g_x11.xtest_fake_key_event(dpy, event->button, 0, 0ul);
+            g_x11.xtest_fake_key_event(dpy, target_kc, 1, 0ul);
+            g_x11.xtest_fake_key_event(dpy, target_kc, 0, 0ul);
         }
-    } else if (event->kind == DRACUA_LINUX_EVENT_KEY_NAME && text_len == 1u) {
-        char sym[2];
-        sym[0] = (char)text_utf8[0];
-        sym[1] = '\0';
-        unsigned long ks = g_x11.string_to_keysym(sym);
-        unsigned int kc = (ks != 0ul) ? g_x11.keysym_to_keycode(dpy, ks) : 0u;
-        if (kc == 0u) {
-            rc = DRACUA_LINUX_ERR_UNSUPPORTED;
-        } else {
-            uint32_t count = (event->click_count == 0u) ? 1u : event->click_count;
-            for (uint32_t i = 0; i < count; i++) {
-                g_x11.xtest_fake_key_event(dpy, kc, 1, 0ul);
-                g_x11.xtest_fake_key_event(dpy, kc, 0, 0ul);
-            }
-        }
-    } else {
-        rc = DRACUA_LINUX_ERR_UNSUPPORTED;
+    }
+
+    /* Always release every pressed modifier in reverse order, even on X11 errors. */
+    for (int i = pressed_mods - 1; i >= 0; i--) {
+        g_x11.xtest_fake_key_event(dpy, mod_kcs[i], 0, 0ul);
     }
 
     g_x11.sync(dpy, 0);
@@ -941,11 +1089,15 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_bg_event(const dracua_linux_event_t *ev
     int32_t route = DRACUA_LINUX_ROUTE_NONE;
     pthread_mutex_lock(&g_state_mu);
     dracua_linux_portal_state_t pstate = g_portal_lc.state;
+    int32_t monitor_active = g_human_monitor_active;
     pthread_mutex_unlock(&g_state_mu);
 
     int32_t rrc = dracua_linux_select_input_route(session_kind, 1, 0, 0, &pstate, &route);
     if (rrc != DRACUA_LINUX_OK) {
         return rrc;
+    }
+    if (!monitor_active) {
+        return DRACUA_LINUX_ERR_UNSUPPORTED;
     }
     if (route == DRACUA_LINUX_ROUTE_XVFB_SCOPED) {
         return dracua_x11_dispatch_xtest(event, text_utf8, text_len);
@@ -966,11 +1118,15 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_foreground_event(const dracua_linux_eve
     int32_t route = DRACUA_LINUX_ROUTE_NONE;
     pthread_mutex_lock(&g_state_mu);
     dracua_linux_portal_state_t pstate = g_portal_lc.state;
+    int32_t monitor_active = g_human_monitor_active;
     pthread_mutex_unlock(&g_state_mu);
 
     int32_t rrc = dracua_linux_select_input_route(session_kind, 0, 0, 1, &pstate, &route);
     if (rrc != DRACUA_LINUX_OK) {
         return rrc;
+    }
+    if (!monitor_active) {
+        return DRACUA_LINUX_ERR_UNSUPPORTED;
     }
     if (route == DRACUA_LINUX_ROUTE_PORTAL_EIS) {
         if (!g_pw.loaded_ei) {
@@ -1020,7 +1176,22 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_human_events(uint64_t window_id, uint64
         return DRACUA_LINUX_ERR_INVALID_ARG;
     }
     *out_count = 0u;
-    return DRACUA_LINUX_OK;
+    pthread_mutex_lock(&g_state_mu);
+    int32_t monitor_active = g_human_monitor_active;
+    uint64_t count = g_human_event_counter;
+    pthread_mutex_unlock(&g_state_mu);
+
+    if (monitor_active) {
+        *out_count = count;
+        return DRACUA_LINUX_OK;
+    }
+
+    int32_t session_kind = dracua_detect_session_kind();
+    if ((session_kind == DRACUA_LINUX_SESSION_X11 || session_kind == DRACUA_LINUX_SESSION_XVFB) &&
+        !g_x11.loaded_xi) {
+        return DRACUA_LINUX_ERR_DLOPEN_MISSING;
+    }
+    return DRACUA_LINUX_ERR_UNSUPPORTED;
 }
 
 DRACUA_LINUX_EXPORT int32_t dracua_linux_capture_window_jpeg(uint64_t window_id, uint32_t max_edge,
@@ -1080,7 +1251,29 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_close(uint64_t session_handle) {
     return rc;
 }
 
+#ifdef DRACUA_LINUX_TEST_POSIX_MOCK
+static void dracua_posix_test_reset(void) {
+    g_dl_once = (pthread_once_t)PTHREAD_ONCE_INIT;
+    pthread_mutex_lock(&g_state_mu);
+    memset(&g_dbus, 0, sizeof(g_dbus));
+    memset(&g_x11, 0, sizeof(g_x11));
+    memset(&g_pw, 0, sizeof(g_pw));
+    g_state_initialized = 0;
+    g_human_monitor_active = 0;
+    g_human_event_counter = 0u;
+    g_x11_last_error = 0;
+    pthread_mutex_unlock(&g_state_mu);
+}
+
+static void dracua_posix_test_set_human_monitor(int32_t active, uint64_t count) {
+    pthread_mutex_lock(&g_state_mu);
+    g_human_monitor_active = (active != 0) ? 1 : 0;
+    g_human_event_counter = count;
+    pthread_mutex_unlock(&g_state_mu);
+}
+#endif
+
 #else
 /* Non-Linux builds compile dracua_linux_core.c only; keep this TU valid ISO C11. */
 typedef int dracua_linux_posix_nonlinux_unused_t;
-#endif /* __linux__ */
+#endif /* __linux__ || DRACUA_LINUX_TEST_POSIX_MOCK */

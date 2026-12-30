@@ -112,8 +112,9 @@ extern "C" {
 #define DRACUA_LINUX_MODIFIER_ALT 4
 #define DRACUA_LINUX_MODIFIER_CONTROL 8
 
-/* Normalized AT-SPI2 role and sensitivity bits used by the redaction engine. */
-#define DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT 26u
+/* Normalized AT-SPI2 role and sensitivity bits used by the redaction engine.
+ * GNOME AT-SPI2 defines ATSPI_ROLE_PASSWORD_TEXT as 40 (26 is ATSPI_ROLE_ICON). */
+#define DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT 40u
 #define DRACUA_LINUX_NODE_FLAG_SECRET (1u << 0)
 #define DRACUA_LINUX_NODE_FLAG_PROTECTED (1u << 1)
 #define DRACUA_LINUX_NODE_FLAG_FOCUSED (1u << 2)
@@ -238,9 +239,12 @@ int32_t dracua_linux_list_windows_json(uint32_t include_offscreen, uint8_t *json
 int32_t dracua_linux_frontmost_pid(int32_t *out_pid);
 
 /*
- * 6. Walks one application or window via AT-SPI2 (Cache.GetItems with GTK3 chunked BFS
- * fallback) under strict node, depth, and time budgets, redacting password and sensitive
- * descendants in C before serialization.
+ * 6. Walks one application or window via AT-SPI2 under strict node, depth, and time
+ * budgets, redacting password (ATSPI_ROLE_PASSWORD_TEXT = 40) and sensitive descendants
+ * in C before serialization.
+ * Status: redaction and budget rules are implemented and tested in dracua_linux_core.c;
+ * the live AT-SPI2 tree walk in dracua_linux_posix.c is Not implemented yet and fails
+ * closed with DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE (or DLOPEN_MISSING / UNSUPPORTED).
  */
 int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_req_t *req,
                                       dracua_linux_ax_stats_t *stats, uint8_t *json_buf,
@@ -249,15 +253,20 @@ int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_req_t *req,
 /*
  * 7. Revalidates element_id against the active AT-SPI2 snapshot and runs DoAction or
  * EditableText set_value. Returns DRACUA_LINUX_ERR_ELEMENT_STALE on drift.
+ * Status: monotonic ID table and revalidation are implemented in dracua_linux_core.c;
+ * live AT-SPI2 action dispatch in dracua_linux_posix.c is Not implemented yet and fails
+ * closed.
  */
 int32_t dracua_linux_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *action_utf8,
                                 size_t action_len, const uint8_t *value_utf8, size_t value_len,
                                 uint64_t element_id, int32_t *out_ax_error);
 
 /*
- * 8. Background-scoped input (Rung 2). Allowed only on isolated Xvfb or verified
- * background-capable surfaces; refuses host Wayland and host X11 XTest with
- * DRACUA_LINUX_ERR_BACKGROUND_UNAVAILABLE.
+ * 8. Background-scoped input (Rung 2). Allowed only on an isolated non-:0 Xvfb display;
+ * refuses host Wayland and host X11 with DRACUA_LINUX_ERR_BACKGROUND_UNAVAILABLE.
+ * Status: route policy, modifier handling, PID/focus checks, and root coordinate
+ * translation are implemented and mock-tested; live dispatch fails closed with
+ * DRACUA_LINUX_ERR_UNSUPPORTED until the live human-event monitor is implemented.
  */
 int32_t dracua_linux_bg_event(const dracua_linux_event_t *event, const uint8_t *text_utf8,
                               size_t text_len);
@@ -266,6 +275,9 @@ int32_t dracua_linux_bg_event(const dracua_linux_event_t *event, const uint8_t *
  * 9. Foreground HID input (Rung 4: Wayland RemoteDesktop v2 EIS or X11 XTest).
  * Callers must hold a spent one-shot foreground grant. Wayland fails closed with
  * DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED when no active portal session exists.
+ * Status: Wayland EIS input is Not implemented yet; X11 XTest dispatch guards are
+ * mock-tested and live dispatch fails closed with DRACUA_LINUX_ERR_UNSUPPORTED until
+ * the live human-event monitor is implemented.
  */
 int32_t dracua_linux_foreground_event(const dracua_linux_event_t *event, const uint8_t *text_utf8,
                                       size_t text_len);
@@ -276,13 +288,19 @@ int32_t dracua_linux_foreground_event(const dracua_linux_event_t *event, const u
  */
 int32_t dracua_linux_set_window_frame(const dracua_linux_frame_t *frame);
 
-/* 11. Monotonic human input event counter (XInput2 raw events excluding XTest, or EIS pause). */
+/*
+ * 11. Monotonic human input event counter (XInput2 raw events excluding XTest, or EIS).
+ * Status: live XInput2 and EIS human-event monitoring is Not implemented yet; fails
+ * closed with DRACUA_LINUX_ERR_DLOPEN_MISSING (when libXi is absent on X11/Xvfb) or
+ * DRACUA_LINUX_ERR_UNSUPPORTED so user-interference detection is never blinded.
+ */
 int32_t dracua_linux_human_events(uint64_t window_id, uint64_t *out_count);
 
 /*
  * 12. Captures one window as an sRGB JPEG via Wayland ScreenCast + PipeWire MemFd
  * or X11 XComposite/XShm. Never prompts; missing Wayland grant returns
  * DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED.
+ * Status: live PipeWire MemFd and X11 capture are Not implemented yet and fail closed.
  */
 int32_t dracua_linux_capture_window_jpeg(uint64_t window_id, uint32_t max_edge, uint32_t quality,
                                          uint32_t timeout_ms, dracua_linux_capture_t *meta,

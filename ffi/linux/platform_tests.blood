@@ -200,12 +200,32 @@ test "linux capture frame computes sha256 and base64 cleanly" {
     assert frame.image_sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 }
 
+test "linux input refuses dispatch without an active human-event monitor and mirrors AT-SPI2 password role 40" {
+    assert ATSPI_ROLE_PASSWORD_TEXT == 40
+    assert verify_human_monitor(.Ok(0)) == .Ok(())
+    assert verify_human_monitor(.Err(ERR_UNSUPPORTED)) == .Err(.UnsupportedAction)
+    assert verify_human_monitor(.Err(ERR_LINUX_DLOPEN_MISSING)) == .Err(.SubstrateUnavailable)
+
+    provide { Native, LinuxInput } {
+        let bg = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
+        assert bg.delivered == .NotDelivered
+        assert bg.refusal == .Some(.UnsupportedAction)
+        let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
+        assert fg.delivered == .NotDelivered
+        assert fg.refusal == .Some(.UnsupportedAction)
+    }
+}
+
 test "linux platform layers fail closed cleanly on non-Linux hosts" {
     provide { Native, LinuxWindows, LinuxInput, LinuxCapture, LinuxDisplays, LinuxBrowser } {
         assert dracua.core.Windows.list_windows().is_empty()
         assert dracua.core.Displays.list().is_empty()
         let sent = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
         assert sent.delivered == .NotDelivered
+        assert sent.refusal == .Some(.UnsupportedAction)
+        let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
+        assert fg.delivered == .NotDelivered
+        assert fg.refusal == .Some(.UnsupportedAction)
         let cap = dracua.core.Capture.capture_window(4096, 1280)
         assert cap.is_err()
         let brow = dracua.core.Browser.send(4096, .None, dracua.core.InputAction { op: .Click })

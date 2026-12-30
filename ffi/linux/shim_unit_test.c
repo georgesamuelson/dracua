@@ -57,6 +57,11 @@ static void test_session_classifier_and_capabilities(void) {
     CHECK(dracua_linux_classify_session(NULL, ":99", "x11", 1) == DRACUA_LINUX_SESSION_XVFB);
     CHECK(dracua_linux_classify_session("wayland-0", ":99", "wayland", 1) ==
           DRACUA_LINUX_SESSION_XVFB);
+    /* Host display :0 / :0.0 must never be misclassified as an isolated Xvfb display. */
+    CHECK(dracua_linux_classify_session(NULL, ":0", "x11", 1) == DRACUA_LINUX_SESSION_X11);
+    CHECK(dracua_linux_classify_session(NULL, ":0.0", "x11", 1) == DRACUA_LINUX_SESSION_X11);
+    CHECK(dracua_linux_classify_session("wayland-0", ":0", "wayland", 1) ==
+          DRACUA_LINUX_SESSION_WAYLAND);
     CHECK(dracua_linux_classify_session("dracua-headless-1", NULL, "wayland", 0) ==
           DRACUA_LINUX_SESSION_HEADLESS_WAYLAND);
     CHECK(dracua_linux_classify_session("wayland-7", NULL, "headless_wayland", 0) ==
@@ -91,8 +96,12 @@ static void test_session_classifier_and_capabilities(void) {
 }
 
 static void test_atspi_redaction_and_gtk3_budgets(void) {
-    /* Unconditional redaction on ROLE_PASSWORD_TEXT, secret/protected flags, sensitive names,
-       and any descendant inside a sensitive subtree. */
+    /* Unconditional redaction on ROLE_PASSWORD_TEXT (AT-SPI2 literal 40u), secret/protected flags,
+       sensitive names, and any descendant inside a sensitive subtree. Literal 26u is ATSPI_ROLE_ICON
+       and must not be treated as a password role. */
+    CHECK(DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT == 40u);
+    CHECK(dracua_linux_should_redact_node(40u, 0u, "PIN", 0) == 1);
+    CHECK(dracua_linux_should_redact_node(26u, 0u, "Home", 0) == 0);
     CHECK(dracua_linux_should_redact_node(DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT, 0u, "Entry", 0) == 1);
     CHECK(dracua_linux_should_redact_node(0u, DRACUA_LINUX_NODE_FLAG_SECRET, "Box", 0) == 1);
     CHECK(dracua_linux_should_redact_node(0u, DRACUA_LINUX_NODE_FLAG_PROTECTED, "Box", 0) == 1);

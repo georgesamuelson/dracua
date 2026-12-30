@@ -20,6 +20,7 @@ from facts.
 | Refused | Dracua's policy blocks it |
 | Unresponsive | The app did not answer in time |
 | N/A | The method does not apply |
+| Not implemented | Runtime path is not implemented yet and fails closed |
 | Untested | No evidence yet |
 
 ## macOS
@@ -158,33 +159,40 @@ Windows desktop runs require Windows CI and remain Untested.
 
 | App or framework | Desktop | Rung 1 AT-SPI2 | Rung 2 background event | Rung 4 foreground | Surface kind | Notes | Verified |
 |---|---|---|---|---|---|---|---|
-| GTK 4 | X11 or Wayland | Expected: Confirmed | Untested | Untested | `atspi_gtk4` | Actions report success before they run, so read again | Untested |
-| GTK 3 | X11 | Expected: Confirmed | Untested | Untested | `atspi_gtk3` | Uses chunked BFS fallback where bulk cache is absent | Untested |
-| Qt | X11 or Wayland | Untested | Untested | Untested | `atspi_qt` | | Untested |
-| Chromium and Electron | Any | Off until enabled | Untested | Untested | `chromium` | Use Rung 3 | Untested |
-| GNOME Mutter | Wayland | Expected: Confirmed | Portal only | Portal EIS only | `portal` | A person must approve; no global coordinates | Untested |
-| KDE KWin | Wayland | Expected: Confirmed | Portal only | Portal EIS only | `portal` | Restore tokens stay redacted; verify PipeWire MemFd | Untested |
-| wlroots compositors | Wayland | Expected: Confirmed | Refused | Refused (`background_unavailable`) | `portal` | ScreenCast only; no RemoteDesktop input | Untested |
-| Any app | Xvfb | Expected: Confirmed | Expected: Scoped | Expected: Confirmed | | Isolated virtual X11 display test bed | Untested |
+| GTK 4 | X11 or Wayland | Not implemented | Not implemented | Not implemented | `atspi_gtk4` | Live AT-SPI2 walk and human-event monitor are not implemented yet | Not implemented |
+| GTK 3 | X11 | Not implemented | Not implemented | Not implemented | `atspi_gtk3` | Chunked BFS budget helpers are tested in C11; live AT-SPI2 walk is not implemented yet | Not implemented |
+| Qt | X11 or Wayland | Not implemented | Not implemented | Not implemented | `atspi_qt` | Live AT-SPI2 walk and human-event monitor are not implemented yet | Not implemented |
+| Chromium and Electron | Any | Not implemented | Not implemented | Not implemented | `chromium` | Use Rung 3 | Not implemented |
+| GNOME Mutter | Wayland | Not implemented | Refused (`background_unavailable`) | Not implemented (Portal EIS) | `portal` | Portal grant state machine is tested in C11; live EIS input and PipeWire capture are not implemented yet | Not implemented |
+| KDE KWin | Wayland | Not implemented | Refused (`background_unavailable`) | Not implemented (Portal EIS) | `portal` | Restore tokens stay redacted; live EIS input and PipeWire capture are not implemented yet | Not implemented |
+| wlroots compositors | Wayland | Not implemented | Refused | Refused (`background_unavailable`) | `portal` | ScreenCast only; no RemoteDesktop input | Not implemented |
+| Any app | Xvfb (non-`:0`) | Not implemented | Not implemented (requires live human-event monitor) | Not implemented (requires live human-event monitor) | | Host display `:0` is never treated as isolated Xvfb; live input fails closed without a monitor | Not implemented |
 
-### What Linux ABI 1 can do (Untested)
+### What Linux ABI 1 implements today (Not implemented on live Linux)
 
-2026-12-30, dracua 0.1.0-dev, Linux ABI 1 (`ffi/linux`). **Untested** on a live Linux host. The pure C11
-header (`dracua_linux_abi.h`), portable core (`dracua_linux_core.c`), runtime `dlopen` POSIX backend
-(`dracua_linux_posix.c`), and `dracua.linux` Blood package were built and unit-tested on macOS (`arm64`)
-under AddressSanitizer, UndefinedBehaviorSanitizer, and Tier 1 Blood tests. All live Linux app and
-compositor rows above remain `Untested` until executed on Linux.
+2026-12-30, dracua 0.1.0-dev, Linux ABI 1 (`ffi/linux`). All live Linux desktop actions remain **Not
+implemented** on a live Linux host and fail closed.
 
-- **Non-prompting probes and fail-closed portals:** `dracua_linux_doctor_probe` and `dracua_linux_portal_query`
-  never activate D-Bus services or open Wayland consent dialogs. Ungranted Wayland input or capture fails
-  closed with `portal_grant_required` (`-40`).
-- **Zero hard distro library links:** the Linux runtime loads `libdbus-1.so.3`, `libpipewire-0.3.so.0`,
-  `libei.so.1`, `libX11.so.6`, `libXtst.so.6`, `libXi.so.6`, and `libXrandr.so.2` lazily with `dlopen` and
-  `dlsym`. It links only `dl` and `pthread`, with zero `$ORIGIN` flags. Missing libraries fail closed with
-  `ERR_LINUX_DLOPEN_MISSING` (`-45`).
-- **In-C password and sensitive-descendant redaction:** `ROLE_PASSWORD_TEXT`, protected flags, sensitive
-  labels, and every descendant inside a sensitive subtree are unconditionally redacted in C and verified
-  again in `dracua.linux` before any value reaches logs or replies.
+- **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux`:** the pure C11
+  header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as isolated Xvfb),
+  AT-SPI2 password role (`40`, distinct from `ATSPI_ROLE_ICON = 26`) and sensitive-descendant redaction,
+  GTK3 chunk/depth/time budgets, Wayland portal grant state machine, opaque restore-token redaction, input
+  route selector, and monotonic 53-bit element ID table. All are built and verified on macOS (`arm64`) under
+  AddressSanitizer, UndefinedBehaviorSanitizer, and Tier 1 Blood tests.
+- **Mock-verified POSIX runtime guards (`dracua_linux_posix.c`):** compiled and tested on macOS under
+  AddressSanitizer and UndefinedBehaviorSanitizer against in-memory fake `dlopen`, `dlsym`, and X11/XTest/Xi
+  symbols (`ffi/linux/posix_mock_test.c`). Verified behavior includes non-prompting D-Bus and portal probes,
+  lazy `dlopen` loading with zero `$ORIGIN` flags (`dl` and `pthread` only), 32-bit `_NET_WM_PID` and
+  `_NET_ACTIVE_WINDOW` format checks, root-screen coordinate translation via `XTranslateCoordinates`,
+  full modifier press/release tracking with fail-closed cleanup, and fail-closed refusal when no live
+  human-event monitor is active.
+- **Not implemented on live Linux yet (fail closed):** live AT-SPI2 tree walk (`dracua_linux_ax_snapshot_json`)
+  and action execution (`dracua_linux_ax_perform`), Wayland ScreenCast / PipeWire MemFd and X11 window
+  capture (`dracua_linux_capture_window_jpeg`), Wayland RemoteDesktop v2 EIS input
+  (`dracua_linux_foreground_event` on Wayland), and the live XInput2 / EIS human-event monitor
+  (`dracua_linux_human_events`). Because no live human-event monitor is active yet, live
+  `dracua_linux_bg_event` and `dracua_linux_foreground_event` fail closed with `DRACUA_LINUX_ERR_UNSUPPORTED`
+  (`-14`) so user-interference detection is never blinded.
 
 ## Pacing
 

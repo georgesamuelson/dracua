@@ -12,12 +12,13 @@ INTERNAL=$DIR/dracua_linux_internal.h
 CORE=$DIR/dracua_linux_core.c
 POSIX=$DIR/dracua_linux_posix.c
 UNIT=$DIR/shim_unit_test.c
+POSIX_MOCK=$DIR/posix_mock_test.c
 MANIFEST=$DIR/package.blood
 NATIVE=$DIR/native.blood
 
 fail() { echo "$1"; exit 1; }
 
-for f in "$HDR" "$INTERNAL" "$CORE" "$POSIX" "$UNIT" "$MANIFEST" "$NATIVE"; do
+for f in "$HDR" "$INTERNAL" "$CORE" "$POSIX" "$UNIT" "$POSIX_MOCK" "$MANIFEST" "$NATIVE"; do
   [ -f "$f" ] || fail "missing $f"
 done
 
@@ -61,11 +62,17 @@ c_version=$(sed -nE 's/^#define DRACUA_LINUX_ABI_VERSION ([0-9]+)$/\1/p' "$HDR")
 blood_version=$(sed -nE 's/^pub const EXPECTED_ABI_VERSION: i32 = ([0-9]+)$/\1/p' "$NATIVE")
 [ -n "$c_version" ] && [ "$c_version" = "$blood_version" ] || fail "ABI version differs: header '$c_version', native.blood '$blood_version'"
 
-# 5. Build and execute the C11 unit harness under ASan + UBSan.
+# 5. Build and execute the C11 unit and POSIX mock harnesses under ASan + UBSan.
 clang -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
   -I"$DIR" "$UNIT" -lm -o "$TMP/unit" || fail "$UNIT does not build"
 "$TMP/unit" > "$TMP/unit.log" 2>&1 || { cat "$TMP/unit.log"; fail "shim unit tests failed"; }
 units=$(tail -1 "$TMP/unit.log")
 [[ "$units" =~ ^[1-9][0-9]*\ shim\ checks,\ 0\ failed$ ]] || fail "shim unit tests printed no result: $units"
 
-echo "pure C11 header, core compiles, $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version, $units"
+clang -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+  -I"$DIR" "$POSIX_MOCK" -lm -pthread -o "$TMP/posix_mock" || fail "$POSIX_MOCK does not build"
+"$TMP/posix_mock" > "$TMP/posix_mock.log" 2>&1 || { cat "$TMP/posix_mock.log"; fail "posix mock tests failed"; }
+posix_units=$(tail -1 "$TMP/posix_mock.log")
+[[ "$posix_units" =~ ^[1-9][0-9]*\ posix\ mock\ checks,\ 0\ failed$ ]] || fail "posix mock tests printed no result: $posix_units"
+
+echo "pure C11 header, core compiles, $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version, $units, $posix_units"

@@ -96,6 +96,10 @@ fresh; sed -E -i '' 's/^#define DRACUA_LINUX_ABI_VERSION [0-9]+$/#define DRACUA_
 catches "Linux ABI version drift" "ABI version differs" $FFI_LINUX
 fresh; sed -i '' 's/if (within_sensitive != 0)/if (0 \&\& within_sensitive != 0)/' ffi/linux/dracua_linux_core.c
 catches "Linux sensitive descendant redaction bypass" "shim unit tests failed" $FFI_LINUX
+fresh; sed -i '' 's/^#define DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT 40u$/#define DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT 26u/' ffi/linux/dracua_linux_abi.h
+catches "Linux AT-SPI2 password role drift to icon (26u)" "shim unit tests failed" $FFI_LINUX
+fresh; sed -i '' 's/if (active_win != target)/if (0 \&\& active_win != target)/' ffi/linux/dracua_linux_posix.c
+catches "Linux XTest focus verification bypass" "posix mock tests failed" $FFI_LINUX
 
 # G3
 fresh; sed -i '' 's|"https://github.com/georgesamuelson/dracua/contract/schema.json"|"https://example.invalid/schema.json"|' contract/schema.json
