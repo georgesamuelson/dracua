@@ -51,7 +51,7 @@ priv fn sample_facts() -> dracua.macos.DoctorFacts {
 
 priv bundle TestDesk = {
     std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
-    std.sys.Unix.Live, std.sys.SystemFs, dracua.daemon.NoopBrowserLauncher
+    std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, dracua.daemon.NoopBrowserLauncher
     dracua.core.FakePlatform, dracua.macos.Native
 }
 
@@ -106,7 +106,7 @@ test "an unknown command is a command error that prints nothing to standard outp
 /// Opens "qa", inspects the editor, and returns the address of one element in that view.
 priv fn address_of(mut st: dracua.daemon.SessionStore, element_id: u64) -> str needs {
     std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random
-    std.sys.Unix, std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError, std.json.Bad } {
@@ -626,5 +626,104 @@ test "production run_cli resolves the default socket for ps, inspect, capture, a
 
         assert run_cli(["act", "--session", "qa", "{\"op\":\"ax_press\"}"], mut st, MINE)? == 1
         assert complained().contains("daemon is not running")
+    }
+}
+
+priv fn wait_for_cli_daemon(sock_path: str, timeout_ms: u64) -> bool needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock
+} {
+    let deadline = dracua.daemon.mono_ms().saturating_add(timeout_ms)
+    while dracua.daemon.mono_ms() < deadline {
+        if dracua.daemon.ipc_call(sock_path, dracua.daemon.IpcRequest { id: 1, method: "ping" }) is .Ok(r) {
+            if r.ok { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn run_cli_test_daemon(sock_path: str) -> bool needs {
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    provide {
+        dracua.daemon.NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
+        dracua.core.FakePlatform
+    } {
+        let st = test_store()
+        let cfg = dracua.daemon.IpcServerConfig { read_timeout_ms: 1_000, write_timeout_ms: 1_000, max_connections: 16 }
+        (try dracua.daemon.serve_unix_socket_with_config(mut st, sock_path, cfg)).is_ok()
+    }
+}
+
+test "help recommends DRACUA_TOKEN over --token and documents daemon stop" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        assert run(["help"], mut st, MINE)? == 0
+        let text = printed()
+        assert text.contains("DRACUA_TOKEN")
+        assert text.contains("recommended over --token")
+        assert text.contains("dracua daemon stop")
+    }
+}
+
+test "dracua daemon stop shuts down a live Unix-socket daemon cleanly and validates arguments" {
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform, dracua.macos.Native
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), std.tasks.PoolTasks
+    } {
+        let st = test_store()
+        assert run_cli(["daemon", "bogus"], mut st, MINE)? == 1
+        assert run_cli(["daemon", "--json"], mut st, MINE)? == 1
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["daemon", "stop", "--socket", "/tmp/dracua-missing-stop-99996.sock"], mut st, MINE)? == 1
+        assert complained().contains("daemon is not running")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-cli-stop")
+        let base = "/tmp/dracua-cli-stop-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let sock_path = "$base/daemon.sock"
+        let lock_path = dracua.daemon.lock_path_for(sock_path)
+
+        let ready1 = false
+        let rc1: u8 = 99
+        let out1 = ""
+        let srv1_ok = false
+        scope {
+            let server = fork { run_cli_test_daemon(sock_path.clone()) }
+            ready1 = wait_for_cli_daemon(sock_path, 2_000)
+            if (try run_cli(["daemon", "stop", "--socket", sock_path.clone()], mut st, MINE)) is .Ok(code) {
+                rc1 = code
+                out1 = printed()
+                std.sys.Stdio.Capture.clear_stdout()
+            }
+            srv1_ok = std.tasks.Task.join_ok(move server)
+        }
+        assert ready1 && rc1 == 0 && out1 == "daemon stopped\n" && srv1_ok
+        assert !(try std.sys.Fs.exists(sock_path)).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(lock_path)).unwrap_or(true)
+
+        let ready2 = false
+        let rc2: u8 = 99
+        let out2 = ""
+        let srv2_ok = false
+        scope {
+            let server2 = fork { run_cli_test_daemon(sock_path.clone()) }
+            ready2 = wait_for_cli_daemon(sock_path, 2_000)
+            if (try run_cli(["daemon", "stop", "--socket", sock_path.clone(), "--json"], mut st, MINE)) is .Ok(code) {
+                rc2 = code
+                out2 = printed()
+                std.sys.Stdio.Capture.clear_stdout()
+            }
+            srv2_ok = std.tasks.Task.join_ok(move server2)
+        }
+        assert ready2 && rc2 == 0 && out2 == "{\"shutdown\":true}\n" && srv2_ok
+        assert !(try std.sys.Fs.exists(sock_path)).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(lock_path)).unwrap_or(true)
+
+        std.sys.Fs.remove_tree(base)?
     }
 }

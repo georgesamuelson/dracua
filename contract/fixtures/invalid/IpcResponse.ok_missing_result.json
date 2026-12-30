@@ -1,0 +1,11 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/result",
+    "reason": "An IpcResponse with ok true must carry a result payload."
+  },
+  "data": {
+    "id": 11,
+    "ok": true
+  }
+}

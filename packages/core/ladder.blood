@@ -280,15 +280,15 @@ priv fn build_input(
     .Ok(action)
 }
 
-/// Whether a key name activates the currently focused button (Return or Enter).
+/// Whether a key name activates the currently focused button (Return, Enter, or Space).
 priv fn key_activates_focus(key: str) -> bool {
     let lower = std.text.ascii_lower_str(key)
     lower == "return" || lower == "enter" || lower == "kp_enter" || lower == "numpadenter" || lower == "\r"
-        || lower == "\n"
+        || lower == "\n" || lower == "space" || lower == "spacebar" || lower == " "
 }
 
 /// Whether a step would press something that looks hard to undo, by its own label, by what is under the
-/// point it names, or by the currently focused element when pressing Return or Enter.
+/// point it names, or by the currently focused element when pressing Return, Enter, or Space.
 priv fn step_is_destructive(
     step: ActionStep,
     element: Option<UIElement>,

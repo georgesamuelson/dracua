@@ -4,11 +4,31 @@ namespace dracua.daemon
 // Never listens on TCP or any network interface. The socket file is created with owner-only
 // mode 0600, and every accepted peer is checked against the current effective UID.
 
-/// Owner-only permissions (0600) for the local Unix socket file.
+/// Owner-only permissions (0600) for the local Unix socket file and advisory lockfile.
 pub const SOCKET_MODE: u32 = 384
 
 /// Maximum newline-delimited JSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: u64 = 4_194_304
+
+/// Default per-connection read deadline in milliseconds (10 seconds).
+pub const DEFAULT_IPC_READ_TIMEOUT_MS: u64 = 10_000
+
+/// Default per-connection write deadline in milliseconds (5 seconds).
+pub const DEFAULT_IPC_WRITE_TIMEOUT_MS: u64 = 5_000
+
+/// Maximum number of concurrent local client connections served at once.
+pub const MAX_IPC_CONNECTIONS: u64 = 64
+
+/// Listen backlog for the local Unix domain socket.
+pub const IPC_LISTEN_BACKLOG: i32 = 64
+
+/// Configuration for `serve_unix_socket_with_config`.
+@derive(Copy, Eq, Show)
+pub struct IpcServerConfig {
+    pub read_timeout_ms: u64 = DEFAULT_IPC_READ_TIMEOUT_MS
+    pub write_timeout_ms: u64 = DEFAULT_IPC_WRITE_TIMEOUT_MS
+    pub max_connections: u64 = MAX_IPC_CONNECTIONS
+}
 
 /// One newline-delimited IPC request from a local client to the daemon.
 @derive(Eq, Show, std.Json)
@@ -396,6 +416,33 @@ priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn unlock_quiet(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(fd, .Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn deregister_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.deregister_fd(mut poller, fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Serves one connected local Unix stream until EOF or a `shutdown` request. Returns `true` if
 /// the client requested daemon shutdown.
 pub fn serve_connection(
@@ -450,14 +497,120 @@ priv fn is_unix_socket(st: std.sys.Stat) -> bool {
     true
 }
 
-/// Prepares `path` for binding a local Unix domain socket.
-/// Refuses without removing anything if `path` is a regular file, directory, symlink, non-socket,
-/// or a live listening Unix socket. Unlinks only a stale dead Unix socket after `connect` fails.
-pub fn prepare_socket_path(path: str) needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+/// Returns the advisory lockfile path paired with a local Unix domain socket.
+pub fn lock_path_for(socket_path: str) -> str {
+    "$socket_path.lock"
+}
+
+/// Exclusive advisory lockfile held for the lifetime of a bound daemon socket.
+pub linear struct SocketLock {
+    pub fd: std.os.Fd
+    pub path: str
+    pub dev: u64
+    pub inode: u64
+}
+
+/// A bound local Unix domain socket paired with its exclusive advisory lockfile and owned inode.
+pub linear struct BoundUnixSocket {
+    pub listener: std.os.Fd
+    pub lock: SocketLock
+    pub socket_path: str
+    pub sock_dev: u64
+    pub sock_inode: u64
+}
+
+priv fn same_stat(dev: u64, inode: u64, st: std.sys.Stat) -> bool {
+    st.dev == dev && st.inode == inode
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if parent_dir(path) is .Some(dir) {
         if !(try std.sys.Fs.exists(dir)).unwrap_or(false) {
             std.sys.Fs.make_dir_all(dir)?
         }
+    }
+}
+
+/// Acquires an exclusive, non-blocking advisory lockfile (`<socket_path>.lock`, mode `0600`)
+/// and verifies that the locked descriptor still matches the path's `(dev, inode)` on disk.
+pub fn acquire_socket_lock(socket_path: str) -> SocketLock needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent_dir(socket_path)?
+    let lock_path = lock_path_for(socket_path)
+    for _attempt in 0..4 {
+        match try std.sys.Fs.lstat(lock_path) {
+            .Err(e) => match e.kind {
+                .NotFound => {}
+                _ => { fail e }
+            }
+            .Ok(st) => {
+                if st.kind != .File {
+                    fail std.sys.IoError { kind: .Exists, path: lock_path.clone() }
+                }
+            }
+        }
+        let fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, SOCKET_MODE
+        )?
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() {
+            let _ = close_quiet(move fd)
+            fail std.sys.IoError { kind: .Exists, path: lock_path.clone() }
+        }
+        let fd_st = match try std.sys.Fs.stat_fd(fd) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = unlock_quiet(fd)
+                let _ = close_quiet(move fd)
+                fail e
+            }
+        }
+        let same_file = match try std.sys.Fs.lstat(lock_path) {
+            .Ok(ps) => ps.kind == .File && same_stat(fd_st.dev, fd_st.inode, ps),
+            .Err(_) => false,
+        }
+        if same_file {
+            return SocketLock { fd: move fd, path: lock_path, dev: fd_st.dev, inode: fd_st.inode }
+        }
+        let _ = unlock_quiet(fd)
+        let _ = close_quiet(move fd)
+    }
+    fail std.sys.IoError { kind: .Exists, path: lock_path }
+}
+
+/// Unlinks the lockfile only if it still points to our locked `(dev, inode)`, then unlocks and closes it.
+pub fn release_socket_lock(move lock: SocketLock) needs { std.sys.Fs } {
+    let SocketLock { fd, path, dev, inode } = move lock
+    if (try std.sys.Fs.lstat(path)) is .Ok(ps) {
+        if ps.kind == .File && same_stat(dev, inode, ps) {
+            let _ = remove_quiet(path)
+        }
+    }
+    let _ = unlock_quiet(fd)
+    let _ = close_quiet(move fd)
+}
+
+/// Returns `true` when `<socket_path>.lock` already exists and is held by another live process.
+priv fn is_socket_lock_held(socket_path: str) -> bool needs { std.sys.Fs } {
+    let lock_path = lock_path_for(socket_path)
+    let .Ok(st) = try std.sys.Fs.lstat(lock_path) else { return false }
+    if st.kind != .File { return true }
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(lock_path), .ReadWriteNoFollow, SOCKET_MODE
+    ) else {
+        return true
+    }
+    let locked = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
+    if locked { let _ = unlock_quiet(fd) }
+    let _ = close_quiet(move fd)
+    !locked
+}
+
+/// Prepares `path` for binding a local Unix domain socket.
+/// Refuses without removing anything if a live daemon holds `<path>.lock`, or if `path` is a
+/// regular file, directory, symlink, non-socket, or live listening Unix socket.
+pub fn prepare_socket_path(path: str) needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    ensure_parent_dir(path)?
+    if is_socket_lock_held(path) {
+        fail std.sys.IoError { kind: .Exists, path: path.clone() }
     }
     match try std.sys.Fs.lstat(path) {
         .Err(e) => match e.kind {
@@ -484,41 +637,484 @@ pub fn prepare_socket_path(path: str) needs { std.sys.Fs, std.sys.Unix } fails {
 /// Prepares `path` and binds a local-only Unix domain socket with mode `0600`.
 pub fn bind_unix_socket(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
     prepare_socket_path(path)?
-    std.sys.Unix.listen_with_mode(path, 16, SOCKET_MODE)?
+    std.sys.Unix.listen_with_mode(path, IPC_LISTEN_BACKLOG, SOCKET_MODE)?
+}
+
+/// Acquires `<path>.lock` exclusively first, verifies and cleans any stale dead socket only while
+/// holding the lock, and binds a local-only Unix domain socket with mode `0600`.
+pub fn bind_locked_unix_socket(
+    path: str
+) -> BoundUnixSocket needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    let lock = acquire_socket_lock(path)?
+    match try std.sys.Fs.lstat(path) {
+        .Err(e) => match e.kind {
+            .NotFound => {}
+            _ => {
+                release_socket_lock(move lock)
+                fail e
+            }
+        }
+        .Ok(st) => {
+            if !is_unix_socket(st) {
+                release_socket_lock(move lock)
+                fail std.sys.IoError { kind: .Exists, path: path.clone() }
+            }
+            match try std.sys.Unix.connect(path) {
+                .Ok(probe) => {
+                    let _ = close_quiet(move probe)
+                    release_socket_lock(move lock)
+                    fail std.sys.IoError { kind: .Exists, path: path.clone() }
+                }
+                .Err(_) => {
+                    if (try std.sys.Fs.remove(path)) is .Err(e) {
+                        release_socket_lock(move lock)
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+    let listener = match try std.sys.Unix.listen_with_mode(path, IPC_LISTEN_BACKLOG, SOCKET_MODE) {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            release_socket_lock(move lock)
+            fail e
+        }
+    }
+    let sock_stat = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = close_quiet(move listener)
+            release_socket_lock(move lock)
+            fail e
+        }
+    }
+    BoundUnixSocket {
+        listener: move listener
+        lock: move lock
+        socket_path: path.clone()
+        sock_dev: sock_stat.dev
+        sock_inode: sock_stat.inode
+    }
+}
+
+/// Closes the listener, unlinks only our owned socket inode, and releases/unlinks only our owned lockfile.
+pub fn close_bound_unix_socket(move bound: BoundUnixSocket) needs { std.sys.Fs } {
+    let BoundUnixSocket { listener, lock, socket_path, sock_dev, sock_inode } = move bound
+    let _ = close_quiet(move listener)
+    if (try std.sys.Fs.lstat(socket_path)) is .Ok(st) {
+        if is_unix_socket(st) && same_stat(sock_dev, sock_inode, st) {
+            let _ = remove_quiet(socket_path)
+        }
+    }
+    release_socket_lock(move lock)
+}
+
+priv const LISTENER_POLL_TOKEN: u64 = 0
+
+priv linear struct ClientConn {
+    id: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_offset: u64
+    read_deadline_mono_ms: u64
+    write_deadline_mono_ms: u64
+    close_after_write: bool
+    want_write: bool
+    dead: bool
+}
+
+priv fn normalize_server_config(cfg: IpcServerConfig) -> IpcServerConfig {
+    IpcServerConfig {
+        read_timeout_ms: if cfg.read_timeout_ms == 0 { DEFAULT_IPC_READ_TIMEOUT_MS } else { cfg.read_timeout_ms }
+        write_timeout_ms: if cfg.write_timeout_ms == 0 { DEFAULT_IPC_WRITE_TIMEOUT_MS } else { cfg.write_timeout_ms }
+        max_connections: if cfg.max_connections == 0 { MAX_IPC_CONNECTIONS } else { cfg.max_connections }
+    }
+}
+
+priv fn close_client(mut poller: std.sys.Poller, move c: ClientConn) needs { std.sys.Poll, std.sys.Fs } {
+    let ClientConn { fd, .. } = move c
+    let _ = deregister_quiet(mut poller, fd.borrow())
+    let _ = close_quiet(move fd)
+}
+
+priv fn pop_rx_line(mut rx: std.bytes.Bytes) -> Option<Result<str, ()>> {
+    let cur = rx.view_of()
+    let nl: Option<u64> = .None
+    for i in 0..cur.len() {
+        if cur[i] == '\n' {
+            nl = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = nl else { return .None }
+    let end = if pos > 0 && cur[pos - 1] == '\r' { pos - 1 } else { pos }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(cur[0..end])
+    let rest = std.bytes.Bytes.with_capacity(cur.len() - pos - 1)
+    rest.push_bytes(cur[pos + 1..cur.len()])
+    rx = rest
+    match try out.to_str() {
+        .Ok(text) => .Some(.Ok(text)),
+        .Err(_) => .Some(.Err(())),
+    }
+}
+
+priv fn enqueue_response(mut c: ClientConn, resp: IpcResponse, now: u64, cfg: IpcServerConfig) {
+    let framed = encode_frame(std.json.encode(resp))
+    let was_empty = c.tx_offset >= c.tx.len()
+    c.tx.push_str(framed)
+    if was_empty {
+        c.write_deadline_mono_ms = now.saturating_add(cfg.write_timeout_ms)
+    }
+}
+
+priv fn flush_client_tx(mut c: ClientConn, now: u64, cfg: IpcServerConfig) needs { std.sys.Net } {
+    while c.tx_offset < c.tx.len() {
+        match try std.sys.Net.send_from(c.fd, c.tx, c.tx_offset) {
+            .Ok(n) => {
+                if n == 0 {
+                    c.dead = true
+                    return
+                }
+                c.tx_offset += n
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock { return }
+                c.dead = true
+                return
+            }
+        }
+    }
+    if c.tx_offset >= c.tx.len() && c.tx.len() > 0 {
+        c.tx = std.bytes.Bytes.new()
+        c.tx_offset = 0
+        c.read_deadline_mono_ms = now.saturating_add(cfg.read_timeout_ms)
+        if c.close_after_write { c.dead = true }
+    }
+}
+
+priv fn sync_client_interest(mut poller: std.sys.Poller, mut c: ClientConn) needs { std.sys.Poll } {
+    if c.dead { return }
+    let need_write = c.tx_offset < c.tx.len()
+    if need_write == c.want_write { return }
+    let interest = if need_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if (try std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.id }, interest)).is_err() {
+        c.dead = true
+    } else {
+        c.want_write = need_write
+    }
+}
+
+priv fn handle_client_line(
+    mut st: SessionStore,
+    mut c: ClientConn,
+    line: str,
+    now: u64,
+    cfg: IpcServerConfig
+) -> bool needs {
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return false }
+    let resp = dispatch_ipc(mut st, trimmed)
+    let is_shutdown = match try std.json.decode<IpcRequest>(trimmed) {
+        .Ok(req) => req.method == "shutdown",
+        .Err(_) => false,
+    }
+    enqueue_response(mut c, resp, now, cfg)
+    if is_shutdown {
+        c.close_after_write = true
+        return true
+    }
+    false
+}
+
+priv fn service_client_readable(
+    mut st: SessionStore,
+    mut c: ClientConn,
+    now: u64,
+    cfg: IpcServerConfig
+) -> bool needs {
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    let saw_eof = false
+    let shutdown_seen = false
+    while !c.dead && !c.close_after_write {
+        if c.rx.len() > MAX_IPC_FRAME_BYTES {
+            enqueue_response(mut c, msg_err(0, "IPC frame exceeds maximum size"), now, cfg)
+            c.close_after_write = true
+            break
+        }
+        let chunk = std.bytes.Bytes.new()
+        match try std.sys.Net.recv_upto(c.fd, mut chunk, 65_536) {
+            .Ok(n) => {
+                if n == 0 {
+                    saw_eof = true
+                    break
+                }
+                c.rx.push_bytes(chunk.view_of())
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock { break }
+                c.dead = true
+                return false
+            }
+        }
+    }
+
+    while !c.dead && !c.close_after_write {
+        match pop_rx_line(mut c.rx) {
+            .None => { break }
+            .Some(.Err(_)) => {
+                enqueue_response(mut c, msg_err(0, "invalid IPC request JSON"), now, cfg)
+                c.close_after_write = true
+                break
+            }
+            .Some(.Ok(line)) => {
+                c.read_deadline_mono_ms = now.saturating_add(cfg.read_timeout_ms)
+                if handle_client_line(mut st, mut c, line, now, cfg) {
+                    shutdown_seen = true
+                    break
+                }
+            }
+        }
+    }
+
+    if !c.dead && !c.close_after_write && c.rx.len() > MAX_IPC_FRAME_BYTES {
+        enqueue_response(mut c, msg_err(0, "IPC frame exceeds maximum size"), now, cfg)
+        c.close_after_write = true
+    }
+
+    if saw_eof && !c.dead {
+        if !c.close_after_write && c.rx.len() > 0 {
+            match try c.rx.to_str() {
+                .Ok(line) => {
+                    if handle_client_line(mut st, mut c, line, now, cfg) { shutdown_seen = true }
+                }
+                .Err(_) => {
+                    enqueue_response(mut c, msg_err(0, "invalid IPC request JSON"), now, cfg)
+                }
+            }
+            c.rx = std.bytes.Bytes.new()
+        }
+        c.close_after_write = true
+        if c.tx_offset >= c.tx.len() { c.dead = true }
+    }
+    shutdown_seen
+}
+
+/// Binds a local-only Unix domain socket at `path` under an exclusive advisory lockfile
+/// (`<path>.lock`, mode `0600`), verifies peer UIDs on every accepted connection, and serves
+/// multiple concurrent clients with per-connection read/write monotonic deadlines until `shutdown`.
+pub fn serve_unix_socket_with_config(
+    mut st: SessionStore,
+    path: str,
+    raw_cfg: IpcServerConfig
+) needs {
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    let cfg = normalize_server_config(raw_cfg)
+    let bound = bind_locked_unix_socket(path)?
+    if (try std.sys.Net.set_nonblocking(bound.listener, true)) is .Err(e) {
+        close_bound_unix_socket(move bound)
+        fail e
+    }
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            close_bound_unix_socket(move bound)
+            fail e
+        }
+    }
+    if (try std.sys.Poll.register_fd(
+        mut poller, bound.listener.borrow(), std.sys.Token { raw: LISTENER_POLL_TOKEN }, std.sys.Interest.of(.Readable)
+    )) is .Err(e) {
+        let _ = close_poller_quiet(mut poller)
+        close_bound_unix_socket(move bound)
+        fail e
+    }
+
+    let expected_uid = std.os.current_euid()
+    let conns: Vec<ClientConn> = Vec.new_linear<ClientConn>()
+    let next_conn_id: u64 = 1
+    let shutdown_requested = false
+    let events: Vec<std.sys.PollEvent> = []
+
+    while true {
+        let now = mono_ms()
+        let earliest: Option<u64> = .None
+        let pending_shutdown_writes = false
+
+        for i in 0..conns.len_linear() {
+            let has_tx = conns[i].tx_offset < conns[i].tx.len()
+            let dl = if has_tx { conns[i].write_deadline_mono_ms } else { conns[i].read_deadline_mono_ms }
+            if now >= dl {
+                conns[i].dead = true
+            } else {
+                if has_tx && conns[i].close_after_write { pending_shutdown_writes = true }
+                earliest = match earliest {
+                    .None => .Some(dl),
+                    .Some(prev) => .Some(std.num.min(prev, dl)),
+                }
+            }
+        }
+
+        let sweep = conns.len_linear()
+        while sweep > 0 {
+            sweep -= 1
+            if conns[sweep].dead {
+                match try conns.swap_remove(sweep) {
+                    .Ok(c) => close_client(mut poller, move c),
+                    .Err(_) => {}
+                }
+            }
+        }
+
+        if shutdown_requested && !pending_shutdown_writes { break }
+
+        let timeout_ns: Option<u64> = match earliest {
+            .None => .None,
+            .Some(dl) => {
+                let rem_ms = dl.saturating_sub(mono_ms())
+                .Some(std.num.max(rem_ms, 1).saturating_mul(1_000_000))
+            }
+        }
+
+        events.clear()
+        let wait_res = try std.sys.Poll.wait(mut poller, mut events, timeout_ns)
+        if wait_res is .Err(_) {
+            if poller.was_interrupted() { continue }
+            break
+        }
+
+        let event_now = mono_ms()
+        let accept_failed = false
+        for ev in events {
+            if ev.token.raw == LISTENER_POLL_TOKEN {
+                if ev.error {
+                    accept_failed = true
+                    break
+                }
+                while !shutdown_requested {
+                    match try std.sys.Unix.accept(bound.listener) {
+                        .Ok(conn) => {
+                            let allowed = match expected_uid {
+                                .Some(uid) => match try std.sys.Unix.peer(conn) {
+                                    .Ok(p) => p.uid() == uid,
+                                    .Err(_) => false,
+                                },
+                                .None => false,
+                            }
+                            if !allowed || conns.len_linear() >= cfg.max_connections {
+                                let _ = close_quiet(move conn)
+                                continue
+                            }
+                            if (try std.sys.Net.set_nonblocking(conn, true)).is_err() {
+                                let _ = close_quiet(move conn)
+                                continue
+                            }
+                            let cid = next_conn_id
+                            next_conn_id += 1
+                            let reg_ok = (try std.sys.Poll.register_fd(
+                                mut poller, conn.borrow(), std.sys.Token { raw: cid }, std.sys.Interest.of(.Readable)
+                            )).is_ok()
+                            if !reg_ok {
+                                let _ = close_quiet(move conn)
+                                continue
+                            }
+                            conns.push_linear(ClientConn {
+                                id: cid
+                                fd: move conn
+                                rx: std.bytes.Bytes.new()
+                                tx: std.bytes.Bytes.new()
+                                tx_offset: 0
+                                read_deadline_mono_ms: event_now.saturating_add(cfg.read_timeout_ms)
+                                write_deadline_mono_ms: event_now.saturating_add(cfg.write_timeout_ms)
+                                close_after_write: false
+                                want_write: false
+                                dead: false
+                            })
+                        }
+                        .Err(e) => {
+                            if e.kind == .WouldBlock { break }
+                            accept_failed = true
+                            break
+                        }
+                    }
+                }
+                if accept_failed { break }
+                continue
+            }
+
+            let found: Option<u64> = .None
+            for i in 0..conns.len_linear() {
+                if conns[i].id == ev.token.raw {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found else { continue }
+            if ev.error {
+                conns[idx].dead = true
+                continue
+            }
+            if ev.writable && conns[idx].tx_offset < conns[idx].tx.len() {
+                flush_client_tx(mut conns[idx], event_now, cfg)
+            }
+            if (ev.readable || ev.hangup) && !conns[idx].dead && !shutdown_requested {
+                if service_client_readable(mut st, mut conns[idx], event_now, cfg) {
+                    shutdown_requested = true
+                }
+                if !conns[idx].dead && conns[idx].tx_offset < conns[idx].tx.len() {
+                    flush_client_tx(mut conns[idx], event_now, cfg)
+                }
+            }
+            sync_client_interest(mut poller, mut conns[idx])
+        }
+
+        let sweep_after = conns.len_linear()
+        while sweep_after > 0 {
+            sweep_after -= 1
+            if conns[sweep_after].dead {
+                match try conns.swap_remove(sweep_after) {
+                    .Ok(c) => close_client(mut poller, move c),
+                    .Err(_) => {}
+                }
+            }
+        }
+        if accept_failed { break }
+    }
+
+    std.Vec.drain_with(move conns) { move c => close_client(mut poller, move c) }
+    let _ = deregister_quiet(mut poller, bound.listener.borrow())
+    let _ = close_poller_quiet(mut poller)
+    let _ = st.panic_stop_and_reap()
+    close_bound_unix_socket(move bound)
 }
 
 /// Binds a local-only Unix domain socket at `path` with mode `0600` (owner-only), verifies peer
-/// UIDs on every accepted connection, and serves requests until a `shutdown` message arrives.
+/// UIDs on every accepted connection, and serves requests concurrently until `shutdown` arrives.
 pub fn serve_unix_socket(
     mut st: SessionStore,
     path: str
 ) needs {
-    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
-    let listener = bind_unix_socket(path)?
-    let expected_uid = std.os.current_euid()
-    while true {
-        let conn = match try std.sys.Unix.accept(listener) {
-            .Ok(c) => move c,
-            .Err(_) => { break }
-        }
-        let allowed = match expected_uid {
-            .Some(uid) => match try std.sys.Unix.peer(conn) {
-                .Ok(p) => p.uid() == uid,
-                .Err(_) => false,
-            },
-            .None => false,
-        }
-        if !allowed {
-            let _ = close_quiet(move conn)
-            continue
-        }
-        if serve_connection(mut st, move conn) { break }
-    }
-    let _ = close_quiet(move listener)
-    let _ = remove_quiet(path)
+    serve_unix_socket_with_config(mut st, path, IpcServerConfig {})?
 }
 
 /// Sends one IPC request to a running local daemon over its Unix domain socket and decodes the reply.

@@ -306,3 +306,304 @@ test "bind_unix_socket refuses regular files, directories, symlinks, and live so
         std.sys.Fs.remove_tree(base)?
     }
 }
+
+priv fn wait_for_daemon_ready(sock_path: str, timeout_ms: u64) -> bool needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock
+} {
+    let deadline = mono_ms().saturating_add(timeout_ms)
+    while mono_ms() < deadline {
+        if ipc_call(sock_path, IpcRequest { id: 1, method: "ping" }) is .Ok(r) {
+            if r.ok { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn start_test_daemon(
+    sock_path: str,
+    cfg: IpcServerConfig
+) -> bool needs {
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    provide {
+        NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
+        dracua.core.FakePlatform
+    } {
+        let st = ipc_store()
+        (try serve_unix_socket_with_config(mut st, sock_path, cfg)).is_ok()
+    }
+}
+
+test "idle connected clients do not block stop --panic or ping from a second client" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-ipc-idle")
+        let base = "/tmp/dracua-ipc-idle-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let sock_path = "$base/daemon.sock"
+        let cfg = IpcServerConfig { read_timeout_ms: 2_000, write_timeout_ms: 2_000, max_connections: 16 }
+
+        let ready = false
+        let start_ok = false
+        let partial_ok = false
+        let ping_ok = false
+        let stop_ok = false
+        let stopped_sessions: u64 = 0
+        let elapsed_ms: u64 = 9_999
+        let shut_ok = false
+        let server_ok = false
+
+        scope {
+            let server = fork { start_test_daemon(sock_path.clone(), cfg) }
+            ready = wait_for_daemon_ready(sock_path, 2_000)
+
+            // Open an active session first so stop --panic has live state to clear.
+            if ipc_call(sock_path, IpcRequest {
+                id: 1, method: "start"
+                params: std.json.encode(StartParams { manifest: dracua.core.fake_manifest("qa-live") })
+            }) is .Ok(sr) {
+                start_ok = sr.ok
+            }
+
+            // Hold two idle client connections open: one completely silent, one with a partial frame (no newline).
+            let idle1_res = try std.sys.Unix.connect(sock_path)
+            let idle2_res = try std.sys.Unix.connect(sock_path)
+            if idle2_res is .Ok(ref_i2) {
+                partial_ok = (try std.sys.Fs.write_all(ref_i2, std.bytes.of_str("{\"id\":99,\"method\":"))).is_ok()
+            }
+
+            // While both idle clients stay open, ping and stop --panic from fresh clients succeed promptly.
+            let t0 = mono_ms()
+            if ipc_call(sock_path, IpcRequest { id: 2, method: "ping" }) is .Ok(pr) {
+                ping_ok = pr.ok
+            }
+
+            if ipc_call(sock_path, IpcRequest {
+                id: 3, method: "stop", params: std.json.encode(StopParams { panic: true })
+            }) is .Ok(stop_r) {
+                if stop_r.ok {
+                    if (try std.json.decode<StopResult>(stop_r.result)) is .Ok(stopped) {
+                        stop_ok = stopped.stopped
+                        stopped_sessions = stopped.sessions
+                    }
+                }
+            }
+            elapsed_ms = mono_ms().saturating_sub(t0)
+
+            // Shut down cleanly while idle clients are still connected.
+            if ipc_call(sock_path, IpcRequest { id: 4, method: "shutdown" }) is .Ok(shr) {
+                shut_ok = shr.ok
+            }
+
+            if move idle1_res is .Ok(fd1) { let _ = close_quiet(move fd1) }
+            if move idle2_res is .Ok(fd2) { let _ = close_quiet(move fd2) }
+            server_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready
+        assert start_ok
+        assert partial_ok
+        assert ping_ok
+        assert stop_ok
+        assert stopped_sessions == 1
+        assert elapsed_ms < 1_000
+        assert shut_ok
+        assert server_ok
+        assert !(try std.sys.Fs.exists(sock_path)).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(lock_path_for(sock_path))).unwrap_or(true)
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "idle client exceeding read deadline is disconnected cleanly without wedging the daemon" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-ipc-deadline")
+        let base = "/tmp/dracua-ipc-deadline-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let sock_path = "$base/daemon.sock"
+        let cfg = IpcServerConfig { read_timeout_ms: 150, write_timeout_ms: 150, max_connections: 16 }
+
+        let ready = false
+        let got_eof = false
+        let elapsed: u64 = 0
+        let ping_ok = false
+        let shut_ok = false
+        let server_ok = false
+
+        scope {
+            let server = fork { start_test_daemon(sock_path.clone(), cfg) }
+            ready = wait_for_daemon_ready(sock_path, 2_000)
+
+            let t0 = mono_ms()
+            if (try std.sys.Unix.connect(sock_path)) is .Ok(idle) {
+                // Waiting for a frame on an idle connection yields clean EOF once read_timeout_ms expires.
+                let got = try { read_frame(idle)? } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => .Some("err"),
+                }
+                elapsed = mono_ms().saturating_sub(t0)
+                got_eof = got.is_none()
+                let _ = close_quiet(move idle)
+            }
+
+            // Daemon remains healthy after reaping the timed-out client.
+            if ipc_call(sock_path, IpcRequest { id: 10, method: "ping" }) is .Ok(pr) {
+                ping_ok = pr.ok
+            }
+            if ipc_call(sock_path, IpcRequest { id: 11, method: "shutdown" }) is .Ok(shr) {
+                shut_ok = shr.ok
+            }
+            server_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready
+        assert got_eof
+        assert elapsed >= 100 && elapsed < 2_000
+        assert ping_ok
+        assert shut_ok
+        assert server_ok
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "advisory lockfile prevents a second daemon from replacing a live socket even with queued connections" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-ipc-lock")
+        let base = "/tmp/dracua-ipc-lock-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let sock_path = "$base/live.sock"
+        let lock_path = lock_path_for(sock_path)
+
+        // Bind Daemon 1 with its exclusive advisory lockfile and queue unaccepted client connections.
+        let bound = bind_locked_unix_socket(sock_path)?
+        let sock_before = try std.sys.Fs.lstat(sock_path)
+        let lock_stat = try std.sys.Fs.lstat(lock_path)
+
+        let q1 = try std.sys.Unix.connect(sock_path)
+        let q2 = try std.sys.Unix.connect(sock_path)
+        let q3 = try std.sys.Unix.connect(sock_path)
+
+        // A second bind or serve attempt on the same path MUST fail closed without unlinking our socket.
+        let second_bind_failed = match try bind_locked_unix_socket(sock_path) {
+            .Ok(other) => {
+                close_bound_unix_socket(move other)
+                false
+            }
+            .Err(_) => true,
+        }
+        let prep_failed = (try prepare_socket_path(sock_path)).is_err()
+        let second_daemon_failed = !start_test_daemon(sock_path, IpcServerConfig {})
+
+        // Daemon 1's socket inode and lockfile remain completely untouched.
+        let sock_after = try std.sys.Fs.lstat(sock_path)
+        let lock_still_exists = (try std.sys.Fs.exists(lock_path)).unwrap_or(false)
+
+        if move q1 is .Ok(fd) { let _ = close_quiet(move fd) }
+        if move q2 is .Ok(fd) { let _ = close_quiet(move fd) }
+        if move q3 is .Ok(fd) { let _ = close_quiet(move fd) }
+        close_bound_unix_socket(move bound)
+
+        let sb = sock_before?
+        let sa = sock_after?
+        let ls = lock_stat?
+        assert ls.kind == .File
+        assert (ls.mode & 0x1FFu16) == SOCKET_MODE.to_u16()
+        assert second_bind_failed
+        assert prep_failed
+        assert second_daemon_failed
+        assert sa.dev == sb.dev
+        assert sa.inode == sb.inode
+        assert lock_still_exists
+
+        // Clean close unlinks both the socket and lockfile.
+        assert !(try std.sys.Fs.exists(sock_path)).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(lock_path)).unwrap_or(true)
+
+        // A symlink at <socket_path>.lock is refused without clobbering its target.
+        let decoy = "$base/keep.txt"
+        std.sys.write_text(decoy, "do-not-touch")?
+        std.sys.Fs.symlink(decoy, lock_path)?
+        let symlink_refused = match try bind_locked_unix_socket(sock_path) {
+            .Ok(other) => {
+                close_bound_unix_socket(move other)
+                false
+            }
+            .Err(_) => true,
+        }
+        assert symlink_refused
+        assert std.sys.Fs.lstat(lock_path)?.kind == .Symlink
+        assert std.sys.Fs.read_text(decoy)? == "do-not-touch"
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "normal shutdown cleans socket and lockfile so a subsequent daemon starts cleanly on the same path" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-ipc-restart")
+        let base = "/tmp/dracua-ipc-restart-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let sock_path = "$base/daemon.sock"
+        let lock_path = lock_path_for(sock_path)
+        let cfg = IpcServerConfig { read_timeout_ms: 1_000, write_timeout_ms: 1_000, max_connections: 16 }
+
+        let r1_ready = false
+        let r1_sock = false
+        let r1_lock = false
+        let r1_second_refused = false
+        let r1_shut = false
+        let r1_ok = false
+
+        // First daemon lifecycle: live socket + lockfile, second daemon refused, clean shutdown removes both.
+        scope {
+            let server1 = fork { start_test_daemon(sock_path.clone(), cfg) }
+            r1_ready = wait_for_daemon_ready(sock_path, 2_000)
+            r1_sock = (try std.sys.Fs.exists(sock_path)).unwrap_or(false)
+            r1_lock = (try std.sys.Fs.exists(lock_path)).unwrap_or(false)
+            r1_second_refused = !start_test_daemon(sock_path, cfg)
+
+            if ipc_call(sock_path, IpcRequest { id: 1, method: "shutdown" }) is .Ok(r1) {
+                r1_shut = r1.ok
+            }
+            r1_ok = std.tasks.Task.join_ok(move server1)
+        }
+        assert r1_ready && r1_sock && r1_lock && r1_second_refused && r1_shut && r1_ok
+        assert !(try std.sys.Fs.exists(sock_path)).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(lock_path)).unwrap_or(true)
+
+        let r2_ready = false
+        let r2_ping = false
+        let r2_shut = false
+        let r2_ok = false
+
+        // Second daemon starts cleanly on the exact same path and serves requests.
+        scope {
+            let server2 = fork { start_test_daemon(sock_path.clone(), cfg) }
+            r2_ready = wait_for_daemon_ready(sock_path, 2_000)
+            if ipc_call(sock_path, IpcRequest { id: 2, method: "ping" }) is .Ok(p2) {
+                r2_ping = p2.ok
+            }
+            if ipc_call(sock_path, IpcRequest { id: 3, method: "shutdown" }) is .Ok(r2) {
+                r2_shut = r2.ok
+            }
+            r2_ok = std.tasks.Task.join_ok(move server2)
+        }
+        assert r2_ready && r2_ping && r2_shut && r2_ok
+        assert !(try std.sys.Fs.exists(sock_path)).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(lock_path)).unwrap_or(true)
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}
