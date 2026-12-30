@@ -144,6 +144,13 @@ fresh; plutil -remove LSUIElement apps/Dracua/Resources/Info.plist
 catches "missing LSUIElement in the app's Info.plist" "LSUIElement must be true" $APP_BUNDLE
 fresh; plutil -remove CFBundleIconFile apps/Dracua/Resources/Info.plist
 catches "missing CFBundleIconFile in the app's Info.plist" "CFBundleIconFile must be Dracua" $APP_BUNDLE
+fresh; plutil -replace CFBundleIconFile -string WrongName apps/Dracua/Resources/Info.plist
+catches "wrong CFBundleIconFile in the app's Info.plist" "CFBundleIconFile must be Dracua" $APP_BUNDLE
+# The icon exists only after the build, so these cases break it right after build-app.sh makes it.
+fresh; sed -i '' '/^swift .*make-icon\.swift/s|$|; rm "$app/Contents/Resources/Dracua.icns"|' apps/Dracua/Scripts/build-app.sh
+catches "missing Dracua.icns in the bundle" "missing or empty Contents/Resources/Dracua.icns" $APP_BUNDLE
+fresh; sed -i '' '/^swift .*make-icon\.swift/s|$|; printf "ic" > "$app/Contents/Resources/Dracua.icns"|' apps/Dracua/Scripts/build-app.sh
+catches "Dracua.icns cut off inside its magic bytes" "lacks Apple icns magic" $APP_BUNDLE
 fresh; echo 'let leaked: AXUIElement? = nil' >> apps/Dracua/Sources/DracuaAppCore/Support.swift
 catches "automation API leaked into the app" "must hold no automation code" $APP_BUNDLE
 fresh; sed -i '' 's/codesign --force --timestamp=none/codesign --force --deep --timestamp=none/' apps/Dracua/Scripts/build-app.sh
@@ -221,6 +228,10 @@ fresh; node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileS
 catches "schema-invalid ActionResponse in site fixtures" "failed ActionResponse schema" $SITE
 fresh; sed -i '' 's|</body>|<script type="module" src="./missing.js"></script></body>|' site/index.html
 catches "broken local asset link in site" "broken local asset link" $SITE
+fresh; sed -i '' 's|</head>|<meta property="og:image" content="https://cdn.example.invalid/card.png"></head>|' site/index.html
+catches "og:image on an outside host" "og:image must be under https://georgesamuelson.github.io/dracua/" $SITE
+fresh; sed -i '' 's|</head>|<meta name="twitter:image" content="https://georgesamuelson.github.io/dracua/assets/missing.png"></head>|' site/index.html
+catches "twitter:image that points at a missing file" "twitter:image does not resolve to a nonempty file" $SITE
 
 # check.sh itself: a missing compiler must be a failure, never a skipped row.
 fresh

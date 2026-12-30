@@ -1,9 +1,10 @@
 // S1-SITE: static GitHub Pages site checker (zero dependencies).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 
 const SITE_DIR = 'site';
+const SITE_URL = 'https://georgesamuelson.github.io/dracua/';
 const SCHEMA_PATH = 'contract/schema.json';
 const VALID_FIXTURES_DIR = 'contract/fixtures/valid';
 const REQUIRED = [
@@ -253,6 +254,23 @@ if (existsSync('site/index.html')) {
     const target = resolve(dirname('site/index.html'), clean);
     if (!target.startsWith(siteRoot) || !existsSync(target)) {
       problems.push(`site/index.html: broken local asset link: ${raw}`);
+    }
+  }
+
+  // Social card images need absolute URLs. Each one must be this site's own, and exist here as a nonempty file.
+  for (const [tag] of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const attr = (name) => tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i'))?.slice(1).find((v) => v !== undefined);
+    const card = (attr('property') ?? attr('name') ?? '').trim().toLowerCase();
+    if (!/^(?:og:image(?::url|:secure_url)?|twitter:image(?::src)?)$/.test(card)) continue;
+    const url = (attr('content') ?? '').trim();
+    if (!url.startsWith(SITE_URL)) {
+      problems.push(`site/index.html: ${card} must be under ${SITE_URL}: ${url || '(empty)'}`);
+      continue;
+    }
+    const target = resolve(siteRoot, url.slice(SITE_URL.length).split(/[?#]/)[0]);
+    const stat = target.startsWith(siteRoot + sep) ? statSync(target, { throwIfNoEntry: false }) : undefined;
+    if (!stat?.isFile() || stat.size === 0) {
+      problems.push(`site/index.html: ${card} does not resolve to a nonempty file in site/: ${url}`);
     }
   }
 }
