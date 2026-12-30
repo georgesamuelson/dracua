@@ -1,0 +1,13 @@
+{
+  "expect_fail": {
+    "keyword": "enum",
+    "path": "/tree_format",
+    "reason": "AppsToolRequest.tree_format only accepts compact or json."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "action": "windows",
+    "bundle_id": "com.apple.TextEdit",
+    "tree_format": "xml"
+  }
+}

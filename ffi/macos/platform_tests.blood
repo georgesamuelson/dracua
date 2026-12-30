@@ -480,7 +480,9 @@ priv fn run_set_value_for_bundle(bundle_id: str, new_value: str) -> dracua.core.
     provide { CannedMacShim(move state), FixedMacTicker } {
         provide { MacWindowsOnShim, MacAccessibilityOnShim, CannedMacInput, CannedMacDisplays, MacBrowser } {
             let target = dracua.core.TargetSelector { kind: .Window, window_id: .Some(912) }
-            let .Ok(snap) = dracua.core.take_snapshot(mut reg, ctx, target, dracua.core.SnapshotOptions {}) else {
+            let .Ok(snap) = dracua.core.take_snapshot(
+                mut reg, ctx, target, dracua.core.SnapshotOptions { tree_format: .Json }
+            ) else {
                 fail std.NotFound {}
             }
             let tok = snap.elements[1].element_token.clone()

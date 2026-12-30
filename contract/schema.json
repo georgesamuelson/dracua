@@ -1996,6 +1996,14 @@
           "type": "boolean",
           "default": false
         },
+        "tree_format": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "json"
+          ],
+          "default": "compact"
+        },
         "window_frame": {
           "$ref": "#/$defs/NormalizedRect"
         },

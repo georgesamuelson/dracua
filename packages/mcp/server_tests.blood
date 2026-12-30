@@ -208,6 +208,19 @@ test "tools/call honors compact default and json tree_format across computer.sna
         let ans: dracua.core.ActionResponse = std.json.decode(set_text)?
         assert ans.outcome == .Confirmed
         assert dracua.core.FakeDesktop.load().sent == ["value 912:2 compact-driven"]
+
+        // 5. apps.windows with tree_format=json returns full elements, and invalid tree_format returns INVALID_PARAMS.
+        let apps_json_req = "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"windows\",\"bundle_id\":\"$TEST_APP\",\"tree_format\":\"json\"}}}"
+        let .Some(apps_json_reply) = handle_line(cfg, mut st, apps_json_req) else { fail std.NotFound {} }
+        assert apps_json_reply.contains("\"isError\":false")
+        let apps_json_text = std.json.Value.parse(apps_json_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let apps_json_view: dracua.core.ViewSnapshot = std.json.decode(apps_json_text)?
+        assert apps_json_view.tree_format == .Some(.Json)
+        assert apps_json_view.elements.len() == 5
+
+        let apps_bad_req = "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"windows\",\"bundle_id\":\"$TEST_APP\",\"tree_format\":\"xml\"}}}"
+        let .Some(apps_bad_reply) = handle_line(cfg, mut st, apps_bad_req) else { fail std.NotFound {} }
+        assert apps_bad_reply.contains("-32602")
     }
 }
 
