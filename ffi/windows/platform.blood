@@ -1,0 +1,770 @@
+namespace dracua.windows
+
+// Windows platform layers over `dracua.windows.Native` and pure `#49` Per-Monitor V2
+// multi-monitor coordinate transforms. Nothing here decides policy: session allowlists,
+// `background_only`, and one-shot grants are enforced in `dracua.core` and `dracua.daemon`.
+
+// ---------------------------------------------------------------- #49 Per-Monitor V2 DIP math
+
+/// Display-local 96-DPI logical coordinates paired with a display identifier (#49).
+@derive(Eq, Show)
+pub struct LocalDipPoint {
+    pub display_id: str
+    pub x: f64
+    pub y: f64
+}
+
+/// Global physical virtual-desktop pixel coordinates (#49).
+@derive(Copy, Eq, Show)
+pub struct PhysPoint {
+    pub x: f64
+    pub y: f64
+}
+
+priv fn display_is_valid(d: Display) -> bool {
+    d.x.is_finite() && d.y.is_finite() && d.width.is_finite() && d.height.is_finite()
+        && d.scale_factor.is_finite() && d.width > 0.0 && d.height > 0.0 && d.scale_factor > 0.0
+}
+
+/// Converts a physical virtual-desktop pixel on `d` into display-local 96-DPI DIPs:
+/// `local_dip = (p_phys - P_d) / s_d`.
+pub fn phys_to_local_dip(
+    d: Display,
+    phys_x: f64,
+    phys_y: f64
+) -> Result<LocalDipPoint, dracua.core.RefusalCode> {
+    if !display_is_valid(d) || !phys_x.is_finite() || !phys_y.is_finite() {
+        return .Err(.InvalidCoordinates)
+    }
+    .Ok(LocalDipPoint {
+        display_id: "${d.display_id}"
+        x: (phys_x - d.x) / d.scale_factor
+        y: (phys_y - d.y) / d.scale_factor
+    })
+}
+
+/// Inverse of `phys_to_local_dip`: `p_phys = P_d + local_dip * s_d`.
+pub fn local_dip_to_phys(
+    d: Display,
+    dip_x: f64,
+    dip_y: f64
+) -> Result<PhysPoint, dracua.core.RefusalCode> {
+    if !display_is_valid(d) || !dip_x.is_finite() || !dip_y.is_finite() {
+        return .Err(.InvalidCoordinates)
+    }
+    .Ok(PhysPoint {
+        x: d.x + dip_x * d.scale_factor
+        y: d.y + dip_y * d.scale_factor
+    })
+}
+
+/// Finds the unique display whose half-open physical rectangle `[x, x + w) x [y, y + h)` contains
+/// `(phys_x, phys_y)`.
+pub fn find_display_for_phys_point(
+    list: [Display],
+    phys_x: f64,
+    phys_y: f64
+) -> Option<Display> {
+    if !phys_x.is_finite() || !phys_y.is_finite() { return .None }
+    for d in list {
+        if !display_is_valid(d) { continue }
+        if phys_x >= d.x && phys_x < d.x + d.width && phys_y >= d.y && phys_y < d.y + d.height {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// True when every display has valid positive physical geometry and no two physical monitor
+/// rectangles overlap.
+pub fn displays_are_disjoint(list: [Display]) -> bool {
+    let n = list.len()
+    for i in 0..n {
+        if !display_is_valid(list[i]) { return false }
+        let j = i + 1
+        while j < n {
+            if !display_is_valid(list[j]) { return false }
+            let a = list[i]
+            let b = list[j]
+            let separated = (a.x + a.width <= b.x) || (b.x + b.width <= a.x)
+                || (a.y + a.height <= b.y) || (b.y + b.height <= a.y)
+            if !separated { return false }
+            j = j + 1
+        }
+    }
+    true
+}
+
+/// Normalizes a physical virtual-desktop pixel into `SendInput` `MOUSEEVENTF_VIRTUALDESK`
+/// `0..65535` integer coordinates, clamped safely to `[0, 65535]`.
+pub fn phys_to_virtual_desk_abs(
+    phys_x: f64,
+    phys_y: f64,
+    vdesk_x: f64,
+    vdesk_y: f64,
+    vdesk_w: f64,
+    vdesk_h: f64
+) -> Result<(i32, i32), dracua.core.RefusalCode> {
+    if !phys_x.is_finite() || !phys_y.is_finite() || !vdesk_x.is_finite() || !vdesk_y.is_finite()
+        || !vdesk_w.is_finite() || !vdesk_h.is_finite() || vdesk_w <= 0.0 || vdesk_h <= 0.0 {
+        return .Err(.InvalidCoordinates)
+    }
+    let nx = if vdesk_w > 1.0 { (phys_x - vdesk_x) / (vdesk_w - 1.0) } else { 0.0 }
+    let ny = if vdesk_h > 1.0 { (phys_y - vdesk_y) / (vdesk_h - 1.0) } else { 0.0 }
+    let cx = nx.max(0.0).min(1.0)
+    let cy = ny.max(0.0).min(1.0)
+    let ax_raw = (cx * 65535.0 + 0.5).floor().to_i32()
+    let ay_raw = (cy * 65535.0 + 0.5).floor().to_i32()
+    let ax = if ax_raw < 0 { 0 } else if ax_raw > 65535 { 65535 } else { ax_raw }
+    let ay = if ay_raw < 0 { 0 } else if ay_raw > 65535 { 65535 } else { ay_raw }
+    .Ok((ax, ay))
+}
+
+// ---------------------------------------------------------------- shim JSON & status decoding
+
+@derive(std.Json)
+priv struct ShimWindow {
+    window_id: u64
+    pid: i64
+    display_id: u64
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    bundle_id: str
+    title: str
+}
+
+@derive(std.Json)
+priv struct ShimElement {
+    index: u64
+    parent: Option<u64> = .None
+    element_id: u64
+    depth: u64
+    role: str
+    subrole: Option<str> = .None
+    title: Option<str> = .None
+    description: Option<str> = .None
+    identifier: Option<str> = .None
+    enabled: Option<bool> = .None
+    focused: Option<bool> = .None
+    selected: Option<bool> = .None
+    checked: Option<str> = .None
+    expanded: Option<bool> = .None
+    x: Option<f64> = .None
+    y: Option<f64> = .None
+    width: Option<f64> = .None
+    height: Option<f64> = .None
+    value: Option<str> = .None
+    value_truncated: Option<bool> = .None
+    value_redacted: Option<bool> = .None
+    actions: Vec<str> = []
+}
+
+priv const JSON_SAFE_MASK: u64 = 9_007_199_254_740_991
+
+priv fn fingerprint(text: str) -> u64 {
+    std.crypto.siphash13(0, 0, std.bytes.of_str(text)) & JSON_SAFE_MASK
+}
+
+/// Maps a Windows shim status code into the contract's `RefusalCode`.
+pub fn refusal_for(status: i32, fallback: dracua.core.RefusalCode) -> dracua.core.RefusalCode {
+    if status == ERR_PERMISSION_MISSING { return .PermissionMissing }
+    if status == ERR_AX_NOT_AUTHORIZED_TARGET { return .AxNotAuthorizedForTarget }
+    if status == ERR_AX_UNRESPONSIVE { return .WindowUnresponsive }
+    if status == ERR_WINDOW_NOT_FOUND { return .WindowChanged }
+    if status == ERR_BACKGROUND_UNAVAILABLE { return .BackgroundUnavailable }
+    if status == ERR_CAPTURE_UNAVAILABLE { return .CaptureUnavailable }
+    if status == ERR_CAPTURE_TIMEOUT { return .CaptureTimeout }
+    if status == ERR_DISPLAY_ASLEEP { return .DisplayAsleep }
+    if status == ERR_DIRECT_CAPTURE_CONSENT { return .DirectCaptureConsentRequired }
+    if status == ERR_ELEMENT_STALE { return .StaleElementToken }
+    if status == ERR_UNSUPPORTED { return .UnsupportedAction }
+    if status == ERR_NOT_IN_FRONT { return .FocusNotConfirmed }
+    if status == ERR_USER_INTERFERENCE { return .UserInterference }
+    if status == ERR_SCREEN_LOCKED { return .ScreenLocked }
+    if status == ERR_SUBSTRATE_UNAVAILABLE { return .SubstrateUnavailable }
+    if status == ERR_SUBSTRATE_LIMIT_EXCEEDED { return .SubstrateLimitExceeded }
+    if status == ERR_WIN_UIPI_BLOCKED { return .IntegrityLevelMismatch }
+    if status == ERR_WIN_SECURE_DESKTOP { return .ScreenLocked }
+    if status == ERR_WIN_UIA_TIMEOUT { return .WindowUnresponsive }
+    if status == ERR_WIN_WGC_UNAVAILABLE { return .CaptureUnavailable }
+    if status == ERR_WIN_SURFACE_UNSUPPORTED { return .BackgroundUnavailable }
+    fallback
+}
+
+priv fn capture_refusal(status: i32) -> dracua.core.RefusalCode {
+    refusal_for(status, .CaptureUnavailable)
+}
+
+/// Maps a core `SurfaceKind` to the shim's surface-allowlist constant.
+pub fn surface_code(kind: dracua.core.SurfaceKind) -> u32 {
+    match kind {
+        .UiaWin32 => SURFACE_UIA_WIN32,
+        .UiaXaml => SURFACE_UIA_XAML,
+        .UiaWpf => SURFACE_UIA_WPF,
+        .Chromium | .Electron => SURFACE_CHROMIUM,
+        _ => SURFACE_UNKNOWN,
+    }
+}
+
+// ---------------------------------------------------------------- windows and displays
+
+priv fn physical_rect(x: f64, y: f64, width: f64, height: f64, display_id: str) -> dracua.core.NormalizedRect {
+    dracua.core.NormalizedRect {
+        x: x, y: y, width: width, height: height, coord_space: .PhysicalPixels, display_id: display_id.clone()
+    }
+}
+
+priv fn screen_rect(x: f64, y: f64, width: f64, height: f64, display_id: str) -> dracua.core.NormalizedRect {
+    dracua.core.NormalizedRect {
+        x: x, y: y, width: width, height: height, coord_space: .LogicalScreen, display_id: display_id.clone()
+    }
+}
+
+priv fn decode_windows(json: str) -> Vec<dracua.core.WindowMeta> {
+    let rows: Vec<ShimWindow> = std.json.decode(json) ?? []
+    let out: Vec<dracua.core.WindowMeta> = []
+    for w in rows {
+        if w.pid <= 0 { continue }
+        let display = "${w.display_id}"
+        out.push(dracua.core.WindowMeta {
+            pid: w.pid.to_u64()
+            window_id: w.window_id
+            app_bundle_id: w.bundle_id.clone()
+            window_title: w.title.clone()
+            window_bounds: physical_rect(w.x, w.y, w.width, w.height, display)
+            display_id: display.clone()
+            surface_kind: .Unknown
+        })
+    }
+    out
+}
+
+priv fn apps_of(windows: Vec<dracua.core.WindowMeta>) -> Vec<dracua.core.AppInfo> {
+    let out: Vec<dracua.core.AppInfo> = []
+    for w in windows {
+        let known = w.app_bundle_id.is_empty()
+        for a in out { if a.pid == w.pid { known = true } }
+        if !known {
+            out.push(dracua.core.AppInfo {
+                pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind
+            })
+        }
+    }
+    out
+}
+
+priv fn display_info(d: Display) -> dracua.core.DisplayInfo {
+    let name = "${d.display_id}"
+    dracua.core.DisplayInfo {
+        display_id: name.clone()
+        native_id: .Some(d.display_id.to_u64())
+        bounds_points: physical_rect(d.x, d.y, d.width, d.height, name)
+        pixel_width: d.pixel_width.to_u64()
+        pixel_height: d.pixel_height.to_u64()
+        scale_factor: d.scale_factor
+        is_main: d.is_main == 1
+        is_virtual: d.is_virtual == 1
+    }
+}
+
+priv fn read_windows(flags: u32) -> Vec<dracua.core.WindowMeta> needs { Native } {
+    try { decode_windows(windows_json(flags)?) } catch { NativeError { .. } => [] }
+}
+
+priv fn find_window(window_id: u64) -> Option<dracua.core.WindowMeta> needs { Native } {
+    for w in read_windows(0) { if w.window_id == window_id { return .Some(w.clone()) } }
+    .None
+}
+
+priv fn read_displays() -> Vec<dracua.core.DisplayInfo> needs { Native } fails { NativeError } {
+    let out: Vec<dracua.core.DisplayInfo> = []
+    for d in displays()? { out.push(display_info(d)) }
+    out
+}
+
+pub layer WinDisplays: dracua.core.Displays needs { Native } {
+    fn list() -> Vec<dracua.core.DisplayInfo> {
+        try { read_displays()? } catch { NativeError { .. } => [] }
+    }
+    fn generation() -> u64 {
+        try { fingerprint(std.json.encode(read_displays()?)) } catch { NativeError { .. } => 0 }
+    }
+}
+
+priv fn untested_traits() -> dracua.core.SurfaceTraits {
+    dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
+}
+
+priv fn not_sent(route: dracua.core.Route, code: dracua.core.RefusalCode) -> dracua.core.Dispatch {
+    dracua.core.Dispatch { route: route, delivered: .NotDelivered, refusal: .Some(code) }
+}
+
+priv fn front_pid() -> Option<u64> needs { Native } {
+    try { .Some(frontmost_pid()?.to_u64()) } catch { NativeError { .. } => .None }
+}
+
+priv fn came_forward(before: Option<u64>, after: Option<u64>, pid: u64) -> bool {
+    after == .Some(pid) && before != .Some(pid)
+}
+
+priv fn frame_is_usable(f: dracua.core.NormalizedRect) -> bool {
+    (f.coord_space == .PhysicalPixels || f.coord_space == .LogicalScreen)
+        && dracua.core.rect_is_sane(f) && f.width > 0.0 && f.height > 0.0
+}
+
+priv fn ax_dispatch(route: dracua.core.Route, status: i32, activated: bool) -> dracua.core.Dispatch {
+    if status == OK {
+        return dracua.core.Dispatch {
+            route: route, delivered: .Delivered, events_sent: 1, activation_detected: activated
+        }
+    }
+    if status == ERR_ACTION_FAILED
+        || status == ERR_AX_UNRESPONSIVE
+        || status == ERR_WIN_UIA_TIMEOUT
+        || status == ERR_INTERNAL {
+        return dracua.core.Dispatch {
+            route: route, delivered: .Unknown, events_sent: 1, activation_detected: activated
+        }
+    }
+    not_sent(route, refusal_for(status, .UnsupportedAction))
+}
+
+priv fn frame_dispatch(status: i32, activated: bool) -> dracua.core.Dispatch {
+    if status == ERR_AX_UNRESPONSIVE || status == ERR_WIN_UIA_TIMEOUT {
+        return not_sent(.Win32Message, .WindowUnresponsive)
+    }
+    ax_dispatch(.Win32Message, status, activated)
+}
+
+pub layer WinWindows: dracua.core.Windows needs { Native } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows(WINDOWS_OFFSCREEN)) }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows(0) }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
+    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { untested_traits() }
+    fn frontmost_pid() -> Option<u64> { front_pid() }
+    fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        if !frame_is_usable(frame) { return not_sent(.Win32Message, .InvalidCoordinates) }
+        let .Some(w) = find_window(window_id) else { return not_sent(.Win32Message, .WindowChanged) }
+        let before = front_pid()
+        let raw = WinFrame { x: frame.x, y: frame.y, width: frame.width, height: frame.height }
+        let status = set_frame_raw(w.pid.to_i32(), window_id, raw)
+        frame_dispatch(status, came_forward(before, front_pid(), w.pid))
+    }
+}
+
+// ---------------------------------------------------------------- UIA3 accessibility
+
+priv fn parse_checked(raw: Option<str>) -> Option<dracua.core.CheckState> {
+    let text = raw ?? ""
+    if text == "unchecked" || text == "0" { return .Some(.Unchecked) }
+    if text == "checked" || text == "1" { return .Some(.Checked) }
+    if text == "mixed" || text == "2" { return .Some(.Mixed) }
+    .None
+}
+
+priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> dracua.core.UIElement {
+    let bounds: Option<dracua.core.NormalizedRect> = .None
+    if e.x is .Some(x) {
+        bounds = .Some(screen_rect(x, e.y ?? 0.0, e.width ?? 0.0, e.height ?? 0.0, display_id))
+    }
+    dracua.core.UIElement {
+        element_token: ""
+        element_id: e.element_id
+        parent_id: parent_id
+        depth: .Some(e.depth)
+        role: e.role.clone()
+        subrole: e.subrole.clone()
+        title: e.title.clone()
+        description: e.description.clone()
+        value: e.value.clone()
+        value_truncated: e.value_truncated
+        value_redacted: e.value_redacted
+        enabled: e.enabled
+        focused: e.focused
+        selected: e.selected
+        checked: parse_checked(e.checked)
+        expanded: e.expanded
+        interactive: .Some(!e.actions.is_empty())
+        bounds_known: e.x.is_some()
+        bounds: bounds
+        echo_risk: untested_traits().echo_risk
+        ax_identifier: e.identifier.clone()
+        actions: e.actions.clone()
+    }
+}
+
+priv fn truncation(reason: u32) -> Option<dracua.core.TruncationReason> {
+    if reason == 1 { return .Some(.NodeBudget) }
+    if reason == 2 { return .Some(.DepthBudget) }
+    if reason == 3 { return .Some(.TimeBudget) }
+    if reason == 4 { return .Some(.AppUnresponsive) }
+    .None
+}
+
+priv fn decode_tree(
+    json: str,
+    stats: AxStats,
+    budget: dracua.core.SnapshotBudget,
+    display_id: str
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+    let .Ok(rows) = try std.json.decode<Vec<ShimElement>>(json) else { return .Err(.AxTreeUnavailable) }
+    let elements: Vec<dracua.core.UIElement> = []
+    let focus: Option<u64> = .None
+    let ids: Set<u64> = Set.new()
+    for e in rows {
+        if e.element_id == 0 || e.element_id > JSON_SAFE_MASK || ids.contains(e.element_id) {
+            return .Err(.AxTreeUnavailable)
+        }
+        ids.insert(e.element_id)
+        let parent_id: Option<u64> = .None
+        if e.parent is .Some(at) {
+            if at >= elements.len() { return .Err(.AxTreeUnavailable) }
+            parent_id = .Some(elements[at].element_id)
+        }
+        if e.focused ?? false { focus = .Some(e.element_id) }
+        elements.push(ui_element(e, parent_id, display_id))
+    }
+    let visited = stats.nodes_visited.to_u64()
+    let pending = stats.nodes_pending.to_u64()
+    let known = visited + pending
+    .Ok(dracua.core.TreeRead {
+        revision: fingerprint(json)
+        elements: elements
+        budget: dracua.core.SnapshotBudget {
+            nodes_visited: visited, nodes_pending: .Some(pending), elapsed_ms: stats.elapsed_ms.to_u64(), ..budget
+        }
+        ax_coverage: if known == 0 { 0.0 } else { visited.to_f64() / known.to_f64() }
+        truncated: stats.truncated != 0
+        truncation_reason: truncation(stats.truncation_reason)
+        focus_element_id: focus
+    })
+}
+
+priv fn read_ax(
+    window_id: u64,
+    budget: dracua.core.SnapshotBudget
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { Native } {
+    let .Some(w) = find_window(window_id) else { return .Err(.WindowChanged) }
+    let req = AxRequest {
+        pid: w.pid.to_i32()
+        node_budget: budget.node_budget.to_u32()
+        depth_budget: budget.depth_budget.to_u32()
+        time_budget_ms: budget.time_budget_ms.to_u32()
+        window_id: window_id
+    }
+    try {
+        let snap = snapshot_ax_json(req)?
+        decode_tree(snap.json, snap.stats, budget, w.display_id)
+    } catch {
+        NativeError { status } => .Err(refusal_for(status, .AxTreeUnavailable)),
+    }
+}
+
+priv fn perform_on(
+    route: dracua.core.Route,
+    window_id: u64,
+    element_id: u64,
+    action: str,
+    value: str
+) -> dracua.core.Dispatch needs { Native } {
+    let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
+    let before = front_pid()
+    let done = perform_ax(w.pid.to_i32(), window_id, action, value, element_id)
+    ax_dispatch(route, done.status, came_forward(before, front_pid(), w.pid))
+}
+
+priv fn permission_report(r: DoctorReport) -> dracua.core.PermissionReport {
+    dracua.core.PermissionReport {
+        accessibility_scope: .NotApplicable
+        screen_recording: .NotApplicable
+        direct_capture: .NotApplicable
+        codesign_requirement_kind: .Some(.Unknown)
+        responsible_bundle_id: if r.app_id.is_empty() { .None } else { .Some(r.app_id.clone()) }
+    }
+}
+
+pub layer WinAccessibility: dracua.core.Accessibility needs { Native, std.sys.Clock } {
+    fn permissions() -> dracua.core.PermissionReport {
+        try { permission_report(probe_doctor()?) } catch {
+            NativeError { .. } => dracua.core.PermissionReport {
+                accessibility_scope: .NotApplicable, screen_recording: .NotApplicable, direct_capture: .NotApplicable
+            },
+        }
+    }
+    fn read_tree(
+        window_id: u64,
+        budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        read_ax(window_id, budget)
+    }
+    fn wait_settled(window_id: u64, timeout_ms: u64) {
+        let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
+        let last: Option<u64> = .None
+        while std.sys.Clock.now() < deadline {
+            let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }
+            if last == .Some(tree.revision) { return }
+            last = .Some(tree.revision)
+        }
+    }
+    fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        perform_on(.UiaPattern, window_id, element_id, action, "")
+    }
+    fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
+        perform_on(.UiaPattern, window_id, element_id, "set_value", value)
+    }
+}
+
+// ---------------------------------------------------------------- input
+
+@derive(Eq, Show)
+priv struct PlannedEvent {
+    event: WinEvent
+    text: str = ""
+}
+
+/// Windows virtual-key codes (`VK_*`) for named keys.
+priv fn vk_code(name: str) -> Option<u32> {
+    let key = std.text.lower(name)
+    if key == "backspace" || key == "delete" { return .Some(0x08) }
+    if key == "tab" { return .Some(0x09) }
+    if key == "return" || key == "enter" { return .Some(0x0D) }
+    if key == "escape" { return .Some(0x1B) }
+    if key == "space" { return .Some(0x20) }
+    if key == "page_up" { return .Some(0x21) }
+    if key == "page_down" { return .Some(0x22) }
+    if key == "end" { return .Some(0x23) }
+    if key == "home" { return .Some(0x24) }
+    if key == "left" { return .Some(0x25) }
+    if key == "up" { return .Some(0x26) }
+    if key == "right" { return .Some(0x27) }
+    if key == "down" { return .Some(0x28) }
+    if key == "forward_delete" { return .Some(0x2E) }
+    if key == "f4" { return .Some(0x73) }
+    .None
+}
+
+priv fn button_code(b: dracua.core.MouseButton) -> u32 {
+    match b { .Left => 0, .Right => 1, .Middle => 2 }
+}
+
+priv fn modifier_mask(held: Vec<dracua.core.Modifier>) -> u32 {
+    let mask: u32 = 0
+    if held.contains(.Cmd) { mask += MODIFIER_COMMAND }
+    if held.contains(.Shift) { mask += MODIFIER_SHIFT }
+    if held.contains(.Option) { mask += MODIFIER_OPTION }
+    if held.contains(.Ctrl) { mask += MODIFIER_CONTROL }
+    mask
+}
+
+/// Turns an `InputAction` into a Windows shim event, refusing Alt+F4, modified background
+/// messages, and out-of-range clicks.
+priv fn plan_event(
+    a: dracua.core.InputAction,
+    window: dracua.core.NormalizedRect,
+    foreground: bool
+) -> Result<PlannedEvent, dracua.core.RefusalCode> {
+    let mask = modifier_mask(a.modifiers)
+    if !foreground && mask != 0 { return .Err(.UnsupportedAction) }
+    match a.op {
+        .Click | .DoubleClick | .RightClick => {
+            let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
+            let coords = if foreground {
+                (at.0, at.1)
+            } else {
+                dracua.core.logical_screen_to_window_local(at.0, at.1, window)
+            }
+            if !foreground && (coords.0 < -32768.0 || coords.0 > 32767.0 || coords.1 < -32768.0 || coords.1 > 32767.0) {
+                return .Err(.InvalidCoordinates)
+            }
+            .Ok(PlannedEvent {
+                event: WinEvent {
+                    kind: EVENT_MOUSE_CLICK
+                    button: if a.op == .RightClick { 1 } else { button_code(a.button) }
+                    click_count: if a.op == .DoubleClick { 2 } else { std.num.clamp(a.count, 1, 3).to_u32() }
+                    modifiers: mask
+                    local_x: coords.0
+                    local_y: coords.1
+                }
+            })
+        }
+        .Type => {
+            if a.text.is_empty() || mask != 0 { return .Err(.UnsupportedAction) }
+            .Ok(PlannedEvent {
+                event: WinEvent {
+                    kind: EVENT_TEXT_UNICODE, button: 0, click_count: 1, modifiers: 0, local_x: 0.0, local_y: 0.0
+                }
+                text: a.text.clone()
+            })
+        }
+        .Key | .KeyCombo => {
+            let count = std.num.clamp(a.count, 1, 100).to_u32()
+            if vk_code(a.text) is .Some(code) {
+                // Refuse Alt+F4 to avoid closing apps without destructive confirmation.
+                if code == 0x73 && a.modifiers.contains(.Option) { return .Err(.UnsupportedAction) }
+                return .Ok(PlannedEvent {
+                    event: WinEvent {
+                        kind: EVENT_KEY_CODE, button: code, click_count: count, modifiers: mask, local_x: 0.0, local_y: 0.0
+                    }
+                })
+            }
+            .Err(.UnsupportedAction)
+        }
+        _ => .Err(.UnsupportedAction),
+    }
+}
+
+priv fn input_dispatch(
+    route: dracua.core.Route,
+    sent: Result<(), i32>,
+    kind: u32,
+    activated: bool
+) -> dracua.core.Dispatch {
+    match sent {
+        .Ok(_) => dracua.core.Dispatch {
+            route: route
+            delivered: .Delivered
+            events_sent: 1
+            activation_detected: activated
+            pointer_moved: route == .ForegroundHid && kind == EVENT_MOUSE_CLICK
+        },
+        .Err(status) => dracua.core.Dispatch {
+            activation_detected: activated
+            user_interference: status == ERR_USER_INTERFERENCE
+            ..not_sent(route, refusal_for(status, .UnsupportedAction))
+        },
+    }
+}
+
+priv fn send_input(
+    route: dracua.core.Route,
+    pid: u64,
+    window_id: u64,
+    action: dracua.core.InputAction
+) -> dracua.core.Dispatch needs { Native } {
+    let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
+    if w.pid != pid { return not_sent(route, .WindowChanged) }
+    let fg = route == .ForegroundHid
+    match plan_event(action, w.window_bounds, fg) {
+        .Err(code) => not_sent(route, code),
+        .Ok(planned) => {
+            let before = front_pid()
+            let to = pid.to_i32()
+            let sent: Result<(), i32> = try {
+                if fg {
+                    send_fg_event(to, window_id, planned.event, planned.text)?
+                } else {
+                    send_bg_event(to, window_id, surface_code(w.surface_kind), planned.event, planned.text)?
+                }
+                .Ok(())
+            } catch {
+                NativeError { status } => .Err(status),
+            }
+            input_dispatch(route, sent, planned.event.kind, came_forward(before, front_pid(), pid))
+        }
+    }
+}
+
+pub layer WinInput: dracua.core.Input needs { Native } {
+    fn post_background(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        send_input(.Win32Message, pid, window_id, action)
+    }
+    fn post_foreground(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        send_input(.ForegroundHid, pid, window_id, action)
+    }
+    fn human_events(window_id: u64) -> u64 {
+        try { count_human_events(window_id)? } catch { NativeError { .. } => 0 }
+    }
+}
+
+// ---------------------------------------------------------------- capture and browser
+
+priv const CAPTURE_TIMEOUT_MS: u32 = 5_000
+
+priv fn capture_frame(c: Capture) -> dracua.core.CaptureFrame {
+    dracua.core.CaptureFrame {
+        mime_type: .ImageJpeg
+        width: c.meta.width.to_u64()
+        height: c.meta.height.to_u64()
+        original_width: c.meta.original_width.to_u64()
+        original_height: c.meta.original_height.to_u64()
+        image_sha256: std.enc.hex_32(std.crypto.sha256(c.jpeg))
+        data_base64: .Some(std.enc.base64_str(c.jpeg, .Standard))
+    }
+}
+
+pub layer WinCapture: dracua.core.Capture needs { Native } {
+    fn capture_window(
+        window_id: u64,
+        max_edge: u64
+    ) -> Result<dracua.core.CaptureFrame, dracua.core.RefusalCode> {
+        try {
+            .Ok(capture_frame(capture_window_jpeg(window_id, max_edge.to_u32(), 0, CAPTURE_TIMEOUT_MS)?))
+        } catch {
+            NativeError { status } => .Err(capture_refusal(status)),
+        }
+    }
+}
+
+/// Rung 3 browser channel routes through the daemon's CDP layer.
+pub layer WinBrowser: dracua.core.Browser {
+    fn send(_window_id: u64, _element_id: Option<u64>, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        not_sent(.CdpInput, .BrowserCdpUnavailable)
+    }
+    fn read_page(
+        _window_id: u64,
+        _budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+}
+
+// ---------------------------------------------------------------- doctor
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorFacts {
+    pub abi_version: i32
+    pub protocol: u32
+    pub accessibility_scope: dracua.core.TrustScope
+    pub screen_recording: dracua.core.PermissionState
+    pub direct_capture: dracua.core.DirectCaptureState
+    pub app_id: str
+    pub uia_available: bool
+    pub wgc_available: bool
+    pub wgc_borderless_available: bool
+    pub displays: Vec<dracua.core.DisplayInfo>
+}
+
+priv fn doctor_facts(
+    abi: i32,
+    r: DoctorReport,
+    displays: Vec<dracua.core.DisplayInfo>
+) -> DoctorFacts {
+    let seen = permission_report(r)
+    DoctorFacts {
+        abi_version: abi
+        protocol: dracua.core.PROTOCOL
+        accessibility_scope: seen.accessibility_scope
+        screen_recording: seen.screen_recording
+        direct_capture: seen.direct_capture
+        app_id: r.app_id.clone()
+        uia_available: r.probe.uia_available == 1
+        wgc_available: r.probe.wgc_available == 1
+        wgc_borderless_available: r.probe.wgc_borderless_available == 1
+        displays: displays.clone()
+    }
+}
+
+/// Read-only Windows doctor probe. Never prompts.
+pub fn read_doctor() -> Result<DoctorFacts, i32> needs { Native } {
+    try {
+        let report = probe_doctor()?
+        .Ok(doctor_facts(Native.abi_version(), report, read_displays()?))
+    } catch {
+        NativeError { status } => .Err(status),
+    }
+}
+
+/// Every Windows platform layer at once, for use beside `Native`.
+pub bundle WinPlatform = { WinAccessibility, WinWindows, WinInput, WinCapture, WinDisplays, WinBrowser }

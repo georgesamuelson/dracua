@@ -255,15 +255,32 @@ applies `c_flags` (including
   `GraphicsCaptureAccess.RequestAccessAsync(Borderless)`, which raises a user consent dialog and violates
   dracua's non-prompting capture rule. Fall back to `PrintWindow(..., PW_RENDERFULLCONTENT)` only with a
   non-black pixel sanity check; otherwise return `ERR_CAPTURE_UNAVAILABLE (-8)`.
-- **Per-Monitor V2 DPI math:** Initialize `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`
-  before any window or DPI call. Define Windows `logical_screen` in 96-DPI DIPs anchored at the primary
-  display top-left (`s_d = dpi_d / 96.0`, primary scale `s_p`):
-  - `logical_origin_d = (P_d - P_primary) / s_p`
-  - `logical_point = logical_origin_d + (p - P_d) / s_d`
-  - `physical_point = P_d + (logical_point - logical_origin_d) * s_d`
-  For example, a 3840x2160 primary at 150% (`0..2560`) adjacent to a 1920x1080 secondary at 100% (`x =
-  3840`) maps contiguously to `2560..4480` and round-trips cleanly. Use `GetDpiForWindow(hwnd)` for aware
-  windows and isolate `GetDpiForMonitor` to monitor enumeration and DPI-unaware legacy windows.
+- **Per-Monitor V2 DPI math (`#49` non-overlapping coordinate contract):** Initialize
+  `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)` before any window or DPI call.
+  Do **not** construct a synthetic global DIP plane by dividing each display's physical origin `P_d` by the
+  primary scale `s_p` while dividing its span by its own scale `s_d`: when a 100% secondary (`-1920..0`)
+  sits left of a 150% primary (`0..3840`), that flawed formula maps the left display to `-1280..640` and
+  overlaps the primary's `0..2560` span (and two 100% secondaries to the right similarly collide on
+  `3840..4480`). Instead, enforce a two-level non-overlapping coordinate contract:
+  - **Global desktop space (`physical_pixels`):** Store global display origins, global window bounds, and
+    cross-monitor hit testing in **physical virtual-desktop pixels** (`MONITORINFOEX.rcMonitor`, anchored at
+    the primary top-left `(0, 0)`). Windows guarantees monitor rectangles in physical virtual-desktop space
+    are pairwise disjoint, and they map directly without distortion to `SendInput`
+    (`MOUSEEVENTF_VIRTUALDESK` normalized over `SM_XVIRTUALSCREEN..SM_CYVIRTUALSCREEN` into `0..65535`) and
+    `SetWindowPos`.
+  - **Per-display logical DIP space (display-local):** Express 96-DPI logical coordinates strictly as a
+    `(display_id, local_dip)` pair anchored at that display's own physical origin `P_d` with scale
+    `s_d = dpi_d / 96.0`:
+    - Forward: `local_dip = (p_phys - P_d) / s_d`
+    - Inverse: `p_phys = P_d + local_dip * s_d`
+  - **Worked multi-monitor proof (zero overlap, exact round-trip):** Consider a 3840x2160 primary at 150%
+    (`s_p = 1.5`, physical `0..3840`, local DIP `0..2560`), a 1920x1080 left secondary at 100% (`s_1 = 1.0`,
+    physical `-1920..0`, local DIP `0..1920`), and two 1920x1080 right secondaries at 100% (`s_2 = s_3 = 1.0`;
+    physical spans `3840..5760` and `5760..7680`; each local DIP `0..1920`). Every physical span (`[-1920, 0)`,
+    `[0, 3840)`, `[3840, 5760)`, and `[5760, 7680)`) is pairwise disjoint, monitor lookup in physical space
+    is unambiguous, and every `(display_id, local_dip)` pair round-trips exactly to its physical pixel. Use
+    `GetDpiForWindow(hwnd)` for DPI-aware windows and isolate `GetDpiForMonitor` to monitor enumeration and
+    DPI-unaware legacy windows.
 
 ---
 
