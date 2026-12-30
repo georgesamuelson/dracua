@@ -11,6 +11,9 @@ pub struct SessionContext {
     pub action_times: Vec<u64> = []
     /// Values to hide everywhere. They live in memory only, wrapped in `std.Redacted`.
     pub secrets: Vec<std.Redacted<str>> = []
+    /// True once a human takes over a `headless_vm` session with `guest_hid: true`.
+    /// While paused, guest-local Rung 4 attempts are refused with `UserInterference` until resumed.
+    pub guest_hid_paused: bool = false
 }
 
 priv const MINUTE_MS: u64 = 60_000
@@ -31,6 +34,16 @@ pub fn SessionContext.record_action(mut c: SessionContext, mono_ms: u64) {
     c.action_times.retain { t => mono_ms.saturating_sub(t) < MINUTE_MS }
     c.action_times.push(mono_ms)
     c.last_activity_mono_ms = mono_ms
+}
+
+/// Marks `guest_hid` paused after human takeover so subsequent guest Rung 4 attempts are refused.
+pub fn SessionContext.pause_guest_hid(mut c: SessionContext) {
+    c.guest_hid_paused = true
+}
+
+/// Resumes `guest_hid` after an explicit operator resume signal.
+pub fn SessionContext.resume_guest_hid(mut c: SessionContext) {
+    c.guest_hid_paused = false
 }
 
 /// Remembers a value to hide from now on.

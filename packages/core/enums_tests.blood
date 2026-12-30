@@ -21,8 +21,10 @@ test "ExecutionSubstrate names match the wire" {
         .VirtualDisplay
         .SecondAquaSession
         .HeadlessVm
+        .Xvfb
+        .HeadlessWayland
     ]
-    assert all.len() == 4
+    assert all.len() == 6
     for v in all {
         assert std.json.encode(v) == "\"${substrate_name(v)}\""
     }
@@ -260,8 +262,10 @@ test "RefusalCode names match the wire" {
         .IntegrityLevelMismatch
         .DestructiveConfirmationRequired
         .RedactionFailed
+        .SubstrateUnavailable
+        .SubstrateLimitExceeded
     ]
-    assert all.len() == 50
+    assert all.len() == 52
     for v in all {
         assert std.json.encode(v) == "\"${refusal_code_name(v)}\""
     }

@@ -1,0 +1,17 @@
+{
+  "expect_fail": {
+    "keyword": "const",
+    "path": "/execution_substrate",
+    "reason": "guest_hid: true is valid only when execution_substrate is headless_vm; virtual_display shares the host HID queue."
+  },
+  "data": {
+    "label": "bad-vdisplay-hid",
+    "mode": "background",
+    "execution_substrate": "virtual_display",
+    "allow_apps": [
+      "com.apple.TextEdit"
+    ],
+    "background_only": true,
+    "guest_hid": true
+  }
+}

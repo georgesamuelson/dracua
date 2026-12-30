@@ -15,6 +15,13 @@ pub struct PolicyRequest {
     pub confirm_grant: Option<OneShotGrant> = .None
     pub foreground_grant: Option<OneShotGrant> = .None
     pub existing_profile: bool = false
+    pub guest_hid_paused: bool = false
+}
+
+/// True only when the manifest opted into guest-local Rung 4 inside an isolated `headless_vm`.
+/// Host `background_only` is never loosened for any other substrate.
+pub fn guest_hid_active(m: CapabilityManifest) -> bool {
+    m.execution_substrate == .HeadlessVm && m.guest_hid
 }
 
 /// What the session has done lately.
@@ -75,6 +82,7 @@ pub fn evaluate_policy(
     usage: SessionUsage,
     now_ms: u64
 ) -> Result<(), RefusalCode> {
+    if m.guest_hid && m.execution_substrate != .HeadlessVm { return .Err(.BackgroundOnlyViolation) }
     if usage.idle_ms >= m.idle_timeout_seconds.saturating_mul(1000) { return .Err(.SessionIdleExpired) }
     check_app(m, req.app_bundle_id)?
     if req.step_count == 0 || req.step_count > m.max_steps_per_batch { return .Err(.BatchLimitExceeded) }
@@ -87,11 +95,16 @@ pub fn evaluate_policy(
         if !m.grant_existing_browser_profile || now_ms >= until { return .Err(.ProfileGrantRequired) }
     }
     if req.rung is .Some(rung) {
-        if rung == .ForegroundHid {
-            check_foreground(m, req.foreground_grant, usage.session_id, now_ms)?
+        let guest_rung4 = rung == .ForegroundHid && guest_hid_active(m)
+        if guest_rung4 {
+            if req.guest_hid_paused { return .Err(.UserInterference) }
+        } else {
+            if rung == .ForegroundHid {
+                check_foreground(m, req.foreground_grant, usage.session_id, now_ms)?
+            }
+            // The contract has no code of its own for the ceiling, so this is an action the session lacks.
+            if rung_number(rung) > rung_number(m.rung_ceiling) { return .Err(.UnsupportedAction) }
         }
-        // The contract has no code of its own for the ceiling, so this is an action the session lacks.
-        if rung_number(rung) > rung_number(m.rung_ceiling) { return .Err(.UnsupportedAction) }
     }
     if req.destructive { check_destructive(m, req, usage.session_id, now_ms)? }
     .Ok(())
@@ -116,6 +129,7 @@ pub fn manifest_problem(m: CapabilityManifest) -> Option<str> {
     if m.allow_apps.contains("") { return .Some("allow_apps") }
     if m.deny_apps.contains("") { return .Some("deny_apps") }
     if m.background_only && m.rung_ceiling == .ForegroundHid { return .Some("rung_ceiling") }
+    if m.guest_hid && m.execution_substrate != .HeadlessVm { return .Some("guest_hid") }
     if m.foreground_grant is .Some(g) { if g.max_actions > 1 { return .Some("foreground_grant.max_actions") } }
     if !in_range(m.max_actions_per_minute, 1, 600) { return .Some("max_actions_per_minute") }
     if !in_range(m.max_steps_per_batch, 1, 64) { return .Some("max_steps_per_batch") }

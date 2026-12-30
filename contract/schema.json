@@ -28,7 +28,9 @@
         "host_desktop",
         "virtual_display",
         "second_aqua_session",
-        "headless_vm"
+        "headless_vm",
+        "xvfb",
+        "headless_wayland"
       ]
     },
     "ActionRung": {
@@ -241,7 +243,9 @@
         "user_interference",
         "integrity_level_mismatch",
         "destructive_confirmation_required",
-        "redaction_failed"
+        "redaction_failed",
+        "substrate_unavailable",
+        "substrate_limit_exceeded"
       ]
     },
     "EscalationHint": {
@@ -837,6 +841,11 @@
           "type": "boolean",
           "default": true
         },
+        "guest_hid": {
+          "type": "boolean",
+          "default": false,
+          "description": "Creation-time opt-in allowing guest-local Rung 4 input inside an isolated headless_vm after Rungs 1-3 fail; never loosens host background_only."
+        },
         "foreground_grant": {
           "$ref": "#/$defs/ForegroundGrantPolicy"
         },
@@ -937,6 +946,28 @@
                   "rung2_background_pixel",
                   "rung3_browser_cdp"
                 ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "guest_hid"
+            ],
+            "properties": {
+              "guest_hid": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "execution_substrate"
+            ],
+            "properties": {
+              "execution_substrate": {
+                "const": "headless_vm"
               }
             }
           }

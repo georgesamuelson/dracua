@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "additionalProperties",
+    "path": "/guest_hid",
+    "reason": "guest_hid is a creation-time CapabilityManifest opt-in only and is forbidden on ComputerToolRequest."
+  },
+  "data": {
+    "session_label": "vm-canvas-qa",
+    "action": "step",
+    "guest_hid": true
+  }
+}

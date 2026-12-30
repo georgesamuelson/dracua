@@ -57,6 +57,7 @@ pub fn select_rung(
 ) -> Result<Rung, RungRefusal> {
     let ceiling = rung_number(m.rung_ceiling)
     let asks_foreground = step.foreground_grant_id.is_some()
+    let can_try_rung4 = asks_foreground || guest_hid_active(m)
     let needs_foreground: RungRefusal = RungRefusal {
         code: if m.background_only { .BackgroundOnlyViolation } else { .ForegroundGrantRequired }
         rung: .ForegroundHid
@@ -65,7 +66,7 @@ pub fn select_rung(
         if step.window_frame.is_none() { return .Err(RungRefusal { code: .InvalidCoordinates, rung: .Accessibility }) }
         return .Ok(.Accessibility)
     }
-    if step.op == .FocusWindow { return if asks_foreground { .Ok(.ForegroundHid) } else { .Err(needs_foreground) } }
+    if step.op == .FocusWindow { return if can_try_rung4 { .Ok(.ForegroundHid) } else { .Err(needs_foreground) } }
 
     let semantic = semantic_action(step, element).is_some() || (sets_value(step.op) && element.is_some())
     let sendable = is_pointer(step.op) || is_keyboard(step.op)
@@ -75,7 +76,7 @@ pub fn select_rung(
         if semantic { return .Ok(.Accessibility) }
         if !page_op { return .Err(RungRefusal { code: .UnsupportedAction, rung: .Accessibility }) }
         // Background events are not reliable in web content, so Rung 2 is skipped.
-        if sendable && asks_foreground { return .Ok(.ForegroundHid) }
+        if sendable && can_try_rung4 { return .Ok(.ForegroundHid) }
         return .Err(RungRefusal { code: .BrowserCdpUnavailable, rung: .BrowserCdp })
     }
     if semantic { return .Ok(.Accessibility) }
@@ -93,7 +94,7 @@ pub fn select_rung(
         .None
     }
     let .Some(why) = blocked else { return .Ok(.BackgroundPixel) }
-    if asks_foreground { .Ok(.ForegroundHid) } else { .Err(why) }
+    if can_try_rung4 { .Ok(.ForegroundHid) } else { .Err(why) }
 }
 
 /// What two reads of a tree say about an action.
@@ -528,6 +529,7 @@ priv fn run_step(
         destructive_scope: destructive_scope(step.op, window_id, risky)
         confirm_grant: if step.confirm_token is .Some(id) { r.peek_grant(id) } else { .None }
         foreground_grant: if step.foreground_grant_id is .Some(id) { r.peek_grant(id) } else { .None }
+        guest_hid_paused: ctx.guest_hid_paused
         ..request
     }
     let check_now = Ticker.now()
@@ -572,6 +574,7 @@ priv fn run_step(
     // The last look before sending: a person who touched the window since the step began comes first,
     // and a script whose monotonic deadline already elapsed never dispatches another action.
     if Input.human_events(window_id) != touched {
+        if guest_hid_active(ctx.manifest) { ctx.pause_guest_hid() }
         return refuse(.UserInterference, .WindowWatch, rung, surface, label)
     }
     if scope.deadline_mono_ms is .Some(cap) {
@@ -580,7 +583,10 @@ priv fn run_step(
         }
     }
     // Grants are spent now, so a crash after this point can never leave one usable.
-    if rung == .ForegroundHid {
+    // Guest-local Rung 4 in an isolated `headless_vm` with `guest_hid: true` does not consume a host
+    // foreground grant, while destructive confirmations are always enforced and spent.
+    let uses_guest_hid = rung == .ForegroundHid && guest_hid_active(ctx.manifest)
+    if rung == .ForegroundHid && !uses_guest_hid {
         if !r.spend_grant(step.foreground_grant_id ?? "") {
             return refuse(.ForegroundGrantConsumed, .Policy, rung, surface, label)
         }
@@ -634,6 +640,7 @@ priv fn run_step(
     if to_target && rung != .ForegroundHid { run.warnings.push("The app brought itself to the front.") }
     let nothing_sent = sent.delivered == .NotDelivered && sent.events_sent == 0
     if interfered {
+        if guest_hid_active(ctx.manifest) { ctx.pause_guest_hid() }
         // The person keeps the screen as they left it. Nothing is read, retried, or switched back.
         run.code = .Some(.UserInterference)
         run.stage = .Some(.Dispatch)
@@ -689,6 +696,7 @@ priv fn run_step(
     while !done_reading {
         if samples > 0 {
             if Input.human_events(window_id) != touched {
+                if guest_hid_active(ctx.manifest) { ctx.pause_guest_hid() }
                 run.code = .Some(.UserInterference)
                 run.stage = .Some(.Dispatch)
                 run.hint = .Some(refusal_hint(.UserInterference, label))

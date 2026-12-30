@@ -1,0 +1,14 @@
+{
+  "expect_fail": {
+    "keyword": "additionalProperties",
+    "path": "/guest_hid",
+    "reason": "guest_hid is a creation-time CapabilityManifest opt-in only and is forbidden on ActionStep."
+  },
+  "data": {
+    "op": "click",
+    "x": 120,
+    "y": 48,
+    "coord_space": "window_logical",
+    "guest_hid": true
+  }
+}

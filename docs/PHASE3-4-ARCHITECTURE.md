@@ -19,10 +19,10 @@ This document synthesizes four technical research reports (R1 Windows, R2 Linux,
 
 | Decision | Scope | Locked Choice | Why |
 |---|---|---|---|
-| **P3-D1** | `#16`, `#17` | Unified pure-C11 ABI across `ffi/macos`, `ffi/windows`, and `ffi/linux`: shared 10-symbol core, byte-identical shared structs, and non-colliding negative status bands (`0..-13`, `-14..-19` shared extended, `-20..-29` macOS, `-30..-39` Windows, `-40..-49` Linux, `-99` internal) | Prevents cross-OS status collisions in logs and decoders while keeping every header OS-free and syntax-checkable on macOS CI |
+| **P3-D1** | `#16`, `#17`, `#48` | Unified pure-C11 ABI across `ffi/macos`, `ffi/windows`, and `ffi/linux`: shared 10-symbol core, byte-identical shared structs (with 56-byte `dracua_macos_display_t` in macOS ABI v4 and additive 64-byte extension planned for ABI v5), and non-colliding negative status bands (`0..-16` frozen core and macOS ABI v4, `-17..-19` shared extended, `-20..-29` macOS extended, `-30..-39` Windows, `-40..-49` Linux, `-99` internal) | Prevents cross-OS status collisions in logs and decoders while keeping every header OS-free and syntax-checkable on macOS |
 | **P3-D2** | `#16` | Windows UIA3 runs on dedicated per-window MTA workers with one reused `IUIAutomationCacheRequest` (`TreeScope_Subtree`), `IUIAutomation2.AutoSetFocus = FALSE`, 2,000 ms watchdogs, UIPI and secure-desktop pre-checks, WGC `CreateFreeThreaded` with border enabled by default, and Per-Monitor V2 DPI normalization | Avoids cross-thread COM invalidation, silent UIPI drops on `SendInput`, implicit borderless consent prompts, and focus theft during Rung 1 patterns |
-| **P3-D3** | `#17` | Linux `ffi/linux` links only `dl` and `pthread` (`-pthread`, no `$ORIGIN`); every X11, Wayland, PipeWire (`libpipewire-0.3.so.0`), `libei` (`libei.so.1`), and `libdbus-1` symbol loads via `dlopen`/`dlsym`; AT-SPI2 uses `Cache.GetItems` with GTK 3 chunked fallback and in-C `ROLE_PASSWORD_TEXT` redaction; Wayland portals never prompt in `doctor` and refuse with `portal_grant_required` | Eliminates distro-specific link failures, protects secrets before FFI, and honors non-prompting read paths across GNOME, KDE, and wlroots |
-| **P3-D4** | `#18` | Pure `dracua.core` (`caps: []`) defines `Substrates` and `SubstrateCapabilities`; `dracua.daemon` owns `SubstrateManager` with a `0600` lease journal, monotonic watchdog, and panic reaping; `background_only: true` stays a hard wall on `host_desktop` and `virtual_display` and permits guest-scoped Rung 4 only when `host_input_isolated == true` (`headless_vm` or provisioned `second_aqua_session`) | Preserves core purity, prevents leaked virtual displays or VMs on crash, and stays honest about `CGVirtualDisplay` sharing the host pointer and HID queue |
+| **P3-D3** | `#17` | Linux `ffi/linux` links only `dl` and `pthread` (`-pthread`, no `$ORIGIN`); every X11, Wayland, PipeWire (`libpipewire-0.3.so.0`), `libei` (`libei.so.1`), and `libdbus-1` symbol loads via `dlopen`/`dlsym`; AT-SPI2 uses `Cache.GetItems` with chunked BFS fallback where toolkits omit or throttle cache entries and in-C `ROLE_PASSWORD_TEXT` redaction; Wayland portals never prompt in `doctor` and refuse with `portal_grant_required` | Eliminates distro-specific link failures, protects secrets before FFI, and honors non-prompting read paths across GNOME, KDE, and wlroots |
+| **P3-D4** | `#18`, `#47` | Pure `dracua.core` (`caps: []`) defines `Substrates` and `SubstrateCapabilities`; `dracua.daemon` owns `SubstrateManager` with a `0600` WAL lease journal, monotonic watchdog, and crash/panic reaping; under George's locked Option 3 ruling, host `background_only: true` stays an unbreakable wall on `host_desktop`, `virtual_display`, `second_aqua_session`, `xvfb`, and `headless_wayland`, while creation-time `guest_hid: true` on `headless_vm` allows guest-local Rung 4 after Rungs 1–3 fail, enforces destructive confirmations, and pauses immediately with `user_interference` on human takeover | Preserves core purity, prevents leaked virtual displays or VMs on crash, stays honest about `CGVirtualDisplay` sharing host HID and `SecondAquaSession` taking over the host console, and enforces user-wins takeover inside isolated VMs |
 | **P4-D1** | `#19` | `Dracua.app` is a **thin native Swift/AppKit menu-bar host** (`com.dracua.app`, `LSUIElement`, `NSStatusItem`, `NSPanel` overlay, `SCStream` peek-in, `SMAppService`, Carbon global panic hotkey) over the local `0600` daemon socket and Phase 3 `dracua_abi.h`; pure Blood `0.0.26` `pkg/ui` is rejected for Phase 4 | Blood `0.0.26` `pkg/ui` lacks `NSStatusItem`, `SMAppService`, `.app` bundle signing, TCC identity, and live `SCStream`; keeping automation in Blood makes the permission host thin and auditable |
 | **P4-D2** | `#19`, `#26` | Concurrent daemon IPC (or dedicated high-priority control/panic socket) plus a separate code-signature-verified human-approval channel are hard prerequisites before building `apps/Dracua/` | Current `serve_unix_socket` serializes connections (blocking panic stop during long `act` calls), and `HumanApproval` must remain unreachable from normal RPC and MCP |
 | **P5-D1** | `#22` | Promo assets use George's locked v3 palette (`#0A0A0C`, `#171418`, `#F4E9D4`, `#D40828`, `#E0263F`, zero pure white), League Gothic and Inter, finished Wide B and Tall B wolf endings, local off-repo storage, four independent QA checks, and owner-only publishing | Protects brand lock, keeps media and the draft font file out of git, and guarantees George approves samples and publishes every post |
@@ -40,11 +40,14 @@ package behind one flat, versioned, pure-C11 header (`dracua_<os>_abi.h`).
 
 1. **Header purity:** Every header may include only `<stddef.h>`, `<stdint.h>`, and `<stdbool.h>`. Zero
    Objective-C, Core Foundation, Win32, COM, Xlib, Wayland, PipeWire, or D-Bus types may appear in any
-   header. Every header must pass `clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only` on macOS CI.
-2. **Caller-owned buffer protocol:** All strings are UTF-8 without a terminating NUL. If a caller buffer is
-   too small, the call returns `ERR_BUFFER_TOO_SMALL (-2)`, writes the required byte or element count into
-   the length out-parameter, and leaves the caller buffer untouched. A null buffer with zero capacity is a
-   size query.
+   header. Every header must pass `clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only` locally on macOS
+   (and in planned `.github/` macOS CI workflows).
+2. **Caller-owned buffer protocol:** All strings are UTF-8 without a terminating NUL. If a byte buffer is
+   too small, the call returns `ERR_BUFFER_TOO_SMALL (-2)`, writes the required byte count into the length
+   out-parameter, and leaves the caller buffer untouched. For array queries such as
+   `dracua_macos_list_displays`, the shim writes the first `cap` entries that fit, writes the full count to
+   `*out_count`, and returns `ERR_BUFFER_TOO_SMALL (-2)` (`ffi/macos/dracua_macos_abi.h:130`). A null buffer
+   with zero capacity is a size query.
 3. **No surprise prompts:** No ABI read or status call raises an OS permission or consent dialog on
    purpose. Calls that require an ungranted permission check first and return an explicit refusal status.
 4. **Four-way symbol lock:** Every exported ABI symbol must match identically across four places: the C11
@@ -53,7 +56,7 @@ package behind one flat, versioned, pure-C11 header (`dracua_<os>_abi.h`).
 
 #### Symbol Matrix Across Platforms
 
-| Role | `ffi/macos` (ABI v3 -> v4) | `ffi/windows` (ABI v1, 12 symbols) | `ffi/linux` (ABI v1, 14 symbols) | Semantics |
+| Role | `ffi/macos` (ABI v4 landed; v5 planned for substrates) | `ffi/windows` (ABI v1, 12 symbols) | `ffi/linux` (ABI v1, 14 symbols) | Semantics |
 |---|---|---|---|---|
 | Core 1 | `dracua_macos_abi_version` | `dracua_windows_abi_version` | `dracua_linux_abi_version` | Returns ABI version; reads no OS state |
 | Core 2 | `dracua_macos_doctor_probe` | `dracua_windows_doctor_probe` | `dracua_linux_doctor_probe` | Non-prompting OS capability and permission probe |
@@ -65,10 +68,10 @@ package behind one flat, versioned, pure-C11 header (`dracua_<os>_abi.h`).
 | Core 8 | `dracua_macos_bg_event` | `dracua_windows_bg_event` | `dracua_linux_bg_event` | Per-process or per-window background event only (never global HID) |
 | Core 9 | `dracua_macos_human_events` | `dracua_windows_human_events` | `dracua_linux_human_events` | Monotonic human input counter (`window_id == 0` for desktop) |
 | Core 10 | `dracua_macos_capture_window_jpeg` | `dracua_windows_capture_window_jpeg` | `dracua_linux_capture_window_jpeg` | Single-window sRGB JPEG with measured pixel-to-logical ratios |
-| Additive: Rung 4 | `dracua_macos_foreground_input` (Wave 3A / v4) | `dracua_windows_foreground_input` (`SendInput`) | `dracua_linux_foreground_event` (`XTest` or active portal EIS) | One-shot granted foreground HID; never aliased onto `bg_event` |
-| Additive: Frame | `dracua_macos_set_window_frame` (v4, AX-verified) | `dracua_windows_set_window_frame` (`SetWindowPos`, `SWP_NOACTIVATE`) | Deferred to Linux ABI v2 (Wayland refuses; X11 optional) | Non-activating window geometry setter with readback |
+| Additive: Rung 4 | `dracua_macos_fg_event` (landed in macOS ABI v4) | `dracua_windows_foreground_input` (`SendInput`) | `dracua_linux_foreground_event` (`XTest` or active portal EIS) | One-shot granted foreground HID; never aliased onto `bg_event` |
+| Additive: Frame | `dracua_macos_set_window_frame` (landed in macOS ABI v4, AX-verified) | `dracua_windows_set_window_frame` (`SetWindowPos`, `SWP_NOACTIVATE`) | Deferred to Linux ABI v2 (Wayland refuses; X11 optional) | Non-activating window geometry setter with readback |
 | Additive: Portal | N/A | N/A | `dracua_linux_portal_query`, `dracua_linux_portal_session_open`, `dracua_linux_portal_session_close` | Non-prompting capability probe plus explicit user-consent lifecycle |
-| Additive: Substrates | `dracua_macos_vdisplay_{acquire,release,status}`, `dracua_macos_vm_*` (v4/v5) | Deferred (RDP/VM post-Wave 2) | Managed via daemon process leases (`Xvfb`, headless Wayland) | Daemon-owned isolated display and headless VM lifecycle |
+| Additive: Substrates | `dracua_macos_vdisplay_{acquire,release,status}`, `dracua_macos_vm_*` (planned for macOS ABI v5) | Deferred (RDP/VM post-Wave 2) | Managed via daemon process leases (`Xvfb`, headless Wayland) | Daemon-owned isolated display and headless VM lifecycle |
 
 #### Shared `@repr(C)` Struct Alignment Lock
 
@@ -80,36 +83,39 @@ Blood `@repr(C)` declarations stay uniform:
 | `*_ax_req_t` | 24 | `int32_t pid; uint32_t node_budget, depth_budget, time_budget_ms; uint64_t window_id;` |
 | `*_ax_stats_t` | 24 | `uint32_t nodes_visited, nodes_pending, truncated, truncation_reason, elapsed_ms, bytes_written;` |
 | `*_capture_meta_t` | 40 | `uint32_t width, height, original_width, original_height; double pixel_to_logical_x, pixel_to_logical_y; uint32_t bytes_written, reserved;` |
-| `*_display_t` | 64 (macOS v4, Windows v1, Linux v1) | Upgrades macOS v3's 56-byte struct by appending `uint32_t is_virtual; uint32_t reserved;` so every OS exposes `DisplayInfo.is_virtual` from ABI v1 (Windows and Linux) and ABI v4 (macOS) |
+| `*_display_t` | 56 (macOS ABI v4); 64 (Windows v1, Linux v1, and additive macOS ABI v5) | macOS ABI v4 ships the 56-byte `dracua_macos_display_t`; an additive 64-byte extension appending `uint32_t is_virtual; uint32_t reserved;` is planned for macOS ABI v5 when native virtual display enumeration lands, matching Windows v1 and Linux v1 |
 | `*_doctor_t` | 32 (macOS and Windows); 32 (Linux capability slots + JSON facts buffer) | macOS holds TCC and SkyLight flags; Windows holds `accessibility_scope/screen_recording/direct_capture` (all `3 = not_applicable`), `codesign_kind (0)`, `uia_available`, `wgc_available`, `wgc_borderless_available`, `reserved`; Linux holds `session_kind`, `portal_desktop_owned`, `remote_desktop_version`, `screencast_version`, `input_capture_version`, `atspi_bus_reachable`, `xtest_available`, `xinput2_available`, plus UTF-8 JSON environment facts in the caller buffer slot (never raw restore tokens) |
 
 #### Non-Colliding Negative Status-Code Registry
 
-R1 and R2 independently proposed `-14` and `-15` for different OS conditions. This specification locks
-disjoint numeric bands so no status integer ever carries two meanings across backends, logs, or decoders:
+macOS ABI v4 froze `-14` (`ERR_UNSUPPORTED`), `-15` (`ERR_NOT_IN_FRONT`), and `-16`
+(`ERR_USER_INTERFERENCE`) in `ffi/macos/dracua_macos_abi.h`. This specification locks disjoint numeric bands
+around that frozen `0..-16` core so no status integer ever carries two meanings across backends, logs, or
+decoders:
 
 | Range | Code | Constant Suffix | Contract `RefusalCode` / Effect | Scope |
 |---|---|---|---|---|
-| `0` | `0` | `OK` | Success | Shared |
-| `-1..-13` | `-1` | `ERR_INVALID_ARG` | `invalid_coordinates` or command error | Shared (frozen with macOS v3) |
-| | `-2` | `ERR_BUFFER_TOO_SMALL` | Retry buffer growth in `native.blood` | Shared |
-| | `-3` | `ERR_PERMISSION_MISSING` | `permission_missing` | Shared |
-| | `-4` | `ERR_AX_NOT_AUTHORIZED_TARGET` | `ax_not_authorized_for_target` | Shared |
-| | `-5` | `ERR_AX_UNRESPONSIVE` | `window_unresponsive` | Shared |
-| | `-6` | `ERR_WINDOW_NOT_FOUND` | `window_changed` | Shared |
-| | `-7` | `ERR_BACKGROUND_UNAVAILABLE` | `background_unavailable` | Shared |
-| | `-8` | `ERR_CAPTURE_UNAVAILABLE` | `capture_unavailable` | Shared |
-| | `-9` | `ERR_CAPTURE_TIMEOUT` | `capture_timeout` | Shared |
-| | `-10` | `ERR_DISPLAY_ASLEEP` | `display_asleep` | Shared |
-| | `-11` | `ERR_DIRECT_CAPTURE_CONSENT` | `direct_capture_consent_required` | Shared |
-| | `-12` | `ERR_ACTION_FAILED` | Post-send `.Unknown` dispatch (`events_sent: 1`), never pre-send refusal | Shared |
-| | `-13` | `ERR_ELEMENT_STALE` | `stale_element_token` | Shared |
-| `-14..-19` | `-14` | `ERR_SCREEN_LOCKED` | `screen_locked` (macOS, Windows UAC/lock, Linux lock) | Shared extended |
-| | `-15` | `ERR_USER_INTERFERENCE` | Sets `Dispatch.user_interference = true` | Shared extended |
-| | `-16` | `ERR_SUBSTRATE_UNAVAILABLE` | `substrate_unavailable` (new contract code) | Shared extended |
-| | `-17` | `ERR_SUBSTRATE_LIMIT_EXCEEDED` | `substrate_limit_exceeded` (new contract code) | Shared extended |
-| | `-18..-19` | Reserved | Reserved for future cross-OS status codes | Shared extended |
-| `-20..-29` | `-20` | `ERR_VDISPLAY_ORPHANED` | Marks lease `Orphaned` and blocks new acquisitions | macOS only |
+| `0` | `0` | `OK` | Success | Shared (frozen core / macOS v4) |
+| `-1..-16` | `-1` | `ERR_INVALID_ARG` | Caller fallback / `unsupported_action` (has no `invalid_coordinates` mapping in `ffi/macos/platform.blood` today) | Shared (frozen core / macOS v4) |
+| | `-2` | `ERR_BUFFER_TOO_SMALL` | Retry buffer growth in `native.blood` | Shared (frozen core / macOS v4) |
+| | `-3` | `ERR_PERMISSION_MISSING` | `permission_missing` | Shared (frozen core / macOS v4) |
+| | `-4` | `ERR_AX_NOT_AUTHORIZED_TARGET` | `ax_not_authorized_for_target` | Shared (frozen core / macOS v4) |
+| | `-5` | `ERR_AX_UNRESPONSIVE` | `window_unresponsive` | Shared (frozen core / macOS v4) |
+| | `-6` | `ERR_WINDOW_NOT_FOUND` | `window_changed` | Shared (frozen core / macOS v4) |
+| | `-7` | `ERR_BACKGROUND_UNAVAILABLE` | `background_unavailable` | Shared (frozen core / macOS v4) |
+| | `-8` | `ERR_CAPTURE_UNAVAILABLE` | `capture_unavailable` | Shared (frozen core / macOS v4) |
+| | `-9` | `ERR_CAPTURE_TIMEOUT` | `capture_timeout` | Shared (frozen core / macOS v4) |
+| | `-10` | `ERR_DISPLAY_ASLEEP` | `display_asleep` | Shared (frozen core / macOS v4) |
+| | `-11` | `ERR_DIRECT_CAPTURE_CONSENT` | `direct_capture_consent_required` | Shared (frozen core / macOS v4) |
+| | `-12` | `ERR_ACTION_FAILED` | Post-send `.Unknown` dispatch (`events_sent: 1`), never pre-send refusal | Shared (frozen core / macOS v4) |
+| | `-13` | `ERR_ELEMENT_STALE` | `stale_element_token` | Shared (frozen core / macOS v4) |
+| | `-14` | `ERR_UNSUPPORTED` | `unsupported_action` | Shared (frozen core / macOS v4) |
+| | `-15` | `ERR_NOT_IN_FRONT` | `focus_not_confirmed` | Shared (frozen core / macOS v4) |
+| | `-16` | `ERR_USER_INTERFERENCE` | `user_interference` / sets `Dispatch.user_interference = true` | Shared (frozen core / macOS v4) |
+| `-17..-19` | `-17` | `ERR_SCREEN_LOCKED` | `screen_locked` (macOS, Windows UAC/lock, Linux lock) | Shared extended |
+| | `-18` | `ERR_SUBSTRATE_UNAVAILABLE` | `substrate_unavailable` | Shared extended |
+| | `-19` | `ERR_SUBSTRATE_LIMIT_EXCEEDED` | `substrate_limit_exceeded` | Shared extended |
+| `-20..-29` | `-20` | `ERR_VDISPLAY_ORPHANED` | Marks lease `Orphaned` and blocks new acquisitions | macOS extended |
 | `-30..-39` | `-30` | `ERR_INTEGRITY_LEVEL_MISMATCH` | `integrity_level_mismatch` (UIPI / elevated target) | Windows only |
 | `-40..-49` | `-40` | `ERR_PORTAL_GRANT_REQUIRED` | `portal_grant_required` | Linux only |
 | | `-41` | `ERR_PORTAL_UNAVAILABLE` | `background_unavailable` (input) or `capture_unavailable` (capture) | Linux only |
@@ -123,8 +129,9 @@ disjoint numeric bands so no status integer ever carries two meanings across bac
   shim-issued opaque `uint64_t` mapped to an X11 XID, AT-SPI frame, or ScreenCast source.
 - **`ShimElement`:** `index`, `parent`, `element_id` (`1 .. 2^53 - 1`, never `0`), `depth`, `role`,
   `subrole`, `title`, `description`, `identifier`, `enabled`, `focused`, `selected`, `checked` (optional
-  `unchecked` / `checked` / `mixed`), `expanded` (optional boolean), `x`, `y`, `width`, `height`, `value`
-  (capped at 512 bytes on a UTF-8 boundary), `value_truncated`, `value_redacted`, and `actions`.
+  `unchecked` / `checked` / `mixed`; not emitted by the macOS shim yet), `expanded` (optional boolean; not
+  emitted by the macOS shim yet), `x`, `y`, `width`, `height`, `value` (capped at 512 bytes on a UTF-8
+  boundary), `value_truncated`, `value_redacted`, and `actions`.
 
 ---
 
@@ -170,7 +177,8 @@ Package {
 Pure deterministic C11 logic (JSON writer, 53-bit `RuntimeId` table, DPI coordinate math, integrity RID
 comparison, password-redaction gate, capture ratio math, and buffer protocol) lives in Windows-header-free
 `dracua_windows_core.c` so it compiles and executes directly under `clang -std=c11 -Wall -Wextra -Werror`
-in `G2-FFI-WINDOWS` on both macOS CI and Windows CI. Because Blood applies `c_flags` (including
+in `G2-FFI-WINDOWS` locally on macOS and in planned Windows and macOS `.github/` CI workflows. Because Blood
+applies `c_flags` (including
 `-std=c++17`) uniformly across `c_sources`, keep `dracua_windows_core.c` valid C11/C++17 and include it from
 `dracua_windows_shim.cpp` under `extern "C"` for Windows builds.
 
@@ -221,7 +229,7 @@ in `G2-FFI-WINDOWS` on both macOS CI and Windows CI. Because Blood applies `c_fl
 - **Secure desktop and lock screen guard:** Call `OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS |
   DESKTOP_SWITCHDESKTOP)`, verify `GetUserObjectInformationW(UOI_NAME)` equals `"Default"`, and verify
   `WTSQuerySessionInformationW(WTSConnectState)` is active (not `WTSDisconnected`). Any failure returns
-  `ERR_SCREEN_LOCKED (-14)` (`screen_locked`) across every rung. Track `GUID_CONSOLE_DISPLAY_STATE` for
+  `ERR_SCREEN_LOCKED (-17)` (`screen_locked`) across every rung. Track `GUID_CONSOLE_DISPLAY_STATE` for
   `ERR_DISPLAY_ASLEEP (-10)` (`display_asleep`).
 - **Background vs. foreground input:** Restrict `dracua_windows_bg_event` (`PostMessageW`, route
   `win32_message`) strictly to verified classic Win32 surfaces (`uia_win32`) with client coordinates inside
@@ -327,9 +335,11 @@ RTLD_LOCAL)` with verified Linux SONAMEs:
 - **Bulk cache with toolkit fallbacks:** Call `org.a11y.atspi.Cache.GetItems()` on `/org/a11y/atspi/cache`
   with a 2,000 ms outer deadline (pinning the exact positional tuple signature from the target distro's
   `at-spi2-core` XML into a contract test fixture before decoding).
-  - **GTK 3:** lacks bulk cache; walk breadth-first via `Accessible.GetChildren` and batched
-    `Properties.GetAll` (4 to 8 in-flight calls, each timeout derived from remaining budget, never fixed
-    sleeps). On budget exhaustion, emit partial tree with `truncated = 1` and exact `truncation_reason`.
+  - **GTK 3:** upstream `at-spi2-core` implements `Cache.GetItems`, while chunked BFS fallback via
+    `Accessible.GetChildren` and batched `Properties.GetAll` (4 to 8 in-flight calls, each timeout derived
+    from remaining budget, never fixed sleeps) stays safe whenever an app or older toolkit omits or
+    throttles cache entries. On budget exhaustion, emit partial tree with `truncated = 1` and exact
+    `truncation_reason`.
   - **GTK 4:** supports `Cache.GetItems` and `AddAccessible`/`RemoveAccessible`; treat `DoAction` return
     values solely as "request sent" and require a fresh readback before claiming `confirmed`.
   - **Qt:** requires `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` (Qt 6) or `QT_ACCESSIBILITY=1` (Qt 5); probe
@@ -364,7 +374,7 @@ RTLD_LOCAL)` with verified Linux SONAMEs:
   compositor input (never invent global window coordinates on Wayland). For ScreenCast, negotiate
   CPU-mappable `SPA_DATA_MemFd` (`BGRx`/`RGBx`/`BGRA`/`RGBA`) over `libpipewire` and encode JPEG; refuse
   DMA-BUF-only streams with `ERR_CAPTURE_UNAVAILABLE (-8)` rather than linking GBM/EGL. Map
-  `EI_EVENT_DEVICE_PAUSED` and `InputCapture.Deactivated` immediately to `ERR_USER_INTERFERENCE (-15)`, and
+  `EI_EVENT_DEVICE_PAUSED` and `InputCapture.Deactivated` immediately to `ERR_USER_INTERFERENCE (-16)`, and
   `EI_EVENT_DISCONNECT` to `ERR_PORTAL_GRANT_REQUIRED (-40)`.
 - **Compositor support reality (to record in `docs/action-support.md`):** GNOME Mutter supports
   RemoteDesktop v2 EIS and ScreenCast without global window coordinates; KDE KWin supports EIS, ScreenCast,
@@ -387,11 +397,11 @@ Linux continuously:
 
 | Check / Runner | Runs On | What It Proves |
 |---|---|---|
-| **`G2-FFI-WINDOWS` (header + pure core)** | macOS CI and Windows CI | Header include purity, `clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only`, ABI version parity, 3-way symbol parity (header, `package.blood`, `native.blood`), and compilation plus execution of `dracua_windows_core.c` unit tests (and `sizeof`/`offsetof` layout checks) |
-| **`G2-FFI-WINDOWS` (native shim)** | Windows CI (`windows-latest`) | Full `clang`/`clang-cl` build of `dracua_windows_shim.cpp`, object export diff (`llvm-nm`/`dumpbin`), `blood check`, `blood lint`, `blood test`, and headless Session-0 invariant-only ABI smoke tests |
-| **`G2-FFI-LINUX` (header + pure core)** | macOS CI and Linux CI | Header include purity, `clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only`, ABI version parity, 3-way symbol parity, and compilation plus execution of `dracua_linux_core.c` unit tests (53-bit allocator, `ROLE_PASSWORD_TEXT` redaction, buffer protocol, and layout sizes) |
-| **`G2-FFI-LINUX` (native shim + `Xvfb`)** | Linux CI (`ubuntu-latest`) | Full C11 compile of `ffi/linux/*.c`, `nm` export diff, `blood check`, `blood lint`, `blood test`, plus `xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp +extension RANDR +extension MIT-SHM +extension XTEST"` and `dbus-run-session` + `at-spi-bus-launcher` integration tests against tiny GTK 3 and GTK 4 fixture apps (polling AT-SPI registry, zero sleeps) |
-| **Pure Blood platform decoders** | macOS, Windows, and Linux CI | `ffi/windows/platform_tests.blood` and `ffi/linux/platform_tests.blood` test canned window/element JSON, mixed-scale DPI round trips, UIPI RID logic, portal state transitions, restore-token redaction, and doctor env parsing with `std.sys.Clock.Fixed` and `std.tasks.Tasks.Deterministic` |
+| **`G2-FFI-WINDOWS` (header + pure core)** | Local macOS and planned `.github/` macOS/Windows CI | Header include purity, `clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only`, ABI version parity, 3-way symbol parity (header, `package.blood`, `native.blood`), and compilation plus execution of `dracua_windows_core.c` unit tests (and `sizeof`/`offsetof` layout checks) |
+| **`G2-FFI-WINDOWS` (native shim)** | Planned Windows CI (`windows-latest`) | Full `clang`/`clang-cl` build of `dracua_windows_shim.cpp`, object export diff (`llvm-nm`/`dumpbin`), `blood check`, `blood lint`, `blood test`, and headless Session-0 invariant-only ABI smoke tests |
+| **`G2-FFI-LINUX` (header + pure core)** | Local macOS and planned `.github/` macOS/Linux CI | Header include purity, `clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only`, ABI version parity, 3-way symbol parity, and compilation plus execution of `dracua_linux_core.c` unit tests (53-bit allocator, `ROLE_PASSWORD_TEXT` redaction, buffer protocol, and layout sizes) |
+| **`G2-FFI-LINUX` (native shim + `Xvfb`)** | Planned Linux CI (`ubuntu-latest`) | Full C11 compile of `ffi/linux/*.c`, `nm` export diff, `blood check`, `blood lint`, `blood test`, plus `xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp +extension RANDR +extension MIT-SHM +extension XTEST"` and `dbus-run-session` + `at-spi-bus-launcher` integration tests against tiny GTK 3 and GTK 4 fixture apps (polling AT-SPI registry, zero sleeps) |
+| **Pure Blood platform decoders** | Local macOS and planned `.github/` 3-OS CI | `ffi/windows/platform_tests.blood` and `ffi/linux/platform_tests.blood` test canned window/element JSON, mixed-scale DPI round trips, UIPI RID logic, portal state transitions, restore-token redaction, and doctor env parsing with `std.sys.Clock.Fixed` and `std.tasks.Tasks.Deterministic` |
 
 **Blood `0.0.26` workspace isolation rule:** Before adding `ffi/windows` or `ffi/linux` to root
 `workspace.blood`, verify whether `blood --json check` on macOS skips compiling `Ffi.windows` and
@@ -404,46 +414,67 @@ to work around a link mismatch.
 
 ## 2. Execution Substrates and `SubstrateManager` (`#18`)
 
-### 2.1 Contract-First Schema Updates (Land Before Substrate Code)
+### 2.1 Contract-First Schema Updates and George's Locked Option 3 Ruling (`#47`)
 
-Before any substrate code merges, bump `contract/schema.json` (plus valid and invalid fixtures):
+`contract/schema.json` locks the substrate contract and George's Option 3 `guest_hid` ruling:
 
-1. **Manifest opt-in fields:** Add default-deny fields `allow_headless_vm: false` and
-   `allow_second_aqua_session: false` alongside existing `execution_substrate` and `allow_virtual_display`
-   on `CapabilityManifest`.
-2. **Isolated-substrate Rung 4 policy:** Update `CapabilityManifest.allOf` (`contract/schema.json:920`) so
-   `background_only: true` continues forbidding `rung4_foreground_hid` whenever `execution_substrate` is
-   `host_desktop` or `virtual_display`, while permitting guest-scoped `rung4_foreground_hid` only when
-   `execution_substrate` is `headless_vm` or `second_aqua_session` (where host pointer and focus remain
-   completely isolated).
-3. **Substrate refusal codes:** Add `substrate_unavailable` and `substrate_limit_exceeded` to
-   `RefusalCode` so missing SPIs, non-APFS volumes, or the 2-VM macOS cap fail closed with honest codes.
+1. **Substrate enum values:** `ExecutionSubstrate` includes `"host_desktop"`, `"virtual_display"`,
+   `"second_aqua_session"`, `"headless_vm"`, `"xvfb"`, and `"headless_wayland"`. Note that
+   `allow_virtual_display` defaults to `true` in `contract/schema.json` (and is explicitly checked when
+   acquiring a `virtual_display` lease).
+2. **Locked Option 3 `guest_hid` opt-in (`CapabilityManifest` only):**
+   - `guest_hid` (boolean, default `false`) exists strictly on `CapabilityManifest` at session creation time
+     and is forbidden on `ActionStep` and `ComputerToolRequest`.
+   - Schema `if`/`then` validation enforces that `guest_hid: true` is valid **only** when
+     `execution_substrate == "headless_vm"`. Any manifest requesting `guest_hid: true` on `host_desktop`,
+     `virtual_display`, `second_aqua_session`, `xvfb`, or `headless_wayland` fails schema and policy checks.
+   - **Host `background_only: true` never bends:** `rung_ceiling` remains capped at `rung1..rung3` when
+     `background_only: true`. On `headless_vm` with `guest_hid: false` (default), Rung 4 stays refused
+     under `background_only: true`. With `guest_hid: true`, the ladder still tries Rungs 1–3 first, allows
+     guest-local Rung 4 only when Rungs 1–3 cannot execute, still enforces guest window identity/bounds
+     re-checks, rate limits, and destructive confirmations (`destructive_confirmation_required` is never
+     bypassed), and immediately pauses `guest_hid` (`guest_hid_paused = true`) with `user_interference` on
+     human takeover until explicitly resumed.
+3. **Substrate refusal codes:** `RefusalCode` includes `substrate_unavailable` and
+   `substrate_limit_exceeded` so missing SPIs, non-APFS volumes, or the 2-VM macOS cap fail closed with
+   honest codes.
 
 ### 2.2 Pure Core `Substrates` Service (`dracua.core`, `caps: []`)
 
-Add `packages/core/substrate.blood` with zero host `needs` and zero `ffi:`:
+`packages/core/substrates.blood` lives in pure `dracua.core` with zero host `needs` and zero `ffi:`:
 
 ```blood
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct SubstrateSpec {
-    pub lease_id: u64
+    pub lease_id: u64 = 0
     pub session_id: str
     pub session_label: str
     pub kind: ExecutionSubstrate
     pub width_points: u64 = 1920
     pub height_points: u64 = 1080
     pub scale: f64 = 1.0
+    pub guest_hid: bool = false
     pub guest_image: Option<str> = .None
+    pub ttl_ms: u64 = 900_000
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct SubstrateLease {
     pub lease_id: u64
     pub session_id: str
+    pub session_label: str
     pub kind: ExecutionSubstrate
+    pub state: SubstrateState = .Active
     pub display_ids: Vec<str> = []
     pub display_generation: u64 = 0
-    pub expires_mono_ms: u64
+    pub guest_hid: bool = false
+    pub guest_hid_paused: bool = false
+    pub shares_host_hid: bool = true
+    pub configure_display_origin_forbidden: bool = false
+    pub created_mono_ms: u64 = 0
+    pub expires_mono_ms: u64 = 0
+    @std.Json(omit_empty) pub vsock_endpoint: Option<str> = .None
+    @std.Json(omit_empty) pub clone_path: Option<str> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -451,26 +482,34 @@ pub struct SubstrateCapabilities {
     pub visuals_isolated: bool
     pub capture_isolated: bool
     pub host_input_isolated: bool
+    pub shares_host_hid: bool
+    pub guest_hid_supported: bool
 }
 
 pub service Substrates {
-    fn acquire(spec: SubstrateSpec) -> Result<SubstrateLease, RefusalCode>;
-    fn release(lease_id: u64) -> bool;
-    fn reap_orphans() -> u64;
+    fn acquire(spec: SubstrateSpec, now_mono_ms: u64) -> Result<SubstrateLease, SubstrateError>;
+    fn release(lease_id: u64) -> Result<bool, SubstrateError>;
+    fn renew(lease_id: u64, new_expires_mono_ms: u64) -> Result<SubstrateLease, SubstrateError>;
+    fn pause_guest_hid(lease_id: u64) -> Result<SubstrateLease, SubstrateError>;
+    fn resume_guest_hid(lease_id: u64) -> Result<SubstrateLease, SubstrateError>;
+    fn health(kind: ExecutionSubstrate) -> SubstrateHealth;
+    fn reap_orphans(now_mono_ms: u64) -> u64;
     fn capabilities(kind: ExecutionSubstrate) -> SubstrateCapabilities;
 }
 ```
 
-- **Pure policy helpers:** `capabilities_of(kind)` returns `(false, false, false)` for `HostDesktop`,
-  `(true, true, false)` for `VirtualDisplay`, and `(true, true, true)` for `HeadlessVm`,
-  `SecondAquaSession`, and Linux isolated headless servers. `substrate_allowed(manifest, spec)` enforces
-  default-deny manifest flags, and `substrate_lease_expired(expires_mono_ms, now_mono_ms)` checks monotonic
-  expiry.
-- **Ladder stays substrate-agnostic:** `select_rung` continues selecting Rungs 1 through 4 purely from
-  `SurfaceTraits`. Only `evaluate_policy` consumes `SubstrateCapabilities`, keeping linear view tokens,
-  `watch_window`, coordinates, outcomes, and redaction identical across every substrate.
-- **Deterministic fakes:** `Substrates.Fake` in `packages/core/fakes.blood` injects deterministic lease
-  IDs, missing-SPI and quota failures, expiry, orphan reaping, and `FakeDesktop` display-generation bumps.
+- **Pure policy helpers:** `substrate_capabilities(kind)` marks `guest_hid_supported: true` only for
+  `HeadlessVm`, marks `shares_host_hid: true` for `HostDesktop`, `VirtualDisplay`, and `SecondAquaSession`
+  (because console switching takes over the host console), and marks `host_input_isolated: true` with
+  `guest_hid_supported: false` for Linux `Xvfb` and `HeadlessWayland`. `validate_substrate_manifest(m)`
+  enforces Option 3 `guest_hid` rules and `allow_virtual_display` (which defaults to `true` in
+  `contract/schema.json`), and `substrate_lease_expired(lease, now_mono_ms)` checks monotonic expiry.
+- **Ladder and Option 3 gating:** `select_rung` always tries Rungs 1 through 3 before considering guest-local
+  Rung 4 on `HeadlessVm` with `guest_hid: true`. `evaluate_policy` and `run_step` enforce `guest_hid_paused`
+  takeover gating, window identity/bounds checks, rate limits, and destructive confirmations uniformly across
+  every substrate.
+- **Deterministic fakes:** `FakeSubstrates` (`packages/core/substrates.blood`) injects deterministic lease
+  IDs, missing-SPI and 2-VM quota failures, `pause_guest_hid`/`resume_guest_hid`, expiry, and orphan reaping.
 
 ### 2.3 Daemon `SubstrateManager` Lifecycle (`dracua.daemon`)
 
@@ -502,9 +541,9 @@ Add `packages/daemon/substrates.blood` mirroring `DesktopLeaseManager` (`package
 |---|---|---|---|---|---|---|
 | `HostDesktop` | None | None | None | Native | Instant | **Blocked** (hard wall) |
 | `VirtualDisplay` (macOS `CGVirtualDisplay`) | Windows and `SCScreenshotManager` content hidden from physical screens; host `SCShareableContent` still lists all windows (daemon filters by lease) | **None:** shares host pointer, single HID queue, frontmost app, menu bar, and host-wide `human_events` | **None:** shares host Aqua user, TCC DB, clipboard, keychain, and filesystem | Native full fidelity; occluded windows stay live | Fast (~200 ms lease); serialized and rate-limited | **Blocked** (still touches host HID; safe for Rung 1, verified Rung 2, and capture only) |
-| `HeadlessVm` (Apple `Virtualization.framework`) | Complete: zero host windows (`VZVirtualMachineView` never created); capture runs inside guest | **Complete:** isolated guest OS, pointer, focus, and HID queue; zero host cursor movement | **Complete:** separate guest OS, guest TCC, no shared clipboard or host dir, offline or NAT only | macOS guest paravirtualized Metal (pin macOS 15; 26/27 fail compositing); Linux guest 2D virtio | Instant APFS CoW disk clone (`clonefile(2)`); boot latency; **2-VM macOS EULA cap** | **Allowed inside guest** (`host_input_isolated = true`); best fit for canvas and HID-only apps |
-| `SecondAquaSession` | Separate Aqua console; switching consoles displaces the user unless on dedicated headless Mac | Separate WindowServer per session, but inactive sessions may throttle and console switch steals host | Separate TCC/keychain/home only if distinct macOS user | Native full fidelity | Pre-provisioned operator setup only (no silent public API) | **Refused (`unsupported_surface`)** unless an explicit operator session bridge is configured |
-| Linux `Xvfb` / Headless Wayland (`weston` / `cage`) | Complete: isolated display socket and private D-Bus / AT-SPI bus | **Complete:** `XTest` or `wlr-virtual-pointer`/`zwp_virtual_keyboard_v1` targets only the headless server | Separate display/AT-SPI namespace; process shares host user unless sandboxed | Mesa software (`llvmpipe`/`pixman`) by default | Fast process spawn; `PR_SET_PDEATHSIG` cleanup | **Allowed inside headless server** (`host_input_isolated = true`) |
+| `HeadlessVm` (Apple `Virtualization.framework`) | Complete: zero host windows (`VZVirtualMachineView` never created); capture runs inside guest | **Complete:** isolated guest OS, pointer, focus, and HID queue; zero host cursor movement | **Complete:** separate guest OS, guest TCC, no shared clipboard or host dir, offline or NAT only | macOS guest paravirtualized Metal (pin macOS 15; 26/27 fail compositing); Linux guest 2D virtio | Instant APFS CoW disk clone (`clonefile(2)`); boot latency; **2-VM macOS EULA cap** | **Blocked by default (`guest_hid: false`)**; creation-time `guest_hid: true` allows guest-local Rung 4 after Rungs 1–3 fail, with takeover pause (`user_interference`) and full destructive confirmation |
+| `SecondAquaSession` | Separate Aqua console; switching consoles displaces the user unless on dedicated headless Mac | **Not isolated from host console:** console switch takes over the host and inactive sessions may throttle | Separate TCC/keychain/home only if distinct macOS user | Native full fidelity | Pre-provisioned operator setup only (no silent public API) | **Blocked** (`guest_hid: true` forbidden; never loosens `background_only: true`) |
+| Linux `Xvfb` / `HeadlessWayland` (`weston` / `cage`) | Complete: isolated display socket and private D-Bus / AT-SPI bus | **Complete:** `XTest` or `wlr-virtual-pointer`/`zwp_virtual_keyboard_v1` targets only the headless server | Separate display/AT-SPI namespace; process shares host user unless sandboxed | Mesa software (`llvmpipe`/`pixman`) by default | Fast process spawn; `PR_SET_PDEATHSIG` cleanup | **Blocked under `background_only: true`** (`guest_hid: true` is restricted strictly to `headless_vm`) |
 
 ### 2.5 Platform Substrate Implementation Locks
 
@@ -550,17 +589,17 @@ Blood `0.0.26` `pkg/ui` as the Phase 4 host, and defer any optional Blood GPU re
 
 #### Verified Blood `0.0.26` `pkg/ui` Capability Audit
 
-Inspected directly against `~/.blood/toolchains/v0.0.26/share/guide/ui.md` and `pkg.sig`:
+Inspected directly against `~/.blood/toolchains/v0.0.26/share/guide/ui.md` and `~/.blood/toolchains/v0.0.26/share/skill/pkg.sig`:
 
 | Required Phase 4 Surface | Blood `0.0.26` `pkg/ui` / `ui.app` / `ui.desktop` Reality | Verdict |
 |---|---|---|
-| Menu-bar status item (`NSStatusItem`) and anchored popover | **Absent.** `ui.WindowKind` supports only `Standard`, `FloatingPanel`, and `OverlayHud`; `ui.desktop` covers dialogs, links, Dock badges, notifications, and clipboard only | Blocking gap |
+| Menu-bar status item (`NSStatusItem`) and anchored popover | **Absent.** `ui.WindowKind` supports only `Standard`, `FloatingPanel`, and `OverlayHud`; `ui.desktop` covers dialogs, links, Dock badges, notifications, stored credentials, and clipboard only | Blocking gap |
 | Non-activating floating overlay across Spaces and full-screen (`NSPanel`) | **Partial.** `FloatingPanel` and `OverlayHud` expose `ignores_mouse` and window levels behind conditional `HostCap`s, without AppKit `NSPanel` collection behavior | Insufficient |
 | Persistent `.app` bundle, `Info.plist`, `LSUIElement`, Developer ID signing, and notarization | **Absent.** Blood emits ad-hoc linker-signed executables; runtime `set_dock_icon_visible` is no substitute for a signed `.app` bundle, which macOS 26.1+ requires for Screen Recording and macOS 27 requires for stable TCC | Blocking gap |
 | Live `SCStream` peek-in preview | **Absent.** No ScreenCaptureKit streaming API; only texture upload or unsafe `bind_external` | Blocking gap |
 | Launch at login (`SMAppService`) | **Absent.** Zero login-item or launch-agent APIs in `pkg.sig` | Blocking gap |
 | Global panic hotkey with no key window | **Conditional and unverified.** `Window.register_hotkey` is gated on `HostCap.Hotkeys` and unverified without a key window | Risky |
-| Screen-share privacy for approval dialogs | **Present** (`screen_share_private`), trivially matched by native `NSWindow.sharingType = .none` | Parity |
+| Screen-share privacy for approval dialogs | **Present** (`screen_share_private`), matched by native `NSWindow.sharingType = .none` (must be tested live against ScreenCaptureKit on current macOS before relying on it for approval-dialog privacy) | Needs verification |
 
 Keeping `Dracua.app` a thin AppKit container enforces the blueprint boundary ("`Dracua.app` contains no
 automation of its own"): every policy check, linear view handle, approval receipt, schedule execution, and
@@ -602,7 +641,7 @@ in-memory redaction wall remains inside Blood (`dracua.core` and `dracua.daemon`
 | **Takeover cursor and badge overlay** | `apps/Dracua/OverlayController.swift` | Non-activating `NSPanel` across Spaces and full-screen (`ignoresMouseEvents` for badge) showing active live-cursor owner (`DesktopLeaseManager`), session label, **Take over**, and explicit **Hand back** | Enforces "the user wins": interference stops the action and never switches the user's app back |
 | **Schedules** | `packages/daemon/schedules.blood` + `apps/Dracua/ScheduleController.swift` | Blood daemon `ScheduleRunner` (using `pkg/schedule` or std clock, deterministic fake-clock tests, owner-only persistence) plus native UI for labeled scheduled sessions | Each run opens its own labeled session with its own `CapabilityManifest`; panic cancels pending runs (DRC-34) |
 | **Visual trajectory replay viewer** | `apps/Dracua/ReplayController.swift` | Strictly read-only timeline over `#14` redacted trajectories: step index, op, rung, outcome, evidence diff, refusal/escalation, duration, redacted args, and optional `redacted_only` images | Never re-executes actions; raw secrets never exist on disk |
-| **Global panic stop** | `apps/Dracua/PanicHotkeyController.swift` | Carbon `RegisterEventHotKey` global chord plus menu item and overlay button calling priority panic path; renders `PanicReport` (`sessions`, `tokens`, `leases`, and `substrates`) | Works with no key window and while long actions run |
+| **Global panic stop** | `apps/Dracua/PanicHotkeyController.swift` | Carbon `RegisterEventHotKey` global chord plus menu item and overlay button calling priority panic path; renders `PanicReport` (`sessions`, `tokens`, `leases`, `browsers`, and planned `substrates` field) | Works with no key window and while long actions run |
 | **App gate and tests** | `apps/Dracua/Tests/` + `G4-APP-BUNDLE` | Fake-daemon XCTests (reconnect, approvals, panic, allowlist, schedules, replay) plus gate asserting `Info.plist`, non-`cdhash` requirement, zero automation code, and zero stray media/fonts | Tier 2 live permission checks stay MANUAL with dates in `docs/action-support.md` |
 
 ---
@@ -708,9 +747,9 @@ sequence.
 | **P3-W2-1** | `#18` | `packages/core/substrate.blood`, `packages/core/fakes.blood`, `packages/core/ladder.blood`, `packages/daemon/substrates.blood`, `packages/daemon/sessions.blood` | ~700 | P3-W2-0 | Neon High / Opus 5.6 | `./scripts/check.sh` (`FAILS: 0`), deterministic lease/watchdog/panic-reap and `caps: []` tests |
 | **P3-W2-2** | `#18` | `ffi/macos/dracua_macos_abi.h`, `ffi/macos/dracua_macos_shim.m`, `ffi/macos/package.blood`, `ffi/macos/native.blood`, `ffi/macos/platform.blood`, `ffi/macos/platform_tests.blood` | ~750 | Wave 3A, P3-W2-1 | Opus 5.6 Medium / separate `gemini-4-neon` | `./scripts/check.sh` (`G2-FFI-MACOS` ABI v4, `FAILS: 0`), zero `CGConfigureDisplayOrigin` check |
 | **P3-W2-3** | `#18` | `ffi/macos/dracua_macos_vm.m`, `ffi/macos/package.blood`, `packages/daemon/vm_proxy.blood` | ~850 | P3-W2-2 | Opus 5.6 Medium (Obj-C) + Neon High (proxy) / cross-family | `./scripts/check.sh` (`FAILS: 0`), fake-vsock + 2-VM `flock` Tier 1 tests |
-| **P3-W2-4** | `#16` | `ffi/windows/dracua_windows_abi.h`, `ffi/windows/dracua_windows_core.c`, `ffi/windows/package.blood`, `ffi/windows/native.blood`, `ffi/windows/platform.blood`, `ffi/windows/platform_tests.blood`, `scripts/gate/ffi-windows.sh` (+ append hooks in `scripts/check.sh`, `selftest.sh`) | ~900 | P3-W2-0 | Opus 5.6 Medium (C11/ABI) + Neon High (Blood decoder) / cross-family | `./scripts/check.sh` (`G2-FFI-WINDOWS`, `FAILS: 0`) + `selftest.sh` on macOS CI |
-| **P3-W2-5** | `#16` | `ffi/windows/dracua_windows_shim.cpp`, `.github/workflows/windows-ci.yml`, `docs/action-support.md` | ~950 | P3-W2-4 | Opus 5.6 Medium / separate `gemini-4-neon` | Windows CI (`windows-latest`): shim compile, export diff, `blood test`, Session-0 smoke |
-| **P3-W2-6** | `#17` | `ffi/linux/dracua_linux_abi.h`, `ffi/linux/dracua_linux_core.c`, `ffi/linux/package.blood`, `ffi/linux/native.blood`, `ffi/linux/platform.blood`, `ffi/linux/platform_tests.blood`, `scripts/gate/ffi-linux.sh` (+ append hooks in `scripts/check.sh`, `selftest.sh`) | ~900 | P3-W2-0 | Opus 5.6 Medium (C11/ABI) + Neon High (Blood decoder) / cross-family | `./scripts/check.sh` (`G2-FFI-LINUX`, `FAILS: 0`) + `selftest.sh` on macOS CI |
+| **P3-W2-4** | `#16` | `ffi/windows/dracua_windows_abi.h`, `ffi/windows/dracua_windows_core.c`, `ffi/windows/package.blood`, `ffi/windows/native.blood`, `ffi/windows/platform.blood`, `ffi/windows/platform_tests.blood`, `scripts/gate/ffi-windows.sh` (+ append hooks in `scripts/check.sh`, `selftest.sh`) | ~900 | P3-W2-0 | Opus 5.6 Medium (C11/ABI) + Neon High (Blood decoder) / cross-family | `./scripts/check.sh` (`G2-FFI-WINDOWS`, `FAILS: 0`) + `selftest.sh` locally on macOS and in planned `.github/` macOS CI |
+| **P3-W2-5** | `#16` | `ffi/windows/dracua_windows_shim.cpp`, `.github/workflows/windows-ci.yml`, `docs/action-support.md` | ~950 | P3-W2-4 | Opus 5.6 Medium / separate `gemini-4-neon` | Planned Windows CI (`windows-latest`): shim compile, export diff, `blood test`, Session-0 smoke |
+| **P3-W2-6** | `#17` | `ffi/linux/dracua_linux_abi.h`, `ffi/linux/dracua_linux_core.c`, `ffi/linux/package.blood`, `ffi/linux/native.blood`, `ffi/linux/platform.blood`, `ffi/linux/platform_tests.blood`, `scripts/gate/ffi-linux.sh` (+ append hooks in `scripts/check.sh`, `selftest.sh`) | ~900 | P3-W2-0 | Opus 5.6 Medium (C11/ABI) + Neon High (Blood decoder) / cross-family | `./scripts/check.sh` (`G2-FFI-LINUX`, `FAILS: 0`) + `selftest.sh` locally on macOS and in planned `.github/` macOS CI |
 | **P3-W2-7** | `#17`, `#18` | `ffi/linux/dracua_linux_shim.c`, `ffi/linux/dracua_linux_x11.c`, `ffi/linux/dracua_linux_atspi.c`, `ffi/linux/dracua_linux_capture.c`, fail-closed `ffi/linux/dracua_linux_portal.c` stub, `packages/daemon/linux_substrates.blood`, `.github/workflows/linux-ci.yml` | ~950 | P3-W2-1, P3-W2-6 | Opus 5.6 Medium / separate `gemini-4-neon` | Linux CI (`ubuntu-latest`): `nm` diff, `blood test`, `Xvfb` + GTK 3/4 AT-SPI harness |
 | **P3-W2-8** | `#17` | `ffi/linux/dracua_linux_portal.c`, `packages/cli/setup.blood` (Linux portal flag), `docs/action-support.md` | ~750 | P3-W2-7 | Opus 5.6 Medium / separate `gemini-4-neon` | Linux CI + pure Blood portal state-machine and restore-token redaction tests |
 | **P4-1** | `#19` (`DRC-31`) | `contract/schema.json` (app RPC/approvals/schedules/mask events), `.agents/rules/macos-ffi.md`, `apps/Dracua/` skeleton (`StatusItemController`, `DaemonClient`, fake-daemon XCTests), `scripts/gate/app-bundle.sh` | ~850 | P3-W2-0, Wave 3C | Neon High (contract/daemon channel) + Opus 5.6 Medium (AppKit) / cross-family | `./scripts/check.sh` (`FAILS: 0`), `xcodebuild test` against fake daemon |
