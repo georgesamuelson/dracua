@@ -310,7 +310,7 @@ test "a person who touches the window before the send stops it" {
         assert_honest(a)
         assert a.outcome == .Refused
         assert a.refusal_code == .Some(.UserInterference)
-        assert a.safe_to_retry
+        assert !a.safe_to_retry
         assert FakeDesktop.load().sent.is_empty()
     }
 }
@@ -346,7 +346,6 @@ test "each policy refusal sends nothing" {
     let cases: Vec<(CapabilityManifest, ActionStep, RefusalCode)> = [
         (base.clone(), on(.AxPress, 4), .DestructiveConfirmationRequired)
         (base.clone(), ActionStep { secret_ref: .Some("vault-item"), ..on(.SetValue, 2) }, .UnsupportedAction)
-        (base.clone(), ActionStep { expect: [VerifyPredicate { exists: .Some(true) }], ..on(.AxPress, 3) }, .UnsupportedAction)
         (base.clone(), ActionStep { view_id: .Some("v1.other.1.1"), ..on(.AxPress, 3) }, .StaleViewId)
         (base.clone(), on(.FocusWindow, 1), .BackgroundOnlyViolation)
     ]
@@ -666,7 +665,7 @@ test "a person who touches the window during a browser page read stops it and le
         assert_honest(a)
         assert a.outcome == .Refused
         assert a.refusal_code == .Some(.UserInterference)
-        assert a.safe_to_retry
+        assert !a.safe_to_retry
         let .Some(g) = r.peek_grant(confirm) else { fail std.NotFound {} }
         assert !g.consumed
         assert FakeDesktop.load().page_reads == 1
@@ -725,6 +724,78 @@ test "a window move is judged by where the window ends up" {
             assert_honest(a)
             assert a.outcome == c.1
         }
+    }
+}
+
+test "judge_frame counts actual confirming samples instead of hardcoding two" {
+    let start = fake_textedit()
+    let .Some(old) = start.window else { fail std.NotFound {} }
+    let there = NormalizedRect { x: old.window_bounds.x + 10.0, ..old.window_bounds.clone() }
+    let step = ActionStep { op: .SetWindowFrame, window_frame: .Some(there) }
+    provide { FakeDesktop.Memory(world_with([FakeStep { effect: .MoveWindow { dx: 10.0, dy: 0.0 } }])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, step.clone())
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        // Landed on the first window check, so only one confirming sample was observed.
+        assert a.evidence.stable_samples == .Some(1)
+    }
+    provide { FakeDesktop.Memory(world_with([FakeStep { effect: .Nothing }])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert a.evidence.stable_samples == .Some(2)
+    }
+}
+
+test "user interference after spending a view handle sets safe_to_retry to false" {
+    let w = fake_textedit()
+    w.timeline = [FakeTiming { read: 2, effect: .UserTouches }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.UserInterference)
+        assert !a.safe_to_retry
+        // The view handle was already spent, so retrying the same call fails with stale_view_id.
+        let retry = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert retry.refusal_code == .Some(.StaleViewId)
+    }
+}
+
+test "an unrelated ticking clock change does not falsely confirm a targeted press" {
+    let w = fake_textedit()
+    w.tree.elements.push(UIElement { value: .Some("10:00:01"), ..fake_element(9, "AXStaticText", "Clock", []) })
+    w.script = [FakeStep { effect: .SetValue { element_id: 9, value: "10:00:02" } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+    }
+}
+
+test "legitimate indirect changes like opening a dialog still confirm a targeted press" {
+    let dialog = fake_element(12, "AXDialog", "Save As", [])
+    let w = world_with([FakeStep { effect: .AddElement { element: dialog } }])
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
     }
 }
 

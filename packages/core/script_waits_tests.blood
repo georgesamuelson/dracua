@@ -1,0 +1,522 @@
+namespace dracua.core
+
+// Deterministic Tier 1 tests for `VerifyPredicate` evaluation (`expect.blood`), event-driven waits
+// (`waits.blood`), and the bounded `run_script` interpreter (`script.blood`).
+
+priv fn sw_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"script-wait-seed"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+priv fn sw_registry() -> TokenRegistry { TokenRegistry.new(sw_key()) }
+
+priv fn sw_context(manifest: CapabilityManifest) -> SessionContext {
+    SessionContext {
+        session_label: "qa", session_id: "s-sw", manifest: manifest.clone(), last_activity_mono_ms: 5_000
+    }
+}
+
+priv fn sw_ctx() -> SessionContext { sw_context(fake_manifest("qa")) }
+
+priv fn sw_window() -> TargetSelector { TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) } }
+
+priv fn sw_look(
+    mut r: TokenRegistry,
+    ctx: SessionContext
+) -> Option<str> needs { Ticker, Windows, Accessibility, Displays } {
+    match take_snapshot(mut r, ctx, sw_window(), SnapshotOptions {}) {
+        .Ok(view) => .Some(view.view_id.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn sw_assert_honest(a: ActionResponse) {
+    assert (try check_response(a)).is_ok()
+    if a.outcome == .Confirmed { assert a.evidence.trustworthy && a.evidence.changed }
+    if a.outcome != .Confirmed { assert a.escalation.is_some() }
+    if a.safe_to_retry { assert a.outcome == .Refused }
+}
+
+// ---------------------------------------------------------------- VerifyPredicate unit tests
+
+test "evaluate_predicate covers every VerifyPredicate field and redacts secrets" {
+    let w = fake_textedit()
+    let .Some(win) = w.window else { fail std.NotFound {} }
+    let ctx = sw_ctx()
+    ctx.remember_secret("top-secret-42")
+    let rich = UIElement {
+        role: "AXCheckBox"
+        title: .Some("Enable sync")
+        value: .Some("ready")
+        enabled: .Some(true)
+        selected: .Some(true)
+        checked: .Some(.Checked)
+        expanded: .Some(true)
+        ..fake_element(10, "AXCheckBox", "Enable sync", ["AXPress"])
+    }
+    let pw = UIElement {
+        role: "AXSecureTextField"
+        title: .Some("Password")
+        value: .Some("hunter2")
+        ..fake_element(11, "AXSecureTextField", "Password", [])
+    }
+    let secret_field = UIElement {
+        value: .Some("token=top-secret-42")
+        ..fake_element(12, "AXTextField", "Notes", [])
+    }
+    w.tree.elements.push(rich)
+    w.tree.elements.push(pw)
+    w.tree.elements.push(secret_field)
+
+    assert evaluate_predicate(
+        VerifyPredicate {
+            role: .Some("AXCheckBox")
+            label_contains: .Some("sync")
+            value_equals: .Some("ready")
+            text_contains: .Some("Enable")
+            enabled: .Some(true)
+            selected: .Some(true)
+            checked: .Some(.Checked)
+            expanded: .Some(true)
+            window_bounds: .Some(win.window_bounds.clone())
+        },
+        w.tree, win, .None, ctx
+    ) == .Satisfied
+
+    // Short role names work too.
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("check_box"), checked: .Some(.Checked) }, w.tree, win, .None, ctx
+    ) == .Satisfied
+
+    // Gone / exists checks.
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("AXDialog"), gone: .Some(true) }, w.tree, win, .None, ctx
+    ) == .Satisfied
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("AXButton"), gone: .Some(true) }, w.tree, win, .None, ctx
+    ) == .Unsatisfied
+    assert evaluate_predicate(
+        VerifyPredicate { exists: .Some(true), gone: .Some(true) }, w.tree, win, .None, ctx
+    ) == .Unsatisfied
+
+    // Password fields and registered secrets are redacted before predicate matching.
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("AXSecureTextField"), value_equals: .Some("hunter2") },
+        w.tree, win, .None, ctx
+    ) == .Unsatisfied
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("AXTextField"), text_contains: .Some("top-secret-42") },
+        w.tree, win, .None, ctx
+    ) == .Unsatisfied
+
+    // Truncated trees return Unknown instead of falsely claiming gone or unsatisfied.
+    let trunc = TreeRead { truncated: true, ..w.tree.clone() }
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("AXDialog"), gone: .Some(true) }, trunc, win, .None, ctx
+    ) == .Unknown
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("AXDialog"), exists: .Some(true) }, trunc, win, .None, ctx
+    ) == .Unknown
+}
+
+// ---------------------------------------------------------------- ActionStep.expect in ladder
+
+test "action with expect confirms when postcondition passes and never confirms when it fails" {
+    let checked_wrap = FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+    provide { FakeDesktop.Memory(FakeWorld { script: [checked_wrap.clone()], ..fake_textedit() }), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .AxPress
+            element_id: .Some(3)
+            expect: [VerifyPredicate { checked: .Some(.Checked) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+    }
+
+    // Action changed Wrap to Checked, but expect demanded Unchecked -> Unverifiable, never Confirmed.
+    provide { FakeDesktop.Memory(FakeWorld { script: [checked_wrap], ..fake_textedit() }), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .AxPress
+            element_id: .Some(3)
+            expect: [VerifyPredicate { checked: .Some(.Unchecked), timeout_ms: .Some(10) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // Action did nothing at all and expect failed -> SuspectedNoop with >= 2 stable samples.
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .AxPress
+            element_id: .Some(3)
+            expect: [VerifyPredicate { checked: .Some(.Checked), timeout_ms: .Some(10) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert (a.evidence.stable_samples ?? 0) >= 2
+    }
+}
+
+test "action with expect confirms when postcondition appears on a later settled read" {
+    let w = fake_textedit()
+    let banner = fake_element(20, "AXStaticText", "Saved", [])
+    // Read 1: snapshot, Read 2: pre-action read, Read 3: first post-action read (no banner yet),
+    // Read 4: banner appears after wait_settled.
+    w.timeline = [FakeTiming { read: 4, effect: .AddElement { element: banner } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .AxPress
+            element_id: .Some(1)
+            expect: [VerifyPredicate { role: .Some("AXStaticText"), label_contains: .Some("Saved"), timeout_ms: .Some(50) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert FakeDesktop.load().reads == 4
+    }
+}
+
+// ---------------------------------------------------------------- state-predicate waits
+
+test "wait_for_element polls until predicate holds and honors timeout" {
+    let w = fake_textedit()
+    let toast = fake_element(25, "AXStaticText", "Ready", [])
+    // Read 1: snapshot, Read 2 & 3: not ready yet, Read 4: Ready appears.
+    w.timeline = [FakeTiming { read: 4, effect: .AddElement { element: toast } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForElement
+            expect: [VerifyPredicate { role: .Some("AXStaticText"), label_contains: .Some("Ready") }]
+            timeout_ms: .Some(50)
+            stable_samples: .Some(2)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.evidence.stable_samples == .Some(2)
+        assert a.new_view_id.is_some()
+        // Never sends synthetic input.
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // Timeout before element appears -> Unverifiable.
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForElement
+            expect: [VerifyPredicate { role: .Some("AXStaticText"), label_contains: .Some("NeverAppears") }]
+            timeout_ms: .Some(5)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "wait_for_element stops immediately on human takeover or window disappearance" {
+    let w_human = fake_textedit()
+    w_human.timeline = [FakeTiming { read: 3, effect: .UserTouches }]
+    provide { FakeDesktop.Memory(w_human), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForElement
+            expect: [VerifyPredicate { role: .Some("AXStaticText"), label_contains: .Some("Later") }]
+            timeout_ms: .Some(50)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.UserInterference)
+        assert !a.safe_to_retry
+    }
+
+    let w_gone = fake_textedit()
+    w_gone.timeline = [FakeTiming { read: 3, effect: .CloseWindow }]
+    provide { FakeDesktop.Memory(w_gone), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForElement
+            expect: [VerifyPredicate { role: .Some("AXStaticText"), label_contains: .Some("Later") }]
+            timeout_ms: .Some(50)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.WindowChanged)
+    }
+}
+
+test "wait_for_settle confirms after required stable samples and stable_ms" {
+    let w = fake_textedit()
+    // Read 1: snapshot, Read 2: first wait read, Read 3: tree changes so stability resets,
+    // Reads 4..6: tree stays stable while clock advances 1ms per wait_settled.
+    w.timeline = [FakeTiming { read: 3, effect: .SetValue { element_id: 2, value: "Updated" } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForSettle
+            stable_samples: .Some(3)
+            stable_ms: .Some(2)
+            timeout_ms: .Some(50)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.evidence.stable_samples == .Some(3)
+    }
+}
+
+// ---------------------------------------------------------------- bounded run_script interpreter
+
+test "execute_script runs conditional and wait steps and returns a fresh view" {
+    let w = FakeWorld {
+        script: [
+            FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+            FakeStep { effect: .SetValue { element_id: 2, value: "Wrapped draft" } }
+        ]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view.clone()
+            instructions: [
+                .IfPredicate {
+                    condition: [VerifyPredicate { role: .Some("AXCheckBox"), checked: .Some(.Unchecked) }]
+                    then_steps: [ActionStep { op: .AxPress, element_id: .Some(3) }]
+                    else_steps: []
+                }
+                .Step {
+                    step: ActionStep {
+                        op: .WaitForElement
+                        expect: [VerifyPredicate { role: .Some("AXCheckBox"), checked: .Some(.Checked) }]
+                        timeout_ms: .Some(20)
+                    }
+                }
+                .Step {
+                    step: ActionStep { op: .SetValue, element_id: .Some(2), value: .Some("Wrapped draft") }
+                }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call.clone())
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.completed_steps == .Some(3)
+        assert a.total_steps == .Some(3)
+        assert a.step_results.len() == 3
+        assert a.new_view_id.is_some()
+        assert FakeDesktop.load().sent == ["ax 912:3 AXPress", "value 912:2 Wrapped draft"]
+
+        // Single-use view handle cannot run the script a second time.
+        let again = execute_script(mut r, mut ctx, call)
+        assert again.outcome == .Refused
+        assert again.refusal_code == .Some(.StaleViewId)
+    }
+}
+
+test "execute_script enforces step cap, call cap, and monotonic time budget" {
+    let toggle = FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+    let write = FakeStep { effect: .SetValue { element_id: 2, value: "one" } }
+
+    // Step cap of 1 stops before the second step with Partial + ScriptLimitExceeded.
+    provide { FakeDesktop.Memory(FakeWorld { script: [toggle.clone(), write.clone()], ..fake_textedit() }), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            caps: ScriptCaps { max_steps: 1, max_calls: 10, timeout_ms: 5_000, max_iterations: 5 }
+            instructions: [
+                .Step { step: ActionStep { op: .AxPress, element_id: .Some(3) } }
+                .Step { step: ActionStep { op: .SetValue, element_id: .Some(2), value: .Some("one") } }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Partial
+        assert a.completed_steps == .Some(1)
+        assert a.failed_step_index == .Some(1)
+        assert a.refusal_code == .Some(.ScriptLimitExceeded)
+        assert a.failure_stage == .Some(.Budget)
+        assert !a.safe_to_retry
+        assert FakeDesktop.load().sent.len() == 1
+    }
+
+    // Manifest max_script_calls cap of 1 stops before the second call.
+    let tight = CapabilityManifest { max_script_calls: 1, ..fake_manifest("qa") }
+    provide { FakeDesktop.Memory(FakeWorld { script: [toggle.clone(), write.clone()], ..fake_textedit() }), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_context(tight)
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            instructions: [
+                .Step { step: ActionStep { op: .AxPress, element_id: .Some(3) } }
+                .Step { step: ActionStep { op: .SetValue, element_id: .Some(2), value: .Some("one") } }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Partial
+        assert a.refusal_code == .Some(.ScriptLimitExceeded)
+        assert a.failure_stage == .Some(.Budget)
+    }
+
+    // Monotonic time budget exceeded between steps stops with Partial + ScriptLimitExceeded.
+    let slow = FakeWorld {
+        script: [toggle, write]
+        timeline: [FakeTiming { read: 3, effect: .AdvanceClock { ms: 2_000 } }]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(slow), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            caps: ScriptCaps { max_steps: 5, max_calls: 10, timeout_ms: 500, max_iterations: 5 }
+            instructions: [
+                .Step { step: ActionStep { op: .AxPress, element_id: .Some(3) } }
+                .Step { step: ActionStep { op: .SetValue, element_id: .Some(2), value: .Some("one") } }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Partial
+        assert a.refusal_code == .Some(.ScriptLimitExceeded)
+        assert a.failure_stage == .Some(.Budget)
+        assert FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "execute_script re-checks human takeover and window watch before every step" {
+    let toggle = FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+    let w_human = FakeWorld {
+        script: [toggle.clone()]
+        timeline: [FakeTiming { read: 3, effect: .UserTouches }]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(w_human), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            instructions: [
+                .Step { step: ActionStep { op: .AxPress, element_id: .Some(3) } }
+                .Step { step: ActionStep { op: .SetValue, element_id: .Some(2), value: .Some("blocked") } }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Partial
+        assert a.refusal_code == .Some(.UserInterference)
+        assert a.failure_stage == .Some(.WindowWatch)
+        assert !a.safe_to_retry
+        assert FakeDesktop.load().sent.len() == 1
+    }
+
+    let w_display = FakeWorld {
+        script: [toggle]
+        timeline: [FakeTiming { read: 3, effect: .ChangeDisplays }]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(w_display), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            instructions: [
+                .Step { step: ActionStep { op: .AxPress, element_id: .Some(3) } }
+                .Step { step: ActionStep { op: .SetValue, element_id: .Some(2), value: .Some("blocked") } }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Partial
+        assert a.refusal_code == .Some(.DisplayLayoutChanged)
+        assert a.failure_stage == .Some(.WindowWatch)
+        assert FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "execute_script RepeatUntil stops when condition holds and refuses over-cap max_runs" {
+    let w = FakeWorld {
+        script: [FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            instructions: [
+                .RepeatUntil {
+                    until: [VerifyPredicate { role: .Some("AXCheckBox"), checked: .Some(.Checked) }]
+                    body: [ActionStep { op: .AxPress, element_id: .Some(3) }]
+                    max_runs: 3
+                }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert FakeDesktop.load().sent.len() == 1
+    }
+
+    // max_runs exceeding caps.max_iterations is refused with ScriptLimitExceeded.
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            caps: ScriptCaps { max_steps: 10, max_calls: 20, timeout_ms: 5_000, max_iterations: 2 }
+            instructions: [
+                .RepeatUntil {
+                    until: [VerifyPredicate { role: .Some("AXCheckBox"), checked: .Some(.Checked) }]
+                    body: [ActionStep { op: .AxPress, element_id: .Some(3) }]
+                    max_runs: 5
+                }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.ScriptLimitExceeded)
+        assert a.failure_stage == .Some(.Budget)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}

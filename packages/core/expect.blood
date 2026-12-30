@@ -1,0 +1,159 @@
+namespace dracua.core
+
+// Evaluates `VerifyPredicate` values against a fresh tree read and window metadata. Every text field goes
+// through session redaction first, and password fields never match `value_equals` or `text_contains`.
+
+/// The honest three-way result of checking a declarative postcondition.
+@derive(Copy, Eq, Show)
+pub enum PredicateVerdict {
+    Satisfied
+    Unsatisfied
+    Unknown
+}
+
+priv fn has_element_criteria(p: VerifyPredicate) -> bool {
+    p.role.is_some() || p.label_contains.is_some() || p.value_equals.is_some() || p.text_contains.is_some()
+        || p.enabled.is_some() || p.selected.is_some() || p.checked.is_some() || p.expanded.is_some()
+}
+
+priv fn has_selector_criteria(p: VerifyPredicate) -> bool {
+    p.role.is_some() || p.label_contains.is_some() || p.text_contains.is_some()
+}
+
+priv fn has_any_constraint(p: VerifyPredicate) -> bool {
+    has_element_criteria(p) || p.exists.is_some() || p.gone.is_some() || p.window_bounds.is_some()
+}
+
+priv fn opt_contains(field: Option<str>, needle: str) -> bool {
+    if field is .Some(text) { text.contains(needle) } else { false }
+}
+
+priv fn element_matches_predicate(raw: UIElement, p: VerifyPredicate, ctx: SessionContext) -> bool {
+    let secure = is_secure_field(raw)
+    let safe = project_element(ctx, "", raw, false)
+    if p.role is .Some(want) {
+        if safe.role != want && short_role(safe.role) != want { return false }
+    }
+    if p.label_contains is .Some(sub) {
+        let hit = opt_contains(safe.title, sub) || opt_contains(safe.description, sub)
+            || opt_contains(safe.placeholder, sub) || opt_contains(safe.help, sub)
+        if !hit { return false }
+    }
+    if p.value_equals is .Some(want) {
+        if secure { return false }
+        if safe.value != .Some(want.clone()) { return false }
+    }
+    if p.text_contains is .Some(sub) {
+        let val_hit = !secure && opt_contains(safe.value, sub)
+        let hit = val_hit || opt_contains(safe.title, sub) || opt_contains(safe.description, sub)
+            || opt_contains(safe.placeholder, sub) || opt_contains(safe.help, sub)
+        if !hit { return false }
+    }
+    if p.enabled is .Some(want) { if safe.enabled != .Some(want) { return false } }
+    if p.selected is .Some(want) { if safe.selected != .Some(want) { return false } }
+    if p.checked is .Some(want) { if safe.checked != .Some(want) { return false } }
+    if p.expanded is .Some(want) { if safe.expanded != .Some(want) { return false } }
+    true
+}
+
+priv fn find_by_id(elements: [UIElement], target_id: u64) -> Option<UIElement> {
+    for e in elements { if e.element_id == target_id { return .Some(e.clone()) } }
+    .None
+}
+
+/// Evaluates one `VerifyPredicate` against a fresh read. Unknown is never treated as satisfied.
+pub fn evaluate_predicate(
+    pred: VerifyPredicate,
+    tree: TreeRead,
+    window: WindowMeta,
+    target_id: Option<u64>,
+    ctx: SessionContext
+) -> PredicateVerdict {
+    if !has_any_constraint(pred) { return .Unsatisfied }
+    if pred.exists == .Some(true) && pred.gone == .Some(true) { return .Unsatisfied }
+    if pred.exists == .Some(false) && pred.gone == .Some(false) { return .Unsatisfied }
+
+    if pred.window_bounds is .Some(want) {
+        if !rect_is_sane(want) { return .Unsatisfied }
+        if !same_bounds(window.window_bounds, want) { return .Unsatisfied }
+    }
+
+    let checks_elements = has_element_criteria(pred) || pred.exists.is_some() || pred.gone.is_some()
+    if !checks_elements { return .Satisfied }
+
+    let blind = (window.surface_kind == .CanvasGpu || window.surface_kind == .Sparse) && tree.elements.is_empty()
+    if blind { return .Unknown }
+
+    let want_absent = pred.gone == .Some(true) || pred.exists == .Some(false)
+    let matched = false
+    if !has_element_criteria(pred) {
+        if target_id is .Some(tid) {
+            matched = find_by_id(tree.elements, tid).is_some()
+        } else {
+            matched = !tree.elements.is_empty()
+        }
+    } else if !has_selector_criteria(pred) && target_id is .Some(tid) {
+        if find_by_id(tree.elements, tid) is .Some(e) {
+            matched = element_matches_predicate(e, pred, ctx)
+        }
+    } else {
+        for e in tree.elements {
+            if element_matches_predicate(e, pred, ctx) {
+                matched = true
+                break
+            }
+        }
+    }
+
+    if want_absent {
+        if matched { return .Unsatisfied }
+        if tree.truncated { return .Unknown }
+        return .Satisfied
+    }
+    if matched { return .Satisfied }
+    if tree.truncated { .Unknown } else { .Unsatisfied }
+}
+
+/// Evaluates a list of `VerifyPredicate` values. Every predicate must be satisfied; any unknown verdict
+/// keeps the overall result unknown rather than falsely confirming.
+pub fn evaluate_predicates(
+    preds: [VerifyPredicate],
+    tree: TreeRead,
+    window: WindowMeta,
+    target_id: Option<u64>,
+    ctx: SessionContext
+) -> PredicateVerdict {
+    let saw_unknown = false
+    for p in preds {
+        match evaluate_predicate(p, tree, window, target_id, ctx) {
+            .Satisfied => {}
+            .Unsatisfied => { return .Unsatisfied }
+            .Unknown => { saw_unknown = true }
+        }
+    }
+    if saw_unknown { .Unknown } else { .Satisfied }
+}
+
+/// Maximum wait timeout across a step's `expect` predicates, bounded by contract limits.
+pub fn expect_timeout_ms(preds: [VerifyPredicate], fallback_ms: u64) -> u64 {
+    let limit = fallback_ms
+    for p in preds {
+        if p.timeout_ms is .Some(ms) {
+            let clamped = std.num.min(ms, 10_000)
+            if clamped > limit { limit = clamped }
+        }
+    }
+    limit
+}
+
+/// Required consecutive confirming samples across a step's `expect` predicates, bounded by contract limits.
+pub fn expect_stable_samples(preds: [VerifyPredicate]) -> u64 {
+    let needed: u64 = 1
+    for p in preds {
+        if p.stable_samples is .Some(n) {
+            let clamped = std.num.clamp(n, 1, 10)
+            if clamped > needed { needed = clamped }
+        }
+    }
+    needed
+}

@@ -21,6 +21,7 @@ pub fn refusal_reason(code: RefusalCode) -> str {
         .ProfileGrantRequired => "A signed-in browser profile needs its own live grant.",
         .RateLimitExceeded => "The session reached its actions-per-minute limit.",
         .BatchLimitExceeded => "The batch is empty or has more steps than the session allows.",
+        .ScriptLimitExceeded => "The script exceeded its step, call, iteration, or time budget.",
         .LiveCursorLocked => "Another action holds the live cursor on this display.",
         .UnauthorizedCaller => "The caller does not own this session.",
         .UnknownSession => "No session has this name or id.",

@@ -5,10 +5,12 @@
 Dracua lets an agent, a script, or a person drive desktop apps and browsers in the background, while you
 keep your mouse and keyboard. It works with any model because there is no model inside it.
 
-> **Status: early Phase 1.** The pinned Blood `0.0.26` workspace, contract (`contract/schema.json`
-> `0.2.0-draft`, protocol 1), macOS shim, action ladder, and checks are in place (`FAILS: 0`), but the driver
-> cannot control an app yet, because nothing can open a session. Today `dracua doctor`, `dracua ps`,
-> `dracua version`, and `dracua help` work. `inspect`, `capture`, and `act` refuse with `unknown_session`.
+> **Status: Phase 2 (Wave 2 in progress).** The pinned Blood `0.0.26` workspace, contract
+> (`contract/schema.json` `0.2.0-draft`, protocol 1), macOS shim (ABI version 3), local Unix-socket
+> daemon, action ladder, `VerifyPredicate` expectations, event-driven waits, bounded `run_script`,
+> interactive site, and all 12 gate checks are in place (`FAILS: 0`). Today `dracua daemon`, `dracua start`,
+> `dracua stop`, `dracua doctor`, `dracua setup`, `dracua ps`, `dracua inspect`, `dracua act`,
+> `dracua capture`, `dracua version`, and `dracua help` work.
 
 ## What it will do
 
@@ -35,20 +37,24 @@ blood build dracua.cli.main -o ./dracua
 
 `check.sh` is the one gate. It ends with a table and `FAILS: 0` when everything passes.
 
-## Phase 1 commands
+## Commands
 
 | Command | Purpose | Today |
 |---|---|---|
-| `dracua doctor` | Report permissions, signing, and capabilities | works |
-| `dracua inspect` | Read a window as a short list of elements | wired (session open in Phase 2) |
-| `dracua act` | Run one action and report the honest outcome | wired (session open in Phase 2) |
-| `dracua capture` | Take a window-only screenshot | wired (session open in Phase 2) |
-| `dracua ps` | List sessions | works |
+| `dracua daemon` | Run the local Unix-socket daemon (mode `0600`, local-only) | works |
+| `dracua start` | Open a labeled session in the daemon and print its caller token once | works |
+| `dracua stop` | End one session, or panic-stop every session | works |
+| `dracua doctor` | Report permissions, signing, and capabilities without prompting | works |
+| `dracua setup` | List what is left on this Mac and print MCP client config text | works |
+| `dracua inspect` | Read a window as a short list of elements | works |
+| `dracua act` | Run one action and report the honest outcome | works |
+| `dracua capture` | Take a window-only screenshot | works |
+| `dracua ps` | List live sessions | works |
 | `dracua version` | Print the version, protocol, and native ABI | works |
 | `dracua help` | Print usage | works |
 
-The MCP server (`dracua mcp`), the raw contract command (`dracua call`), and `dracua setup` arrive in
-Phase 2.
+The stdio MCP server (`dracua mcp`), the browser DevTools channel, and the raw contract command
+(`dracua call`) complete Phase 2.
 
 ## How it fits together
 

@@ -1,0 +1,177 @@
+namespace dracua.core
+
+// Event-driven state-predicate waits (`wait_for_element` and `wait_for_settle`). Never uses fixed sleeps:
+// every iteration waits on `Accessibility.wait_settled` up to a monotonic deadline while re-checking the
+// window watch and human input counter.
+
+/// Default wait timeout when a step omits `timeout_ms`.
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000
+
+/// Hard ceiling for any wait step, matching `ActionStep.timeout_ms` in `contract/schema.json`.
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 30_000
+
+/// Safety ceiling on poll iterations so a frozen test clock can never spin forever.
+priv const MAX_WAIT_POLLS: u64 = 1_000
+
+/// Whether an `ActionOp` is a state-driven wait step.
+pub fn is_wait_op(op: ActionOp) -> bool { op == .WaitForElement || op == .WaitForSettle }
+
+priv fn effective_wait_timeout(step: ActionStep, m: CapabilityManifest) -> u64 {
+    let requested = step.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS
+    let from_expect = expect_timeout_ms(step.expect, requested)
+    let session_cap = m.idle_timeout_seconds.saturating_mul(1_000)
+    std.num.min(std.num.min(from_expect, MAX_WAIT_TIMEOUT_MS), session_cap)
+}
+
+/// Runs `wait_for_element` or `wait_for_settle` using `Accessibility.wait_settled` and fresh reads until
+/// the predicate or settle criteria hold, a person intervenes, the window changes, or the deadline passes.
+priv fn run_wait_step(
+    ctx: SessionContext,
+    scope: StepScope,
+    step: ActionStep,
+    touched: u64
+) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays } {
+    let bound = scope.bound.clone()
+    let label = ctx.session_label.clone()
+    let window_id = bound.window.window_id
+    let surface = bound.window.surface_kind
+
+    let predicates: Vec<VerifyPredicate> = step.expect.clone()
+    let target_id: Option<u64> = step.element_id
+    if target_id.is_none() {
+        if step.element_token is .Some(token) {
+            for known in bound.elements {
+                if known.element_token == token { target_id = .Some(known.element_id) }
+            }
+        }
+    }
+    if step.op == .WaitForElement && predicates.is_empty() {
+        if target_id.is_some() {
+            predicates.push(VerifyPredicate { exists: .Some(true) })
+        } else {
+            return refuse(.UnsupportedAction, .Policy, .Accessibility, surface, label)
+        }
+    }
+
+    let timeout_ms = effective_wait_timeout(step, ctx.manifest)
+    let start = Ticker.now()
+    let deadline = start.mono_ms.saturating_add(timeout_ms)
+    let required_samples: u64 = if step.op == .WaitForSettle {
+        std.num.clamp(step.stable_samples ?? 2, 1, 10)
+    } else {
+        let from_step = step.stable_samples ?? 1
+        std.num.clamp(std.num.max(from_step, expect_stable_samples(predicates)), 1, 10)
+    }
+    let required_stable_ms: u64 = std.num.min(step.stable_ms ?? 0, 2_000)
+
+    let polls: u64 = 0
+    let stable_count: u64 = 0
+    let stable_since: u64 = start.mono_ms
+    let last_tree: Option<TreeRead> = .None
+    let last_verdict: PredicateVerdict = .Unsatisfied
+
+    while polls < MAX_WAIT_POLLS {
+        // Check human takeover and live window before every read.
+        if Input.human_events(window_id) != touched {
+            return refuse(.UserInterference, .WindowWatch, .Accessibility, surface, label)
+        }
+        let live = Windows.find(window_id)
+        if watch_window(bound.window, bound.display_generation, live, Displays.generation()) is .Err(code) {
+            return refuse(code, .WindowWatch, .Accessibility, surface, label)
+        }
+        let .Some(window) = live else {
+            return refuse(.WindowChanged, .WindowWatch, .Accessibility, surface, label)
+        }
+
+        let tree = match Accessibility.read_tree(window_id, bound.budget) {
+            .Ok(t) => t.clone(),
+            .Err(code) => { return refuse(code, .WindowWatch, .Accessibility, surface, label) }
+        }
+        let now = Ticker.now()
+        polls += 1
+
+        let matches_condition = false
+        if step.op == .WaitForSettle {
+            let same_as_prev = if last_tree is .Some(prev) { prev == tree } else { false }
+            let pred_ok = if predicates.is_empty() {
+                true
+            } else {
+                last_verdict = evaluate_predicates(predicates, tree, window, target_id, ctx)
+                last_verdict == .Satisfied
+            }
+            if pred_ok {
+                if stable_count == 0 || !same_as_prev {
+                    stable_count = 1
+                    stable_since = now.mono_ms
+                } else {
+                    stable_count += 1
+                }
+                matches_condition = true
+            } else {
+                stable_count = 0
+            }
+        } else {
+            last_verdict = evaluate_predicates(predicates, tree, window, target_id, ctx)
+            if last_verdict == .Satisfied {
+                let same_as_prev = if last_tree is .Some(prev) { prev == tree } else { true }
+                if stable_count == 0 || !same_as_prev {
+                    stable_count = 1
+                    stable_since = now.mono_ms
+                } else {
+                    stable_count += 1
+                }
+                matches_condition = true
+            } else {
+                stable_count = 0
+            }
+        }
+        last_tree = .Some(tree.clone())
+
+        if matches_condition && stable_count >= required_samples
+            && now.mono_ms.saturating_sub(stable_since) >= required_stable_ms {
+            return StepRun {
+                outcome: .Confirmed
+                rung: .Accessibility
+                evidence: Evidence {
+                    kind: .AxDiff
+                    trustworthy: true
+                    changed: true
+                    checked_at_ms: .Some(now.wall_ms)
+                    stable_samples: .Some(stable_count)
+                    surface_kind: .Some(surface)
+                }
+                after: last_tree
+            }
+        }
+
+        if now.mono_ms >= deadline { break }
+        let remaining = deadline.saturating_sub(now.mono_ms)
+        let before_wait = now.mono_ms
+        Accessibility.wait_settled(window_id, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+        if Ticker.now().mono_ms <= before_wait && remaining > 0 { break }
+    }
+
+    let end = Ticker.now()
+    let reason = if step.op == .WaitForSettle {
+        "The window did not settle before the wait deadline."
+    } else if last_verdict == .Unknown {
+        "The window did not expose enough information to evaluate the wait predicate."
+    } else {
+        "The expected element state did not appear before the wait deadline."
+    }
+    StepRun {
+        outcome: .Unverifiable
+        rung: .Accessibility
+        evidence: Evidence {
+            kind: .AxDiff
+            trustworthy: false
+            changed: false
+            checked_at_ms: .Some(end.wall_ms)
+            stable_samples: .Some(stable_count)
+            surface_kind: .Some(surface)
+        }
+        stage: .Some(.Readback)
+        hint: .Some(unverified_hint(reason, label))
+        after: last_tree
+    }
+}

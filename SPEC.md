@@ -37,10 +37,11 @@ failure. At most 3 review-and-fix rounds. The final check allows no fixes.
 
 ## Command line
 
-Phase 1 verbs: `doctor`, `inspect`, `act`, `capture`, `ps`, `version`, and `help`. All seven are wired to the
-real macOS layers. Nothing can open a session from the command line yet, so `inspect`, `capture`, and `act`
-answer `unknown_session` and exit 2. Phase 2 adds `mcp`, `call`, and `setup`. Phase 3 adds `daemon`, `start`,
-and `stop`.
+Working verbs: `daemon`, `start`, `stop`, `doctor`, `setup`, `inspect`, `act`, `capture`, `ps`, `version`,
+and `help`. All are wired to the macOS layers (ABI version 3) and the local Unix-socket daemon (mode
+`0600`, local-only). `dracua start` opens a labeled session in the running daemon and prints its caller
+token once; `dracua stop` ends one session or panic-stops all sessions. Phase 2 Wave 2 completes `mcp` and
+`call`.
 
 `act` takes one `ActionStep` as JSON. Text that must stay private comes from standard input with
 `--secret-stdin`; a step that carries `secret: true` without that flag is a command error.
@@ -62,13 +63,13 @@ CLI refuses the request with `session_label_mismatch`.
 
 | Slice | Proof | State |
 |---|---|---|
-| 1 Pinned workspace, governance, `.gitignore` secret patterns, and gate | G0, G1, G2, BLOOD-TESTS, X1 to X6, and `scripts/gate/selftest.sh` | built 2026-12-29 |
-| 2 Contract `0.2.0-draft`, 8 valid + 10 invalid fixtures, and zero-dependency checker | G3 and 6 G3 cases in `scripts/gate/selftest.sh` | built 2026-12-29 |
-| 3 Core policy, tokens, ladder, outcomes, and coordinates | Deterministic tests in `packages/core` | built 2026-12-29 |
-| 4 macOS shim (ABI 2) and platform layers: accessibility, background input, capture, and permissions | G2, tests in `ffi/macos`, plus MANUAL Tier 2 | built 2026-12-29; Tier 2 not run |
-| 5 Command line and in-process daemon slice | Deterministic tests in `packages/cli` and `packages/daemon` | built 2026-12-29; opening a session waits on George (item 4 below) |
-| 6 MCP server, browser channel, batches, scripts, and waits | Tests in `packages/mcp` | planned (Phase 2) |
-| 7 Interactive site | S1 | planned (Phase 2) |
+| 1 Pinned workspace, governance, `.gitignore` secret patterns, and gate | G0, G1, G2, BLOOD-TESTS, X1 to X6, S1, and `scripts/gate/selftest.sh` | built 2026-12-29 |
+| 2 Contract `0.2.0-draft`, 10 valid + 11 invalid fixtures, and zero-dependency checker | G3 and 6 G3 cases in `scripts/gate/selftest.sh` | built 2026-12-29 |
+| 3 Core policy, linear tokens, ladder, `VerifyPredicate` expectations, waits, bounded `run_script`, outcomes, and coordinates | Deterministic tests in `packages/core` and linear-handle compile checks | built 2026-12-29 |
+| 4 macOS shim (ABI 3, 10 symbols) and platform layers: accessibility, stable element ids, background input, capture, and permissions | G2, tests in `ffi/macos`, plus MANUAL Tier 2 | built 2026-12-29; Tier 2 not run |
+| 5 Command line and local Unix-socket daemon (`daemon`, `start`, `stop`, `setup`, `inspect`, `act`, `capture`, `ps`, `doctor`) | Deterministic tests in `packages/cli` and `packages/daemon` | built 2026-12-29 |
+| 6 MCP stdio server, browser DevTools channel, batches, scripts, and waits | `expect`, waits, and `run_script` built; MCP and browser CDP in Phase 2 Wave 2 | in progress (Phase 2) |
+| 7 Interactive site | S1-SITE | built 2026-12-29 |
 | 8 Multi-session daemon, recording, C ABI, Windows, and Linux | Tier 1 on three systems | planned (Phase 3) |
 | 9 `Dracua.app` | Fixture daemon tests, plus MANUAL permission checks | planned (Phase 4) |
 
@@ -81,13 +82,14 @@ CLI refuses the request with `session_label_mismatch`.
 | 3 | 0 | 180 | Action ladder, policy and redaction tests, `handle_act`, `dracua act`, macOS layers moved into `ffi/macos`, and the ABI self-test fix |
 | 4 | 0 | 196 | Renamed `view_handles.blood` with handle and grant tests, re-read clock before grant expiry in `run_step`, tightened `ActionResponse` `partial` and `suspected_noop` schema rules with two invalid fixtures, and synced docs |
 | 5 | 0 | 199 | Moved `Browser.read_page` before final policy re-check, user-interference check, and grant spend in `run_step`, with three Tier 1 regression tests |
+| 6 | 0 | 238 | Landed Phase 2 interactive site (`S1-SITE`), local Unix-socket daemon (`daemon`, `start`, `stop`), macOS ABI v3 (`setup`), `VerifyPredicate` expectations, event-driven waits, bounded `run_script`, core evidence hardening (`judge_frame` sample counting, post-spend `safe_to_retry`, ticking-clock mitigation, missing-samples invalid fixture), and linear-handle negative compile checks |
 
 ## Phases
 
 | # | Phase | State | Issues |
 |---|---|---|---|
-| 1 | Core driver (macOS) | in progress: code built, with item 4 below and the Tier 2 runs still open | DRC-01 to DRC-15 |
-| 2 | Agent-ready: MCP, browser, batches, and site | planned | DRC-16 to DRC-23 |
+| 1 | Core driver (macOS) | built (Tier 2 live-Mac runs still manual) | DRC-01 to DRC-15 |
+| 2 | Agent-ready: MCP, browser, batches, waits, scripts, and site | in progress (Wave 2) | DRC-16 to DRC-23 |
 | 3 | Multi-session and cross-platform | planned | DRC-24 to DRC-30 |
 | 4 | `Dracua.app` | planned | DRC-31 to DRC-35 |
 | 5 | Promo and Blood ecosystem | planned | DRC-36 to DRC-45 |
@@ -98,4 +100,3 @@ CLI refuses the request with `session_label_mismatch`.
    the main thread confirms `main` is ready (`docs/GITHUB-SETUP.md`, step 3).
 2. Add the repository description and topics after the first push (`docs/GITHUB-SETUP.md`, step 4; DRC-41).
 3. Choose the finished website font before the Phase 2 site ships (DRC-20).
-4. Decide how a session is opened, and by whom. The command line never opens one from its own flags.
