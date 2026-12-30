@@ -47,8 +47,13 @@ priv const MCP_CLIENT_CONFIG: str = r#"{
   }
 }"#
 
-/// Whether `dracua help` lists the MCP server. The help text is the one list of commands.
-priv fn serves_mcp() -> bool { USAGE.contains("\n  mcp ") }
+/// Whether this build has the command that the client configuration starts.
+priv fn serves_mcp() -> bool { is_command("mcp") }
+
+/// The same JSON on one line, for output that is read line by line.
+priv fn one_line(json: str) -> str {
+    try { std.json.Value.parse(json)?.encode() } catch { std.json.Bad { .. } => "null" }
+}
 
 priv fn setup_step(id: str, title: str, state: SetupState, found: str, instructions: Vec<str>) -> SetupStep {
     SetupStep {
@@ -131,7 +136,7 @@ priv fn setup_report(f: dracua.macos.DoctorFacts) -> SetupReport {
             direct_capture_step(f.direct_capture)
         ]
         mcp_server_available: serves_mcp()
-        mcp_client_config: MCP_CLIENT_CONFIG.clone()
+        mcp_client_config: one_line(MCP_CLIENT_CONFIG)
     }
 }
 
@@ -144,7 +149,7 @@ priv fn setup_text(r: SetupReport) -> str {
         out.push("\n$number. ${s.title}\n   [$mark] now: ${s.found}\n")
         for line in s.instructions { out.push("   - $line\n") }
     }
-    out.push("\nMCP client configuration (stdio):\n\n${r.mcp_client_config}\n\n")
+    out.push("\nMCP client configuration (stdio):\n\n$MCP_CLIENT_CONFIG\n\n")
     out.push("If dracua is not on your PATH, use its full path as the command.\n")
     if !r.mcp_server_available {
         out.push("This build has no 'dracua mcp' command yet, so a client cannot start it until a later build.\n")

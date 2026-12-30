@@ -17,6 +17,16 @@ priv const MAX_SECRET_BYTES: u64 = 65_536
 /// Stands for the one JSON argument in a command's list of options.
 priv const BODY: str = "<json>"
 
+/// Every command this build has. A name that is not here is refused before anything runs.
+priv const COMMANDS: [str; 12] = [
+    "daemon", "mcp", "start", "stop", "doctor", "setup", "ps", "inspect", "capture", "act", "version", "help"
+]
+
+priv fn is_command(name: str) -> bool {
+    for known in COMMANDS { if known == name { return true } }
+    false
+}
+
 priv const USAGE: str = """
     usage: dracua <command> [options]
 
@@ -665,9 +675,12 @@ priv fn run_with_mode(
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
     let verb = if args.len() == 0 { "help" } else { args[0].clone() }
-    let allowed: Vec<str> = if verb == "help" || verb == "--help" || verb == "version" || verb == "--version" {
-        []
-    } else if verb == "daemon" {
+    if !is_command(verb) && verb != "--help" && verb != "--version" {
+        std.sys.Stdio.eprintln("dracua: unknown command")
+        std.sys.Stdio.eprintln(USAGE)
+        return EXIT_ERROR
+    }
+    let allowed: Vec<str> = if verb == "daemon" {
         ["--socket"]
     } else if verb == "mcp" {
         ["--session", "--socket", "--token"]
@@ -686,9 +699,7 @@ priv fn run_with_mode(
     } else if verb == "act" {
         ["--session", BODY, "--secret-stdin", "--token", "--socket", "--json"]
     } else {
-        std.sys.Stdio.eprintln("dracua: unknown command")
-        std.sys.Stdio.eprintln(USAGE)
-        return EXIT_ERROR
+        [] // version and help
     }
     let from: u64 = if args.len() == 0 { 0 } else { 1 }
     match parse_options(args[from..args.len()], allowed) {
