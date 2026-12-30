@@ -178,13 +178,29 @@ test "capture sha256 is recorded only when record_images is true and max_events 
 test "property: no registered secret substring ever survives in serialized trajectory bytes" (seed: u64, mut t: std.Tape) {
     let words: Vec<str> = ["click", " ", "\"", "{", "}", ":", ",", "\\", "\n", "Save", "field"]
     let specials: Vec<str> = ["\"", "\\", "\n", "\"\\", "\\\n", ""]
+    let named_prefixes: Vec<str> = ["", "password: ", "token="]
     let sep_a = specials[t.pick(specials.len())]
     let sep_b = specials[t.pick(specials.len())]
     let secret_a = "SecA${t.pick(1_000_000)}${sep_a}EndA"
     let secret_b = "SecB${t.pick(1_000_000)}${sep_b}EndB"
-    let secrets: Vec<str> = [secret_a.clone(), secret_b.clone()]
-    let late_registration = t.pick(2) == 1
-    let record_secrets: Vec<str> = if late_registration { [] } else { secrets.clone() }
+    let overlap_prefix = "OvP${t.pick(1_000_000)}"
+    let overlap_tail = "OvTail${t.pick(1_000_000)}"
+    let overlap_full = "${overlap_prefix}-${overlap_tail}"
+    let phrase_tail = "PhTail${t.pick(1_000_000)}"
+    let phrase_secret = "head${t.pick(1_000)} ${phrase_tail}"
+
+    // Shorter-first order exercises global longest-first sorting across all secrets.
+    let all_secrets: Vec<str> = [
+        secret_a.clone(), secret_b.clone(), overlap_prefix.clone(), overlap_full.clone(), phrase_secret.clone()
+    ]
+    let reg_mode = t.pick(3)
+    let record_secrets: Vec<str> = if reg_mode == 0 {
+        []
+    } else if reg_mode == 1 {
+        [overlap_prefix.clone()]
+    } else {
+        all_secrets.clone()
+    }
 
     // Pick 0x (raw), 1x (already JSON-escaped), or 2x (doubly JSON-escaped) on-screen representation.
     let escape_depth_a = t.pick(3)
@@ -194,12 +210,15 @@ test "property: no registered secret substring ever survives in serialized traje
     let shown_b = secret_b.clone()
     for _ in 0..escape_depth_b { shown_b = json_inner(shown_b) }
 
-    let noisy = ""
-    for _ in 0..t.pick(8) { noisy.push(words[t.pick(words.len())]) }
+    let pfx1 = named_prefixes[t.pick(named_prefixes.len())]
+    let pfx2 = named_prefixes[t.pick(named_prefixes.len())]
+    let noisy = "${pfx1}${phrase_secret} "
+    for _ in 0..t.pick(6) { noisy.push(words[t.pick(words.len())]) }
     noisy.push(shown_a)
-    for _ in 0..t.pick(6) { noisy.push(words[t.pick(words.len())]) }
+    noisy.push(" ${pfx2}${overlap_full} ")
+    for _ in 0..t.pick(4) { noisy.push(words[t.pick(words.len())]) }
     noisy.push(shown_b)
-    for _ in 0..t.pick(6) { noisy.push(words[t.pick(words.len())]) }
+    for _ in 0..t.pick(4) { noisy.push(words[t.pick(words.len())]) }
 
     let rec = TrajectoryRecorder.new(
         TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 50 }
@@ -253,10 +272,19 @@ test "property: no registered secret substring ever survives in serialized traje
     assert rec.record_action(traj_now(15), step, resp, record_secrets).is_some()
     assert rec.record_refusal(traj_now(30), .Some(.Type), .Some(.Accessibility), .UnsupportedAction, noisy, record_secrets).is_some()
 
-    let .Ok(jsonl) = rec.encode_jsonl(secrets) else { fail std.NotFound {} }
+    if t.pick(2) == 1 {
+        let _ = rec.events()
+    }
+
+    let .Ok(jsonl) = rec.encode_jsonl(all_secrets) else { fail std.NotFound {} }
     let encoded = jsonl.as_str()
     assert_secret_absent_all_forms(encoded, secret_a)
     assert_secret_absent_all_forms(encoded, secret_b)
+    assert_secret_absent_all_forms(encoded, overlap_prefix)
+    assert_secret_absent_all_forms(encoded, overlap_full)
+    assert_secret_absent_all_forms(encoded, phrase_secret)
+    assert !encoded.contains(overlap_tail)
+    assert !encoded.contains(phrase_tail)
     assert encoded.contains(REDACTED)
     let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
     assert decoded.len() == 3
@@ -264,6 +292,10 @@ test "property: no registered secret substring ever survives in serialized traje
         assert ev.redacted
         assert_secret_absent_all_forms(ev.step_summary, secret_a)
         assert_secret_absent_all_forms(ev.step_summary, secret_b)
+        assert_secret_absent_all_forms(ev.step_summary, overlap_full)
+        assert_secret_absent_all_forms(ev.step_summary, phrase_secret)
+        assert !ev.step_summary.contains(overlap_tail)
+        assert !ev.step_summary.contains(phrase_tail)
         assert_secret_absent_all_forms(ev.session_label, secret_a)
         assert_secret_absent_all_forms(ev.session_label, secret_b)
     }
@@ -773,4 +805,303 @@ test "trajectory doubly-escaped on-screen log text redacts late secret at all de
     assert decoded.len() == 1
     assert decoded[0].redacted
     assert_secret_absent_all_forms(decoded[0].step_summary, late_val)
+}
+
+test "trajectory named-field SetValue redacts late multi-word phrase completely" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_named_set", 5_000)
+    let phrase = "correct horse battery staple"
+
+    let step = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some("password: ${phrase}")
+        secret: false
+    }
+    let resp = make_confirmed(
+        ResponseBase { session_label: "qa", session_id: "sess_named_set", rung_used: .Accessibility }
+        Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+        .None
+        .Some("v1.sess_named_set.2.4821")
+    )?
+    assert rec.record_action(traj_now(10), step, resp, []).is_some()
+
+    let .Ok(jsonl) = rec.encode_jsonl([phrase.clone()]) else { fail std.NotFound {} }
+    let out = jsonl.as_str()
+    assert !out.contains("horse")
+    assert !out.contains("battery")
+    assert !out.contains("staple")
+    assert_secret_absent_all_forms(out, phrase)
+    assert out.contains(REDACTED)
+
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 1
+    assert decoded[0].redacted
+    assert !decoded[0].step_summary.contains("horse")
+    assert !decoded[0].step_summary.contains("battery")
+    assert !decoded[0].step_summary.contains("staple")
+}
+
+test "trajectory named-field refusal redacts late multi-word phrase completely" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_named_ref", 5_000)
+    let phrase = "correct horse battery staple"
+
+    assert rec.record_refusal(
+        traj_now(10)
+        .Some(.SetValue)
+        .Some(.Accessibility)
+        .UnsupportedAction
+        "password: ${phrase}"
+        []
+    ).is_some()
+
+    let .Ok(jsonl) = rec.encode_jsonl([phrase.clone()]) else { fail std.NotFound {} }
+    let out = jsonl.as_str()
+    assert !out.contains("horse")
+    assert !out.contains("battery")
+    assert !out.contains("staple")
+    assert_secret_absent_all_forms(out, phrase)
+    assert out.contains(REDACTED)
+
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 1
+    assert decoded[0].redacted
+    assert !decoded[0].step_summary.contains("horse")
+    assert !decoded[0].step_summary.contains("battery")
+    assert !decoded[0].step_summary.contains("staple")
+}
+
+test "trajectory once-escaped JSON SetValue after password field redacts late value completely" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_named_json", 5_000)
+    let late_val = "pa\"ss\\word9"
+
+    let step1 = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some("{\"password\":\"pa\\\"ss\\\\word9\"}")
+        secret: false
+    }
+    let resp1 = make_confirmed(
+        ResponseBase { session_label: "qa", session_id: "sess_named_json", rung_used: .Accessibility }
+        Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+        .None
+        .Some("v1.sess_named_json.2.4821")
+    )?
+    assert rec.record_action(traj_now(10), step1, resp1, []).is_some()
+
+    // Escaped-quote JSON payload where record-time shape scanning splits at the embedded quote.
+    let step2 = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some("{\\\"password\\\":\\\"pa\\\"ss\\\\word9\\\"}")
+        secret: false
+    }
+    let resp2 = make_confirmed(
+        ResponseBase { session_label: "qa", session_id: "sess_named_json", rung_used: .Accessibility }
+        Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+        .None
+        .Some("v1.sess_named_json.3.4821")
+    )?
+    assert rec.record_action(traj_now(20), step2, resp2, []).is_some()
+
+    let .Ok(jsonl) = rec.encode_jsonl([late_val.clone()]) else { fail std.NotFound {} }
+    let out = jsonl.as_str()
+    assert !out.contains("word9")
+    assert_secret_absent_all_forms(out, late_val)
+    assert out.contains(REDACTED)
+
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 2
+    for ev in decoded {
+        assert ev.redacted
+        assert !ev.step_summary.contains("word9")
+        assert_secret_absent_all_forms(ev.step_summary, late_val)
+    }
+}
+
+test "trajectory snapshot title and element label redact named-field late phrase completely" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_named_snap", 5_000)
+    let phrase = "correct horse battery staple"
+    let labeled = "password: ${phrase}"
+
+    let snap = ViewSnapshot {
+        session_label: "qa"
+        session_id: "sess_named_snap"
+        view_id: "v1.sess_named_snap.1.4821"
+        view_generation: 1
+        ui_tree_revision: 8
+        captured_at_ms: 1_798_560_000_010
+        pid: FAKE_PID
+        window_id: FAKE_WINDOW
+        window_title: .Some(labeled.clone())
+        surface_kind: .NativeAppkit
+        truncated: false
+        budget: SnapshotOptions {}.budget()
+        elements: [
+            UIElement {
+                value: .Some(labeled.clone())
+                ..fake_element(10, "AXTextField", labeled, [])
+            }
+        ]
+    }
+    assert rec.record_snapshot(traj_now(10), snap, []).is_some()
+
+    let .Ok(jsonl) = rec.encode_jsonl([phrase.clone()]) else { fail std.NotFound {} }
+    let out = jsonl.as_str()
+    assert !out.contains("horse")
+    assert !out.contains("battery")
+    assert !out.contains("staple")
+    assert_secret_absent_all_forms(out, phrase)
+    assert out.contains(REDACTED)
+
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 1
+    assert decoded[0].redacted
+    assert !decoded[0].step_summary.contains("horse")
+    assert !decoded[0].step_summary.contains("battery")
+    assert !decoded[0].step_summary.contains("staple")
+}
+
+test "trajectory overlapping prefix secrets redact full longer value early and late" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let short_val = "hunter2"
+    let long_val = "hunter2-winter-vault"
+
+    // Case 1: shorter prefix registered upfront, longer value registered late at encode_jsonl.
+    let rec_late = TrajectoryRecorder.new(cfg, "qa", "sess_ov_late", 5_000)
+    let step = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some("entry ${long_val}")
+        secret: false
+    }
+    let resp = make_confirmed(
+        ResponseBase { session_label: "qa", session_id: "sess_ov_late", rung_used: .Accessibility }
+        Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+        .None
+        .Some("v1.sess_ov_late.2.4821")
+    )?
+    let snap = ViewSnapshot {
+        session_label: "qa"
+        session_id: "sess_ov_late"
+        view_id: "v1.sess_ov_late.1.4821"
+        view_generation: 1
+        ui_tree_revision: 9
+        captured_at_ms: 1_798_560_000_010
+        pid: FAKE_PID
+        window_id: FAKE_WINDOW
+        window_title: .Some("Vault")
+        surface_kind: .NativeAppkit
+        truncated: false
+        budget: SnapshotOptions {}.budget()
+        elements: [
+            UIElement {
+                value: .Some(long_val.clone())
+                ..fake_element(10, "AXTextField", "label ${long_val}", [])
+            }
+        ]
+    }
+    let early_only: Vec<str> = [short_val.clone()]
+    assert rec_late.record_action(traj_now(10), step.clone(), resp, early_only).is_some()
+    assert rec_late.record_snapshot(traj_now(20), snap.clone(), early_only).is_some()
+    assert rec_late.record_refusal(
+        traj_now(30)
+        .Some(.SetValue)
+        .Some(.Accessibility)
+        .UnsupportedAction
+        "refused ${long_val}"
+        early_only
+    ).is_some()
+
+    let .Ok(jsonl_late) = rec_late.encode_jsonl([long_val.clone()]) else { fail std.NotFound {} }
+    let out_late = jsonl_late.as_str()
+    assert !out_late.contains("winter-vault")
+    assert !out_late.contains(short_val)
+    assert out_late.contains(REDACTED)
+    let .Ok(dec_late) = jsonl_late.decode_events() else { fail std.NotFound {} }
+    assert dec_late.len() == 3
+    for ev in dec_late {
+        assert ev.redacted
+        assert !ev.step_summary.contains("winter-vault")
+        assert !ev.step_summary.contains(short_val)
+    }
+
+    // Case 2: both registered upfront in shorter-first order to prove global longest-first sorting.
+    let rec_both = TrajectoryRecorder.new(cfg, "qa", "sess_ov_both", 5_000)
+    let both_shorter_first: Vec<str> = [short_val.clone(), long_val.clone()]
+    assert rec_both.record_action(traj_now(10), step, resp, both_shorter_first).is_some()
+    assert rec_both.record_snapshot(traj_now(20), snap, both_shorter_first).is_some()
+    assert rec_both.record_refusal(
+        traj_now(30)
+        .Some(.SetValue)
+        .Some(.Accessibility)
+        .UnsupportedAction
+        "refused ${long_val}"
+        both_shorter_first
+    ).is_some()
+
+    let .Ok(jsonl_both) = rec_both.encode_jsonl(both_shorter_first) else { fail std.NotFound {} }
+    let out_both = jsonl_both.as_str()
+    assert !out_both.contains("winter-vault")
+    assert !out_both.contains(short_val)
+    assert out_both.contains(REDACTED)
+    let .Ok(dec_both) = jsonl_both.decode_events() else { fail std.NotFound {} }
+    assert dec_both.len() == 3
+    for ev in dec_both {
+        assert ev.redacted
+        assert !ev.step_summary.contains("winter-vault")
+        assert !ev.step_summary.contains(short_val)
+    }
+}
+
+test "trajectory events call before encode_jsonl is non-destructive for late phrase" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_nondestr", 5_000)
+    let phrase = "correct horse battery staple"
+
+    let step = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some("password: ${phrase}")
+        secret: false
+    }
+    let resp = make_confirmed(
+        ResponseBase { session_label: "qa", session_id: "sess_nondestr", rung_used: .Accessibility }
+        Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+        .None
+        .Some("v1.sess_nondestr.2.4821")
+    )?
+    assert rec.record_action(traj_now(10), step, resp, []).is_some()
+    assert rec.record_refusal(
+        traj_now(20)
+        .Some(.SetValue)
+        .Some(.Accessibility)
+        .UnsupportedAction
+        "password: ${phrase}"
+        []
+    ).is_some()
+
+    // Non-destructive read before late registration must not split stored raw text.
+    let preview = rec.events()
+    assert preview.len() == 2
+
+    let .Ok(jsonl) = rec.encode_jsonl([phrase.clone()]) else { fail std.NotFound {} }
+    let out = jsonl.as_str()
+    assert !out.contains("horse")
+    assert !out.contains("battery")
+    assert !out.contains("staple")
+    assert_secret_absent_all_forms(out, phrase)
+    assert out.contains(REDACTED)
+
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 2
+    for ev in decoded {
+        assert ev.redacted
+        assert !ev.step_summary.contains("horse")
+        assert !ev.step_summary.contains("battery")
+        assert !ev.step_summary.contains("staple")
+    }
 }

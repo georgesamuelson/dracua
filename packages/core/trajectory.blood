@@ -165,15 +165,22 @@ priv fn traj_matches_at(text: [u8], at: u64, want: [u8]) -> bool {
     at + want.len() <= text.len() && std.slice.eq(text[at..at + want.len()], want)
 }
 
-/// Replaces every registered secret at every length-bounded JSON-escape depth in longest-first
-/// order so deeper-escaped forms are masked cleanly before shorter ones.
+/// Replaces every registered secret at every length-bounded JSON-escape depth in global
+/// longest-first order across all secrets before any heuristic pattern redaction runs.
+/// Deduplicates candidate escape forms across all secrets, sorts globally by byte length
+/// descending, and merges overlapping match spans so prefix, suffix, and partial overlaps
+/// never leak.
 priv fn hide_registered_all_depths_bytes(text: [u8], secrets: [str]) -> std.bytes.Bytes {
     let max_len = text.len()
+    let seen_forms: Vec<str> = []
     let wanted: Vec<Vec<u8>> = []
     for s in secrets {
         if s.is_empty() { continue }
         for form in escape_forms_up_to(s, max_len) {
-            wanted.push(std.bytes.of_str(form))
+            if !seen_forms.contains(form) {
+                seen_forms.push(form.clone())
+                wanted.push(std.bytes.of_str(form))
+            }
         }
     }
     let out = std.bytes.Bytes.with_capacity(max_len)
@@ -182,19 +189,31 @@ priv fn hide_registered_all_depths_bytes(text: [u8], secrets: [str]) -> std.byte
         return out
     }
     wanted.sort_by { a, b => b.len().cmp(a.len()) }
+    let cover_end: u64 = 0
+    let in_redacted = false
     let at: u64 = 0
     while at < max_len {
+        if at >= cover_end { in_redacted = false }
         let hit: u64 = 0
         for w in wanted {
-            if hit == 0 && traj_matches_at(text, at, w) { hit = w.len() }
+            if at + w.len() <= cover_end { break }
+            if traj_matches_at(text, at, w) {
+                hit = w.len()
+                break
+            }
         }
         if hit > 0 {
-            out.push_str(REDACTED)
-            at += hit
-        } else {
-            out.push_byte(text[at])
-            at += 1
+            if !in_redacted {
+                out.push_str(REDACTED)
+                in_redacted = true
+            }
+            let match_end = at + hit
+            if match_end > cover_end { cover_end = match_end }
         }
+        if at >= cover_end {
+            out.push_byte(text[at])
+        }
+        at += 1
     }
     out
 }
@@ -205,11 +224,11 @@ priv fn hide_registered_all_depths(input: str, secrets: [str]) -> str {
     hide_registered_all_depths_bytes(raw.view_of(), secrets).to_str() ?? REDACTED.clone()
 }
 
-/// Redacts all registered secrets across every JSON-escape depth (longest-first) and then applies
-/// shape-based credential redaction.
+/// Redacts all registered secrets across every JSON-escape depth (global longest-first) BEFORE
+/// applying credential-shape heuristic redaction.
 priv fn redact_text_all_depths(input: str, secrets: [str]) -> str {
     let masked = hide_registered_all_depths(input, secrets)
-    redact_text(masked, secrets)
+    redact_text(masked, [])
 }
 
 priv fn traj_redact_opt_str(value: Option<str>, secrets: [str]) -> (Option<str>, bool) {
@@ -299,8 +318,8 @@ pub fn redact_step_for_trajectory(step: ActionStep, secrets: [str]) -> (ActionSt
     let combined: Vec<str> = []
     for s in secrets { if !s.is_empty() { combined.push(s.clone()) } }
     if step.secret {
-        if step.text is .Some(t) { if !t.is_empty() { combined.push(t.clone()) } }
-        if step.value is .Some(v) { if !v.is_empty() { combined.push(v.clone()) } }
+        if step.text is .Some(t) { if !t.is_empty() && t != REDACTED { combined.push(t.clone()) } }
+        if step.value is .Some(v) { if !v.is_empty() && v != REDACTED { combined.push(v.clone()) } }
     }
 
     let changed = step.secret
@@ -497,9 +516,10 @@ priv fn render_entry(entry: RawTrajectoryEntry, secrets: [str]) -> TrajectoryEve
     }
 }
 
-/// In-memory trajectory recorder that stores structured payloads, redacts upfront secrets on
-/// ingest, defers `step_summary` rendering until export/read so late-registered secrets are
-/// redacted across all escape depths, and fails closed on serialization.
+/// In-memory trajectory recorder that stores raw structured payloads (immediately masking
+/// password-role fields and `step.secret` inputs), defers redaction and `step_summary` rendering
+/// until read or export so late-registered secrets and overlapping prefixes are masked cleanly
+/// across all escape depths, and fails closed on serialization.
 pub struct TrajectoryRecorder {
     priv config: TrajectoryConfig
     priv session_label: str
@@ -590,8 +610,9 @@ priv fn TrajectoryRecorder.push_entry(
     .Some(render_entry(entry, secrets))
 }
 
-/// Records a snapshot event, masking password elements and upfront secrets immediately while
-/// preserving unrendered structured fields so late-registered secrets are redacted before export.
+/// Records a snapshot event, masking password-role and `value_redacted` element values immediately
+/// while retaining raw unredacted non-password fields so late-registered secrets and overlapping
+/// prefixes are redacted cleanly at render/export time.
 pub fn TrajectoryRecorder.record_snapshot(
     mut r: TrajectoryRecorder,
     now: Now,
@@ -603,27 +624,24 @@ pub fn TrajectoryRecorder.record_snapshot(
     let all = r.all_secrets(secrets)
 
     let any_redacted = false
-    let (safe_title, title_changed) = traj_redact_opt_str(snapshot.window_title, all)
-    if title_changed { any_redacted = true }
-
-    let safe_elements: Vec<UIElement> = []
+    let stored_elements: Vec<UIElement> = []
     for e in snapshot.elements {
-        let (safe_e, e_changed) = redact_element_for_trajectory(e, all)
-        if e_changed { any_redacted = true }
-        safe_elements.push(safe_e)
+        if is_password_element(e) {
+            any_redacted = true
+            let masked_value: Option<str> = if e.value.is_some() { .Some(REDACTED.clone()) } else { .None }
+            stored_elements.push(UIElement {
+                value: masked_value
+                value_redacted: .Some(true)
+                ..e.clone()
+            })
+        } else {
+            stored_elements.push(e.clone())
+        }
     }
-
-    let safe_label = redact_text_all_depths(r.session_label, all)
-    if safe_label != r.session_label { any_redacted = true }
-
-    let safe_session_id = redact_text_all_depths(r.session_id, all)
-    if safe_session_id != r.session_id { any_redacted = true }
 
     let sha: Option<str> = if r.config.record_images {
         if snapshot.screenshot is .Some(cap) {
-            let safe_sha = redact_text_all_depths(cap.image_sha256, all)
-            if safe_sha != cap.image_sha256 { any_redacted = true }
-            .Some(safe_sha)
+            .Some(cap.image_sha256.clone())
         } else {
             .None
         }
@@ -635,24 +653,25 @@ pub fn TrajectoryRecorder.record_snapshot(
         seq: r.entries.len() + 1
         monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
         wall_timestamp_ms: now.wall_ms
-        session_label: safe_label
-        session_id: safe_session_id
+        session_label: r.session_label.clone()
+        session_id: r.session_id.clone()
         image_sha256: sha
         already_redacted: any_redacted
         payload: .Snapshot {
             data: RawSnapshotPayload {
                 window_id: snapshot.window_id
                 ui_tree_revision: snapshot.ui_tree_revision
-                window_title: safe_title
-                elements: safe_elements
+                window_title: snapshot.window_title.clone()
+                elements: stored_elements
             }
         }
     }
     r.push_entry(entry, all)
 }
 
-/// Records an action step and its honest outcome, masking secret steps and upfront secrets
-/// immediately while deferring `step_summary` rendering until read/export.
+/// Records an action step and its honest outcome, masking `step.secret` text and value immediately
+/// while retaining raw unredacted non-secret fields so late-registered secrets and overlapping
+/// prefixes are redacted cleanly at render/export time.
 pub fn TrajectoryRecorder.record_action(
     mut r: TrajectoryRecorder,
     now: Now,
@@ -662,43 +681,36 @@ pub fn TrajectoryRecorder.record_action(
 ) -> Option<TrajectoryEvent> {
     if !r.config.record_trajectory { return .None }
     r.remember_all(secrets)
-    if step.secret {
+    let stored_step = if step.secret {
         let extra: Vec<str> = []
         if step.text is .Some(t) { extra.push(t.clone()) }
         if step.value is .Some(v) { extra.push(v.clone()) }
         r.remember_all(extra)
+        ActionStep {
+            text: if step.text.is_some() { .Some(REDACTED.clone()) } else { .None }
+            value: if step.value.is_some() { .Some(REDACTED.clone()) } else { .None }
+            ..step.clone()
+        }
+    } else {
+        step.clone()
     }
     let all = r.all_secrets(secrets)
-    let (safe_step, step_redacted) = redact_step_for_trajectory(step, all)
-
-    let safe_warnings: Vec<str> = []
-    let warn_redacted = false
-    for w in response.warnings {
-        let safe_w = redact_text_all_depths(w, all)
-        if safe_w != w { warn_redacted = true }
-        safe_warnings.push(safe_w)
-    }
-
-    let safe_label = redact_text_all_depths(r.session_label, all)
-    let safe_session_id = redact_text_all_depths(r.session_id, all)
-    let was_redacted = response.redacted || step_redacted || warn_redacted
-        || safe_label != r.session_label || safe_session_id != r.session_id
 
     let entry = RawTrajectoryEntry {
         seq: r.entries.len() + 1
         monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
         wall_timestamp_ms: now.wall_ms
-        session_label: safe_label
-        session_id: safe_session_id
-        op: .Some(safe_step.op)
+        session_label: r.session_label.clone()
+        session_id: r.session_id.clone()
+        op: .Some(stored_step.op)
         outcome: .Some(response.outcome)
         rung: .Some(response.rung_used)
         refusal_code: response.refusal_code
-        already_redacted: was_redacted
+        already_redacted: response.redacted || step.secret
         payload: .Action {
             data: RawActionPayload {
-                step: safe_step
-                warnings: safe_warnings
+                step: stored_step
+                warnings: response.warnings.clone()
             }
         }
     }
@@ -717,33 +729,23 @@ pub fn TrajectoryRecorder.record_capture(
     r.remember_all(secrets)
     let all = r.all_secrets(secrets)
 
-    let safe_capture_id = redact_text_all_depths(capture.capture_id, all)
-    let safe_label = redact_text_all_depths(r.session_label, all)
-    let safe_session_id = redact_text_all_depths(r.session_id, all)
-    let sha_changed = false
     let sha: Option<str> = if r.config.record_images {
-        let safe_sha = redact_text_all_depths(capture.image_sha256, all)
-        sha_changed = safe_sha != capture.image_sha256
-        .Some(safe_sha)
+        .Some(capture.image_sha256.clone())
     } else {
         .None
     }
 
-    let was_redacted = safe_capture_id != capture.capture_id
-        || safe_label != r.session_label
-        || safe_session_id != r.session_id
-        || sha_changed
     let entry = RawTrajectoryEntry {
         seq: r.entries.len() + 1
         monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
         wall_timestamp_ms: now.wall_ms
-        session_label: safe_label
-        session_id: safe_session_id
+        session_label: r.session_label.clone()
+        session_id: r.session_id.clone()
         image_sha256: sha
-        already_redacted: was_redacted
+        already_redacted: false
         payload: .Capture {
             data: RawCapturePayload {
-                capture_id: safe_capture_id
+                capture_id: capture.capture_id.clone()
                 width: capture.width
                 height: capture.height
                 mime_type: capture.mime_type
@@ -753,8 +755,8 @@ pub fn TrajectoryRecorder.record_capture(
     r.push_entry(entry, all)
 }
 
-/// Records a refusal event after redacting its explanation text against upfront secrets and
-/// retaining the raw reason for late-secret redaction at export time.
+/// Records a refusal event, retaining its raw explanation text so late-registered secrets and
+/// overlapping prefixes are redacted cleanly at render/export time.
 pub fn TrajectoryRecorder.record_refusal(
     mut r: TrajectoryRecorder,
     now: Now,
@@ -768,28 +770,21 @@ pub fn TrajectoryRecorder.record_refusal(
     r.remember_all(secrets)
     let all = r.all_secrets(secrets)
 
-    let safe_reason = redact_text_all_depths(reason, all)
-    let safe_label = redact_text_all_depths(r.session_label, all)
-    let safe_session_id = redact_text_all_depths(r.session_id, all)
-    let was_redacted = safe_reason != reason
-        || safe_label != r.session_label
-        || safe_session_id != r.session_id
-
     let entry = RawTrajectoryEntry {
         seq: r.entries.len() + 1
         monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
         wall_timestamp_ms: now.wall_ms
-        session_label: safe_label
-        session_id: safe_session_id
+        session_label: r.session_label.clone()
+        session_id: r.session_id.clone()
         op: op
         outcome: .Some(.Refused)
         rung: rung
         refusal_code: .Some(code)
-        already_redacted: was_redacted
+        already_redacted: false
         payload: .Refusal {
             data: RawRefusalPayload {
                 code: code
-                reason: safe_reason
+                reason: reason.clone()
             }
         }
     }

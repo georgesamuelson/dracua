@@ -1,0 +1,54 @@
+query-v2 test scope=workspace
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  fail cases=2 seed=1: assertion_failed
+  original: bt1_97_dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes_1_5_1_890590_780235_968761_530048_867045_533_0_1_0_1_2_4_10_10_9_1_2_2_1_0_1_0_1
+  shrink: 125/192 probes
+  reduced: bt1_97_dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes_1_z11_1_0_4_z5_2_z5
+  rerun: blood test --replay 'bt1_97_dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes_1_z11_1_0_4_z5_2_z5' --engine vm
+  stack:
+  dracua.core:dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes
+    local0 = 1
+    local1 = {14 fields}
+    local5 = str(len=0)
+    local6 = str(len=1)
+    local8 = str(len=14)
+    local10 = str(len=15)
+    local14 = str(len=12)
+    local16 = str(len=22)
+    local18 = str(len=12)
+    local20 = str(len=20)
+    local22 = 0
+    local24 = 1
+    local25 = 0
+    local27 = 1
+    local28 = 0
+    ... (more locals omitted)
+  entry.report
+    idx = 0
+    w0 = 1
+    case0 a1 = {0 fields}
+dracua.core.trajectory events call before encode_jsonl is non-destructive for late phrase (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.trajectory events call before encode_jsonl is non-destructive for late phrase (packages/core/trajectory_tests.blood:1093)
+
+  rerun: blood test 'dracua.core.trajectory events call before encode_jsonl is non-destructive for late phrase' --engine native
+dracua.core.trajectory named-field SetValue redacts late multi-word phrase completely (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.trajectory named-field SetValue redacts late multi-word phrase completely (packages/core/trajectory_tests.blood:831)
+
+  rerun: blood test 'dracua.core.trajectory named-field SetValue redacts late multi-word phrase completely' --engine native
+dracua.core.trajectory named-field refusal redacts late multi-word phrase completely (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.trajectory named-field refusal redacts late multi-word phrase completely (packages/core/trajectory_tests.blood:861)
+
+  rerun: blood test 'dracua.core.trajectory named-field refusal redacts late multi-word phrase completely' --engine native
+dracua.core.trajectory once-escaped JSON SetValue after password field redacts late value completely (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.trajectory once-escaped JSON SetValue after password field redacts late value completely (packages/core/trajectory_tests.blood:911)
+
+  rerun: blood test 'dracua.core.trajectory once-escaped JSON SetValue after password field redacts late value completely' --engine native
+dracua.core.trajectory overlapping prefix secrets redact full longer value early and late (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.trajectory overlapping prefix secrets redact full longer value early and late (packages/core/trajectory_tests.blood:1021)
+
+  rerun: blood test 'dracua.core.trajectory overlapping prefix secrets redact full longer value early and late' --engine native
+dracua.core.trajectory snapshot title and element label redact named-field late phrase completely (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.trajectory snapshot title and element label redact named-field late phrase completely (packages/core/trajectory_tests.blood:954)
+
+  rerun: blood test 'dracua.core.trajectory snapshot title and element label redact named-field late phrase completely' --engine native
+listed=0 picked=19 executed=10 passed=12 failed=7 skipped=0 refused=0 cached=9
