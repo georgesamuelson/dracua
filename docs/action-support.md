@@ -159,11 +159,32 @@ Windows desktop runs require Windows CI and remain Untested.
 | App or framework | Desktop | Rung 1 AT-SPI2 | Rung 2 background event | Rung 4 foreground | Surface kind | Notes | Verified |
 |---|---|---|---|---|---|---|---|
 | GTK 4 | X11 or Wayland | Expected: Confirmed | Untested | Untested | `atspi_gtk4` | Actions report success before they run, so read again | Untested |
-| GTK 3 | X11 | Expected: Confirmed | Untested | Untested | `atspi_gtk3` | No bulk tree read | Untested |
+| GTK 3 | X11 | Expected: Confirmed | Untested | Untested | `atspi_gtk3` | Uses chunked BFS fallback where bulk cache is absent | Untested |
 | Qt | X11 or Wayland | Untested | Untested | Untested | `atspi_qt` | | Untested |
 | Chromium and Electron | Any | Off until enabled | Untested | Untested | `chromium` | Use Rung 3 | Untested |
-| Any app | Wayland | Expected: Confirmed | Portal only | Portal only | `portal` | A person must approve; no global coordinates | Untested |
-| Any app | Xvfb | Expected: Confirmed | N/A | Expected: Confirmed | | The headless test bed | Untested |
+| GNOME Mutter | Wayland | Expected: Confirmed | Portal only | Portal EIS only | `portal` | A person must approve; no global coordinates | Untested |
+| KDE KWin | Wayland | Expected: Confirmed | Portal only | Portal EIS only | `portal` | Restore tokens stay redacted; verify PipeWire MemFd | Untested |
+| wlroots compositors | Wayland | Expected: Confirmed | Refused | Refused (`background_unavailable`) | `portal` | ScreenCast only; no RemoteDesktop input | Untested |
+| Any app | Xvfb | Expected: Confirmed | Expected: Scoped | Expected: Confirmed | | Isolated virtual X11 display test bed | Untested |
+
+### What Linux ABI 1 can do (Untested)
+
+2026-12-30, dracua 0.1.0-dev, Linux ABI 1 (`ffi/linux`). **Untested** on a live Linux host. The pure C11
+header (`dracua_linux_abi.h`), portable core (`dracua_linux_core.c`), runtime `dlopen` POSIX backend
+(`dracua_linux_posix.c`), and `dracua.linux` Blood package were built and unit-tested on macOS (`arm64`)
+under AddressSanitizer, UndefinedBehaviorSanitizer, and Tier 1 Blood tests. All live Linux app and
+compositor rows above remain `Untested` until executed on Linux.
+
+- **Non-prompting probes and fail-closed portals:** `dracua_linux_doctor_probe` and `dracua_linux_portal_query`
+  never activate D-Bus services or open Wayland consent dialogs. Ungranted Wayland input or capture fails
+  closed with `portal_grant_required` (`-40`).
+- **Zero hard distro library links:** the Linux runtime loads `libdbus-1.so.3`, `libpipewire-0.3.so.0`,
+  `libei.so.1`, `libX11.so.6`, `libXtst.so.6`, `libXi.so.6`, and `libXrandr.so.2` lazily with `dlopen` and
+  `dlsym`. It links only `dl` and `pthread`, with zero `$ORIGIN` flags. Missing libraries fail closed with
+  `ERR_LINUX_DLOPEN_MISSING` (`-45`).
+- **In-C password and sensitive-descendant redaction:** `ROLE_PASSWORD_TEXT`, protected flags, sensitive
+  labels, and every descendant inside a sensitive subtree are unconditionally redacted in C and verified
+  again in `dracua.linux` before any value reaches logs or replies.
 
 ## Pacing
 

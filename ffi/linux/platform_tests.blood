@@ -1,0 +1,308 @@
+namespace dracua.linux
+
+// Tier 1 deterministic unit tests and `std.Tape` property tests for `dracua.linux`.
+// Runs cleanly on macOS and Linux without prompting or touching any live window.
+
+priv const LINUX_WINDOWS_JSON: str = r#"[{"window_id":4096,"pid":1234,"layer":0,"display_id":1,"is_on_screen":true,"x":-1920,"y":0,"width":1200,"height":800,"bundle_id":"org.gnome.TextEditor","title":"Notes \"draft\"","toolkit":"gtk4"},{"window_id":4097,"pid":1234,"layer":0,"display_id":1,"is_on_screen":true,"x":0,"y":0,"width":600,"height":400,"bundle_id":"org.gnome.TextEditor","title":"Find","toolkit":"gtk4"},{"window_id":8000,"pid":555,"layer":0,"display_id":2,"is_on_screen":true,"x":0,"y":0,"width":800,"height":600,"bundle_id":"","title":"","toolkit":"qt6"}]"#
+
+priv const ATSPI_TREE_JSON: str = r#"[{"index":0,"parent":null,"element_id":100,"depth":0,"role":"frame","title":"Sign In","focused":false,"x":0,"y":0,"width":640,"height":480,"actions":["activate"]},{"index":1,"parent":0,"element_id":101,"depth":1,"role":"check_box","title":"Remember","enabled":true,"checked":"checked","expanded":false,"actions":["click"]},{"index":2,"parent":0,"element_id":102,"depth":1,"role":"password_text","title":"Password","focused":true,"value":"should-never-leak","actions":["activate"]},{"index":3,"parent":2,"element_id":103,"depth":2,"role":"text","title":"Inner Text","value":"child-secret-value","actions":[]},{"index":4,"parent":0,"element_id":104,"depth":1,"role":"push_button","title":"Continue","enabled":true,"actions":["click"]}]"#
+
+priv fn walk_stats(visited: u32, pending: u32, reason: u32) -> AxStats {
+    AxStats {
+        nodes_visited: visited, nodes_pending: pending
+        truncated: if reason == 0 { 0 } else { 1 }
+        truncation_reason: reason, elapsed_ms: 9, bytes_written: 0
+    }
+}
+
+test "linux status codes map cleanly into non-colliding contract refusals and hints" {
+    assert refusal_for(ERR_LINUX_PORTAL_GRANT_REQUIRED, .UnsupportedAction) == .PortalGrantRequired
+    assert refusal_for(ERR_LINUX_ATSPI_UNAVAILABLE, .UnsupportedAction) == .AxTreeUnavailable
+    assert refusal_for(ERR_LINUX_COMPOSITOR_UNSUPPORTED, .UnsupportedAction) == .UnsupportedSurface
+    assert refusal_for(ERR_LINUX_PIPEWIRE_UNAVAILABLE, .UnsupportedAction) == .CaptureUnavailable
+    assert refusal_for(ERR_LINUX_X11_UNAVAILABLE, .UnsupportedAction) == .BackgroundUnavailable
+    assert refusal_for(ERR_LINUX_DLOPEN_MISSING, .UnsupportedAction) == .SubstrateUnavailable
+
+    assert refusal_for(ERR_SCREEN_LOCKED, .UnsupportedAction) == .ScreenLocked
+    assert refusal_for(ERR_SUBSTRATE_UNAVAILABLE, .UnsupportedAction) == .SubstrateUnavailable
+    assert refusal_for(ERR_SUBSTRATE_LIMIT_EXCEEDED, .UnsupportedAction) == .SubstrateLimitExceeded
+
+    assert capture_refusal(ERR_LINUX_PORTAL_GRANT_REQUIRED) == .PortalGrantRequired
+    assert capture_refusal(ERR_LINUX_PIPEWIRE_UNAVAILABLE) == .CaptureUnavailable
+    assert capture_refusal(ERR_LINUX_X11_UNAVAILABLE) == .CaptureUnavailable
+    assert capture_refusal(ERR_CAPTURE_TIMEOUT) == .CaptureTimeout
+
+    let hint = escalation_for_status(ERR_LINUX_PORTAL_GRANT_REQUIRED, .UnsupportedAction, "qa")
+    assert hint.recommended_action == .RequestPermissionGrant
+    assert hint.requires_authorization
+    assert hint.reason_code == .Some("portal_grant_required")
+}
+
+test "linux display decoding preserves virtual flag and geometry" {
+    let xvfb_display = Display {
+        display_id: 99, is_main: 1, x: 0.0, y: 0.0, width: 1280.0, height: 800.0
+        pixel_width: 1280, pixel_height: 800, scale_factor: 1.0, is_virtual: 1, reserved: 0
+    }
+    let info = display_info(xvfb_display)
+    assert info.display_id == "99"
+    assert info.native_id == .Some(99)
+    assert info.is_main
+    assert info.is_virtual
+    assert info.pixel_width == 1280
+    assert info.bounds_points.width == 1280.0
+
+    let phys = Display { is_virtual: 0, display_id: 1, ..xvfb_display }
+    assert !display_info(phys).is_virtual
+}
+
+test "linux windows decode toolkits, negative origins, and app deduplication" {
+    let wins = decode_windows(LINUX_WINDOWS_JSON)
+    assert wins.len() == 3
+    assert wins[0].window_id == 4096
+    assert wins[0].pid == 1234
+    assert wins[0].window_bounds.x == -1920.0
+    assert wins[0].surface_kind == .AtspiGtk4
+    assert wins[2].surface_kind == .AtspiQt
+
+    let apps = apps_of(wins)
+    assert apps.len() == 1
+    assert apps[0].app_bundle_id == "org.gnome.TextEditor"
+
+    assert decode_windows("").is_empty()
+    assert decode_windows("{}").is_empty()
+}
+
+test "AT-SPI2 tree decoder redacts password fields and sensitive descendants" {
+    let budget = dracua.core.SnapshotOptions {}.budget()
+    let .Ok(tree) = decode_tree(ATSPI_TREE_JSON, walk_stats(5, 0, 0), budget, "1") else {
+        fail std.NotFound {}
+    }
+    assert tree.elements.len() == 5
+    assert tree.elements[1].checked == .Some(.Checked)
+    assert tree.elements[1].expanded == .Some(false)
+
+    // Password node and its child node must BOTH be redacted even if raw text arrived in JSON.
+    assert tree.elements[2].value == .Some(dracua.core.REDACTED)
+    assert tree.elements[2].value_redacted == .Some(true)
+    assert tree.elements[3].value == .Some(dracua.core.REDACTED)
+    assert tree.elements[3].value_redacted == .Some(true)
+    assert tree.elements[3].parent_id == .Some(102)
+
+    // Sibling button outside the sensitive subtree remains intact.
+    assert tree.elements[4].title == .Some("Continue")
+    assert tree.elements[4].value_redacted.is_none()
+    assert tree.focus_element_id == .Some(102)
+}
+
+test "AT-SPI2 tree decoder rejects invalid element ids and parent cycles" {
+    let budget = dracua.core.SnapshotOptions {}.budget()
+    let bad_trees = [
+        ATSPI_TREE_JSON.replace("\"element_id\":104", "\"element_id\":101")
+        ATSPI_TREE_JSON.replace("\"element_id\":104", "\"element_id\":0")
+        ATSPI_TREE_JSON.replace("\"element_id\":104", "\"element_id\":9007199254740992")
+        ATSPI_TREE_JSON.replace("\"parent\":0,\"element_id\":101", "\"parent\":9,\"element_id\":101")
+    ]
+    for bad in bad_trees {
+        assert bad != ATSPI_TREE_JSON
+        assert decode_tree(bad, walk_stats(5, 0, 0), budget, "1") == .Err(.AxTreeUnavailable)
+    }
+}
+
+test "portal grant enforcement and restore token redaction stay fail-closed" {
+    let wayland_ungranted = PortalState {
+        session_kind: SESSION_WAYLAND, portal_grant_state: PORTAL_REQUIRED
+        remote_desktop_active: 0, screencast_active: 0, eis_connected: 0
+        has_restore_token: 0, persist_mode: 0, reserved: 0
+    }
+    assert check_portal_access(wayland_ungranted, .Input) == .Err(.PortalGrantRequired)
+    assert check_portal_access(wayland_ungranted, .Capture) == .Err(.PortalGrantRequired)
+
+    let wayland_granted = PortalState {
+        session_kind: SESSION_WAYLAND, portal_grant_state: PORTAL_GRANTED
+        remote_desktop_active: 1, screencast_active: 1, eis_connected: 1
+        has_restore_token: 1, persist_mode: 2, reserved: 0
+    }
+    assert check_portal_access(wayland_granted, .InputAndCapture) == .Ok(())
+
+    let wayland_no_eis = PortalState { eis_connected: 0, ..wayland_granted }
+    assert check_portal_access(wayland_no_eis, .Input) == .Err(.PortalGrantRequired)
+    assert check_portal_access(wayland_no_eis, .Capture) == .Ok(())
+
+    let x11_state = PortalState {
+        session_kind: SESSION_X11, portal_grant_state: PORTAL_NOT_APPLICABLE
+        remote_desktop_active: 0, screencast_active: 0, eis_connected: 0
+        has_restore_token: 0, persist_mode: 0, reserved: 0
+    }
+    assert check_portal_access(x11_state, .InputAndCapture) == .Ok(())
+
+    assert redact_portal_restore_token("opaque-handle-value") == REDACTED_PORTAL_TOKEN
+    assert redact_portal_restore_token("") == ""
+}
+
+test "linux input planning maps modifiers, clicks, keys, and refuses quit shortcuts" {
+    let w = decode_windows(LINUX_WINDOWS_JSON)[0].window_bounds.clone()
+    let click = dracua.core.InputAction {
+        op: .Click, at: .Some((-1900.0, 25.0)), modifiers: [.Ctrl, .Shift]
+    }
+    let .Ok(planned) = plan_event(1234, 4096, click, w) else { fail std.NotFound {} }
+    assert planned.event.kind == EVENT_MOUSE_CLICK
+    assert planned.event.local_x == 20.0
+    assert planned.event.local_y == 25.0
+    assert planned.event.modifiers == MODIFIER_CONTROL + MODIFIER_SHIFT
+
+    let quit = dracua.core.InputAction { op: .KeyCombo, text: "Q", modifiers: [.Ctrl] }
+    assert plan_event(1234, 4096, quit, w) == .Err(.UnsupportedAction)
+
+    let enter = dracua.core.InputAction { op: .Key, text: "Return" }
+    let .Ok(key) = plan_event(1234, 4096, enter, w) else { fail std.NotFound {} }
+    assert key.event.kind == EVENT_KEY_CODE
+    assert key.event.button == 36
+
+    let d = input_dispatch(.PortalEis, .Err(ERR_LINUX_PORTAL_GRANT_REQUIRED), EVENT_MOUSE_CLICK, false)
+    assert d.delivered == .NotDelivered
+    assert d.refusal == .Some(.PortalGrantRequired)
+    assert !d.pointer_moved
+}
+
+test "linux doctor facts and permission report stay non-prompting and accurate" {
+    let doc = Doctor {
+        session_kind: SESSION_WAYLAND, portal_desktop_owned: 1, remote_desktop_version: 2
+        screencast_version: 5, input_capture_version: 1, atspi_bus_reachable: 1
+        xtest_available: 0, xinput2_available: 0
+    }
+    let portal = PortalState {
+        session_kind: SESSION_WAYLAND, portal_grant_state: PORTAL_REQUIRED
+        remote_desktop_active: 0, screencast_active: 0, eis_connected: 0
+        has_restore_token: 0, persist_mode: 0, reserved: 0
+    }
+    let facts = doctor_facts(EXPECTED_ABI_VERSION, doc, portal, [])
+    assert facts.session_kind == .Wayland
+    assert facts.portal_desktop_owned
+    assert facts.remote_desktop_version == 2
+    assert facts.portal_grant == .Required
+    assert facts.atspi_bus_reachable
+
+    let perms = permission_report(doc, portal)
+    assert perms.accessibility_scope == .AllApps
+    assert perms.portal_grant == .Some(.Required)
+    assert perms.screen_recording == .NotApplicable
+}
+
+test "linux capture frame computes sha256 and base64 cleanly" {
+    let meta = CaptureMeta {
+        width: 1280, height: 800, original_width: 1280, original_height: 800
+        pixel_to_logical_x: 1.0, pixel_to_logical_y: 1.0, bytes_written: 3, reserved: 0
+    }
+    let frame = capture_frame(Capture { meta: meta, jpeg: std.bytes.of_str("abc") })
+    assert frame.mime_type == .ImageJpeg
+    assert frame.width == 1280
+    assert frame.data_base64 == .Some("YWJj")
+    assert frame.image_sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "linux platform layers fail closed cleanly on non-Linux hosts" {
+    provide { Native, LinuxWindows, LinuxInput, LinuxCapture, LinuxDisplays, LinuxBrowser } {
+        assert dracua.core.Windows.list_windows().is_empty()
+        assert dracua.core.Displays.list().is_empty()
+        let sent = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
+        assert sent.delivered == .NotDelivered
+        let cap = dracua.core.Capture.capture_window(4096, 1280)
+        assert cap.is_err()
+        let brow = dracua.core.Browser.send(4096, .None, dracua.core.InputAction { op: .Click })
+        assert brow.delivered == .NotDelivered
+        assert brow.refusal == .Some(.BrowserCdpUnavailable)
+    }
+}
+
+// ---------------------------------------------------------------- std.Tape property tests
+
+test "property: AT-SPI2 password and sensitive descendants never leak raw values" (_seed: u64, mut t: std.Tape) {
+    let budget = dracua.core.SnapshotOptions {}.budget()
+    let secret_payload = "top-secret-entry-9911"
+    let verified_nodes: u64 = 0
+    for _ in 0..40 {
+        let sensitive_kind = t.pick(4)
+        let depth_extra = t.pick(4) + 1
+        let root_role = if sensitive_kind == 0 { "password_text" } else { "panel" }
+        let root_subrole = if sensitive_kind == 1 { "protected-field" } else { "generic" }
+        let root_title = if sensitive_kind == 2 { "User Password" } else { "Container" }
+        let root_redacted = if sensitive_kind == 3 { "true" } else { "false" }
+
+        let json = "[{\"index\":0,\"parent\":null,\"element_id\":10,\"depth\":0,\"role\":\"frame\",\"title\":\"App\"}"
+        json.push(",{\"index\":1,\"parent\":0,\"element_id\":20,\"depth\":1,\"role\":\"${root_role}\",\"subrole\":\"${root_subrole}\",\"title\":\"${root_title}\",\"value\":\"${secret_payload}\",\"value_redacted\":${root_redacted}}")
+        let idx: u64 = 2
+        while idx < depth_extra + 2 {
+            let parent = idx - 1
+            let eid = 20 + idx
+            let d = idx
+            json.push(",{\"index\":${idx},\"parent\":${parent},\"element_id\":${eid},\"depth\":${d},\"role\":\"text\",\"title\":\"Leaf\",\"value\":\"${secret_payload}\"}")
+            idx += 1
+        }
+        json.push("]")
+
+        let .Ok(tree) = decode_tree(json, walk_stats(idx.to_u32(), 0, 0), budget, "1") else {
+            fail std.NotFound {}
+        }
+        assert tree.elements.len() == idx
+        // Every node inside the sensitive subtree (index >= 1) must be unconditionally redacted.
+        let i: u64 = 1
+        while i < tree.elements.len() {
+            assert tree.elements[i].value == .Some(dracua.core.REDACTED)
+            assert tree.elements[i].value_redacted == .Some(true)
+            let val = tree.elements[i].value ?? ""
+            assert !val.contains(secret_payload)
+            verified_nodes += 1
+            i += 1
+        }
+    }
+    assert verified_nodes >= 80
+}
+
+test "property: Wayland portal grant enforcement always fails closed without active grant" (_seed: u64, mut t: std.Tape) {
+    let checked: u64 = 0
+    for _ in 0..60 {
+        let session_kind = t.pick(5).to_i32()
+        let grant_state = t.pick(4).to_i32()
+        let rd_active = t.pick(2).to_i32()
+        let sc_active = t.pick(2).to_i32()
+        let eis_conn = t.pick(2).to_i32()
+        let has_rt = t.pick(2).to_i32()
+        let persist = t.pick(3).to_u32()
+        let need_pick = t.pick(4)
+        let need: PortalNeed = if need_pick == 0 { .None }
+            else if need_pick == 1 { .Input }
+            else if need_pick == 2 { .Capture }
+            else { .InputAndCapture }
+        let needs_input = need == .Input || need == .InputAndCapture
+        let needs_capture = need == .Capture || need == .InputAndCapture
+
+        let state = PortalState {
+            session_kind: session_kind
+            portal_grant_state: grant_state
+            remote_desktop_active: rd_active
+            screencast_active: sc_active
+            eis_connected: eis_conn
+            has_restore_token: has_rt
+            persist_mode: persist
+            reserved: 0
+        }
+        let res = check_portal_access(state, need)
+        if session_kind == SESSION_WAYLAND {
+            if grant_state != PORTAL_GRANTED {
+                assert res == .Err(.PortalGrantRequired)
+            } else if needs_input && (rd_active == 0 || eis_conn == 0) {
+                assert res == .Err(.PortalGrantRequired)
+            } else if needs_capture && sc_active == 0 {
+                assert res == .Err(.CaptureUnavailable)
+            } else {
+                assert res == .Ok(())
+            }
+        } else if session_kind == SESSION_UNKNOWN {
+            assert res == .Err(.UnsupportedSurface)
+        } else {
+            assert res == .Ok(())
+        }
+        checked += 1
+    }
+    assert checked == 60
+}

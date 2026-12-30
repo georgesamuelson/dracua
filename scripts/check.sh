@@ -58,6 +58,7 @@ fi
 
 run_row G2-FFI-MACOS ffi-macos.log bash scripts/gate/ffi-macos.sh
 run_row G2-FFI-WINDOWS ffi-windows.log bash scripts/gate/ffi-windows.sh
+run_row G2-FFI-LINUX ffi-linux.log bash scripts/gate/ffi-linux.sh
 run_row G3-SCHEMA schema.log node scripts/gate/schema-check.mjs
 run_row G3-MCP-SCHEMA mcp-schema.log node scripts/gate/mcp-schema-check.mjs
 run_row G4-CABI cabi.log bash scripts/gate/cabi-check.sh

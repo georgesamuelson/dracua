@@ -1,0 +1,870 @@
+namespace dracua.linux
+
+// The Linux side of `dracua.core`'s platform services (AT-SPI2, Wayland portals, and X11/Xvfb
+// fallback). Each layer wraps one native call and delegates decoding and status translation to
+// pure functions that Tier 1 tests verify deterministically on macOS and Linux.
+
+// ---------------------------------------------------------------- shim JSON shapes
+
+/// One window emitted by `dracua_linux_list_windows_json`.
+@derive(std.Json)
+priv struct ShimWindow {
+    window_id: u64
+    pid: i64
+    display_id: u64
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    bundle_id: str
+    title: str
+    toolkit: Option<str> = .None
+}
+
+/// One element emitted by `dracua_linux_ax_snapshot_json` (AT-SPI2 tree walk).
+@derive(std.Json)
+priv struct ShimElement {
+    index: u64
+    parent: Option<u64> = .None
+    element_id: u64
+    depth: u64
+    role: str
+    subrole: Option<str> = .None
+    title: Option<str> = .None
+    description: Option<str> = .None
+    identifier: Option<str> = .None
+    enabled: Option<bool> = .None
+    focused: Option<bool> = .None
+    selected: Option<bool> = .None
+    checked: Option<str> = .None
+    expanded: Option<bool> = .None
+    x: Option<f64> = .None
+    y: Option<f64> = .None
+    width: Option<f64> = .None
+    height: Option<f64> = .None
+    value: Option<str> = .None
+    value_truncated: Option<bool> = .None
+    value_redacted: Option<bool> = .None
+    actions: Vec<str> = []
+}
+
+/// Safe 53-bit integer ceiling across JSON parsers.
+priv const JSON_SAFE_MASK: u64 = 9_007_199_254_740_991
+
+/// Redacted placeholder for portal restore tokens; raw bytes never appear in logs or doctor facts.
+pub const REDACTED_PORTAL_TOKEN: str = "[redacted-portal-token]"
+
+/// Deterministic content fingerprint (change detection only; not cryptographic security).
+priv fn fingerprint(text: str) -> u64 {
+    std.crypto.siphash13(0, 0, std.bytes.of_str(text)) & JSON_SAFE_MASK
+}
+
+// ---------------------------------------------------------------- status mapping
+
+/// Maps every Linux shim status code (`0..-19`, `-40..-45`, `-99`) to a contract `RefusalCode`.
+pub fn refusal_for(status: i32, fallback: dracua.core.RefusalCode) -> dracua.core.RefusalCode {
+    if status == ERR_PERMISSION_MISSING { return .PermissionMissing }
+    if status == ERR_AX_NOT_AUTHORIZED_TARGET { return .AxNotAuthorizedForTarget }
+    if status == ERR_AX_UNRESPONSIVE { return .WindowUnresponsive }
+    if status == ERR_WINDOW_NOT_FOUND { return .WindowChanged }
+    if status == ERR_BACKGROUND_UNAVAILABLE { return .BackgroundUnavailable }
+    if status == ERR_CAPTURE_UNAVAILABLE { return .CaptureUnavailable }
+    if status == ERR_CAPTURE_TIMEOUT { return .CaptureTimeout }
+    if status == ERR_DISPLAY_ASLEEP { return .DisplayAsleep }
+    if status == ERR_DIRECT_CAPTURE_CONSENT { return .DirectCaptureConsentRequired }
+    if status == ERR_ELEMENT_STALE { return .StaleElementToken }
+    if status == ERR_UNSUPPORTED { return .UnsupportedAction }
+    if status == ERR_NOT_IN_FRONT { return .FocusNotConfirmed }
+    if status == ERR_USER_INTERFERENCE { return .UserInterference }
+    if status == ERR_SCREEN_LOCKED { return .ScreenLocked }
+    if status == ERR_SUBSTRATE_UNAVAILABLE { return .SubstrateUnavailable }
+    if status == ERR_SUBSTRATE_LIMIT_EXCEEDED { return .SubstrateLimitExceeded }
+    if status == ERR_LINUX_PORTAL_GRANT_REQUIRED { return .PortalGrantRequired }
+    if status == ERR_LINUX_ATSPI_UNAVAILABLE { return .AxTreeUnavailable }
+    if status == ERR_LINUX_COMPOSITOR_UNSUPPORTED { return .UnsupportedSurface }
+    if status == ERR_LINUX_PIPEWIRE_UNAVAILABLE { return .CaptureUnavailable }
+    if status == ERR_LINUX_X11_UNAVAILABLE { return .BackgroundUnavailable }
+    if status == ERR_LINUX_DLOPEN_MISSING { return .SubstrateUnavailable }
+    fallback
+}
+
+/// Capture-specific status translation: PipeWire and X11 errors surface honestly as capture refusals,
+/// while missing Wayland portal consent always reports `portal_grant_required`.
+pub fn capture_refusal(status: i32) -> dracua.core.RefusalCode {
+    if status == ERR_LINUX_PORTAL_GRANT_REQUIRED { return .PortalGrantRequired }
+    if status == ERR_LINUX_PIPEWIRE_UNAVAILABLE { return .CaptureUnavailable }
+    if status == ERR_LINUX_X11_UNAVAILABLE { return .CaptureUnavailable }
+    if status == ERR_PERMISSION_MISSING { return .PortalGrantRequired }
+    refusal_for(status, .CaptureUnavailable)
+}
+
+/// Builds a contract `EscalationHint` for a Linux shim status code.
+pub fn escalation_for_status(
+    status: i32,
+    fallback: dracua.core.RefusalCode,
+    session_label: str
+) -> dracua.core.EscalationHint {
+    dracua.core.refusal_hint(refusal_for(status, fallback), session_label)
+}
+
+// ---------------------------------------------------------------- session & portal helpers
+
+/// Classified Linux desktop session environment.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum LinuxSessionKind {
+    Unknown
+    Wayland
+    X11
+    Xvfb
+    HeadlessWayland
+}
+
+pub fn session_kind_from_raw(raw: i32) -> LinuxSessionKind {
+    if raw == SESSION_WAYLAND { return .Wayland }
+    if raw == SESSION_X11 { return .X11 }
+    if raw == SESSION_XVFB { return .Xvfb }
+    if raw == SESSION_HEADLESS_WAYLAND { return .HeadlessWayland }
+    .Unknown
+}
+
+pub fn portal_grant_from_raw(raw: i32) -> dracua.core.PortalGrantState {
+    if raw == PORTAL_GRANTED { return .Granted }
+    if raw == PORTAL_REQUIRED { return .Required }
+    if raw == PORTAL_DENIED { return .Denied }
+    .NotApplicable
+}
+
+/// Requested portal capability for `check_portal_access`.
+@derive(Copy, Eq, Show)
+pub enum PortalNeed {
+    None
+    Input
+    Capture
+    InputAndCapture
+}
+
+/// Enforces fail-closed Wayland portal grant checks before RemoteDesktop EIS input or
+/// PipeWire ScreenCast capture. Never triggers a prompt.
+pub fn check_portal_access(
+    state: PortalState,
+    need: PortalNeed
+) -> Result<(), dracua.core.RefusalCode> {
+    let needs_input = need == .Input || need == .InputAndCapture
+    let needs_capture = need == .Capture || need == .InputAndCapture
+    let kind = session_kind_from_raw(state.session_kind)
+    match kind {
+        .Wayland => {
+            if state.portal_grant_state != PORTAL_GRANTED {
+                return .Err(.PortalGrantRequired)
+            }
+            if needs_input && (state.remote_desktop_active == 0 || state.eis_connected == 0) {
+                return .Err(.PortalGrantRequired)
+            }
+            if needs_capture && state.screencast_active == 0 {
+                return .Err(.CaptureUnavailable)
+            }
+            .Ok(())
+        }
+        .X11 | .Xvfb | .HeadlessWayland => .Ok(()),
+        .Unknown => .Err(.UnsupportedSurface),
+    }
+}
+
+/// Redacts a raw Wayland restore token before any log or diagnostic payload can carry it.
+pub fn redact_portal_restore_token(raw_token: str) -> str {
+    if raw_token.is_empty() { return "" }
+    REDACTED_PORTAL_TOKEN
+}
+
+/// Translates a toolkit name reported by the shim into a contract `SurfaceKind`.
+pub fn linux_surface_kind(toolkit: Option<str>) -> dracua.core.SurfaceKind {
+    let raw = std.text.lower(toolkit ?? "")
+    if raw == "gtk3" || raw == "atspi_gtk3" { return .AtspiGtk3 }
+    if raw == "gtk4" || raw == "atspi_gtk4" { return .AtspiGtk4 }
+    if raw == "qt" || raw == "qt5" || raw == "qt6" || raw == "atspi_qt" { return .AtspiQt }
+    if raw == "portal" { return .Portal }
+    if raw == "chromium" { return .Chromium }
+    if raw == "electron" { return .Electron }
+    .Unknown
+}
+
+// ---------------------------------------------------------------- windows & displays
+
+priv fn screen_rect(x: f64, y: f64, width: f64, height: f64, display_id: str) -> dracua.core.NormalizedRect {
+    dracua.core.NormalizedRect {
+        x: x, y: y, width: width, height: height, coord_space: .LogicalScreen, display_id: display_id.clone()
+    }
+}
+
+/// Decodes Linux `ShimWindow` JSON front to back. Invalid JSON returns an empty list so callers refuse safely.
+pub fn decode_windows(json: str) -> Vec<dracua.core.WindowMeta> {
+    let rows: Vec<ShimWindow> = std.json.decode(json) ?? []
+    let out: Vec<dracua.core.WindowMeta> = []
+    for w in rows {
+        if w.pid <= 0 { continue }
+        let display = "${w.display_id}"
+        out.push(dracua.core.WindowMeta {
+            pid: w.pid.to_u64()
+            window_id: w.window_id
+            app_bundle_id: w.bundle_id.clone()
+            window_title: w.title.clone()
+            window_bounds: screen_rect(w.x, w.y, w.width, w.height, display)
+            display_id: display.clone()
+            surface_kind: linux_surface_kind(w.toolkit)
+        })
+    }
+    out
+}
+
+/// Deduplicates running applications by PID, skipping processes without an app identifier.
+pub fn apps_of(windows: Vec<dracua.core.WindowMeta>) -> Vec<dracua.core.AppInfo> {
+    let out: Vec<dracua.core.AppInfo> = []
+    for w in windows {
+        let known = w.app_bundle_id.is_empty()
+        for a in out { if a.pid == w.pid { known = true } }
+        if !known {
+            out.push(dracua.core.AppInfo {
+                pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind
+            })
+        }
+    }
+    out
+}
+
+/// Converts a 64-byte `Display` struct (including `is_virtual`) into a contract `DisplayInfo`.
+pub fn display_info(d: Display) -> dracua.core.DisplayInfo {
+    let name = "${d.display_id}"
+    dracua.core.DisplayInfo {
+        display_id: name.clone()
+        native_id: .Some(d.display_id.to_u64())
+        bounds_points: screen_rect(d.x, d.y, d.width, d.height, name)
+        pixel_width: d.pixel_width.to_u64()
+        pixel_height: d.pixel_height.to_u64()
+        scale_factor: d.scale_factor
+        is_main: d.is_main == 1
+        is_virtual: d.is_virtual != 0
+    }
+}
+
+priv fn read_windows(flags: u32) -> Vec<dracua.core.WindowMeta> needs { Native } {
+    try { decode_windows(windows_json(flags)?) } catch { NativeError { .. } => [] }
+}
+
+priv fn find_window(window_id: u64) -> Option<dracua.core.WindowMeta> needs { Native } {
+    for w in read_windows(0) { if w.window_id == window_id { return .Some(w.clone()) } }
+    .None
+}
+
+priv fn read_displays() -> Vec<dracua.core.DisplayInfo> needs { Native } fails { NativeError } {
+    let out: Vec<dracua.core.DisplayInfo> = []
+    for d in displays()? { out.push(display_info(d)) }
+    out
+}
+
+pub layer LinuxDisplays: dracua.core.Displays needs { Native } {
+    fn list() -> Vec<dracua.core.DisplayInfo> {
+        try { read_displays()? } catch { NativeError { .. } => [] }
+    }
+    fn generation() -> u64 {
+        try { fingerprint(std.json.encode(read_displays()?)) } catch { NativeError { .. } => 0 }
+    }
+}
+
+priv fn untested_traits() -> dracua.core.SurfaceTraits {
+    dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
+}
+
+priv fn not_sent(route: dracua.core.Route, code: dracua.core.RefusalCode) -> dracua.core.Dispatch {
+    dracua.core.Dispatch { route: route, delivered: .NotDelivered, refusal: .Some(code) }
+}
+
+priv fn front_pid() -> Option<u64> needs { Native } {
+    try { .Some(frontmost_pid()?.to_u64()) } catch { NativeError { .. } => .None }
+}
+
+priv fn came_forward(before: Option<u64>, after: Option<u64>, pid: u64) -> bool {
+    after == .Some(pid) && before != .Some(pid)
+}
+
+priv fn frame_is_usable(f: dracua.core.NormalizedRect) -> bool {
+    f.coord_space == .LogicalScreen && dracua.core.rect_is_sane(f) && f.width > 0.0 && f.height > 0.0
+}
+
+priv fn frame_dispatch(status: i32, activated: bool) -> dracua.core.Dispatch {
+    if status == OK {
+        return dracua.core.Dispatch {
+            route: .AxValue, delivered: .Delivered, events_sent: 1, activation_detected: activated
+        }
+    }
+    if status == ERR_ACTION_FAILED || status == ERR_INTERNAL {
+        return dracua.core.Dispatch {
+            route: .AxValue, delivered: .Unknown, events_sent: 1, activation_detected: activated
+        }
+    }
+    not_sent(.AxValue, refusal_for(status, .UnsupportedAction))
+}
+
+pub layer LinuxWindows: dracua.core.Windows needs { Native } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows(WINDOWS_OFFSCREEN)) }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows(0) }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
+    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { untested_traits() }
+    fn frontmost_pid() -> Option<u64> { front_pid() }
+    fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        if !frame_is_usable(frame) { return not_sent(.AxValue, .InvalidCoordinates) }
+        let .Some(w) = find_window(window_id) else { return not_sent(.AxValue, .WindowChanged) }
+        let before = front_pid()
+        let req = WindowFrame {
+            pid: w.pid.to_i32(), flags: 0, window_id: window_id
+            x: frame.x, y: frame.y, width: frame.width, height: frame.height
+        }
+        let status = Native.set_window_frame(req)
+        frame_dispatch(status, came_forward(before, front_pid(), w.pid))
+    }
+}
+
+// ---------------------------------------------------------------- AT-SPI2 accessibility
+
+/// True when an AT-SPI2 role, subrole, title, or redaction flag marks a password or secret field.
+pub fn is_atspi_sensitive_node(e_role: str, e_subrole: Option<str>, e_title: Option<str>, already_redacted: bool) -> bool {
+    if already_redacted { return true }
+    let role = std.text.lower(e_role)
+    if role == "password_text" || role == "role_password_text" || role == "password text" {
+        return true
+    }
+    let sub = std.text.lower(e_subrole ?? "")
+    if sub.contains("password") || sub.contains("secret") || sub.contains("protected") {
+        return true
+    }
+    let title = std.text.lower(e_title ?? "")
+    if title.contains("password") || title.contains("passwd") || title.contains("passphrase")
+        || title.contains("passcode") || title.contains("secret") || title.contains("private key")
+        || title.contains("api key") || title.contains("restore token") {
+        return true
+    }
+    false
+}
+
+priv fn parse_check_state(raw: Option<str>, role: str, value: Option<str>) -> Option<dracua.core.CheckState> {
+    if raw is .Some(text) {
+        let low = std.text.lower(text)
+        if low == "unchecked" { return .Some(.Unchecked) }
+        if low == "checked" { return .Some(.Checked) }
+        if low == "mixed" { return .Some(.Mixed) }
+    }
+    let low_role = std.text.lower(role)
+    if low_role != "check_box" && low_role != "radio_button" && low_role != "toggle_button" {
+        return .None
+    }
+    let v = value ?? ""
+    if v == "0" || v == "false" { return .Some(.Unchecked) }
+    if v == "1" || v == "true" { return .Some(.Checked) }
+    if v == "2" || v == "mixed" { return .Some(.Mixed) }
+    .None
+}
+
+priv fn ui_element(
+    e: ShimElement,
+    parent_id: Option<u64>,
+    display_id: str,
+    sensitive: bool
+) -> dracua.core.UIElement {
+    let bounds: Option<dracua.core.NormalizedRect> = .None
+    if e.x is .Some(x) {
+        bounds = .Some(screen_rect(x, e.y ?? 0.0, e.width ?? 0.0, e.height ?? 0.0, display_id))
+    }
+    let final_value: Option<str> = if sensitive {
+        .Some(dracua.core.REDACTED)
+    } else {
+        e.value.clone()
+    }
+    let final_redacted: Option<bool> = if sensitive {
+        .Some(true)
+    } else {
+        e.value_redacted
+    }
+    let final_title: Option<str> = if sensitive && e.title.is_some() {
+        .Some(dracua.core.redact_text(e.title ?? "", []))
+    } else {
+        e.title.clone()
+    }
+    dracua.core.UIElement {
+        element_token: ""
+        element_id: e.element_id
+        parent_id: parent_id
+        depth: .Some(e.depth)
+        role: e.role.clone()
+        subrole: e.subrole.clone()
+        title: final_title
+        description: if sensitive { .None } else { e.description.clone() }
+        value: final_value
+        value_truncated: if sensitive { .None } else { e.value_truncated }
+        value_redacted: final_redacted
+        enabled: e.enabled
+        focused: e.focused
+        selected: e.selected
+        checked: if sensitive { .None } else { parse_check_state(e.checked, e.role, e.value) }
+        expanded: e.expanded
+        interactive: .Some(!e.actions.is_empty())
+        bounds_known: e.x.is_some()
+        bounds: bounds
+        echo_risk: true
+        ax_identifier: e.identifier.clone()
+        actions: e.actions.clone()
+    }
+}
+
+priv fn truncation(reason: u32) -> Option<dracua.core.TruncationReason> {
+    if reason == 1 { return .Some(.NodeBudget) }
+    if reason == 2 { return .Some(.DepthBudget) }
+    if reason == 3 { return .Some(.TimeBudget) }
+    if reason == 4 { return .Some(.AppUnresponsive) }
+    .None
+}
+
+/// Decodes an AT-SPI2 snapshot JSON array into a `TreeRead`.
+/// Enforces monotonic 53-bit ID validity, parent ordering, and sensitive-descendant redaction
+/// inheritance so a password field's children can never leak raw text.
+pub fn decode_tree(
+    json: str,
+    stats: AxStats,
+    budget: dracua.core.SnapshotBudget,
+    display_id: str
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+    let .Ok(rows) = try std.json.decode<Vec<ShimElement>>(json) else { return .Err(.AxTreeUnavailable) }
+    let elements: Vec<dracua.core.UIElement> = []
+    let sensitive_flags: Vec<bool> = []
+    let focus: Option<u64> = .None
+    let ids: Set<u64> = Set.new()
+    for e in rows {
+        if e.element_id == 0 || e.element_id > JSON_SAFE_MASK || ids.contains(e.element_id) {
+            return .Err(.AxTreeUnavailable)
+        }
+        ids.insert(e.element_id)
+        let parent_id: Option<u64> = .None
+        let inherited_sensitive = false
+        if e.parent is .Some(at) {
+            if at >= elements.len() { return .Err(.AxTreeUnavailable) }
+            parent_id = .Some(elements[at].element_id)
+            inherited_sensitive = sensitive_flags[at]
+        }
+        let sensitive = inherited_sensitive
+            || is_atspi_sensitive_node(e.role, e.subrole.clone(), e.title.clone(), e.value_redacted ?? false)
+        sensitive_flags.push(sensitive)
+        if e.focused ?? false { focus = .Some(e.element_id) }
+        elements.push(ui_element(e, parent_id, display_id, sensitive))
+    }
+    let visited = stats.nodes_visited.to_u64()
+    let pending = stats.nodes_pending.to_u64()
+    let known = visited + pending
+    .Ok(dracua.core.TreeRead {
+        revision: fingerprint(json)
+        elements: elements
+        budget: dracua.core.SnapshotBudget {
+            nodes_visited: visited, nodes_pending: .Some(pending), elapsed_ms: stats.elapsed_ms.to_u64(), ..budget
+        }
+        ax_coverage: if known == 0 { 0.0 } else { visited.to_f64() / known.to_f64() }
+        truncated: stats.truncated != 0
+        truncation_reason: truncation(stats.truncation_reason)
+        focus_element_id: focus
+    })
+}
+
+priv fn ax_dispatch(route: dracua.core.Route, status: i32, activated: bool) -> dracua.core.Dispatch {
+    if status == OK {
+        return dracua.core.Dispatch {
+            route: route, delivered: .Delivered, events_sent: 1, activation_detected: activated
+        }
+    }
+    if status == ERR_ACTION_FAILED || status == ERR_AX_UNRESPONSIVE || status == ERR_INTERNAL {
+        return dracua.core.Dispatch {
+            route: route, delivered: .Unknown, events_sent: 1, activation_detected: activated
+        }
+    }
+    not_sent(route, refusal_for(status, .UnsupportedAction))
+}
+
+priv fn read_ax(
+    window_id: u64,
+    budget: dracua.core.SnapshotBudget
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { Native } {
+    let .Some(w) = find_window(window_id) else { return .Err(.WindowChanged) }
+    let req = AxRequest {
+        pid: w.pid.to_i32()
+        node_budget: budget.node_budget.to_u32()
+        depth_budget: budget.depth_budget.to_u32()
+        time_budget_ms: budget.time_budget_ms.to_u32()
+        window_id: window_id
+    }
+    try {
+        let snap = snapshot_ax_json(req)?
+        decode_tree(snap.json, snap.stats, budget, w.display_id)
+    } catch {
+        NativeError { status } => .Err(refusal_for(status, .AxTreeUnavailable)),
+    }
+}
+
+priv fn perform_on(
+    route: dracua.core.Route,
+    window_id: u64,
+    element_id: u64,
+    action: str,
+    value: str
+) -> dracua.core.Dispatch needs { Native } {
+    let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
+    let before = front_pid()
+    let done = perform_ax(w.pid.to_i32(), window_id, action, value, element_id)
+    ax_dispatch(route, done.status, came_forward(before, front_pid(), w.pid))
+}
+
+/// Builds a contract `PermissionReport` from a non-prompting Linux probe and portal state.
+pub fn permission_report(probe: Doctor, portal: PortalState) -> dracua.core.PermissionReport {
+    let kind = session_kind_from_raw(probe.session_kind)
+    let p_state: dracua.core.PortalGrantState = match kind {
+        .Wayland => {
+            if portal.portal_grant_state == PORTAL_GRANTED { .Granted }
+            else if portal.portal_grant_state == PORTAL_DENIED { .Denied }
+            else { .Required }
+        }
+        _ => .NotApplicable,
+    }
+    let rd_state: Option<dracua.core.PermissionState> = match kind {
+        .Wayland => {
+            if portal.remote_desktop_active != 0 { .Some(.Granted) }
+            else if portal.portal_grant_state == PORTAL_DENIED { .Some(.Denied) }
+            else { .Some(.NotDetermined) }
+        }
+        _ => .Some(.NotApplicable),
+    }
+    dracua.core.PermissionReport {
+        accessibility_scope: if probe.atspi_bus_reachable != 0 { .AllApps } else { .None }
+        screen_recording: .NotApplicable
+        direct_capture: .NotApplicable
+        remote_desktop: rd_state
+        portal_grant: .Some(p_state)
+    }
+}
+
+pub layer LinuxAccessibility: dracua.core.Accessibility needs { Native, std.sys.Clock } {
+    fn permissions() -> dracua.core.PermissionReport {
+        let blank_portal = PortalState {
+            session_kind: SESSION_UNKNOWN, portal_grant_state: PORTAL_NOT_APPLICABLE
+            remote_desktop_active: 0, screencast_active: 0, eis_connected: 0
+            has_restore_token: 0, persist_mode: 0, reserved: 0
+        }
+        try {
+            let doc = probe_doctor()?
+            let portal = try { query_portal()? } catch { NativeError { .. } => blank_portal }
+            permission_report(doc.probe, portal)
+        } catch {
+            NativeError { .. } => dracua.core.PermissionReport {
+                accessibility_scope: .None, screen_recording: .NotApplicable, direct_capture: .NotApplicable
+                portal_grant: .Some(.NotApplicable)
+            },
+        }
+    }
+    fn read_tree(
+        window_id: u64,
+        budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        read_ax(window_id, budget)
+    }
+    fn wait_settled(window_id: u64, timeout_ms: u64) {
+        let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
+        let last: Option<u64> = .None
+        while std.sys.Clock.now() < deadline {
+            let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }
+            if last == .Some(tree.revision) { return }
+            last = .Some(tree.revision)
+        }
+    }
+    fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        perform_on(.AxAction, window_id, element_id, action, "")
+    }
+    fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
+        perform_on(.AxValue, window_id, element_id, "set_value", value)
+    }
+}
+
+// ---------------------------------------------------------------- input
+
+@derive(Eq, Show)
+pub struct PlannedLinuxEvent {
+    pub event: InputEvent
+    pub text: str = ""
+}
+
+/// X11 standard evdev-offset keycodes (evdev + 8) for layout-independent navigation keys.
+priv fn linux_key_code(name: str) -> Option<u32> {
+    let key = std.text.lower(name)
+    if key == "return" || key == "enter" { return .Some(36) }
+    if key == "tab" { return .Some(23) }
+    if key == "space" { return .Some(65) }
+    if key == "delete" || key == "backspace" { return .Some(22) }
+    if key == "escape" { return .Some(9) }
+    if key == "home" { return .Some(110) }
+    if key == "page_up" { return .Some(112) }
+    if key == "forward_delete" { return .Some(119) }
+    if key == "end" { return .Some(115) }
+    if key == "page_down" { return .Some(117) }
+    if key == "left" { return .Some(113) }
+    if key == "right" { return .Some(114) }
+    if key == "down" { return .Some(116) }
+    if key == "up" { return .Some(111) }
+    .None
+}
+
+priv fn letter_or_digit(name: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(name)
+    if key.len() == 1 && "abcdefghijklmnopqrstuvwxyz0123456789".contains(key) { return .Some(key) }
+    .None
+}
+
+priv fn button_code(b: dracua.core.MouseButton) -> u32 {
+    match b { .Left => 0, .Right => 1, .Middle => 2 }
+}
+
+pub fn modifier_mask(held: Vec<dracua.core.Modifier>) -> u32 {
+    let mask: u32 = 0
+    if held.contains(.Cmd) { mask += MODIFIER_SUPER }
+    if held.contains(.Shift) { mask += MODIFIER_SHIFT }
+    if held.contains(.Option) { mask += MODIFIER_ALT }
+    if held.contains(.Ctrl) { mask += MODIFIER_CONTROL }
+    mask
+}
+
+/// Converts a core `InputAction` into a validated `InputEvent` for `dracua_linux_bg_event` or
+/// `dracua_linux_foreground_event`.
+pub fn plan_event(
+    pid: u64,
+    window_id: u64,
+    a: dracua.core.InputAction,
+    window: dracua.core.NormalizedRect
+) -> Result<PlannedLinuxEvent, dracua.core.RefusalCode> {
+    let mask = modifier_mask(a.modifiers)
+    match a.op {
+        .Click | .DoubleClick | .RightClick => {
+            let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
+            let (x, y) = dracua.core.logical_screen_to_window_local(at.0, at.1, window)
+            .Ok(PlannedLinuxEvent {
+                event: InputEvent {
+                    pid: pid.to_i32(), kind: EVENT_MOUSE_CLICK, window_id: window_id
+                    local_x: x, local_y: y
+                    button: if a.op == .RightClick { 1 } else { button_code(a.button) }
+                    click_count: if a.op == .DoubleClick { 2 } else { std.num.clamp(a.count, 1, 3).to_u32() }
+                    modifiers: mask, flags: 0
+                }
+            })
+        }
+        .Type => {
+            if a.text.is_empty() || mask != 0 { return .Err(.UnsupportedAction) }
+            .Ok(PlannedLinuxEvent {
+                event: InputEvent {
+                    pid: pid.to_i32(), kind: EVENT_TEXT_UNICODE, window_id: window_id
+                    local_x: 0.0, local_y: 0.0, button: 0, click_count: 1, modifiers: 0, flags: 0
+                }
+                text: a.text.clone()
+            })
+        }
+        .Key | .KeyCombo => {
+            let count = std.num.clamp(a.count, 1, 100).to_u32()
+            if linux_key_code(a.text) is .Some(code) {
+                return .Ok(PlannedLinuxEvent {
+                    event: InputEvent {
+                        pid: pid.to_i32(), kind: EVENT_KEY_CODE, window_id: window_id
+                        local_x: 0.0, local_y: 0.0, button: code, click_count: count
+                        modifiers: mask, flags: 0
+                    }
+                })
+            }
+            let .Some(name) = letter_or_digit(a.text) else { return .Err(.UnsupportedAction) }
+            if name == "q" && (a.modifiers.contains(.Ctrl) || a.modifiers.contains(.Cmd)) {
+                return .Err(.UnsupportedAction)
+            }
+            .Ok(PlannedLinuxEvent {
+                event: InputEvent {
+                    pid: pid.to_i32(), kind: EVENT_KEY_NAME, window_id: window_id
+                    local_x: 0.0, local_y: 0.0, button: 0, click_count: count
+                    modifiers: mask, flags: 0
+                }
+                text: name
+            })
+        }
+        _ => .Err(.UnsupportedAction),
+    }
+}
+
+pub fn input_dispatch(
+    route: dracua.core.Route,
+    sent: Result<(), i32>,
+    kind: u32,
+    activated: bool
+) -> dracua.core.Dispatch {
+    match sent {
+        .Ok(_) => dracua.core.Dispatch {
+            route: route
+            delivered: .Delivered
+            events_sent: 1
+            activation_detected: activated
+            pointer_moved: (route == .ForegroundHid || route == .X11Xtest || route == .PortalEis)
+                && kind == EVENT_MOUSE_CLICK
+        },
+        .Err(status) => dracua.core.Dispatch {
+            activation_detected: activated
+            user_interference: status == ERR_USER_INTERFERENCE
+            ..not_sent(route, refusal_for(status, .UnsupportedAction))
+        },
+    }
+}
+
+priv fn send_input(
+    route: dracua.core.Route,
+    foreground: bool,
+    pid: u64,
+    window_id: u64,
+    action: dracua.core.InputAction
+) -> dracua.core.Dispatch needs { Native } {
+    let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
+    if w.pid != pid { return not_sent(route, .WindowChanged) }
+    match plan_event(pid, window_id, action, w.window_bounds) {
+        .Err(code) => not_sent(route, code),
+        .Ok(planned) => {
+            let before = front_pid()
+            let sent: Result<(), i32> = try {
+                if foreground {
+                    send_fg_event(planned.event, planned.text)?
+                } else {
+                    send_bg_event(planned.event, planned.text)?
+                }
+                .Ok(())
+            } catch {
+                NativeError { status } => .Err(status),
+            }
+            input_dispatch(route, sent, planned.event.kind, came_forward(before, front_pid(), pid))
+        }
+    }
+}
+
+pub layer LinuxInput: dracua.core.Input needs { Native } {
+    fn post_background(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        send_input(.X11Xtest, false, pid, window_id, action)
+    }
+    fn post_foreground(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        let route: dracua.core.Route = try {
+            let p = query_portal()?
+            if session_kind_from_raw(p.session_kind) == .Wayland { .PortalEis } else { .X11Xtest }
+        } catch {
+            NativeError { .. } => .ForegroundHid,
+        }
+        send_input(route, true, pid, window_id, action)
+    }
+    fn human_events(window_id: u64) -> u64 {
+        try { count_human_events(window_id)? } catch { NativeError { .. } => 0 }
+    }
+}
+
+// ---------------------------------------------------------------- capture & browser
+
+priv const CAPTURE_TIMEOUT_MS: u32 = 5_000
+
+pub fn capture_frame(c: Capture) -> dracua.core.CaptureFrame {
+    dracua.core.CaptureFrame {
+        mime_type: .ImageJpeg
+        width: c.meta.width.to_u64()
+        height: c.meta.height.to_u64()
+        original_width: c.meta.original_width.to_u64()
+        original_height: c.meta.original_height.to_u64()
+        image_sha256: std.enc.hex_32(std.crypto.sha256(c.jpeg))
+        data_base64: .Some(std.enc.base64_str(c.jpeg, .Standard))
+    }
+}
+
+pub layer LinuxCapture: dracua.core.Capture needs { Native } {
+    fn capture_window(
+        window_id: u64,
+        max_edge: u64
+    ) -> Result<dracua.core.CaptureFrame, dracua.core.RefusalCode> {
+        try {
+            .Ok(capture_frame(capture_window_jpeg(window_id, max_edge.to_u32(), 0, CAPTURE_TIMEOUT_MS)?))
+        } catch {
+            NativeError { status } => .Err(capture_refusal(status)),
+        }
+    }
+}
+
+pub layer LinuxBrowser: dracua.core.Browser {
+    fn send(_window_id: u64, _element_id: Option<u64>, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        not_sent(.CdpInput, .BrowserCdpUnavailable)
+    }
+    fn read_page(
+        _window_id: u64,
+        _budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+}
+
+// ---------------------------------------------------------------- doctor facts
+
+/// Structured diagnostic output for Linux `dracua doctor --json`.
+@derive(Eq, Show, std.Json)
+pub struct DoctorFacts {
+    pub abi_version: i32
+    pub protocol: u32
+    pub session_kind: LinuxSessionKind
+    pub portal_desktop_owned: bool
+    pub remote_desktop_version: i32
+    pub screencast_version: i32
+    pub input_capture_version: i32
+    pub atspi_bus_reachable: bool
+    pub xtest_available: bool
+    pub xinput2_available: bool
+    pub portal_grant: dracua.core.PortalGrantState
+    pub displays: Vec<dracua.core.DisplayInfo>
+}
+
+pub fn doctor_facts(
+    abi: i32,
+    probe: Doctor,
+    portal: PortalState,
+    displays: Vec<dracua.core.DisplayInfo>
+) -> DoctorFacts {
+    let perms = permission_report(probe, portal)
+    DoctorFacts {
+        abi_version: abi
+        protocol: dracua.core.PROTOCOL
+        session_kind: session_kind_from_raw(probe.session_kind)
+        portal_desktop_owned: probe.portal_desktop_owned != 0
+        remote_desktop_version: probe.remote_desktop_version
+        screencast_version: probe.screencast_version
+        input_capture_version: probe.input_capture_version
+        atspi_bus_reachable: probe.atspi_bus_reachable != 0
+        xtest_available: probe.xtest_available != 0
+        xinput2_available: probe.xinput2_available != 0
+        portal_grant: perms.portal_grant ?? .NotApplicable
+        displays: displays.clone()
+    }
+}
+
+/// Non-prompting Linux doctor query. Returns raw shim status on failure.
+pub fn read_doctor() -> Result<DoctorFacts, i32> needs { Native } {
+    let blank_portal = PortalState {
+        session_kind: SESSION_UNKNOWN, portal_grant_state: PORTAL_NOT_APPLICABLE
+        remote_desktop_active: 0, screencast_active: 0, eis_connected: 0
+        has_restore_token: 0, persist_mode: 0, reserved: 0
+    }
+    try {
+        let report = probe_doctor()?
+        let portal = try { query_portal()? } catch { NativeError { .. } => blank_portal }
+        let disp = try { read_displays()? } catch { NativeError { .. } => [] }
+        .Ok(doctor_facts(Native.abi_version(), report.probe, portal, disp))
+    } catch {
+        NativeError { status } => .Err(status),
+    }
+}
+
+/// Every Linux platform layer bundled for use beside `Native`.
+pub bundle LinuxPlatform = {
+    LinuxAccessibility, LinuxWindows, LinuxInput, LinuxCapture, LinuxDisplays, LinuxBrowser
+}
