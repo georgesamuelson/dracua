@@ -3,7 +3,7 @@ import Testing
 @testable import DracuaAppCore
 
 /// A made-up daemon on a private socket in its own temporary folder. It never uses the real daemon's path.
-private final class FakeDaemon: @unchecked Sendable {
+final class FakeDaemon: @unchecked Sendable {
     typealias Answer = @Sendable (_ request: [String: Any]) -> String?
 
     private let listener: Int32
@@ -44,6 +44,9 @@ private final class FakeDaemon: @unchecked Sendable {
             let client = accept(listener, nil, nil)
             guard client >= 0 else { continue }
             defer { close(client) }
+            // The app hangs up on an answer that is too large, and that must not end the test run.
+            var on: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             var line = Data(), byte: UInt8 = 0
             while read(client, &byte, 1) == 1, byte != 0x0A { line.append(byte) }
             lock.withLock { seen.append(String(decoding: line, as: UTF8.self)) }
@@ -60,9 +63,9 @@ private let session = """
 {"session_label":"demo","session_id":"s-1","mode":"background","state":"active","background_only":true,"created_at_ms":1,"last_activity_ms":2}
 """
 
-private func ok(_ request: [String: Any], _ result: String) -> String { "{\"id\":\(request["id"] ?? 0),\"ok\":true,\"result\":\(result)}" }
+func ok(_ request: [String: Any], _ result: String) -> String { "{\"id\":\(request["id"] ?? 0),\"ok\":true,\"result\":\(result)}" }
 
-private func answerLikeTheDaemon(_ request: [String: Any]) -> String? {
+func answerLikeTheDaemon(_ request: [String: Any]) -> String? {
     let params = request["params"] as? [String: Any]
     switch request["method"] as? String {
     case "ps": return ok(request, "[\(session)]")
@@ -77,14 +80,14 @@ private func answerLikeTheDaemon(_ request: [String: Any]) -> String? {
 }
 
 /// Runs `body` with a socket path in a new, short temporary folder, and removes the folder afterward.
-@MainActor private func withSocketPath(_ body: @MainActor (String) async throws -> Void) async throws {
+@MainActor func withSocketPath(_ body: @MainActor (String) async throws -> Void) async throws {
     var template = Array("/tmp/dracua-test-XXXXXX".utf8CString)
     let folder = try #require(mkdtemp(&template).map { String(cString: $0) })
     defer { try? FileManager.default.removeItem(atPath: folder) }
     try await body(folder + "/d.sock")
 }
 
-private func client(_ path: String, timeoutMs: UInt64 = 5_000) -> DaemonClient { DaemonClient(socketPath: path, timeoutMs: timeoutMs, doctorHelper: nil) }
+func client(_ path: String, timeoutMs: UInt64 = 5_000) -> DaemonClient { DaemonClient(socketPath: path, timeoutMs: timeoutMs, doctorHelper: nil) }
 
 @Suite @MainActor struct DracuaAppCoreSmokeTests {
     @Test func everyMethodMakesARoundTrip() async throws {

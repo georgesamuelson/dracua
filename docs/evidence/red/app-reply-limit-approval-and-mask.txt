@@ -1,0 +1,14 @@
+# 2026-12-30 (#19, Slice 2): three Slice 1 follow-ups in apps/Dracua. Each fix was taken out of a temporary
+# copy, with everything else in place, and the new tests were run with swift test --filter.
+
+## Reply limit skipped on the piece that holds the newline, no first countdown text, and no cleanup on close
+Test theLastPieceOfAnAnswerCountsTowardTheLimit(extra:) recorded an issue with 1 argument extra → 1 at ControllerTests.swift:52:26: Expectation failed: an error was expected but none was thrown and "[]" was returned
+Test theTimeLeftShowsAtOnceAndClosingStopsTheCountdown() recorded an issue at ControllerTests.swift:113:9: Expectation failed: shown == ["Expires in 30 s"] && approvals.isCountingDown
+Test theTimeLeftShowsAtOnceAndClosingStopsTheCountdown() recorded an issue at ControllerTests.swift:115:9: Expectation failed: !approvals.isCountingDown && approvals.pending.count == 1
+Test run with 6 tests in 2 suites failed after 0.614 seconds with 3 issues.
+
+## No bounds check in RedactionMask.black (PeekInTests, a frame with too few bytes)
+Swift/ContiguousArrayBuffer.swift:708: Fatal error: Index out of range
+
+## With the fixes
+Test run with 36 tests in 8 suites passed after 0.241 seconds.

@@ -1,0 +1,144 @@
+import Foundation
+import Testing
+@testable import DracuaAppCore
+
+/// A made-up child. It notes what was asked of it, and exits only when the test allows it.
+private final class FakeChild: HostedProcess, @unchecked Sendable {
+    private let lock = NSLock()
+    private let ignoresTerminate: Bool
+    private var running = true
+    private var seen: [String] = []
+
+    init(ignoresTerminate: Bool) { self.ignoresTerminate = ignoresTerminate }
+
+    var calls: [String] { lock.withLock { seen } }
+    var isRunning: Bool { lock.withLock { running } }
+    func terminate() { lock.withLock { seen.append("term"); if !ignoresTerminate { running = false } } }
+    func kill() { lock.withLock { seen.append("kill"); running = false } }
+    func waitForExit(seconds: Double) -> Bool { lock.withLock { seen.append("wait \(seconds)"); return !running } }
+}
+
+private final class FakeRunner: ProcessRunner, @unchecked Sendable {
+    let child: FakeChild
+    private let fails: Bool
+    private let lock = NSLock()
+    private var starts: [[String]] = []
+    private var exitHandler: (@Sendable (Int32) -> Void)?
+
+    init(ignoresTerminate: Bool = false, fails: Bool = false) {
+        child = FakeChild(ignoresTerminate: ignoresTerminate)
+        self.fails = fails
+    }
+
+    var launched: [[String]] { lock.withLock { starts } }
+
+    func run(_ program: URL, arguments: [String], onExit: @escaping @Sendable (Int32) -> Void) throws -> any HostedProcess {
+        lock.withLock { starts.append([program.path] + arguments); exitHandler = onExit }
+        if fails { throw DaemonError.failed("No permission to run it.") }
+        return child
+    }
+
+    func exit(_ status: Int32) { lock.withLock { exitHandler }?(status) }
+}
+
+@Suite @MainActor struct DaemonHostControllerTests {
+    private let helper = URL(fileURLWithPath: "/fake/Dracua.app/Contents/Helpers/dracua")
+
+    private func host(_ runner: any ProcessRunner, helper: URL?, live: Bool = false) -> DaemonHostController {
+        DaemonHostController(socketPath: "/fake/d.sock", helper: helper, runner: runner) { live }
+    }
+
+    @Test func itStartsOneChildAndEndsItOnQuit() async {
+        let runner = FakeRunner(), host = host(runner, helper: helper)
+        await host.start()
+        await host.start()
+        #expect(host.state == .running && host.problem == nil)
+        #expect(runner.launched == [[helper.path, "daemon", "--socket", "/fake/d.sock"]])
+
+        host.stop()
+        host.stop()
+        #expect(runner.child.calls == ["term", "wait 2.0"])
+        await host.start()
+        #expect(host.state == .stopped && runner.launched.count == 1)
+    }
+
+    @Test func aChildThatIgnoresTheRequestIsKilledAfterTheWait() async {
+        let runner = FakeRunner(ignoresTerminate: true), host = host(runner, helper: helper)
+        await host.start()
+        host.stop()
+        #expect(runner.child.calls == ["term", "wait 2.0", "kill", "wait 1.0"])
+    }
+
+    @Test func aDaemonThatAlreadyAnswersIsUsedAndNeverStopped() async throws {
+        try await withSocketPath { path in
+            let runner = FakeRunner()
+            let daemon = try FakeDaemon(path: path, answer: answerLikeTheDaemon)
+            let host = DaemonHostController(client: DaemonClient(socketPath: path, doctorHelper: helper), runner: runner)
+            await host.start()
+            host.stop()
+            #expect(runner.launched.isEmpty && runner.child.calls.isEmpty)
+            #expect(await DaemonHostController.answers(client(path)))
+            daemon.stop()
+            #expect(await DaemonHostController.answers(client(path)) == false)
+        }
+    }
+
+    @Test func aDaemonThatAnswersBadlyStillHoldsTheSocket() async throws {
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path) { _ in "not json" }
+            defer { daemon.stop() }
+            #expect(await DaemonHostController.answers(client(path)))
+        }
+    }
+
+    @Test func aMissingHelperIsReported() async {
+        let runner = FakeRunner(), host = host(runner, helper: nil)
+        await host.start()
+        #expect(host.state == .helperMissing && host.problem == "This copy of Dracua has no daemon inside it.")
+        #expect(runner.launched.isEmpty)
+
+        let status = StatusItemController(client: client("/fake/none.sock"), panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer })
+        await status.monitor.refresh()
+        status.hostProblem = host.problem
+        #expect(status.healthText == "The daemon is not running. This copy of Dracua has no daemon inside it.")
+    }
+
+    @Test func aFailedStartAndASurpriseExitAreReported() async {
+        let failing = host(FakeRunner(fails: true), helper: helper)
+        await failing.start()
+        #expect(failing.state == .failed("No permission to run it."))
+
+        let runner = FakeRunner(), host = host(runner, helper: helper)
+        await host.start()
+        await withCheckedContinuation { done in
+            host.onChange = { done.resume() }
+            runner.exit(9)
+        }
+        host.onChange = nil
+        #expect(host.state == .exited(9) && host.problem?.contains("status 9") == true)
+        host.stop()
+        #expect(runner.child.calls.isEmpty)
+    }
+
+    @Test func aQuitDuringTheCheckStartsNothing() async {
+        final class Box: @unchecked Sendable { @MainActor var host: DaemonHostController? }
+        let box = Box(), runner = FakeRunner()
+        let host = DaemonHostController(socketPath: "/fake/d.sock", helper: helper, runner: runner) {
+            await MainActor.run { box.host?.stop() }
+            return false
+        }
+        box.host = host
+        await host.start()
+        box.host = nil
+        #expect(host.state == .stopped && runner.launched.isEmpty)
+    }
+
+    /// The real runner, with a harmless system command in place of the daemon.
+    @Test func theSystemRunnerEndsARealChildFromTheMainThread() throws {
+        let child = try SystemProcessRunner().run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"]) { _ in }
+        #expect(child.isRunning && !child.waitForExit(seconds: 0))
+        child.terminate()
+        #expect(child.waitForExit(seconds: 5) && !child.isRunning)
+        #expect(throws: (any Error).self) { try SystemProcessRunner().run(URL(fileURLWithPath: "/nonexistent/dracua"), arguments: []) { _ in } }
+    }
+}

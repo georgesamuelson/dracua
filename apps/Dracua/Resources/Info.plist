@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>DracuaApp</string>
+	<string>Dracua</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.dracua.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

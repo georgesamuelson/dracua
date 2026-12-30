@@ -138,6 +138,7 @@ the code. No package may add a field the schema does not have.
 | G3-SCHEMA | The contract is well formed and its fixtures pass or fail as stated |
 | G3-MCP-SCHEMA | The three flattened MCP tool schemas match `contract/schema.json` and stay within the 18 KB `tools/list` budget |
 | G4-CABI | `include/dracua_abi.h` is pure C11, staticlib and cdylib exports agree, and the C11 smoke test passes |
+| G4-APP-BUNDLE | `apps/Dracua` has no outside dependency or automation code, its Swift tests pass, and a temporary signed bundle verifies |
 | BLOOD-TESTS | `blood test` passed, with at least one test |
 | X1-LICENSES | MIT at the root, and only local or permissive dependencies |
 | X2-KEYS | No secret-shaped name or string |

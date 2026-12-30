@@ -39,6 +39,7 @@ FFI="bash scripts/gate/ffi-macos.sh"
 FFI_WIN="bash scripts/gate/ffi-windows.sh"
 FFI_LINUX="bash scripts/gate/ffi-linux.sh"
 CABI="bash scripts/gate/cabi-check.sh"
+APP_BUNDLE="bash scripts/gate/app-bundle.sh"
 SCHEMA="node scripts/gate/schema-check.mjs"
 MCP_SCHEMA="node scripts/gate/mcp-schema-check.mjs"
 TALLY="bash scripts/gate/tally-blood-tests.sh"
@@ -54,6 +55,7 @@ passes G2-FFI-LINUX $FFI_LINUX
 passes G3-SCHEMA $SCHEMA
 passes G3-MCP-SCHEMA $MCP_SCHEMA
 passes G4-CABI $CABI
+passes G4-APP-BUNDLE $APP_BUNDLE
 passes X1-LICENSES $LIC
 passes X2-KEYS $SCAN
 for mode in us-english oxford hygiene stale; do passes "doc-hygiene $mode" $DOC $mode; done
@@ -134,6 +136,20 @@ fresh; sed -i '' 's|#include <stdint.h>|#include <stdint.h>\n#include <stdio.h>|
 catches "disallowed header include in dracua_abi.h" "may include only stddef.h and stdint.h" $CABI
 fresh; sed -i '' 's/@export("dracua_redact_json")/@export("dracua_redact_json_renamed")/' packages/cabi/cabi.blood
 catches "C ABI export symbol mismatch" "disagree on ABI symbols" $CABI
+
+# G4-APP-BUNDLE
+fresh; plutil -remove LSUIElement apps/Dracua/Resources/Info.plist
+catches "missing LSUIElement in the app's Info.plist" "LSUIElement must be true" $APP_BUNDLE
+fresh; echo 'let leaked: AXUIElement? = nil' >> apps/Dracua/Sources/DracuaAppCore/Support.swift
+catches "automation API leaked into the app" "must hold no automation code" $APP_BUNDLE
+fresh; sed -i '' 's/codesign --force --timestamp=none/codesign --force --deep --timestamp=none/' apps/Dracua/Scripts/build-app.sh
+catches "--deep signing in build-app.sh" "never with --deep" $APP_BUNDLE
+fresh; sed -i '' 's|Contents/Helpers/dracua|Contents/MacOS/dracua|' apps/Dracua/Scripts/build-app.sh
+catches "command line placed next to the app's own program" "must put the command line in Contents/Helpers" $APP_BUNDLE
+fresh; sed -i '' 's|^    targets: \[|    dependencies: [.package(url: "https://example.invalid/x", from: "1.0.0")],\n    targets: [|' apps/Dracua/Package.swift
+catches "outside dependency in Package.swift" "has an outside dependency" $APP_BUNDLE
+fresh; sed -i '' 's/guard reply.count + (end ?? n) <=/guard end != nil || reply.count + n <=/' apps/Dracua/Sources/DracuaAppCore/DaemonClient.swift
+catches "failing Swift test (reply limit skipped on the last piece)" "Swift tests failed" $APP_BUNDLE
 
 # BLOOD-TESTS
 printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n' > "$TMP/good.log"

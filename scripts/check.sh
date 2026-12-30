@@ -62,6 +62,7 @@ run_row G2-FFI-LINUX ffi-linux.log bash scripts/gate/ffi-linux.sh
 run_row G3-SCHEMA schema.log node scripts/gate/schema-check.mjs
 run_row G3-MCP-SCHEMA mcp-schema.log node scripts/gate/mcp-schema-check.mjs
 run_row G4-CABI cabi.log bash scripts/gate/cabi-check.sh
+run_row G4-APP-BUNDLE app-bundle.log bash scripts/gate/app-bundle.sh
 
 if [ -n "$have" ]; then
   "$BLOOD_BIN" test > "$OUT/blood-tests.log" 2>&1
