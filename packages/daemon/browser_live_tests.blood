@@ -45,6 +45,102 @@ priv fn build_many_nodes_ax() -> str {
     std.text.join(parts, "")
 }
 
+priv fn live_test_cdp_send(
+    method: str,
+    params_json: str
+) -> Result<str, dracua.core.RefusalCode> needs { LiveBrowserTestBus } {
+    let st = LiveBrowserTestBus.load()
+    st.cdp_calls.push("$method $params_json")
+    if method == "Accessibility.getFullAXTree" {
+        let many = st.many_nodes
+        let go_label = if st.clicked_go { "Done" } else { "Continue" }
+        let hover_label = if st.hovered { "Hovered" } else { "Hover Target" }
+        let sel_label = if st.selected { "Option B" } else { "Option A" }
+        let name_val = st.typed_name.clone()
+        LiveBrowserTestBus.store(st)
+        if many { return .Ok(build_many_nodes_ax()) }
+        return .Ok(std.text.join([
+            "{\"nodes\":["
+            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Live Form\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"],\"backendDOMNodeId\":700},"
+            "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":\"$name_val\"},\"backendDOMNodeId\":701},"
+            "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$go_label\"},\"backendDOMNodeId\":702},"
+            "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$sel_label\"},\"backendDOMNodeId\":703},"
+            "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"name\":{\"type\":\"computedString\",\"value\":\"$hover_label\"},\"backendDOMNodeId\":704},"
+            "{\"nodeId\":\"6\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Submit Form\"},\"backendDOMNodeId\":705},"
+            "{\"nodeId\":\"7\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Hidden\"},\"backendDOMNodeId\":706}"
+            "]}"
+        ], ""))
+    }
+    if method == "DOM.getDocument" {
+        LiveBrowserTestBus.store(st)
+        return .Ok("{\"root\":{\"nodeId\":1,\"backendNodeId\":700}}")
+    }
+    if method == "DOM.querySelector" {
+        LiveBrowserTestBus.store(st)
+        if params_json.contains("\"#name\"") { return .Ok("{\"nodeId\":21}") }
+        if params_json.contains("\"#go\"") { return .Ok("{\"nodeId\":22}") }
+        if params_json.contains("\"#choice\"") { return .Ok("{\"nodeId\":23}") }
+        if params_json.contains("\"#tip\"") { return .Ok("{\"nodeId\":24}") }
+        if params_json.contains("\"#submit\"") { return .Ok("{\"nodeId\":25}") }
+        return .Ok("{\"nodeId\":0}")
+    }
+    if method == "DOM.describeNode" {
+        LiveBrowserTestBus.store(st)
+        if params_json.contains("\"nodeId\":21") { return .Ok("{\"node\":{\"backendNodeId\":701}}") }
+        if params_json.contains("\"nodeId\":22") { return .Ok("{\"node\":{\"backendNodeId\":702}}") }
+        if params_json.contains("\"nodeId\":23") { return .Ok("{\"node\":{\"backendNodeId\":703}}") }
+        if params_json.contains("\"nodeId\":24") { return .Ok("{\"node\":{\"backendNodeId\":704}}") }
+        if params_json.contains("\"nodeId\":25") { return .Ok("{\"node\":{\"backendNodeId\":705}}") }
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if method == "DOM.getBoxModel" {
+        st.box_queries += 1
+        LiveBrowserTestBus.store(st)
+        if params_json.contains("706") { return .Err(.BrowserCdpUnavailable) }
+        if params_json.contains("702") { return .Ok("{\"model\":{\"content\":[]}}") }
+        if params_json.contains("703") {
+            return .Ok("{\"model\":{\"content\":[10,120,110,120,110,150,10,150]}}")
+        }
+        if params_json.contains("704") {
+            return .Ok("{\"model\":{\"content\":[10,170,110,170,110,190,10,190]}}")
+        }
+        return .Ok("{\"model\":{\"content\":[10,20,110,20,110,50,10,50]}}")
+    }
+    if method == "DOM.getContentQuads" {
+        LiveBrowserTestBus.store(st)
+        if params_json.contains("702") {
+            return .Ok("{\"quads\":[[15,70,135,70,135,106,15,106]]}")
+        }
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if method == "Input.dispatchMouseEvent" {
+        if params_json.contains("\"mouseMoved\"") { st.hovered = true }
+        if params_json.contains("\"mouseReleased\"") {
+            if params_json.contains("\"y\":88") { st.clicked_go = true }
+            if params_json.contains("\"y\":135") { st.selected = true }
+        }
+        LiveBrowserTestBus.store(st)
+        return .Ok("{}")
+    }
+    if method == "Input.insertText" {
+        if (try std.json.Value.parse(params_json)) is .Ok(v) {
+            if (try v.get("text")) is .Ok(tv) {
+                if tv.as_str() is .Some(t) { st.typed_name = t }
+            }
+        }
+        LiveBrowserTestBus.store(st)
+        return .Ok("{}")
+    }
+    LiveBrowserTestBus.store(st)
+    .Ok("{}")
+}
+
+priv layer LiveTestCdpTransport: dracua.core.CdpTransport needs { LiveBrowserTestBus } {
+    fn send_cdp(_target_id: str, method: str, params_json: str) -> Result<str, dracua.core.RefusalCode> {
+        live_test_cdp_send(method, params_json)
+    }
+}
+
 priv layer LiveTestBrowserLauncher: BrowserLauncher needs { LiveBrowserTestBus, std.sys.Fs } {
     fn launch(
         _binary: str,
@@ -83,90 +179,37 @@ priv layer LiveTestBrowserLauncher: BrowserLauncher needs { LiveBrowserTestBus, 
         params_json: str,
         _timeout_ms: u64
     ) -> Result<str, dracua.core.RefusalCode> {
-        let st = LiveBrowserTestBus.load()
-        st.cdp_calls.push("$method $params_json")
-        if method == "Accessibility.getFullAXTree" {
-            let many = st.many_nodes
-            let go_label = if st.clicked_go { "Done" } else { "Continue" }
-            let hover_label = if st.hovered { "Hovered" } else { "Hover Target" }
-            let sel_label = if st.selected { "Option B" } else { "Option A" }
-            let name_val = st.typed_name.clone()
-            LiveBrowserTestBus.store(st)
-            if many { return .Ok(build_many_nodes_ax()) }
-            return .Ok(std.text.join([
-                "{\"nodes\":["
-                "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Live Form\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"],\"backendDOMNodeId\":700},"
-                "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":\"$name_val\"},\"backendDOMNodeId\":701},"
-                "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$go_label\"},\"backendDOMNodeId\":702},"
-                "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$sel_label\"},\"backendDOMNodeId\":703},"
-                "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"name\":{\"type\":\"computedString\",\"value\":\"$hover_label\"},\"backendDOMNodeId\":704},"
-                "{\"nodeId\":\"6\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Submit Form\"},\"backendDOMNodeId\":705},"
-                "{\"nodeId\":\"7\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Hidden\"},\"backendDOMNodeId\":706}"
-                "]}"
-            ], ""))
+        live_test_cdp_send(method, params_json)
+    }
+
+    fn cdp_resolve_selector(
+        ws_url: str,
+        _tab_id: Option<str>,
+        selector: str,
+        _timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode> {
+        let _ = dracua.core.validate_cdp_ws_url(ws_url)?
+        provide { LiveTestCdpTransport } {
+            dracua.core.cdp_resolve_selector("live-test", selector)
         }
-        if method == "DOM.getDocument" {
-            LiveBrowserTestBus.store(st)
-            return .Ok("{\"root\":{\"nodeId\":1,\"backendNodeId\":700}}")
-        }
-        if method == "DOM.querySelector" {
-            LiveBrowserTestBus.store(st)
-            if params_json.contains("\"#name\"") { return .Ok("{\"nodeId\":21}") }
-            if params_json.contains("\"#go\"") { return .Ok("{\"nodeId\":22}") }
-            if params_json.contains("\"#choice\"") { return .Ok("{\"nodeId\":23}") }
-            if params_json.contains("\"#tip\"") { return .Ok("{\"nodeId\":24}") }
-            if params_json.contains("\"#submit\"") { return .Ok("{\"nodeId\":25}") }
-            return .Ok("{\"nodeId\":0}")
-        }
-        if method == "DOM.describeNode" {
-            LiveBrowserTestBus.store(st)
-            if params_json.contains("\"nodeId\":21") { return .Ok("{\"node\":{\"backendNodeId\":701}}") }
-            if params_json.contains("\"nodeId\":22") { return .Ok("{\"node\":{\"backendNodeId\":702}}") }
-            if params_json.contains("\"nodeId\":23") { return .Ok("{\"node\":{\"backendNodeId\":703}}") }
-            if params_json.contains("\"nodeId\":24") { return .Ok("{\"node\":{\"backendNodeId\":704}}") }
-            if params_json.contains("\"nodeId\":25") { return .Ok("{\"node\":{\"backendNodeId\":705}}") }
-            return .Err(.BrowserCdpUnavailable)
-        }
-        if method == "DOM.getBoxModel" {
-            st.box_queries += 1
-            LiveBrowserTestBus.store(st)
-            if params_json.contains("706") { return .Err(.BrowserCdpUnavailable) }
-            if params_json.contains("702") { return .Ok("{\"model\":{\"content\":[]}}") }
-            if params_json.contains("703") {
-                return .Ok("{\"model\":{\"content\":[10,120,110,120,110,150,10,150]}}")
-            }
-            if params_json.contains("704") {
-                return .Ok("{\"model\":{\"content\":[10,170,110,170,110,190,10,190]}}")
-            }
-            return .Ok("{\"model\":{\"content\":[10,20,110,20,110,50,10,50]}}")
-        }
-        if method == "DOM.getContentQuads" {
-            LiveBrowserTestBus.store(st)
-            if params_json.contains("702") {
-                return .Ok("{\"quads\":[[15,70,135,70,135,106,15,106]]}")
-            }
-            return .Err(.BrowserCdpUnavailable)
-        }
-        if method == "Input.dispatchMouseEvent" {
-            if params_json.contains("\"mouseMoved\"") { st.hovered = true }
-            if params_json.contains("\"mouseReleased\"") {
-                if params_json.contains("\"y\":88") { st.clicked_go = true }
-                if params_json.contains("\"y\":135") { st.selected = true }
-            }
-            LiveBrowserTestBus.store(st)
-            return .Ok("{}")
-        }
-        if method == "Input.insertText" {
-            if (try std.json.Value.parse(params_json)) is .Ok(v) {
-                if (try v.get("text")) is .Ok(tv) {
-                    if tv.as_str() is .Some(t) { st.typed_name = t }
+    }
+
+    fn cdp_fetch_boxes(
+        ws_url: str,
+        _tab_id: Option<str>,
+        backend_ids: Vec<u64>,
+        _timeout_ms: u64
+    ) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> {
+        let _ = dracua.core.validate_cdp_ws_url(ws_url)?
+        let boxes: Vec<CdpElementBox> = []
+        provide { LiveTestCdpTransport } {
+            for bid in backend_ids {
+                if dracua.core.cdp_fetch_element_box("live-test", bid) is .Some(rect) {
+                    boxes.push(CdpElementBox { element_id: bid, rect: rect })
                 }
             }
-            LiveBrowserTestBus.store(st)
-            return .Ok("{}")
         }
-        LiveBrowserTestBus.store(st)
-        .Ok("{}")
+        .Ok(boxes)
     }
 }
 

@@ -128,6 +128,18 @@ pub service BrowserLauncher {
         params_json: str,
         timeout_ms: u64
     ) -> Result<str, dracua.core.RefusalCode>;
+    fn cdp_resolve_selector(
+        ws_url: str,
+        tab_id: Option<str>,
+        selector: str,
+        timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode>;
+    fn cdp_fetch_boxes(
+        ws_url: str,
+        tab_id: Option<str>,
+        backend_ids: Vec<u64>,
+        timeout_ms: u64
+    ) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode>;
 }
 
 /// Signal delivery primitive used to test the bounded SIGTERM-before-SIGKILL grace window deterministically.
@@ -365,6 +377,24 @@ pub layer LiveBrowserLauncher: BrowserLauncher needs {
     ) -> Result<str, dracua.core.RefusalCode> {
         cdp_send_to_page_with_timeout(ws_url, tab_id, method, params_json, timeout_ms)
     }
+
+    fn cdp_resolve_selector(
+        ws_url: str,
+        tab_id: Option<str>,
+        selector: str,
+        timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode> {
+        cdp_resolve_selector_on_page_with_timeout(ws_url, tab_id, selector, timeout_ms)
+    }
+
+    fn cdp_fetch_boxes(
+        ws_url: str,
+        tab_id: Option<str>,
+        backend_ids: Vec<u64>,
+        timeout_ms: u64
+    ) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> {
+        cdp_fetch_boxes_on_page_with_timeout(ws_url, tab_id, backend_ids, timeout_ms)
+    }
 }
 
 /// Safe no-op `BrowserLauncher` for tests that do not exercise browser spawning.
@@ -389,6 +419,22 @@ pub layer NoopBrowserLauncher: BrowserLauncher {
         _params_json: str,
         _timeout_ms: u64
     ) -> Result<str, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+    fn cdp_resolve_selector(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _selector: str,
+        _timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+    fn cdp_fetch_boxes(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _backend_ids: Vec<u64>,
+        _timeout_ms: u64
+    ) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> {
         .Err(.BrowserCdpUnavailable)
     }
 }

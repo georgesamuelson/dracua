@@ -84,6 +84,24 @@ priv layer FakeBrowserLauncher: BrowserLauncher needs { FakeLauncherBus, std.sys
     ) -> Result<str, dracua.core.RefusalCode> {
         .Err(.BrowserCdpUnavailable)
     }
+
+    fn cdp_resolve_selector(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _selector: str,
+        _timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+
+    fn cdp_fetch_boxes(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _backend_ids: Vec<u64>,
+        _timeout_ms: u64
+    ) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
 }
 
 priv fn launcher_manifest(label: str) -> dracua.core.CapabilityManifest {

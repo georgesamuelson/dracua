@@ -1157,31 +1157,37 @@ pub fn cdp_fetch_element_box(
     .None
 }
 
-/// Resolves a CSS selector on a CDP target via `DOM.getDocument(depth: 0)` ->
-/// `DOM.querySelector(rootNodeId, selector)` -> `DOM.describeNode(nodeId)` -> `backendNodeId`.
-pub fn cdp_resolve_selector(
-    target_id: str,
-    selector: str
-) -> Result<u64, RefusalCode> needs { CdpTransport } {
+/// Validates and trims a CSS selector for CDP DOM resolution.
+pub fn validate_cdp_selector(selector: str) -> Result<str, RefusalCode> {
     let trimmed = selector.trim()
     if trimmed.is_empty() || trimmed.len() > 2_048 || trimmed.contains("\0") {
         return .Err(.InvalidCoordinates)
     }
-    let doc_json = cdp_send_cmd(target_id, cdp_dom_get_document(1, 0))?
-    let .Ok(doc) = try std.json.decode<DomDocumentResponse>(doc_json) else {
+    .Ok(trimmed)
+}
+
+/// Parses the root `nodeId` from a CDP `DOM.getDocument` JSON reply.
+pub fn parse_dom_document_root_node_id(result_json: str) -> Result<u64, RefusalCode> {
+    let .Ok(doc) = try std.json.decode<DomDocumentResponse>(result_json) else {
         return .Err(.BrowserCdpUnavailable)
     }
     let .Some(root) = doc.root else { return .Err(.BrowserCdpUnavailable) }
     if root.nodeId == 0 { return .Err(.BrowserCdpUnavailable) }
+    .Ok(root.nodeId)
+}
 
-    let q_json = cdp_send_cmd(target_id, cdp_dom_query_selector(2, root.nodeId, trimmed))?
-    let .Ok(q) = try std.json.decode<DomQuerySelectorResponse>(q_json) else {
+/// Parses the matched `nodeId` from a CDP `DOM.querySelector` JSON reply (`0` -> `StaleElementToken`).
+pub fn parse_dom_query_selector_node_id(result_json: str) -> Result<u64, RefusalCode> {
+    let .Ok(q) = try std.json.decode<DomQuerySelectorResponse>(result_json) else {
         return .Err(.BrowserCdpUnavailable)
     }
     if q.nodeId == 0 { return .Err(.StaleElementToken) }
+    .Ok(q.nodeId)
+}
 
-    let desc_json = cdp_send_cmd(target_id, cdp_dom_describe_node(3, q.nodeId))?
-    let .Ok(desc) = try std.json.decode<DomDescribeNodeResponse>(desc_json) else {
+/// Parses a valid non-synthetic `backendNodeId` from a CDP `DOM.describeNode` JSON reply.
+pub fn parse_dom_describe_backend_node_id(result_json: str) -> Result<u64, RefusalCode> {
+    let .Ok(desc) = try std.json.decode<DomDescribeNodeResponse>(result_json) else {
         return .Err(.BrowserCdpUnavailable)
     }
     let .Some(node) = desc.node else { return .Err(.StaleElementToken) }
@@ -1189,6 +1195,23 @@ pub fn cdp_resolve_selector(
         return .Err(.UnsupportedAction)
     }
     .Ok(node.backendNodeId)
+}
+
+/// Resolves a CSS selector on a CDP target via `DOM.getDocument(depth: 0)` ->
+/// `DOM.querySelector(rootNodeId, selector)` -> `DOM.describeNode(nodeId)` -> `backendNodeId`.
+pub fn cdp_resolve_selector(
+    target_id: str,
+    selector: str
+) -> Result<u64, RefusalCode> needs { CdpTransport } {
+    let trimmed = validate_cdp_selector(selector)?
+    let doc_json = cdp_send_cmd(target_id, cdp_dom_get_document(1, 0))?
+    let root_node_id = parse_dom_document_root_node_id(doc_json)?
+
+    let q_json = cdp_send_cmd(target_id, cdp_dom_query_selector(2, root_node_id, trimmed))?
+    let node_id = parse_dom_query_selector_node_id(q_json)?
+
+    let desc_json = cdp_send_cmd(target_id, cdp_dom_describe_node(3, node_id))?
+    parse_dom_describe_backend_node_id(desc_json)
 }
 
 priv fn cdp_resolve_element_coords(
