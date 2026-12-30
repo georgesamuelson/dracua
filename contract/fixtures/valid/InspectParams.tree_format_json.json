@@ -1,0 +1,7 @@
+{
+  "target": {
+    "kind": "window",
+    "app_bundle_id": "com.apple.TextEdit"
+  },
+  "tree_format": "json"
+}

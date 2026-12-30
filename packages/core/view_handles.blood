@@ -365,20 +365,56 @@ pub fn resolve_bound_target(
     .Err(.StaleElementToken)
 }
 
-/// Finds the live element a token names. Any doubt is a refusal, never a guess at a similar element.
+/// Finds the live element a token names. When `require_revision` is true, any `live_revision`
+/// mismatch fails closed with `StaleElementToken`. Otherwise, once window identity and bounds have
+/// been verified, the token resolves if and only if `same_element(known, e)` matches exactly one
+/// live element; zero or multiple matches always fail closed with `StaleElementToken`.
+pub fn resolve_element_checked(
+    bound: ViewBinding,
+    element_token: str,
+    live_revision: u64,
+    live: Vec<UIElement>,
+    require_revision: bool
+) -> Result<UIElement, RefusalCode> {
+    if require_revision && live_revision != bound.tree_revision { return .Err(.StaleElementToken) }
+    let target: Option<ElementIdentity> = .None
+    for known in bound.elements {
+        if known.element_token == element_token {
+            if target.is_some() { return .Err(.StaleElementToken) }
+            target = .Some(known.clone())
+        }
+    }
+    let .Some(known) = target else { return .Err(.StaleElementToken) }
+    let matched: Option<UIElement> = .None
+    for e in live {
+        if same_element(known, e) {
+            if matched.is_some() { return .Err(.StaleElementToken) }
+            matched = .Some(e.clone())
+        }
+    }
+    match matched {
+        .Some(e) => .Ok(e),
+        .None => .Err(.StaleElementToken),
+    }
+}
+
+/// Finds the live element a token names across unrelated live-tree churn or truncation deltas.
+/// Requires an unambiguous exact match on `same_element(known, e)`; any doubt is a refusal.
 pub fn resolve_element(
     bound: ViewBinding,
     element_token: str,
     live_revision: u64,
     live: Vec<UIElement>
 ) -> Result<UIElement, RefusalCode> {
-    if live_revision != bound.tree_revision { return .Err(.StaleElementToken) }
-    for known in bound.elements {
-        if known.element_token == element_token {
-            for e in live {
-                if same_element(known, e) { return .Ok(e.clone()) }
-            }
-        }
-    }
-    .Err(.StaleElementToken)
+    resolve_element_checked(bound, element_token, live_revision, live, false)
+}
+
+/// Finds the live element a token names and requires an exact `live_revision == bound.tree_revision` match.
+pub fn resolve_element_strict(
+    bound: ViewBinding,
+    element_token: str,
+    live_revision: u64,
+    live: Vec<UIElement>
+) -> Result<UIElement, RefusalCode> {
+    resolve_element_checked(bound, element_token, live_revision, live, true)
 }

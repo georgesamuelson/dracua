@@ -136,7 +136,16 @@ test "inspect returns a view for the owner and an envelope for anyone else" {
         }
         assert view.session_label == "qa"
         assert view.session_id == id
-        assert !view.elements.is_empty()
+        assert view.tree_format == .Some(.Compact)
+        assert view.elements.is_empty()
+        assert (view.tree_text ?? "").contains("[1] button \"Save\"")
+        let .Ok(view_json) = handle_inspect(
+            mut st, id, MINE, window(), dracua.core.SnapshotOptions { tree_format: .Json }
+        ) else {
+            fail std.NotFound {}
+        }
+        assert view_json.tree_format == .Some(.Json)
+        assert !view_json.elements.is_empty()
         let .Err(e) = handle_inspect(mut st, id, THEIRS, window(), dracua.core.SnapshotOptions {}) else {
             fail std.NotFound {}
         }

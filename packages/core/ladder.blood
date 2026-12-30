@@ -16,6 +16,9 @@ pub struct ActionCall {
     pub steps: Vec<ActionStep>
     pub view_id: Option<str> = .None
     pub capture_id: Option<str> = .None
+    /// Internal core flag: when true, element-targeted steps also require `before.revision == bound.tree_revision`
+    /// (not yet exposed as a wire request field).
+    pub strict_revision: bool = false
 }
 
 /// The first of two optional texts that is there.
@@ -46,6 +49,14 @@ priv fn is_pointer(op: ActionOp) -> bool {
 }
 
 priv fn is_keyboard(op: ActionOp) -> bool { op is .Type | .Key | .KeyCombo }
+
+/// Whether a step must pin the exact tree revision even when it names an element.
+/// Keyboard steps route to whichever control holds focus, and explicit coordinates land on
+/// whatever now sits under that point, so neither is safe across live-tree drift.
+priv fn step_requires_strict_revision(step: ActionStep, strict: bool) -> bool {
+    strict || is_keyboard(step.op) || step.x.is_some() || step.y.is_some()
+        || step.to_x.is_some() || step.to_y.is_some()
+}
 
 priv fn select_rung_with_guest_hid(
     step: ActionStep,
@@ -332,7 +343,7 @@ priv fn step_is_destructive(
             }
         }
     }
-    if element.is_none() && at.is_none() && (step.op == .Key || step.op == .KeyCombo) {
+    if at.is_none() && (step.op == .Key || step.op == .KeyCombo) {
         if step.key is .Some(k) {
             if key_activates_focus(k) {
                 if tree.focus_element_id is .Some(fid) {
@@ -371,6 +382,8 @@ priv struct StepScope {
     bound: ViewBinding
     /// False for a call that brought only an image, which says nothing about the tree.
     revision_bound: bool
+    /// Internal core flag propagated from `ActionCall.strict_revision` to require exact tree revisions on element-targeted steps.
+    strict_revision: bool = false
     capture: Option<CaptureBinding>
     step_count: u64
     /// Optional monotonic deadline inherited from a bounded `ScriptCall`.
@@ -524,7 +537,10 @@ priv fn run_step_inner(
         match resolve_bound_target(bound, step.element_token, step.element_id) {
             .Ok(.Some(ident)) => {
                 bound_ax_ident = .Some(ident.clone())
-                match resolve_element(bound, ident.element_token, before.revision, before.elements) {
+                match resolve_element_checked(
+                    bound, ident.element_token, before.revision, before.elements,
+                    step_requires_strict_revision(step, scope.strict_revision)
+                ) {
                     .Ok(e) => { element = .Some(e.clone()) }
                     .Err(code) => { return refuse(code, .Token, .BrowserCdp, surface, label) }
                 }
@@ -550,7 +566,10 @@ priv fn run_step_inner(
         match resolve_bound_target(bound, step.element_token, step.element_id) {
             .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
             .Ok(.Some(ident)) => {
-                match resolve_element(bound, ident.element_token, before.revision, before.elements) {
+                match resolve_element_checked(
+                    bound, ident.element_token, before.revision, before.elements,
+                    step_requires_strict_revision(step, scope.strict_revision)
+                ) {
                     .Ok(e) => { element = .Some(e.clone()) }
                     .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
                 }
@@ -1153,7 +1172,11 @@ priv fn execute_batch_inner(
     }
 
     let scope = StepScope {
-        bound: view, revision_bound: view_id.is_some(), capture: capture, step_count: call.steps.len()
+        bound: view
+        revision_bound: view_id.is_some()
+        strict_revision: call.strict_revision
+        capture: capture
+        step_count: call.steps.len()
     }
     let results: Vec<StepResult> = []
     let completed: u64 = 0

@@ -84,6 +84,7 @@ pub struct StopResult {
 @derive(Eq, Show, std.Json)
 pub struct InspectParams {
     pub target: dracua.core.TargetSelector
+    @std.Json(omit_empty) pub tree_format: Option<dracua.core.TreeFormat> = .None
 }
 
 /// Parameters for the `capture` method.
@@ -381,9 +382,8 @@ pub fn dispatch_ipc(
             .Ok(found) => found,
             .Err(env) => { return env_err(id, env) }
         }
-        return match handle_inspect(
-            mut st, sid, req.caller_token ?? "", params.target, dracua.core.SnapshotOptions {}
-        ) {
+        let options = dracua.core.SnapshotOptions { tree_format: params.tree_format ?? .Compact }
+        return match handle_inspect(mut st, sid, req.caller_token ?? "", params.target, options) {
             .Ok(view) => ok_resp(id, std.json.encode(view)),
             .Err(env) => env_err(id, env),
         }

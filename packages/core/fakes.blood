@@ -11,6 +11,7 @@ pub enum FakeEffect {
     SetValue { element_id: u64, value: str }
     SetChecked { element_id: u64, state: CheckState }
     AddElement { element: UIElement }
+    AddFocused { element: UIElement }
     RemoveElement { element_id: u64 }
     MoveWindow { dx: f64, dy: f64 }
     CloseWindow
@@ -72,6 +73,11 @@ pub fn FakeWorld.apply(mut w: FakeWorld, effect: FakeEffect) {
         }
         .AddElement { element } => {
             w.tree.elements.push(element.clone())
+            w.tree.revision += 1
+        }
+        .AddFocused { element } => {
+            w.tree.elements.push(element.clone())
+            w.tree.focus_element_id = .Some(element.element_id)
             w.tree.revision += 1
         }
         .RemoveElement { element_id } => {

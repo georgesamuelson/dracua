@@ -1996,6 +1996,14 @@
           "type": "boolean",
           "default": false
         },
+        "tree_format": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "json"
+          ],
+          "default": "compact"
+        },
         "window_frame": {
           "$ref": "#/$defs/NormalizedRect"
         },
@@ -2343,6 +2351,14 @@
       "properties": {
         "target": {
           "$ref": "#/$defs/TargetSelector"
+        },
+        "tree_format": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "json"
+          ],
+          "default": "compact"
         }
       }
     },

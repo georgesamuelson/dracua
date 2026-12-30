@@ -13,6 +13,7 @@ pub struct SnapshotOptions {
     pub time_budget_ms: u64 = 100
     pub max_chars: u64 = 8000
     pub include_bounds: bool = false
+    pub tree_format: TreeFormat = .Compact
 }
 
 /// The walk limits for a read, held inside the contract's ranges.
@@ -184,7 +185,7 @@ pub fn take_snapshot(
             if used > 0 { text.push("\n") }
             text.push(line)
             used += cost
-            shown.push(safe)
+            if options.tree_format == .Json { shown.push(safe) }
         }
     }
     let serial = bound.view_id.split(".")
@@ -208,7 +209,7 @@ pub fn take_snapshot(
         ax_coverage: .Some(tree.ax_coverage)
         echo_risk: .Some(surface_may_echo(known))
         focus_element_id: tree.focus_element_id
-        tree_format: .Some(.Compact)
+        tree_format: .Some(options.tree_format)
         tree_text: .Some(text)
         tree_chars: .Some(used)
         truncated: tree.truncated || cut

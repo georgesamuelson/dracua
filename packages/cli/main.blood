@@ -49,6 +49,7 @@ priv const USAGE: str = """
       ps      [--socket <path>] [--json]
               List live sessions from the daemon or this process.
       inspect --session <label> --app <bundle_id> [--window-id <id>]
+              [--tree-format compact|json] [--elements]
               [--screenshot never|auto|always] [--token <token>] [--socket <path>] [--json]
               Read one window as a short list of elements.
       capture --session <label> --app <bundle_id> [--max-edge 1280]
@@ -89,6 +90,9 @@ priv struct Options {
     panic: bool = false
     app: Option<str> = .None
     window_id: Option<u64> = .None
+    tree_format: dracua.core.TreeFormat = .Compact
+    tree_format_explicit: bool = false
+    elements: bool = false
     screenshot: dracua.core.ScreenshotPolicy = .Never
     max_edge: u64 = 1280
     json: bool = false
@@ -132,6 +136,10 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
             o.panic = true
             continue
         }
+        if flag == "--elements" {
+            o.elements = true
+            continue
+        }
         if i >= args.len() || args[i].starts_with("--") { return .Err("$flag needs a value") }
         let value = args[i].clone()
         i += 1
@@ -154,6 +162,12 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
             o.app = .Some(value)
         } else if flag == "--window-id" {
             o.window_id = .Some(whole_number(flag, value)?)
+        } else if flag == "--tree-format" {
+            let .Ok(fmt) = try std.json.decode<dracua.core.TreeFormat>(std.json.encode(value)) else {
+                return .Err("--tree-format is compact or json")
+            }
+            o.tree_format = fmt
+            o.tree_format_explicit = true
         } else if flag == "--max-edge" {
             o.max_edge = whole_number(flag, value)?
         } else {
@@ -489,6 +503,10 @@ priv fn inspect(
 } fails { std.sys.IoError } {
     let .Some(label) = o.session else { return command_error("inspect", "--session is required") }
     let .Some(app) = o.app else { return command_error("inspect", "--app is required") }
+    if o.elements && o.tree_format_explicit && o.tree_format == .Compact {
+        return command_error("inspect", "--elements cannot be combined with --tree-format compact")
+    }
+    let tree_format = if o.elements { dracua.core.TreeFormat.Json } else { o.tree_format }
     if o.screenshot != .Never {
         std.sys.Stdio.eprintln("dracua inspect: text only for now, so no image is attached; use 'dracua capture'")
     }
@@ -499,7 +517,9 @@ priv fn inspect(
             method: "inspect"
             session_label: .Some(label.clone())
             caller_token: .Some(resolve_token(o, caller))
-            params: std.json.encode(dracua.daemon.InspectParams { target: window_target(app, o.window_id) })
+            params: std.json.encode(dracua.daemon.InspectParams {
+                target: window_target(app, o.window_id), tree_format: .Some(tree_format)
+            })
         }
         return match dracua.daemon.ipc_call(target.path, req) {
             .Err(msg) => command_error("inspect", msg),
@@ -516,7 +536,7 @@ priv fn inspect(
     match bind_session(store, label, .None) {
         .Err(e) => print_refusal(e, o.json)?,
         .Ok(id) => {
-            let options = dracua.core.SnapshotOptions {}
+            let options = dracua.core.SnapshotOptions { tree_format: tree_format }
             match dracua.daemon.handle_inspect(mut store, id, caller, window_target(app, o.window_id), options) {
                 .Err(e) => print_refusal(e, o.json)?,
                 .Ok(view) => {
@@ -727,7 +747,10 @@ priv fn run_with_mode(
     } else if verb == "ps" {
         ["--socket", "--json"]
     } else if verb == "inspect" {
-        ["--session", "--app", "--window-id", "--screenshot", "--token", "--socket", "--json"]
+        [
+            "--session", "--app", "--window-id", "--tree-format", "--elements", "--screenshot", "--token", "--socket"
+            "--json"
+        ]
     } else if verb == "capture" {
         ["--session", "--app", "--max-edge", "--token", "--socket", "--json"]
     } else if verb == "act" {
