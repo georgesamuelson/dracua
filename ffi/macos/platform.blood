@@ -69,8 +69,9 @@ priv fn refusal_for(status: i32, fallback: dracua.core.RefusalCode) -> dracua.co
     if status == ERR_DISPLAY_ASLEEP { return .DisplayAsleep }
     if status == ERR_DIRECT_CAPTURE_CONSENT { return .DirectCaptureConsentRequired }
     if status == ERR_ELEMENT_STALE { return .StaleElementToken }
-    if status == ERR_INVALID_ARG || status == ERR_UNSUPPORTED { return .UnsupportedAction }
+    if status == ERR_UNSUPPORTED { return .UnsupportedAction }
     if status == ERR_NOT_IN_FRONT { return .FocusNotConfirmed }
+    if status == ERR_USER_INTERFERENCE { return .UserInterference }
     fallback
 }
 
@@ -520,7 +521,9 @@ priv fn input_dispatch(
             pointer_moved: route == .ForegroundHid && kind == EVENT_MOUSE_CLICK
         },
         .Err(status) => dracua.core.Dispatch {
-            activation_detected: activated, ..not_sent(route, refusal_for(status, .UnsupportedAction))
+            activation_detected: activated
+            user_interference: status == ERR_USER_INTERFERENCE
+            ..not_sent(route, refusal_for(status, .UnsupportedAction))
         },
     }
 }

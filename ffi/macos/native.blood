@@ -21,6 +21,7 @@ pub const ERR_ACTION_FAILED: i32 = -12
 pub const ERR_ELEMENT_STALE: i32 = -13
 pub const ERR_UNSUPPORTED: i32 = -14
 pub const ERR_NOT_IN_FRONT: i32 = -15
+pub const ERR_USER_INTERFERENCE: i32 = -16
 pub const ERR_INTERNAL: i32 = -99
 
 /// Kinds for `send_bg_event` and `send_fg_event`.

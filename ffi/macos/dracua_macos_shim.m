@@ -1155,7 +1155,7 @@ static void owe_presses(int way, const uint32_t presses[HUMAN_TYPES], uint64_t n
     for (size_t i = 0; i < HUMAN_TYPES; i++) sum += presses[i];
     if (own->not_counted || sum == 0) return;
     for (size_t i = 0; i < HUMAN_TYPES; i++) own->owed[i] += presses[i];
-    own->until = now + OWN_PRESS_WAIT_MS;
+    if (!own->until) own->until = now + OWN_PRESS_WAIT_MS; // later sends join, and never add time
 }
 
 // The person's count for the whole Mac. The caller holds the lock.
@@ -1350,7 +1350,7 @@ static int32_t bring_forward(const window_job *job, AXUIElementRef app, AXUIElem
     AXUIElementPerformAction(window, kAXRaiseAction);
     while (now_ms() < deadline) {
         @autoreleasepool {
-            if (locked_human_total() != touched) return DRACUA_MACOS_ERR_NOT_IN_FRONT;
+            if (locked_human_total() != touched) return DRACUA_MACOS_ERR_USER_INTERFERENCE;
             if (is_forward(job, app, deadline)) return DRACUA_MACOS_OK;
         }
         usleep(FRONT_POLL_US);

@@ -238,6 +238,17 @@ static void presses_macos_does_not_count_hide_nobody(void) {
     CHECK(total_at(4, 0, 2001) == before + 3);
 }
 
+static void more_sends_do_not_hide_a_person_for_longer(void) {
+    forget_presses();
+    uint64_t before = total_at(0, 0, 0);
+    owe(SENT_TO_PROCESS, 3, 0, 0);
+    CHECK(total_at(1, 0, 100) == before); // a person's one key
+    owe(SENT_TO_PROCESS, 1, 0, 400);
+    CHECK(total_at(1, 0, OWN_PRESS_WAIT_MS) == before + 1); // counted from the first send
+    owe(SENT_TO_PROCESS, 1, 0, 800);
+    CHECK(total_at(2, 0, 801) == before + 2);
+}
+
 static void own_presses_are_taken_out_for_every_window(void) {
     forget_presses();
     uint64_t total = total_at(10, 0, 0);
@@ -420,6 +431,7 @@ int main(void) {
         own_presses_are_not_a_person();
         a_person_beside_dracua_is_seen();
         presses_macos_does_not_count_hide_nobody();
+        more_sends_do_not_hide_a_person_for_longer();
         own_presses_are_taken_out_for_every_window();
         every_event_is_marked_and_counted();
         real_input_reaches_only_the_window_in_front();

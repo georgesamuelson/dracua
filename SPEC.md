@@ -70,7 +70,7 @@ CLI refuses the request with `session_label_mismatch`.
 | 3 Core policy, linear tokens, ladder, `VerifyPredicate` expectations, waits, bounded `run_script`, outcomes, and coordinates | Deterministic tests in `packages/core` and linear-handle compile checks | built 2026-12-29 |
 | 4 macOS shim (ABI 4, 12 symbols) and platform layers: accessibility, stable element ids, background and one-shot foreground input, window frames, letter shortcuts, capture, and permissions | G2 with the shim unit tests, tests in `ffi/macos`, plus MANUAL Tier 2 | built 2026-12-30; Tier 2 not run |
 | 5 Command line and local Unix-socket daemon (`daemon`, `start`, `stop`, `setup`, `inspect`, `act`, `capture`, `ps`, `doctor`) | Deterministic tests in `packages/cli` and `packages/daemon` | built 2026-12-29 |
-| 6 MCP stdio server, browser DevTools channel, batches, scripts, and waits | `expect`, waits, and `run_script` built; MCP and browser CDP in Phase 2 Wave 2 | in progress (Phase 2) |
+| 6 MCP stdio server, browser DevTools channel, batches, scripts, and waits | `expect`, waits, `run_script`, the MCP server, and the browser CDP protocol and client, all in Tier 1 | built except the live browser channel |
 | 7 Interactive site | S1-SITE | built 2026-12-29 |
 | 8 Multi-session daemon, recording, C ABI, Windows, and Linux | Tier 1 on three systems | planned (Phase 3) |
 | 9 `Dracua.app` | Fixture daemon tests, plus MANUAL permission checks | planned (Phase 4) |
@@ -92,8 +92,8 @@ CLI refuses the request with `session_label_mismatch`.
 | # | Phase | State | Issues |
 |---|---|---|---|
 | 1 | Core driver (macOS) | built (Tier 2 live-Mac runs still manual) | DRC-01 to DRC-15 |
-| 2 | Agent-ready: MCP, browser, batches, waits, scripts, and site | in progress (Wave 2) | DRC-16 to DRC-23 |
-| 3 | Multi-session and cross-platform | planned | DRC-24 to DRC-30 |
+| 2 | Agent-ready: MCP, browser, batches, waits, scripts, and site | built except the live browser channel and `call` | DRC-16 to DRC-23 |
+| 3 | Multi-session and cross-platform | in progress | DRC-24 to DRC-30 |
 | 4 | `Dracua.app` | planned | DRC-31 to DRC-35 |
 | 5 | Promo and Blood ecosystem | planned | DRC-36 to DRC-45 |
 

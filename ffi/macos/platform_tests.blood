@@ -1,7 +1,7 @@
 namespace dracua.macos
 
-// The plain half of each macOS layer, on canned shim answers. No test here lists windows, reads an app,
-// captures, or sends anything. The ids in the canned trees are what the shim's rules would give; the rules
+// The plain half of each macOS layer, on canned shim answers. No test here reads an app, captures,
+// or sends anything. One looks for a window id that cannot exist in the live window list, and keeps nothing. The ids in the canned trees are what the shim's rules would give; the rules
 // themselves are C code in the shim.
 
 priv const WINDOWS_JSON: str = r#"[{"window_id":912,"pid":4821,"layer":0,"display_id":3,"is_on_screen":true,"x":-1280,"y":40.5,"width":840,"height":620,"bundle_id":"com.apple.TextEdit","title":"Untitled \"1\""},{"window_id":913,"pid":4821,"layer":0,"display_id":0,"is_on_screen":true,"x":0,"y":0,"width":10,"height":10,"bundle_id":"com.apple.TextEdit","title":""},{"window_id":7,"pid":90,"layer":0,"display_id":1,"is_on_screen":true,"x":0,"y":0,"width":10,"height":10,"bundle_id":"","title":""}]"#
@@ -195,6 +195,10 @@ test "each shim status becomes the contract's own reason" {
     assert refusal_for(-7, .AxTreeUnavailable) == .BackgroundUnavailable
     assert refusal_for(-14, .AxTreeUnavailable) == .UnsupportedAction
     assert refusal_for(-15, .AxTreeUnavailable) == .FocusNotConfirmed
+    assert refusal_for(-16, .AxTreeUnavailable) == .UserInterference
+    // A bad request for a tree or a picture keeps the reason that fits it.
+    assert refusal_for(-1, .AxTreeUnavailable) == .AxTreeUnavailable
+    assert capture_refusal(-1) == .CaptureUnavailable
     assert refusal_for(-99, .AxTreeUnavailable) == .AxTreeUnavailable
     assert capture_refusal(-3) == .ScreenRecordingMissing
     assert capture_refusal(-8) == .CaptureUnavailable
@@ -308,6 +312,12 @@ test "input that was not sent says why, and real clicks say that they moved the 
     assert late.refusal == .Some(.FocusNotConfirmed)
     assert late.activation_detected
     assert !late.pointer_moved
+    assert !late.user_interference
+    // A person who pressed something first is named as the reason, so the caller waits instead of giving up.
+    let person = input_dispatch(.ForegroundHid, .Err(ERR_USER_INTERFERENCE), EVENT_MOUSE_CLICK, false)
+    assert person.delivered == .NotDelivered
+    assert person.user_interference
+    assert person.refusal == .Some(.UserInterference)
     let no_key = input_dispatch(.MacosPidEvent, .Err(ERR_UNSUPPORTED), EVENT_KEY_NAME, false)
     assert no_key.refusal == .Some(.UnsupportedAction)
 }

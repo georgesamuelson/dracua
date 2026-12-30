@@ -82,14 +82,16 @@ app row above stays "Untested".
   raises no prompt. They cover the whole Mac, so dracua credits a press to a window only while that window's
   app is in front. Pointer movement and scrolling do not count.
 - **Dracua's own presses are not a person's.** Every event carries dracua's mark, but the counters do not show
-  it. So for up to half a second after a send, dracua holds back a rise that its own presses explain. If they
-  do not all show up, macOS does not count that way of sending: the held presses are given back, and nothing
-  is held for that way again. Untested: which way macOS behaves. Until the first answer is in, a person's
-  press of the same kind can be missed if it comes right after dracua's.
+  it. So for up to half a second from the first unsettled send, dracua holds back a rise that its own presses
+  explain. If they do not all show up, macOS does not count that way of sending: the held presses are given
+  back, and nothing is held for that way again. Untested: which way macOS behaves. If a person presses the
+  same kind of button or key right after dracua, that press can be reported up to half a second late, or
+  missed if there are at least as many as dracua sent. Later sends never make that time longer.
 - **One foreground action** (Rung 4) needs a spent one-shot grant. The shim brings the window forward, checks
   that it is in front and that nothing covers the point, and only then sends. It waits at most 2 seconds, stops
-  if a person presses anything, and never brings the old app back. A see-through overlay on top counts as
-  covering the point, and the answer is then `focus_not_confirmed`. Untested in every app.
+  with `user_interference` if a person presses anything, and never brings the old app back. A see-through
+  overlay on top counts as covering the point, and the answer is then `focus_not_confirmed`. Untested in every
+  app.
 - **Moving and resizing** goes through accessibility and does not raise the window. A window that does not allow
   it is refused with `unsupported_action`. The result is judged by the window list, not by the app's answer.
   Untested in every app.

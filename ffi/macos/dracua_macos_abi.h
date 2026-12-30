@@ -46,6 +46,7 @@ extern "C" {
 #define DRACUA_MACOS_ERR_ELEMENT_STALE (-13)
 #define DRACUA_MACOS_ERR_UNSUPPORTED (-14)
 #define DRACUA_MACOS_ERR_NOT_IN_FRONT (-15)
+#define DRACUA_MACOS_ERR_USER_INTERFERENCE (-16)
 #define DRACUA_MACOS_ERR_INTERNAL (-99)
 
 /* dracua_macos_ax_stats_t.truncation_reason */
@@ -218,9 +219,9 @@ int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, do
  * click moves the pointer. The arguments are those of dracua_macos_bg_event. This call checks no
  * grant: only a caller that holds a one-shot foreground grant may use it.
  * Any error means that no input was sent, but the window may have come forward.
- * DRACUA_MACOS_ERR_NOT_IN_FRONT means that it did not get there within 2 seconds, that something
- * covers the point, or that a person pressed something first. Nothing is tried twice, and the app
- * that was in front before is never brought back.
+ * DRACUA_MACOS_ERR_NOT_IN_FRONT means that it did not get there within 2 seconds, or that something
+ * covers the point. DRACUA_MACOS_ERR_USER_INTERFERENCE means that a person pressed something first.
+ * Nothing is tried twice, and the app that was in front before is never brought back.
  */
 int32_t dracua_macos_fg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x,
                               double local_y, uint32_t button, uint32_t click_count,
@@ -245,8 +246,8 @@ int32_t dracua_macos_set_window_frame(int32_t pid, uint64_t window_id, double x,
  * was in front at this call or at the previous call for the window, so work in another app
  * does not count. A visit that starts and ends between two calls is missed, and all windows
  * of the front app are credited alike. window_id 0 counts every press.
- * macOS may count what dracua itself sends. For up to half a second after a send, a rise that
- * dracua's own presses explain is held back. If they do not all show up, macOS does not count
+ * macOS may count what dracua itself sends. For up to half a second from the first send that
+ * is not settled, a rise that dracua's own presses explain is held back. If they do not all show up, macOS does not count
  * them, and the presses held back are added after all.
  */
 int32_t dracua_macos_human_events(uint64_t window_id, uint64_t *out_count);
