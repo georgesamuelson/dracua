@@ -9,17 +9,18 @@ window, while you keep your mouse and keyboard. It works with any model because 
 
 **[Launch the live interactive 3D showcase ->](https://georgesamuelson.github.io/dracua/)**
 
-> **Honest status (Tier 1 verified; first live macOS 27.2.1 Tier 2 results logged 2026-12-30).**
+> **Honest status (Tier 1 verified; final live macOS 27.2.1 Tier 2 results logged 2026-12-30).**
 > Blood `0.0.26` · MIT License · Protocol `1` (`contract/schema.json` `0.2.0-draft`) · macOS ABI `v4` ·
-> Windows ABI `v1` · Linux ABI `v1` · C embedding ABI `v1` · **`402` Tier 1 Blood tests** · **`17` blocking
+> Windows ABI `v1` · Linux ABI `v1` · C embedding ABI `v1` · **`423` Tier 1 Blood tests** · **`17` blocking
 > gate rows (`FAILS: 0`)** · **`85` gate selftest cases (`0` wrong)**.
 >
 > All deterministic Tier 1 tests, sanitizer checks, schema checks, C11 smoke tests, and `Dracua.app` bundle
 > checks pass locally on macOS. Live macOS `27.2.1` (`26B131`, `arm64`) Tier 2 background runs for
-> Calculator, TextEdit, Finder, Outlook read-only `inspect`, guardrails, `dracua mcp`, `Dracua.app` idle
-> footprint, and isolated Chrome CDP lifecycle churn are logged in
-> [docs/action-support.md](docs/action-support.md); all other macOS apps, Rung 2/Rung 4, Windows, and Linux
-> rows remain **`Untested`**.
+> Calculator, a 50-step TextEdit soak, live background `dracua capture`, compact Finder `inspect`, Outlook
+> `New Mail` `ax_press` and Subject `ax_set_value`, five live refusals, `dracua mcp`, `Dracua.app` idle
+> footprint, isolated Chrome CDP web-form fill and submit, and 5-cycle isolated Chrome CDP lifecycle churn
+> are logged in [docs/action-support.md](docs/action-support.md); `Notes`, `Mail`, `Safari`, `System
+> Settings`, Electron, Catalyst, Rung 2, Rung 4, Windows, and Linux rows remain **`Untested`**.
 
 ## Why dracua
 
@@ -44,7 +45,7 @@ window, while you keep your mouse and keyboard. It works with any model because 
   are redacted in memory before any log, error, or opt-in JSONL trajectory reaches disk, with offline
   deterministic replay for regression checks.
 - **Compact MCP surface and pure C11 ABI:** three stdio MCP tools (`apps`, `browser`, and `computer`) sit
-  at `15,493` bytes under the `18 KB` `tools/list` ceiling, alongside a zero-allocation caller-buffer pure
+  at `15,571` bytes under the `18 KB` `tools/list` ceiling, alongside a zero-allocation caller-buffer pure
   C11 embedding ABI (`include/dracua_abi.h`, ABI `v1`, and `7` staticlib/cdylib symbols).
 
 ## Build and verify
@@ -92,7 +93,7 @@ Exit codes match the contract: `0` ok or `confirmed`, `1` command error, `2` `re
 |---|---|---|
 | `packages/core` | `dracua.core` | Pure policy wall (`caps: []`, zero FFI, zero host services): 4-rung ladder, linear `ViewToken` and `CaptureToken` handles, `VerifyPredicate`, state-predicate waits, bounded `run_script`, in-memory redaction, trajectory recorder/replay, and `Substrates` rules |
 | `packages/daemon` | `dracua.daemon` | Concurrent `std.sys.Poll` Unix-socket (`0600`) daemon, inode-verified `flock` lockfile, session store, live cursor lease, `SubstrateManager` WAL lease journal, isolated Chrome CDP launcher, and opt-in redacted trajectory store |
-| `packages/mcp` | `dracua.mcp` | Stdio JSON-RPC 2.0 MCP server exposing `apps`, `browser`, and `computer` flattened from `contract/schema.json` (`15,493` / `18,000` bytes) |
+| `packages/mcp` | `dracua.mcp` | Stdio JSON-RPC 2.0 MCP server exposing `apps`, `browser`, and `computer` flattened from `contract/schema.json` (`15,571` / `18,000` bytes) |
 | `packages/cli` | `dracua.cli` | Zero-policy `dracua` CLI forwarding to the daemon and mapping outcomes to contract exit codes |
 | `packages/cabi` | `dracua.cabi` | Pure-C11 caller-buffer embedding ABI (`include/dracua_abi.h`, ABI `v1`, `7` symbols, staticlib + cdylib verified by `G4-CABI`) |
 | `ffi/macos` | `dracua.macos` | Thin Objective-C shim behind pure C11 header (ABI `v4`, `12` symbols, `547` ASan/UBSan shim checks: Accessibility, SkyLight per-PID events, ScreenCaptureKit, window frames, and one-shot foreground input) |
@@ -100,7 +101,7 @@ Exit codes match the contract: `0` ok or `confirmed`, `1` command error, `2` `re
 | `ffi/linux` | `dracua.linux` | Pure-C11 Linux backend (ABI `v1`, `14` symbols, `142` C11 shim checks + `145` POSIX mock checks, `dlopen`-only linking `dl` and `pthread` with zero `$ORIGIN`; live AT-SPI2, PipeWire, and Wayland EIS paths remain fail-closed pending Linux CI) |
 
 Contract and C header artifacts live alongside the workspace in `contract/schema.json` (`50` `$defs`, with
-`16` valid and `18` invalid fixtures) and `include/dracua_abi.h`.
+`18` valid and `20` invalid fixtures) and `include/dracua_abi.h`.
 
 ## Live Mac & Isolated Chrome Stopwatch Benchmark
 
@@ -110,25 +111,30 @@ Measured `2026-12-30` on macOS `27.2.1` (`26B131`, `arm64`) via `Dracua.app`'s b
 
 | Benchmark Scenario | `dracua` | Screenshot-first baseline driver | Verification Status |
 |---|---|---|---|
-| `Dracua.app` TCC inheritance + idle footprint | `41.8 MB` combined RSS (`28.7 MB` AppKit UI at `0.0%` CPU + `13.1 MB` Blood daemon) | Pending paired run | Verified `2026-12-30` |
-| `dracua mcp` cold boot (`initialize` + `tools/list` + `resources/list`) | `10.0 ms` median (`8.8 ms` min), `3` tools, `16,974 bytes` (`~4.2k` tokens) | Pending paired run | Verified `2026-12-30` |
-| Calculator background Rung 1 `ax_press` (`Multiply`, `6`, `Equals`) | `75.6–151.5 ms`, `outcome: confirmed`, `0` focus steals, live `AXStaticText` readback | Pending paired run | Verified `2026-12-30` |
-| TextEdit 5-step background `inspect` + `ax_set_value` (`image_bytes: 0`) | `679.6 ms` total (`126.3 ms` median/step), `33.4 KB` total payload, `0` focus steals, live readback verified (re-test after AppKit trait rebuild expected `confirmed`) | Pending paired run | Verified `2026-12-30` |
-| Finder background read-only `inspect` | `177.4 ms`, `15` elements, `0` focus steals | Pending paired run | Verified `2026-12-30` |
-| Outlook background read-only `inspect` | `172.8 ms`, `16` elements (`New Mail` `AXButton`, `AXTextField`), `0` focus steals (writes `Untested`) | Pending paired run | Verified `2026-12-30` |
-| Policy and token guardrails (4 refusals) | Stale `view_id` `16.2 ms`, disallowed app `11.5 ms`, Rung 4 under `background_only: true` `33.2 ms`, `capture` without Screen Recording `17.0 ms` | Pending paired run | Verified `2026-12-30` |
+| `Dracua.app` + embedded Blood daemon idle footprint | `40.2 MB` combined RSS (`32.4 MB` AppKit UI + `7.8 MB` Blood daemon at `0.0%` CPU) | Pending paired run | Verified `2026-12-30` |
+| `dracua mcp` cold boot (`initialize` + `tools/list` + `resources/list`) | `10.0 ms` median (`8.8 ms` min), `3` tools, `15,571 bytes` (`15.6 KB` schema) | Pending paired run | Verified `2026-12-30` |
+| Compact Finder background `inspect` | `5,458 bytes` (`native_appkit`, `echo_risk: false`) vs. `32,250 bytes` verbose (`177.4 ms`, `15` elements, `0` focus steals; writes `Untested`) | Pending paired run | Verified `2026-12-30` |
+| TextEdit 50-step background soak (`inspect` + `ax_set_value`, `image_bytes: 0`) | `49/50` (`98%`) `confirmed` (`1` `unverifiable`, `0` errors), `11.07 s` total (`192.9 ms` p50, `382.9 ms` p95), `0` focus steals | Pending paired run | Verified `2026-12-30` |
+| Live background `dracua capture` (Screen Recording on) | `374.6 ms`, `32.5 KB` PNG, `0` focus steals | Pending paired run | Verified `2026-12-30` |
+| Calculator background Rung 1 `ax_press` (`Multiply`, `6`, and `Equals`) | `75.6–151.5 ms`, `outcome: confirmed`, `0` focus steals, live `AXStaticText` readback | Pending paired run | Verified `2026-12-30` |
+| Outlook background `New Mail` `ax_press` + Subject `ax_set_value` | `New Mail` spawned compose window `Untitled` (`0` focus steals); `ax_set_value` wrote Subject in `245 ms` (`changed: true`, honestly `unverifiable` on `unknown` bundle) | Pending paired run | Verified `2026-12-30` |
+| End-to-end isolated Chrome CDP web-form fill and submit | `type` #1 `confirmed` (`151.2 ms`), `type` #2 `confirmed` (`95.5 ms`), destructive `click 'Submit Order'` refused (`54.4 ms`, `destructive_confirmation_required`), non-destructive `click 'Apply Note'` `confirmed` (`128.6 ms`), `eval_readonly` verified submitted DOM output (`19.5 ms`), `0` leftover temp profiles | Pending paired run | Verified `2026-12-30` |
 | 5-cycle isolated Chrome CDP churn (`open` + `dom_snapshot` + `eval_readonly` + `close`) | `867.8 ms` median (`1,924.7 ms` cold cycle 1, `827.7 ms` min), `0` leftover temp profiles, `0` leftover Chrome processes | Pending paired run | Verified `2026-12-30` |
+| Policy, token, and destructive guardrails (5 live refusals) | `stale_view_id` `16.2 ms`, `app_not_allowlisted` `11.5 ms`, `background_unavailable` `33.2 ms`, `screen_recording_missing` `17.0 ms`, `destructive_confirmation_required` `54.4 ms` | Pending paired run | Verified `2026-12-30` |
+| Secret-input redaction check (`--secret-stdin` / `AXSecureTextField`) | Pending Tier 2 live Mac run | Pending paired run | Untested |
 | Mid-flight window move (`window_changed` halt) | Pending Tier 2 live Mac run | Pending paired run | Untested |
 | Human takeover interruption (`user_interference`) | Pending Tier 2 live Mac run | Pending paired run | Untested |
 
 > **Honesty note:** Only the macOS `27.2.1` (`26B131`) rows marked `Verified 2026-12-30` above have been
-> measured on a live Mac. All other macOS apps, Rung 2/Rung 4 rows, Outlook write actions, CDP input
-> actions, Windows, and Linux rows in [docs/action-support.md](docs/action-support.md) remain `Untested`.
+> measured on a live Mac. `Notes` (`com.apple.Notes`), `Mail` (`com.apple.mail`), `Safari`, `System
+> Settings`, Electron, Catalyst, Rung 2, Rung 4, Windows, and Linux rows in
+> [docs/action-support.md](docs/action-support.md) remain `Untested`.
 
-## Upcoming Phase 4: `Dracua.app`
+## Phase 4: `Dracua.app`
 
 Phase 4 wraps the local Blood daemon in a thin native Swift/AppKit menu-bar host (`apps/Dracua/`,
-`com.dracua.app`, `LSUIElement = true`) with zero automation logic of its own:
+`com.dracua.app`, `LSUIElement = true`) with build-time `Dracua.icns`, a custom monochrome AppKit
+menu-bar template icon across all four badge states, and zero automation logic of its own:
 
 - **One signed macOS TCC identity:** persistent Developer ID bundle for Accessibility and Screen Recording.
 - **Live peek-in and secret masks:** human-only `SCStream` window viewer with in-memory redaction masks.

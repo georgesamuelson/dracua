@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Dracua">
+  <defs>
+    <linearGradient id="dracua-bg" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#0A0A0C"/>
+      <stop offset="58%" stop-color="#171418"/>
+      <stop offset="100%" stop-color="#0A0A0C"/>
+    </linearGradient>
+    <radialGradient id="dracua-aura" cx="50%" cy="51.2%" r="48%">
+      <stop offset="0%" stop-color="#D40828" stop-opacity="0.3"/>
+      <stop offset="52%" stop-color="#D40828" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0A0A0C" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Unified obsidian squircle plate -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#dracua-bg)"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#dracua-aura)"/>
+
+  <!-- Unified 1024x1024 Dracua crescent, twin fangs, crimson crown bridge, and centered nested ivory diamond -->
+  <g transform="translate(32 32) scale(0.072) translate(-512 -512)">
+    <!-- Crimson crescent cradle -->
+    <path d="M 390.99 267.5 A 280 280 0 1 0 633.01 267.5 A 224 224 0 1 1 390.99 267.5 Z" fill="#D40828"/>
+    <!-- Warm-ivory twin fangs -->
+    <polygon points="346,328 472,328 416,620" fill="#F4E9D4"/>
+    <polygon points="552,328 678,328 608,620" fill="#F4E9D4"/>
+    <!-- Crimson top bridge crown -->
+    <polygon points="346,328 678,328 644,378 512,438 380,378" fill="#D40828"/>
+    <!-- Warm-ivory crown edge highlight -->
+    <line x1="356" y1="328" x2="668" y2="328" stroke="#F4E9D4" stroke-width="14" stroke-linecap="butt"/>
+    <!-- Centered nested warm-ivory diamond inside crescent base -->
+    <polygon points="512,706 544,740 512,774 480,740" fill="#F4E9D4"/>
+  </g>
+
+  <!-- Crisp crimson outer edge and subtle warm-ivory inner hairline -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="none" stroke="#D40828" stroke-opacity="0.62" stroke-width="1.4"/>
+  <rect x="3.4" y="3.4" width="57.2" height="57.2" rx="12.8" fill="none" stroke="#F4E9D4" stroke-opacity="0.18" stroke-width="0.6"/>
+</svg>

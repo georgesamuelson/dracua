@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'">
   <title>Dracua — Written in Blood · Background-First Desktop Control</title>
   <meta name="description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -15,9 +16,15 @@
     <div class="container header-inner">
       <a class="brand-mark" href="#top" aria-label="Dracua home">
         <svg class="brand-emblem" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
-          <path d="M3 7 L3 3 L10 3 M18 3 L25 3 L25 7 M3 21 L3 25 L10 25 M18 25 L25 25 L25 21" fill="none" stroke="#F4E9D4" stroke-width="1.6" stroke-linecap="square"/>
-          <path d="M8 7 L11 19 L14 11 L17 19 L20 7" fill="none" stroke="#D40828" stroke-width="2.2" stroke-linejoin="miter"/>
-          <circle cx="14" cy="21.5" r="1.4" fill="#E0263F"/>
+          <rect x="1" y="1" width="26" height="26" rx="6" fill="#0A0A0C" stroke="#D40828" stroke-opacity="0.62" stroke-width="1"/>
+          <g transform="translate(14 14) scale(0.032) translate(-512 -512)">
+            <path d="M 390.99 267.5 A 280 280 0 1 0 633.01 267.5 A 224 224 0 1 1 390.99 267.5 Z" fill="#D40828"/>
+            <polygon points="346,328 472,328 416,620" fill="#F4E9D4"/>
+            <polygon points="552,328 678,328 608,620" fill="#F4E9D4"/>
+            <polygon points="346,328 678,328 644,378 512,438 380,378" fill="#D40828"/>
+            <line x1="356" y1="328" x2="668" y2="328" stroke="#F4E9D4" stroke-width="14" stroke-linecap="butt"/>
+            <polygon points="512,706 544,740 512,774 480,740" fill="#F4E9D4"/>
+          </g>
         </svg>
         <span class="brand-word">DRACUA</span>
         <span class="brand-ver">0.1.0-dev</span>
@@ -58,7 +65,7 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Deterministic Suite</span>
-            <span class="telemetry-value">398 Tier 1 Tests</span>
+            <span class="telemetry-value">423 Tier 1 Tests</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">ASan / UBSan</span>
@@ -74,13 +81,13 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">MCP Surface</span>
-            <span class="telemetry-value">3 MCP Tools · 15.5 KB</span>
+            <span class="telemetry-value">3 MCP Tools · 15.6 KB</span>
           </div>
         </div>
 
         <p class="telemetry-status-note">
           <span class="status-tag">Verification status</span>
-          Tier 1 deterministic tests pass (398 Blood tests and 547 macOS C shim checks across 16 gate rows); live OS app rows in <code>docs/action-support.md</code> remain <code>Untested</code> pending Tier 2.
+          Tier 1 deterministic tests pass (423 Blood tests and 547 macOS C shim checks across 17 gate rows), and 2026-12-30 live macOS 27.2.1 Tier 2 runs are logged in <code>docs/action-support.md</code>; untested macOS, Rung 2, Rung 4, Windows, and Linux rows remain <code>Untested</code>.
         </p>
 
         <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground">
@@ -259,9 +266,9 @@
           <article class="pkg-card" role="listitem">
             <div class="pkg-head">
               <h3 class="pkg-name">dracua.mcp</h3>
-              <span class="pkg-cap">3 tools · 15.5 KB</span>
+              <span class="pkg-cap">3 tools · 15.6 KB</span>
             </div>
-            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 15,493 bytes (under the 18 KB ceiling).</p>
+            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 15,571 bytes (under the 18 KB ceiling).</p>
           </article>
 
           <article class="pkg-card" role="listitem">
