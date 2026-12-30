@@ -58,7 +58,7 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Deterministic Suite</span>
-            <span class="telemetry-value">370 Tier 1 Tests</span>
+            <span class="telemetry-value">398 Tier 1 Tests</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">ASan / UBSan</span>
@@ -80,7 +80,7 @@
 
         <p class="telemetry-status-note">
           <span class="status-tag">Verification status</span>
-          Tier 1 deterministic tests pass (370 Blood tests and 547 C shim checks); live macOS app rows in <code>docs/action-support.md</code> remain <code>Untested</code> pending Tier 2.
+          Tier 1 deterministic tests pass (398 Blood tests and 547 macOS C shim checks across 16 gate rows); live OS app rows in <code>docs/action-support.md</code> remain <code>Untested</code> pending Tier 2.
         </p>
 
         <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground">
@@ -97,15 +97,15 @@
           </div>
 
           <div class="canvas-stage" id="canvas-stage">
-            <canvas id="desktop-3d-canvas" aria-label="Interactive 3D layered desktop showing Front User Window, Background Native App, Isolated Chrome CDP Tab, and Opaque GPU Canvas"></canvas>
+            <canvas id="desktop-3d-canvas" aria-label="Interactive 3D layered desktop showing Front User Window, Background Native App, Chromium and Electron Surface, and Opaque GPU Canvas"></canvas>
             <div class="canvas-overlay-caption" id="canvas-banner" aria-live="polite">
-              Rung 1 · AXPress threaded behind your untouched Front User Window -> confirmed
+              Loading static contract fixtures — select any rung below to replay a schema-valid ActionResponse.
             </div>
           </div>
 
           <div class="controls-deck">
             <div class="scenario-row" role="group" aria-label="Interactive action ladder triggers">
-              <button class="scenario-btn is-active" type="button" data-scenario="confirmed">
+              <button class="scenario-btn" type="button" data-scenario="confirmed">
                 <span class="btn-kicker">Rung 1</span>
                 <span class="btn-label">Accessibility AX</span>
               </button>
@@ -134,9 +134,9 @@
             <div class="modifiers-row">
               <div class="modifier-group" role="group" aria-label="Rung 2 target surface">
                 <span class="modifier-label">Rung 2 Target</span>
-                <button class="chip-btn is-selected" type="button" data-rung2-mode="rung2_confirmed">Native App</button>
-                <button class="chip-btn" type="button" data-rung2-mode="unverifiable">Opaque Canvas</button>
-                <button class="chip-btn" type="button" data-rung2-mode="suspected_noop">Echoing Field</button>
+                <button class="chip-btn is-selected" type="button" data-rung2-mode="rung2_confirmed">Native App (AppKit)</button>
+                <button class="chip-btn" type="button" data-rung2-mode="unverifiable">Electron (Echo-Risk)</button>
+                <button class="chip-btn" type="button" data-rung2-mode="suspected_noop">Chromium Web (No-Op)</button>
               </div>
 
               <div class="modifier-group modifier-group-wall" role="group" aria-label="Rung 4 hard-wall controls">
@@ -153,19 +153,19 @@
           <div class="hud-readout-grid" aria-live="polite">
             <div class="hud-cell">
               <span class="hud-key">Rung</span>
-              <span class="hud-val" id="hud-rung">rung1_accessibility</span>
+              <span class="hud-val" id="hud-rung">—</span>
             </div>
             <div class="hud-cell">
               <span class="hud-key">Outcome</span>
-              <span class="hud-val"><span id="hud-outcome" class="outcome-pill outcome-confirmed">confirmed</span></span>
+              <span class="hud-val"><span id="hud-outcome" class="outcome-pill outcome-neutral">ready</span></span>
             </div>
             <div class="hud-cell">
               <span class="hud-key">Exit Code</span>
-              <span class="hud-val" id="hud-exit">0</span>
+              <span class="hud-val" id="hud-exit">—</span>
             </div>
             <div class="hud-cell">
               <span class="hud-key">Policy Wall</span>
-              <span class="hud-val" id="hud-bg">background_only: true</span>
+              <span class="hud-val" id="hud-bg">frontend-qa · background_only: true</span>
             </div>
             <div class="hud-cell">
               <span class="hud-key">User Events</span>
@@ -173,7 +173,7 @@
             </div>
             <div class="hud-cell hud-cell-wide">
               <span class="hud-key">Honest Telemetry</span>
-              <span class="hud-val hud-summary" id="hud-summary">Rung 1 AXPress threaded behind your active window into TextEdit and confirmed via a fresh AX diff.</span>
+              <span class="hud-val hud-summary" id="hud-summary">Waiting for static contract fixtures from ./data/fixtures.json (no live desktop is controlled).</span>
             </div>
           </div>
 
@@ -182,31 +182,24 @@
               <span class="wire-summary-left">
                 <span class="wire-caret" aria-hidden="true">▸</span>
                 <span>Wire Inspector · Schema-Valid <code>ActionResponse</code> JSON</span>
-                <span class="wire-source-pill wire-source-canonical" id="wire-source-pill">Canonical fixture</span>
+                <span class="wire-source-pill wire-source-neutral" id="wire-source-pill">Pending</span>
               </span>
               <span class="wire-summary-right">
-                <span class="wire-token-pill" id="wire-token-pill">v1.fqa001.1.4821 -> v1.fqa001.2.4821</span>
+                <span class="wire-token-pill" id="wire-token-pill">awaiting fixture</span>
                 <span class="wire-toggle-hint">Expand</span>
               </span>
             </summary>
             <div class="wire-body">
               <div class="wire-meta-bar">
                 <div class="wire-lifecycle">
-                  <span><strong>Source:</strong> <span id="wire-source-detail">Canonical contract/fixtures/valid/ActionResponse.confirmed_ax_press.json</span></span>
-                  <span><strong>Consumed:</strong> <code id="view-consumed">v1.fqa001.1.4821</code> (<span id="view-state">spent atomically on dispatch</span>)</span>
-                  <span><strong>Returned:</strong> <code id="view-returned">v1.fqa001.2.4821</code></span>
-                  <span class="wire-rule" id="view-rule">Chain the next action with new_view_id; reusing v1.fqa001.1.4821 returns stale_view_id.</span>
+                  <span><strong>Source:</strong> <span id="wire-source-detail">Loading ./data/fixtures.json...</span></span>
+                  <span><strong>Consumed:</strong> <code id="view-consumed">—</code> (<span id="view-state">not dispatched</span>)</span>
+                  <span><strong>Returned:</strong> <code id="view-returned">—</code></span>
+                  <span class="wire-rule" id="view-rule">Select any rung above once static contract fixtures finish loading.</span>
                 </div>
                 <button class="copy-btn" type="button" data-copy-target="outcome-json">Copy JSON</button>
               </div>
-              <pre id="outcome-json" class="code-block"><code>{
-  "session_label": "frontend-qa",
-  "session_id": "sess_01j9dracua0001",
-  "outcome": "confirmed",
-  "rung_used": "rung1_accessibility",
-  "route": "ax_action",
-  "duration_ms": 21
-}</code></pre>
+              <pre id="outcome-json" class="code-block"><code>Loading static contract fixtures from ./data/fixtures.json...</code></pre>
               <div class="sr-live" aria-live="polite" data-copy-status="outcome-json"></div>
             </div>
           </details>

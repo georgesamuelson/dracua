@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">dracua — Desktop control for AI agents, written in Blood</title>
+  <desc id="hero-desc">Dark obsidian architectural banner showing dracua's 4-rung background-first desktop control ladder, crimson background_only shield wall, and three compact MCP tools.</desc>
+  <defs>
+    <linearGradient id="bg-obsidian" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A0A0C"/>
+      <stop offset="55%" stop-color="#100E12"/>
+      <stop offset="100%" stop-color="#0A0A0C"/>
+    </linearGradient>
+    <radialGradient id="crimson-aura" cx="28%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#D40828" stop-opacity="0.22"/>
+      <stop offset="52%" stop-color="#D40828" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0A0A0C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="schematic-aura" cx="78%" cy="50%" r="36%">
+      <stop offset="0%" stop-color="#E0263F" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0A0A0C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="crimson-beam" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D40828"/>
+      <stop offset="65%" stop-color="#E0263F"/>
+      <stop offset="100%" stop-color="#F4E9D4"/>
+    </linearGradient>
+    <linearGradient id="gold-edge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D2B66F"/>
+      <stop offset="100%" stop-color="#B08A46"/>
+    </linearGradient>
+    <linearGradient id="panel-glass" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#171418"/>
+      <stop offset="100%" stop-color="#100E12"/>
+    </linearGradient>
+    <pattern id="grid-lines" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#F4E9D4" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Base obsidian canvas and subtle architectural grid -->
+  <rect width="1200" height="360" fill="url(#bg-obsidian)"/>
+  <rect width="1200" height="360" fill="url(#grid-lines)"/>
+  <rect width="1200" height="360" fill="url(#crimson-aura)"/>
+  <rect width="1200" height="360" fill="url(#schematic-aura)"/>
+
+  <!-- Outer technical frame and corner registration reticles -->
+  <rect x="16" y="16" width="1168" height="328" rx="6" fill="none" stroke="#F4E9D4" stroke-opacity="0.14" stroke-width="1"/>
+  <g stroke="#D40828" stroke-width="2" fill="none" stroke-linecap="square">
+    <path d="M 16 42 L 16 16 L 42 16"/>
+    <path d="M 1158 16 L 1184 16 L 1184 42"/>
+    <path d="M 16 318 L 16 344 L 42 344"/>
+    <path d="M 1158 344 L 1184 344 L 1184 318"/>
+  </g>
+  <g fill="#D2B66F">
+    <rect x="24" y="24" width="5" height="5"/>
+    <rect x="1171" y="24" width="5" height="5"/>
+    <rect x="24" y="331" width="5" height="5"/>
+    <rect x="1171" y="331" width="5" height="5"/>
+  </g>
+
+  <!-- Left column: architectural crest, crimson typography, and capability pills -->
+  <g transform="translate(56, 54)">
+    <!-- Eyebrow telemetry line -->
+    <text x="0" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="2.4" fill="#E0263F">// WRITTEN IN BLOOD 0.0.26</text>
+    <text x="244" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="2" fill="#D2B66F">· PROTOCOL 1 · MIT</text>
+
+    <!-- Geometric fang-shield emblem (architectural motif, no wolf) -->
+    <g transform="translate(0, 38)">
+      <polygon points="34,0 68,16 68,62 34,86 0,62 0,16" fill="#171418" stroke="url(#gold-edge)" stroke-width="1.6"/>
+      <polygon points="34,8 60,21 60,57 34,76 8,57 8,21" fill="#100E12" stroke="#D40828" stroke-opacity="0.7" stroke-width="1.2"/>
+      <!-- Architectural twin-fang chevron -->
+      <path d="M 16 25 L 25 58 L 34 36 L 43 58 L 52 25" fill="none" stroke="#D40828" stroke-width="4.2" stroke-linejoin="miter" stroke-linecap="square"/>
+      <path d="M 16 25 L 25 58 L 34 36 L 43 58 L 52 25" fill="none" stroke="#E0263F" stroke-width="1.6" stroke-linejoin="miter" stroke-linecap="square"/>
+      <circle cx="34" cy="64" r="3.2" fill="#F4E9D4"/>
+    </g>
+
+    <!-- Monumental DRACUA wordmark -->
+    <text x="88" y="106" font-family="Impact, Haettenschweiler, 'Arial Narrow', 'Helvetica Neue', sans-serif" font-size="84" font-weight="900" letter-spacing="7" fill="#F4E9D4">DRACUA</text>
+    <!-- Crimson architectural slash underline -->
+    <rect x="90" y="118" width="234" height="4" fill="#D40828"/>
+    <rect x="330" y="118" width="64" height="4" fill="#B08A46"/>
+
+    <!-- Subtitle -->
+    <text x="0" y="162" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" letter-spacing="0.4" fill="#F4E9D4">Background-First Desktop Control for AI Agents</text>
+    <text x="0" y="190" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#D7C5A4">Drive native apps and isolated browser tabs behind your active window.</text>
+    <text x="0" y="210" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#AAA49D">Hard background_only wall, single-use tokens, and honest outcomes.</text>
+
+    <!-- Bottom capability pills -->
+    <g transform="translate(0, 234)">
+      <rect x="0" y="0" width="144" height="30" rx="3" fill="#171418" stroke="#D40828" stroke-width="1.2"/>
+      <text x="72" y="19" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="1.2" fill="#F4E9D4">4-RUNG LADDER</text>
+
+      <rect x="156" y="0" width="178" height="30" rx="3" fill="#171418" stroke="#B08A46" stroke-width="1.1"/>
+      <text x="245" y="19" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="1.1" fill="#D2B66F">3 MCP TOOLS · 15.5 KB</text>
+
+      <rect x="346" y="0" width="166" height="30" rx="3" fill="#171418" stroke="#F4E9D4" stroke-opacity="0.32" stroke-width="1.1"/>
+      <text x="429" y="19" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="1.1" fill="#D7C5A4">PURE C11 ABI · 8 PKGS</text>
+    </g>
+  </g>
+
+  <!-- Vertical hairline divider -->
+  <line x1="636" y1="42" x2="636" y2="318" stroke="#F4E9D4" stroke-opacity="0.14" stroke-width="1" stroke-dasharray="4 5"/>
+
+  <!-- Right column: 4-rung background-first routing schematic -->
+  <g transform="translate(664, 42)">
+    <rect x="0" y="0" width="496" height="276" rx="6" fill="#100E12" stroke="#D40828" stroke-opacity="0.48" stroke-width="1.2"/>
+    <!-- Header strip -->
+    <rect x="1" y="1" width="494" height="28" rx="5" fill="#171418"/>
+    <line x1="0" y1="29" x2="496" y2="29" stroke="#F4E9D4" stroke-opacity="0.12" stroke-width="1"/>
+    <circle cx="16" cy="15" r="3.5" fill="#D40828"/>
+    <circle cx="29" cy="15" r="3.5" fill="#B08A46"/>
+    <circle cx="42" cy="15" r="3.5" fill="#AAA49D" fill-opacity="0.55"/>
+    <text x="58" y="19" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" letter-spacing="1.5" fill="#F4E9D4">DAEMON CONTROL PLANE · UNIX 0600</text>
+    <text x="480" y="19" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="1" fill="#D2B66F">CAPS: [] CORE</text>
+
+    <!-- Daemon emitter diamond on left -->
+    <g transform="translate(44, 148)">
+      <polygon points="0,-20 20,0 0,20 -20,0" fill="#171418" stroke="#E0263F" stroke-width="1.8"/>
+      <path d="M -8 -6 L -3 8 L 0 -1 L 3 8 L 8 -6" fill="none" stroke="#F4E9D4" stroke-width="1.8"/>
+      <text x="0" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#D7C5A4">DRACUA</text>
+      <text x="0" y="48" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#E0263F">DAEMON</text>
+    </g>
+
+    <!-- Crimson background routing arcs threading behind the user shield -->
+    <!-- Rung 1 arc -->
+    <path d="M 64 148 C 122 68, 224 66, 304 68" fill="none" stroke="#D40828" stroke-opacity="0.34" stroke-width="6"/>
+    <path d="M 64 148 C 122 68, 224 66, 304 68" fill="none" stroke="url(#crimson-beam)" stroke-width="2.2"/>
+    <circle cx="304" cy="68" r="4" fill="#F4E9D4" stroke="#E0263F" stroke-width="1.8"/>
+
+    <!-- Rung 2 arc -->
+    <path d="M 64 148 C 128 118, 228 122, 304 126" fill="none" stroke="#D40828" stroke-opacity="0.28" stroke-width="5"/>
+    <path d="M 64 148 C 128 118, 228 122, 304 126" fill="none" stroke="#E0263F" stroke-width="1.8"/>
+    <circle cx="304" cy="126" r="3.6" fill="#F4E9D4" stroke="#D40828" stroke-width="1.6"/>
+
+    <!-- Rung 3 CDP arc -->
+    <path d="M 64 148 C 126 196, 226 188, 304 184" fill="none" stroke="#B08A46" stroke-opacity="0.34" stroke-width="4.5"/>
+    <path d="M 64 148 C 126 196, 226 188, 304 184" fill="none" stroke="#D2B66F" stroke-width="1.7"/>
+    <circle cx="304" cy="184" r="3.6" fill="#F4E9D4" stroke="#B08A46" stroke-width="1.6"/>
+
+    <!-- Rung 4 blocked path rebounding off crimson shield -->
+    <path d="M 64 156 C 98 184, 122 214, 148 214" fill="none" stroke="#D40828" stroke-width="1.8" stroke-dasharray="5 4"/>
+    <line x1="152" y1="196" x2="152" y2="234" stroke="#E0263F" stroke-width="3"/>
+    <text x="160" y="212" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="700" fill="#E0263F">R4 SHIELDED</text>
+    <text x="160" y="224" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="600" fill="#AAA49D">background_only: true</text>
+
+    <!-- Front untouched user window shield (center-left foreground) -->
+    <g transform="translate(124, 96)">
+      <rect x="-5" y="-5" width="144" height="84" rx="5" fill="none" stroke="#D40828" stroke-opacity="0.72" stroke-width="1.5"/>
+      <rect x="0" y="0" width="134" height="74" rx="4" fill="url(#panel-glass)" stroke="#F4E9D4" stroke-opacity="0.58" stroke-width="1.2"/>
+      <rect x="1" y="1" width="132" height="18" rx="3" fill="#0A0A0C"/>
+      <text x="10" y="13" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#F4E9D4">YOUR ACTIVE WORK</text>
+      <rect x="10" y="26" width="114" height="14" rx="2" fill="#D40828" fill-opacity="0.16" stroke="#D40828" stroke-opacity="0.55" stroke-width="0.9"/>
+      <text x="67" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.2" font-weight="700" fill="#F4E9D4">FOCUS · UNTOUCHED</text>
+      <rect x="10" y="48" width="84" height="4.5" rx="1" fill="#F4E9D4" fill-opacity="0.22"/>
+      <rect x="10" y="58" width="62" height="4.5" rx="1" fill="#D2B66F" fill-opacity="0.34"/>
+    </g>
+
+    <!-- Stacked target rung cards on right -->
+    <g transform="translate(308, 46)">
+      <!-- Rung 1 -->
+      <rect x="0" y="0" width="170" height="44" rx="4" fill="url(#panel-glass)" stroke="#E0263F" stroke-width="1.2"/>
+      <text x="10" y="17" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="700" fill="#E0263F">RUNG 1 · AX ACTION</text>
+      <text x="10" y="33" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#F4E9D4">ax_diff -> confirmed</text>
+
+      <!-- Rung 2 -->
+      <rect x="0" y="58" width="170" height="44" rx="4" fill="url(#panel-glass)" stroke="#F4E9D4" stroke-opacity="0.32" stroke-width="1.1"/>
+      <text x="10" y="75" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="700" fill="#D7C5A4">RUNG 2 · BG EVENT</text>
+      <text x="10" y="91" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#F4E9D4">per-PID · zero focus</text>
+
+      <!-- Rung 3 -->
+      <rect x="0" y="116" width="170" height="44" rx="4" fill="url(#panel-glass)" stroke="#B08A46" stroke-width="1.1"/>
+      <text x="10" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="700" fill="#D2B66F">RUNG 3 · BROWSER CDP</text>
+      <text x="10" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#F4E9D4">isolated · [redacted]</text>
+
+      <!-- Rung 4 -->
+      <rect x="0" y="174" width="170" height="36" rx="4" fill="#171418" stroke="#D40828" stroke-opacity="0.6" stroke-dasharray="4 3" stroke-width="1.1"/>
+      <text x="10" y="190" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="700" fill="#E0263F">RUNG 4 · 1-SHOT GRANT</text>
+      <text x="10" y="203" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" font-weight="600" fill="#AAA49D">refused by default</text>
+    </g>
+
+    <!-- Bottom schematic status bar -->
+    <line x1="0" y1="252" x2="496" y2="252" stroke="#F4E9D4" stroke-opacity="0.1" stroke-width="1"/>
+    <text x="14" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" letter-spacing="1.2" fill="#AAA49D">SINGLE-USE VIEW TOKENS · USER INTERFERENCE WINS · ZERO FIXED SLEEPS</text>
+  </g>
+</svg>

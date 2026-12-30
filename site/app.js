@@ -26,20 +26,20 @@ const SCENARIO_META = {
   rung2_confirmed: {
     buttonKey: 'rung2_confirmed',
     targetId: 'native',
-    banner: 'Rung 2 · SkyLight per-PID event arced to Native App -> confirmed (exit 0)',
+    banner: 'Rung 2 · SkyLight per-PID event arced to Native App (AppKit) -> confirmed (exit 0)',
     badge: 'PID_EVENT · CONFIRMED',
   },
   unverifiable: {
     buttonKey: 'rung2_confirmed',
-    targetId: 'canvas',
-    banner: 'Rung 2 · Background event hit Opaque Canvas without trustworthy readback -> unverifiable (exit 4)',
-    badge: 'DISPATCH_ONLY · UNVERIFIABLE',
+    targetId: 'cdp',
+    banner: 'Rung 2 · Per-PID event hit Electron echo-risk surface without independent readback -> unverifiable (exit 4)',
+    badge: 'ELECTRON · UNVERIFIABLE',
   },
   suspected_noop: {
     buttonKey: 'rung2_confirmed',
-    targetId: 'native',
-    banner: 'Rung 2 · Echoing field showed 0 UI change across 2 stable samples -> suspected_noop (exit 5)',
-    badge: '2 STABLE SAMPLES · NO-OP',
+    targetId: 'cdp',
+    banner: 'Rung 2 · Per-PID event on Chromium web content showed 0 diff across 2 samples -> suspected_noop (exit 5)',
+    badge: 'CHROMIUM · 2 SAMPLES NO-OP',
   },
   rung3_cdp: {
     buttonKey: 'rung3_cdp',
@@ -85,7 +85,7 @@ const appState = {
   fixtures: null,
   fixturesState: 'loading',
   fixturesError: '',
-  activeKey: 'confirmed',
+  activeKey: null,
   rung2Mode: 'rung2_confirmed',
   optInSession: false,
   grantState: 'none',
@@ -105,10 +105,9 @@ const appState = {
   },
   anim: {
     time: 0,
-    // Pre-warm initial pulse so first paint immediately shows the live crimson Blood arc threading behind the user window.
     pulseStart: -1.1,
     pulseDuration: 1.45,
-    pulseScenario: 'confirmed',
+    pulseScenario: null,
     shieldRipple: 0,
     shieldCloseFlash: 0,
     userNudge: 0,
@@ -437,11 +436,11 @@ function drawWindowCard(ctx, layer, cam, w, h, dpr, time, pulseT) {
   const isTarget =
     (appState.activeKey === 'confirmed' && layer.id === 'native') ||
     (appState.activeKey === 'rung2_confirmed' && layer.id === 'native') ||
-    (appState.activeKey === 'suspected_noop' && layer.id === 'native') ||
     (appState.activeKey === 'partial' && layer.id === 'native') ||
-    (appState.activeKey === 'unverifiable' && layer.id === 'canvas') ||
-    (appState.activeKey === 'rung4_granted' && layer.id === 'canvas') ||
+    (appState.activeKey === 'unverifiable' && layer.id === 'cdp') ||
+    (appState.activeKey === 'suspected_noop' && layer.id === 'cdp') ||
     (appState.activeKey === 'rung3_cdp' && layer.id === 'cdp') ||
+    (appState.activeKey === 'rung4_granted' && layer.id === 'canvas') ||
     (appState.activeKey === 'user_interference' && layer.id === 'user');
 
   const hitGlow = isTarget && pulseT > 0.45 ? easeOutCubic((pulseT - 0.45) / 0.45) : 0;
@@ -498,7 +497,12 @@ function drawWindowCard(ctx, layer, cam, w, h, dpr, time, pulseT) {
   ctx.font = '700 9.5px ui-monospace, Menlo, monospace';
   ctx.fillStyle = PALETTE.ivory;
   ctx.textAlign = 'left';
-  ctx.fillText(layer.title, 39, 16);
+  let displayTitle = layer.title;
+  if (layer.id === 'cdp') {
+    if (appState.activeKey === 'unverifiable') displayTitle = 'ELECTRON (BG)';
+    else if (appState.activeKey === 'suspected_noop') displayTitle = 'CHROMIUM WEB';
+  }
+  ctx.fillText(displayTitle, 39, 16);
 
   ctx.font = '600 8px ui-monospace, Menlo, monospace';
   ctx.fillStyle = layer.id === 'user' ? PALETTE.crimsonLit : PALETTE.ivoryMid;
@@ -547,16 +551,16 @@ function drawWindowCard(ctx, layer, cam, w, h, dpr, time, pulseT) {
     ctx.fillStyle = PALETTE.ivory;
     ctx.fillText('AXButton "Save"', 18, 52);
 
-    const echoLit = appState.activeKey === 'suspected_noop' && hitGlow > 0.1;
+    const partialLit = appState.activeKey === 'partial' && hitGlow > 0.1;
     drawRoundedRectPath(ctx, 10, 72, layer.w - 20, 30, 3);
-    ctx.fillStyle = echoLit ? 'rgba(244, 233, 212, 0.12)' : 'rgba(10, 10, 12, 0.54)';
+    ctx.fillStyle = partialLit ? 'rgba(212, 8, 40, 0.18)' : 'rgba(10, 10, 12, 0.54)';
     ctx.fill();
-    ctx.strokeStyle = echoLit ? PALETTE.ivory : 'rgba(244, 233, 212, 0.16)';
-    ctx.lineWidth = echoLit ? 1.4 : 1;
+    ctx.strokeStyle = partialLit ? PALETTE.crimsonLit : 'rgba(244, 233, 212, 0.16)';
+    ctx.lineWidth = partialLit ? 1.4 : 1;
     ctx.stroke();
     ctx.font = '600 8.5px ui-monospace, Menlo, monospace';
     ctx.fillStyle = PALETTE.ivorySoft;
-    ctx.fillText(echoLit ? 'Echo Field · 0 UI diff (noop)' : 'AXTextField · echo_risk', 18, 90);
+    ctx.fillText(partialLit ? 'Bounds shifted -> window_changed' : 'AXTextArea · native_appkit', 18, 90);
 
     ctx.font = '600 8px ui-monospace, Menlo, monospace';
     ctx.fillStyle = appState.activeKey === 'partial' ? PALETTE.crimsonLit : PALETTE.ivoryMid;
@@ -569,28 +573,73 @@ function drawWindowCard(ctx, layer, cam, w, h, dpr, time, pulseT) {
     );
   } else if (layer.id === 'cdp') {
     const cdpLit = appState.activeKey === 'rung3_cdp' && hitGlow > 0.1;
+    const electronLit = appState.activeKey === 'unverifiable' && hitGlow > 0.1;
+    const noopLit = appState.activeKey === 'suspected_noop' && hitGlow > 0.1;
+
     ctx.font = '700 8px ui-monospace, Menlo, monospace';
-    ctx.fillStyle = PALETTE.crimsonLit;
-    ctx.fillText('ISOLATED_NEW · NO COOKIES', 11, 41);
+    ctx.fillStyle = electronLit || noopLit ? PALETTE.ivorySoft : PALETTE.crimsonLit;
+    ctx.fillText(
+      electronLit
+        ? 'ELECTRON · ECHO-RISK SURFACE'
+        : noopLit
+          ? 'CHROMIUM · PER-PID MOUSE EVENT'
+          : 'ISOLATED_NEW · NO COOKIES',
+      11,
+      41,
+    );
 
     drawRoundedRectPath(ctx, 10, 50, layer.w - 20, 40, 3);
-    ctx.fillStyle = cdpLit ? 'rgba(212, 8, 40, 0.28)' : 'rgba(10, 10, 12, 0.65)';
+    ctx.fillStyle = cdpLit
+      ? 'rgba(212, 8, 40, 0.28)'
+      : electronLit || noopLit
+        ? 'rgba(244, 233, 212, 0.12)'
+        : 'rgba(10, 10, 12, 0.65)';
     ctx.fill();
-    ctx.strokeStyle = cdpLit ? PALETTE.crimsonLit : 'rgba(244, 233, 212, 0.2)';
-    ctx.lineWidth = cdpLit ? 1.6 : 1;
+    ctx.strokeStyle = cdpLit
+      ? PALETTE.crimsonLit
+      : electronLit || noopLit
+        ? PALETTE.ivory
+        : 'rgba(244, 233, 212, 0.2)';
+    ctx.lineWidth = cdpLit || electronLit || noopLit ? 1.6 : 1;
     ctx.stroke();
 
     ctx.font = '600 8px ui-monospace, Menlo, monospace';
     ctx.fillStyle = PALETTE.ivoryMid;
-    ctx.fillText('input[name="secret_key"]', 17, 64);
+    ctx.fillText(
+      electronLit
+        ? 'surface_kind: "electron"'
+        : noopLit
+          ? 'surface_kind: "chromium"'
+          : 'input[name="secret_key"]',
+      17,
+      64,
+    );
 
-    ctx.font = '700 9.5px ui-monospace, Menlo, monospace';
-    ctx.fillStyle = cdpLit ? PALETTE.ivory : PALETTE.ivorySoft;
-    ctx.fillText(cdpLit ? '[redacted]  (masked)' : '••••••••••••', 17, 81);
+    ctx.font = '700 9px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = cdpLit || electronLit || noopLit ? PALETTE.ivory : PALETTE.ivorySoft;
+    ctx.fillText(
+      electronLit
+        ? 'echoed value != state diff'
+        : noopLit
+          ? '2 stable samples · 0 diff'
+          : cdpLit
+            ? '[redacted]  (masked)'
+            : '••••••••••••',
+      17,
+      81,
+    );
 
     ctx.font = '600 8px ui-monospace, Menlo, monospace';
-    ctx.fillStyle = PALETTE.ivoryMid;
-    ctx.fillText('DOM_DIFF · ARIA SNAPSHOT', 11, layer.h - 12);
+    ctx.fillStyle = electronLit || noopLit ? PALETTE.crimsonLit : PALETTE.ivoryMid;
+    ctx.fillText(
+      electronLit
+        ? 'DISPATCH_ONLY -> UNVERIFIABLE'
+        : noopLit
+          ? 'NO-OP -> SWITCH TO RUNG 3 CDP'
+          : 'DOM_DIFF · ARIA SNAPSHOT',
+      11,
+      layer.h - 12,
+    );
   } else if (layer.id === 'canvas') {
     ctx.strokeStyle = hitGlow > 0.1 ? PALETTE.crimsonLit : 'rgba(212, 8, 40, 0.48)';
     ctx.lineWidth = 1.2;
@@ -615,9 +664,11 @@ function drawWindowCard(ctx, layer, cam, w, h, dpr, time, pulseT) {
     ctx.fillText(
       appState.activeKey === 'rung4_granted'
         ? '1-SHOT SPENT -> UNVERIFIABLE'
-        : appState.activeKey === 'unverifiable'
-          ? 'NO READBACK -> UNVERIFIABLE'
-          : 'NO AX TREE · POINTER-ONLY',
+        : appState.activeKey === 'refused'
+          ? 'SHIELD HELD -> REFUSED'
+          : appState.activeKey === 'rung4_grant_consumed'
+            ? 'GRANT CONSUMED -> REFUSED'
+            : 'CANVAS_GPU · NO AX TREE',
       11,
       layer.h - 12,
     );
@@ -736,9 +787,8 @@ function getArcPoints(scenarioKey, time) {
       behindUser: true,
     };
   }
-  if (scenarioKey === 'rung2_confirmed' || scenarioKey === 'suspected_noop') {
-    const yOff = scenarioKey === 'suspected_noop' ? 20 : -16;
-    const end = { x: nativePos.x - 18, y: nativePos.y + yOff, z: nativePos.z + 2 };
+  if (scenarioKey === 'rung2_confirmed') {
+    const end = { x: nativePos.x - 18, y: nativePos.y - 16, z: nativePos.z + 2 };
     return {
       p0: start,
       p1: { x: -235, y: 118, z: -48 },
@@ -747,12 +797,12 @@ function getArcPoints(scenarioKey, time) {
       behindUser: true,
     };
   }
-  if (scenarioKey === 'unverifiable') {
-    const end = { x: canvasPos.x - 10, y: canvasPos.y + 4, z: canvasPos.z + 4 };
+  if (scenarioKey === 'unverifiable' || scenarioKey === 'suspected_noop') {
+    const end = { x: cdpPos.x - 16, y: cdpPos.y + (scenarioKey === 'suspected_noop' ? 14 : -8), z: cdpPos.z + 4 };
     return {
       p0: start,
-      p1: { x: -165, y: -135, z: -95 },
-      p2: { x: 130, y: -118, z: -140 },
+      p1: { x: -210, y: 118, z: -64 },
+      p2: { x: 25, y: 92, z: -84 },
       p3: end,
       behindUser: true,
     };
@@ -798,6 +848,7 @@ function getArcPoints(scenarioKey, time) {
 
 function drawBloodArc(ctx, cam, w, h, time, pulseT, pass) {
   const key = appState.anim.pulseScenario;
+  if (!key) return;
   const arc = getArcPoints(key, time);
 
   if (pass === 'behind' && !arc.behindUser) return;
@@ -877,8 +928,10 @@ function drawBloodArc(ctx, cam, w, h, time, pulseT, pass) {
 }
 
 function drawArcBadgeOverlay(ctx, cam, w, h, time, pulseT) {
-  if (!(pulseT > 0.4 || appState.reducedMotion)) return;
+  if (appState.fixturesState !== 'ready') return;
   const key = appState.anim.pulseScenario;
+  if (!key) return;
+  if (!(pulseT > 0.4 || appState.reducedMotion)) return;
   const arc = getArcPoints(key, time);
   const isShieldRebound = key === 'refused' || key === 'rung4_grant_consumed';
   let progress = appState.reducedMotion ? 1 : clamp(pulseT * 1.45, 0, 1);
@@ -936,15 +989,69 @@ function getOutcomeEntry(key) {
   return null;
 }
 
+function getActiveSessionInfo() {
+  const defaultManifest = appState.fixtures?.session || null;
+  const optInManifest = appState.fixtures?.opt_in_session || null;
+  if (appState.optInSession) {
+    return {
+      label: optInManifest?.label || 'frontend-fg-optin',
+      sessionId: 'sess_01j9dracua_optin',
+      manifest: optInManifest,
+    };
+  }
+  return {
+    label: defaultManifest?.label || 'frontend-qa',
+    sessionId: 'sess_01j9dracua0001',
+    manifest: defaultManifest,
+  };
+}
+
+function projectEntryForActiveSession(entry) {
+  const activeSession = getActiveSessionInfo();
+  if (!appState.optInSession || entry.payload.session_label === activeSession.label) {
+    return {
+      payload: entry.payload,
+      lifecycle: entry.view_lifecycle,
+      adapted: false,
+      sessionLabel: entry.payload.session_label,
+    };
+  }
+
+  const swapViewId = (val) => (typeof val === 'string' ? val.replaceAll('v1.fqa001.', 'v1.fgo001.') : val);
+  const payload = JSON.parse(JSON.stringify(entry.payload));
+  payload.session_label = activeSession.label;
+  payload.session_id = activeSession.sessionId;
+  if (payload.new_view_id) payload.new_view_id = swapViewId(payload.new_view_id);
+  if (payload.evidence?.fresh_view_id) payload.evidence.fresh_view_id = swapViewId(payload.evidence.fresh_view_id);
+  if (payload.escalation?.next_call?.args?.session_label) {
+    payload.escalation.next_call.args.session_label = activeSession.label;
+  }
+
+  const lifecycle = {
+    consumed_view_id: swapViewId(entry.view_lifecycle.consumed_view_id),
+    token_state: entry.view_lifecycle.token_state,
+    new_view_id: swapViewId(entry.view_lifecycle.new_view_id),
+    next_rule: swapViewId(entry.view_lifecycle.next_rule),
+  };
+
+  return {
+    payload,
+    lifecycle,
+    adapted: true,
+    sessionLabel: activeSession.label,
+  };
+}
+
 function updateHUD() {
   const key = appState.activeKey;
-  const meta = SCENARIO_META[key] || SCENARIO_META.confirmed;
+  const meta = key ? SCENARIO_META[key] || null : null;
+  const activeSession = getActiveSessionInfo();
 
   const bgText = !appState.optInSession
-    ? 'background_only: true'
+    ? `${activeSession.label} · background_only: true`
     : appState.grantState === 'armed'
-      ? 'background_only: false · 1-shot grant armed'
-      : 'background_only: false · grant consumed';
+      ? `${activeSession.label} · background_only: false · 1-shot grant armed`
+      : `${activeSession.label} · background_only: false · grant consumed`;
   document.getElementById('hud-bg').textContent = bgText;
 
   const wallPill = document.getElementById('wall-state-pill');
@@ -967,7 +1074,7 @@ function updateHUD() {
       : `${appState.userEvents} · user won`;
 
   document.querySelectorAll('.scenario-btn').forEach((btn) => {
-    const active = btn.dataset.scenario === meta.buttonKey;
+    const active = Boolean(meta && btn.dataset.scenario === meta.buttonKey);
     btn.classList.toggle('is-active', active);
   });
 
@@ -1007,18 +1114,55 @@ function updateHUD() {
     return;
   }
 
-  const entry = getOutcomeEntry(key);
-  if (!entry) {
-    document.getElementById('hud-rung').textContent = 'loading...';
-    outcomeEl.textContent = 'loading';
-    outcomeEl.className = 'outcome-pill outcome-warn';
+  if (appState.fixturesState !== 'ready') {
+    document.getElementById('hud-rung').textContent = '—';
+    outcomeEl.textContent = 'ready';
+    outcomeEl.className = 'outcome-pill outcome-neutral';
     document.getElementById('hud-exit').textContent = '—';
     document.getElementById('hud-summary').textContent =
-      'Loading static contract fixtures from ./data/fixtures.json...';
+      'Waiting for static contract fixtures from ./data/fixtures.json (no live desktop is controlled).';
     return;
   }
 
-  const p = entry.payload;
+  if (!key) {
+    const sessionNote = appState.optInSession
+      ? appState.fixtures.meta?.opt_in_session_note ||
+        'Separate opted-in session created with background_only: false. No CLI or RPC command mints foreground grants yet.'
+      : 'Default session enforces background_only: true and caps actions at Rung 3.';
+    document.getElementById('hud-rung').textContent = '—';
+    outcomeEl.textContent = 'ready';
+    outcomeEl.className = 'outcome-pill outcome-neutral';
+    document.getElementById('hud-exit').textContent = '—';
+    document.getElementById('hud-summary').textContent = appState.optInSession
+      ? `Switched to opted-in session (${activeSession.label}, background_only: false) with 1 foreground grant armed. Select any rung to inspect its ActionResponse.`
+      : `Returned to default session (${activeSession.label}, background_only: true). Select any rung to inspect its ActionResponse.`;
+    document.getElementById('canvas-banner').textContent = appState.optInSession
+      ? `Session switched -> ${activeSession.label} (background_only: false · 1-shot grant armed) · select a rung`
+      : `Session switched -> ${activeSession.label} (background_only: true · hard wall active) · select a rung`;
+    if (sourcePillEl) {
+      sourcePillEl.textContent = 'Session manifest';
+      sourcePillEl.className = 'wire-source-pill wire-source-neutral';
+    }
+    if (sourceDetailEl) {
+      sourceDetailEl.textContent = `${activeSession.label} CapabilityManifest (${sessionNote})`;
+    }
+    document.getElementById('view-consumed').textContent = '—';
+    document.getElementById('view-state').textContent = 'no action dispatched in this session';
+    document.getElementById('view-returned').textContent = '—';
+    document.getElementById('view-rule').textContent =
+      'Select any rung above to dispatch a simulated action and inspect its single-use view token lifecycle.';
+    document.getElementById('wire-token-pill').textContent = `${activeSession.label} · ready`;
+    document.getElementById('outcome-json').textContent = activeSession.manifest
+      ? JSON.stringify(activeSession.manifest, null, 2)
+      : 'Select a rung above to inspect a schema-valid ActionResponse.';
+    return;
+  }
+
+  const entry = getOutcomeEntry(key);
+  if (!entry) return;
+
+  const projected = projectEntryForActiveSession(entry);
+  const p = projected.payload;
   document.getElementById('hud-rung').textContent = p.rung_used;
   outcomeEl.textContent = p.outcome;
   outcomeEl.className =
@@ -1030,23 +1174,34 @@ function updateHUD() {
 
   document.getElementById('hud-exit').textContent = String(entry.exit_code);
   document.getElementById('hud-summary').textContent = entry.summary;
-  document.getElementById('canvas-banner').textContent = meta.banner;
+  document.getElementById('canvas-banner').textContent = meta ? meta.banner : entry.summary;
 
   const isCanonical = entry.payload_kind === 'canonical' || Boolean(entry.canonical_fixture);
   if (sourcePillEl) {
-    sourcePillEl.textContent = isCanonical ? 'Canonical fixture' : 'Illustrative payload';
-    sourcePillEl.className = isCanonical
-      ? 'wire-source-pill wire-source-canonical'
-      : 'wire-source-pill wire-source-illustrative';
+    if (projected.adapted) {
+      sourcePillEl.textContent = 'Opt-in session view';
+      sourcePillEl.className = 'wire-source-pill wire-source-illustrative';
+    } else {
+      sourcePillEl.textContent = isCanonical ? 'Canonical fixture' : 'Illustrative payload';
+      sourcePillEl.className = isCanonical
+        ? 'wire-source-pill wire-source-canonical'
+        : 'wire-source-pill wire-source-illustrative';
+    }
   }
   if (sourceDetailEl) {
-    sourceDetailEl.textContent = isCanonical
-      ? `Canonical contract/fixtures/valid/${entry.canonical_fixture}`
-      : entry.illustrative_note ||
-        'Illustrative schema-valid ActionResponse payload (not in contract/fixtures/valid/).';
+    if (projected.adapted) {
+      sourceDetailEl.textContent = isCanonical
+        ? `Adapted from canonical contract/fixtures/valid/${entry.canonical_fixture} for active session ${projected.sessionLabel} (background_only: false)`
+        : `Adapted illustrative ActionResponse for active session ${projected.sessionLabel} (background_only: false)`;
+    } else {
+      sourceDetailEl.textContent = isCanonical
+        ? `Canonical contract/fixtures/valid/${entry.canonical_fixture}`
+        : entry.illustrative_note ||
+          'Illustrative schema-valid ActionResponse payload (not in contract/fixtures/valid/).';
+    }
   }
 
-  const lc = entry.view_lifecycle;
+  const lc = projected.lifecycle;
   document.getElementById('view-consumed').textContent = lc.consumed_view_id;
   document.getElementById('view-state').textContent = lc.token_state;
   document.getElementById('view-returned').textContent = lc.new_view_id ?? 'none (aborted / refused)';
@@ -1177,13 +1332,43 @@ function setupCanvasEngine() {
   resize();
   window.addEventListener('resize', resize);
 
+  const TAP_MOVE_THRESHOLD_PX = 8;
+  const pokeGesture = {
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    moved: false,
+  };
+  const touchOrbit = {
+    pending: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+  };
+
   canvas.addEventListener('pointerdown', (event) => {
     const rect = canvas.getBoundingClientRect();
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
 
     if (pointInQuad(x, y, appState.projectedUserQuad)) {
-      triggerScenario('user_interference');
+      // Track pointer travel distance until pointerup so vertical touch scrolling never fires a poke.
+      pokeGesture.active = true;
+      pokeGesture.pointerId = event.pointerId;
+      pokeGesture.startX = event.clientX;
+      pokeGesture.startY = event.clientY;
+      pokeGesture.moved = false;
+      return;
+    }
+
+    if (event.pointerType === 'touch') {
+      touchOrbit.pending = true;
+      touchOrbit.pointerId = event.pointerId;
+      touchOrbit.startX = event.clientX;
+      touchOrbit.startY = event.clientY;
+      appState.camera.dragStartX = event.clientX;
+      appState.camera.dragStartY = event.clientY;
       return;
     }
 
@@ -1198,6 +1383,35 @@ function setupCanvasEngine() {
     const rect = canvas.getBoundingClientRect();
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
+
+    if (pokeGesture.active && pokeGesture.pointerId === event.pointerId) {
+      const dist = Math.hypot(event.clientX - pokeGesture.startX, event.clientY - pokeGesture.startY);
+      if (dist > TAP_MOVE_THRESHOLD_PX) {
+        pokeGesture.moved = true;
+      }
+      return;
+    }
+
+    if (touchOrbit.pending && touchOrbit.pointerId === event.pointerId) {
+      const totalDx = event.clientX - touchOrbit.startX;
+      const totalDy = event.clientY - touchOrbit.startY;
+      const dist = Math.hypot(totalDx, totalDy);
+      if (dist > 6) {
+        touchOrbit.pending = false;
+        if (Math.abs(totalDx) > Math.abs(totalDy)) {
+          appState.camera.dragging = true;
+          appState.camera.dragStartX = event.clientX;
+          appState.camera.dragStartY = event.clientY;
+          canvas.classList.add('is-dragging');
+          try {
+            canvas.setPointerCapture(event.pointerId);
+          } catch {
+            // Pointer capture can be unavailable if browser already claimed touch gesture.
+          }
+        }
+      }
+      return;
+    }
 
     if (appState.camera.dragging) {
       const dx = event.clientX - appState.camera.dragStartX;
@@ -1223,11 +1437,40 @@ function setupCanvasEngine() {
 
   const endDrag = () => {
     appState.camera.dragging = false;
+    touchOrbit.pending = false;
+    touchOrbit.pointerId = null;
     canvas.classList.remove('is-dragging');
   };
-  canvas.addEventListener('pointerup', endDrag);
-  canvas.addEventListener('pointercancel', endDrag);
+
+  canvas.addEventListener('pointerup', (event) => {
+    if (pokeGesture.active && pokeGesture.pointerId === event.pointerId) {
+      const dist = Math.hypot(event.clientX - pokeGesture.startX, event.clientY - pokeGesture.startY);
+      const wasTap = !pokeGesture.moved && dist <= TAP_MOVE_THRESHOLD_PX;
+      pokeGesture.active = false;
+      pokeGesture.pointerId = null;
+      if (wasTap) {
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        if (pointInQuad(x, y, appState.projectedUserQuad)) {
+          triggerScenario('user_interference');
+        }
+      }
+    }
+    endDrag();
+  });
+
+  canvas.addEventListener('pointercancel', () => {
+    pokeGesture.active = false;
+    pokeGesture.pointerId = null;
+    pokeGesture.moved = false;
+    endDrag();
+  });
+
   canvas.addEventListener('pointerleave', () => {
+    pokeGesture.active = false;
+    pokeGesture.pointerId = null;
+    pokeGesture.moved = false;
     endDrag();
     appState.camera.hoverUserWindow = false;
     canvas.classList.remove('is-hover-user');
@@ -1340,9 +1583,12 @@ async function init() {
   grantBtn.addEventListener('click', () => {
     appState.optInSession = !appState.optInSession;
     appState.grantState = appState.optInSession ? 'armed' : 'none';
-    if (!appState.optInSession) {
-      appState.anim.shieldCloseFlash = 0.65;
-    }
+    appState.activeKey = null;
+    appState.anim.pulseScenario = null;
+    appState.anim.shards = [];
+    appState.anim.shieldRipple = 0;
+    appState.anim.userNudge = 0;
+    appState.anim.shieldCloseFlash = appState.optInSession ? 0 : 0.65;
     updateHUD();
   });
 
@@ -1375,11 +1621,18 @@ async function init() {
     appState.fixtures = parsed;
     appState.fixturesState = 'ready';
     appState.fixturesError = '';
+    if (appState.activeKey === null && !appState.optInSession) {
+      appState.activeKey = 'confirmed';
+      appState.anim.pulseScenario = 'confirmed';
+      appState.anim.pulseStart = appState.anim.time - 1.1;
+    }
     updateHUD();
   } catch (err) {
     appState.fixtures = null;
     appState.fixturesState = 'error';
     appState.fixturesError = err instanceof Error ? err.message : String(err);
+    appState.activeKey = null;
+    appState.anim.pulseScenario = null;
     updateHUD();
   }
 }

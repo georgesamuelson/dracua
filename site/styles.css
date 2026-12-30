@@ -762,6 +762,12 @@ code {
   color: var(--ivory);
 }
 
+.outcome-neutral {
+  border: 1px solid var(--ivory-faint);
+  background-color: var(--bg-obsidian);
+  color: var(--ivory-dim);
+}
+
 .outcome-warn {
   border: 1px solid rgba(244, 233, 212, 0.34);
   background-color: rgba(244, 233, 212, 0.07);
@@ -828,6 +834,12 @@ code {
   border: 1px solid var(--ivory-line);
   background-color: rgba(244, 233, 212, 0.1);
   color: var(--ivory);
+}
+
+.wire-source-neutral {
+  border: 1px solid var(--ivory-faint);
+  background-color: var(--bg-surface);
+  color: var(--ivory-dim);
 }
 
 .wire-source-illustrative {
