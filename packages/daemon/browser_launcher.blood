@@ -67,6 +67,22 @@ pub fn configured_chrome_binary_from_env() -> Option<str> needs { std.sys.Env } 
     if is_normalized_abs_path(trimmed) { .Some(trimmed) } else { .None }
 }
 
+/// Resolves the default persistent profiles root from `HOME`
+/// (`<HOME>/Library/Application Support/dracua/profiles`). Ignores blank or invalid paths.
+pub fn persistent_profiles_root_from_env() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("HOME") else { return .None }
+    let trimmed = raw.trim()
+    let clean = if trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed[0..trimmed.len() - 1].clone()
+    } else {
+        trimmed
+    }
+    match dracua.core.persistent_profiles_root(clean) {
+        .Ok(root) => .Some(root),
+        .Err(_) => .None,
+    }
+}
+
 /// Low-level result of spawning a Chrome/Chromium process and discovering its loopback DevTools URL.
 @derive(Eq, Show)
 pub struct SpawnedBrowser {
@@ -85,6 +101,8 @@ pub struct BrowserTarget {
     pub profile_dir: str
     @std.Json(omit_empty) pub job_root: Option<str> = .None
     pub started_at_ms: u64
+    @std.Json(omit_empty) pub allowed_domains: Vec<str> = []
+    pub headless: bool = true
 }
 
 /// Configuration for opening a session-scoped browser target.
@@ -93,7 +111,11 @@ pub struct BrowserOpenConfig {
     pub base_temp_dir: str = "/tmp"
     @std.Json(omit_empty) pub binary_path: Option<str> = .None
     pub profile_mode: dracua.core.BrowserProfileMode = .Isolated
+    @std.Json(omit_empty) pub profile_name: Option<str> = .None
     @std.Json(omit_empty) pub user_data_dir: Option<str> = .None
+    pub headless: bool = true
+    pub mute_audio: bool = true
+    @std.Json(omit_empty) pub allowed_domains: Vec<str> = []
     pub remote_debugging_host: str = "127.0.0.1"
     pub remote_debugging_port: u64 = 0
     @std.Json(omit_empty) pub profile_grant_id: Option<str> = .None
@@ -447,21 +469,110 @@ priv fn cleanup_isolated_quiet(profile_dir: str, job_root: Option<str>) -> bool 
     }
 }
 
-/// Prepares, verifies, and launches a hidden isolated (or explicitly granted existing) Chrome instance
-/// for `session_id`, honoring optional daemon-side `daemon_configured_bin` allowlist override and
-/// capping `startup_timeout_ms` to `MAX_CHROME_STARTUP_TIMEOUT_MS`.
-pub fn spawn_isolated_chrome_with_config(
+/// Resolves the target directory for a `.Persistent` browser open request from
+/// `persistent_profiles_root` and `cfg.profile_name` (or a validated `cfg.user_data_dir` matching
+/// `persistent_profiles_root` and `cfg.profile_name`).
+priv fn resolve_persistent_profile_dir(
+    cfg: BrowserOpenConfig,
+    persistent_root: Option<str>
+) -> Result<str, dracua.core.RefusalCode> {
+    match cfg.profile_name {
+        .Some(raw_name) => {
+            let name = raw_name.trim()
+            if !dracua.core.is_valid_persistent_profile_name(name) {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            match persistent_root {
+                .Some(root) => {
+                    let derived = "$root/$name"
+                    if !dracua.core.is_valid_persistent_profile_path(derived) {
+                        return .Err(.BrowserEndpointMismatch)
+                    }
+                    if cfg.user_data_dir is .Some(explicit_raw) {
+                        if explicit_raw.trim() != derived {
+                            return .Err(.BrowserEndpointMismatch)
+                        }
+                    }
+                    .Ok(derived)
+                }
+                .None => {
+                    let .Some(explicit_raw) = cfg.user_data_dir else {
+                        return .Err(.BrowserEndpointMismatch)
+                    }
+                    let explicit_dir = explicit_raw.trim()
+                    if !dracua.core.is_valid_persistent_profile_path(explicit_dir)
+                        || !explicit_dir.ends_with("/$name") {
+                        return .Err(.BrowserEndpointMismatch)
+                    }
+                    .Ok(explicit_dir)
+                }
+            }
+        }
+        .None => {
+            let .Some(explicit_raw) = cfg.user_data_dir else {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            let explicit_dir = explicit_raw.trim()
+            if !dracua.core.is_valid_persistent_profile_path(explicit_dir) {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            if persistent_root is .Some(root) {
+                let prefix = "$root/"
+                if !explicit_dir.starts_with(prefix) {
+                    return .Err(.BrowserEndpointMismatch)
+                }
+                let tail = explicit_dir[prefix.len()..explicit_dir.len()].clone()
+                if !dracua.core.is_valid_persistent_profile_name(tail) {
+                    return .Err(.BrowserEndpointMismatch)
+                }
+            }
+            .Ok(explicit_dir)
+        }
+    }
+}
+
+/// Computes the normalized effective `allowed_domains` allowlist for a `.Persistent` target:
+/// uses the caller-requested subset when non-empty (every pattern must be covered by `grant_domains`),
+/// otherwise inherits `grant_domains`.
+priv fn compute_effective_allowed_domains(
+    requested: Vec<str>,
+    grant_domains: Vec<str>
+) -> Result<Vec<str>, dracua.core.RefusalCode> {
+    if grant_domains.is_empty() { return .Err(.ProfileGrantRequired) }
+    let norm_grant: Vec<str> = []
+    for gd in grant_domains {
+        let n = dracua.core.normalize_domain_pattern(gd)?
+        if !norm_grant.contains(n) { norm_grant.push(n) }
+    }
+    if requested.is_empty() { return .Ok(norm_grant) }
+    let norm_req: Vec<str> = []
+    for rd in requested {
+        if !dracua.core.domain_pattern_covered_by(rd, norm_grant) {
+            return .Err(.ProfileGrantRequired)
+        }
+        let n = dracua.core.normalize_domain_pattern(rd)?
+        if !norm_req.contains(n) { norm_req.push(n) }
+    }
+    .Ok(norm_req)
+}
+
+/// Prepares, verifies, and launches an isolated, persistent, or explicitly granted existing Chrome
+/// instance for `session_id`, honoring daemon-side `daemon_configured_bin` and
+/// `persistent_profiles_root` while capping `startup_timeout_ms` to `MAX_CHROME_STARTUP_TIMEOUT_MS`.
+pub fn spawn_browser_with_config(
     manifest: dracua.core.CapabilityManifest,
     session_id: str,
     cfg: BrowserOpenConfig,
     grant: Option<dracua.core.ProfileGrant>,
     now_ms: u64,
-    daemon_configured_bin: Option<str>
+    daemon_configured_bin: Option<str>,
+    persistent_profiles_root: Option<str>
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
     let binary = discover_chrome_binary_with_config(cfg.binary_path, daemon_configured_bin)?
     let startup_timeout_ms = clamp_startup_timeout_ms(cfg.startup_timeout_ms)
     let created_job_root: Option<str> = .None
     let profile_dir = ""
+    let effective_domains: Vec<str> = []
     let spec = dracua.core.BrowserLaunchSpec {
         profile_mode: cfg.profile_mode
         remote_debugging_host: cfg.remote_debugging_host.clone()
@@ -471,6 +582,7 @@ pub fn spawn_isolated_chrome_with_config(
 
     match cfg.profile_mode {
         .Isolated => {
+            if !cfg.headless || !cfg.mute_audio { return .Err(.ProfileGrantRequired) }
             let .Ok(jr) = create_fresh_isolated_job_root(cfg.base_temp_dir) else {
                 return .Err(.BrowserEndpointMismatch)
             }
@@ -479,12 +591,27 @@ pub fn spawn_isolated_chrome_with_config(
             spec = dracua.core.BrowserLaunchSpec {
                 profile_mode: .Isolated
                 user_data_dir: profile_dir.clone()
-                headless: true
-                mute_audio: true
+                headless: cfg.headless
+                mute_audio: cfg.mute_audio
                 use_mock_keychain: true
                 password_store_basic: true
                 remote_debugging_host: cfg.remote_debugging_host.clone()
                 remote_debugging_port: cfg.remote_debugging_port
+            }
+        }
+        .Persistent => {
+            profile_dir = resolve_persistent_profile_dir(cfg, persistent_profiles_root)?
+            spec = dracua.core.BrowserLaunchSpec {
+                profile_mode: .Persistent
+                user_data_dir: profile_dir.clone()
+                headless: cfg.headless
+                mute_audio: cfg.mute_audio
+                use_mock_keychain: false
+                password_store_basic: false
+                remote_debugging_host: cfg.remote_debugging_host.clone()
+                remote_debugging_port: cfg.remote_debugging_port
+                profile_grant_id: cfg.profile_grant_id.clone()
+                allowed_domains: cfg.allowed_domains.clone()
             }
         }
         .ExistingSignedIn => {
@@ -495,8 +622,8 @@ pub fn spawn_isolated_chrome_with_config(
             spec = dracua.core.BrowserLaunchSpec {
                 profile_mode: .ExistingSignedIn
                 user_data_dir: profile_dir.clone()
-                headless: true
-                mute_audio: true
+                headless: cfg.headless
+                mute_audio: cfg.mute_audio
                 use_mock_keychain: false
                 password_store_basic: false
                 remote_debugging_host: cfg.remote_debugging_host.clone()
@@ -506,13 +633,18 @@ pub fn spawn_isolated_chrome_with_config(
         }
     }
 
-    // Validate policy, build launch args, and run verify_isolated_launch_dir right before spawning.
+    // Validate policy, build launch args, and verify filesystem directories right before spawning.
     let prepared = match prepare_chrome_launch(manifest, session_id, spec, grant, now_ms) {
         .Ok(p) => p,
         .Err(code) => {
             let _ = cleanup_isolated_quiet(profile_dir, created_job_root)
             return .Err(code)
         }
+    }
+
+    if cfg.profile_mode == .Persistent {
+        let .Some(g) = grant else { return .Err(.ProfileGrantRequired) }
+        effective_domains = compute_effective_allowed_domains(cfg.allowed_domains, g.allowed_domains)?
     }
 
     let spawned = match BrowserLauncher.launch(
@@ -530,7 +662,8 @@ pub fn spawn_isolated_chrome_with_config(
         return .Err(.BrowserCdpUnavailable)
     }
     if dracua.core.validate_cdp_ws_url(spawned.ws_url) is .Err(code) {
-        let grace = if cfg.profile_mode == .ExistingSignedIn { SIGNED_IN_SIGTERM_GRACE_MS } else { 0 }
+        let needs_grace = cfg.profile_mode == .ExistingSignedIn || cfg.profile_mode == .Persistent
+        let grace = if needs_grace { SIGNED_IN_SIGTERM_GRACE_MS } else { 0 }
         let _ = BrowserLauncher.terminate(spawned.pid, grace)
         let _ = cleanup_isolated_quiet(prepared.profile_dir, created_job_root)
         return .Err(code)
@@ -545,7 +678,23 @@ pub fn spawn_isolated_chrome_with_config(
         profile_dir: prepared.profile_dir
         job_root: prepared.job_root
         started_at_ms: now_ms
+        allowed_domains: effective_domains
+        headless: spec.headless
     })
+}
+
+/// Prepares, verifies, and launches a hidden isolated (or explicitly granted existing) Chrome instance
+/// for `session_id`, honoring optional daemon-side `daemon_configured_bin` allowlist override and
+/// capping `startup_timeout_ms` to `MAX_CHROME_STARTUP_TIMEOUT_MS`.
+pub fn spawn_isolated_chrome_with_config(
+    manifest: dracua.core.CapabilityManifest,
+    session_id: str,
+    cfg: BrowserOpenConfig,
+    grant: Option<dracua.core.ProfileGrant>,
+    now_ms: u64,
+    daemon_configured_bin: Option<str>
+) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
+    spawn_browser_with_config(manifest, session_id, cfg, grant, now_ms, daemon_configured_bin, .None)
 }
 
 /// Prepares, verifies, and launches a hidden isolated (or explicitly granted existing) Chrome instance
@@ -557,15 +706,17 @@ pub fn spawn_isolated_chrome(
     grant: Option<dracua.core.ProfileGrant>,
     now_ms: u64
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
-    spawn_isolated_chrome_with_config(manifest, session_id, cfg, grant, now_ms, .None)
+    spawn_browser_with_config(manifest, session_id, cfg, grant, now_ms, .None, .None)
 }
 
-/// Terminates a spawned browser process (with a bounded SIGTERM grace window for `.ExistingSignedIn`
-/// profiles before SIGKILL) and cleans its isolated job root (never deletes an existing user profile).
+/// Terminates a spawned browser process (with a bounded SIGTERM grace window for `.Persistent` and
+/// `.ExistingSignedIn` profiles before SIGKILL) and cleans its isolated job root (never deletes
+/// persistent or existing user profiles).
 pub fn reap_browser_target(
     target: BrowserTarget
 ) -> BrowserReapReport needs { BrowserLauncher, std.sys.Fs } {
-    let grace = if target.profile_mode == .ExistingSignedIn { SIGNED_IN_SIGTERM_GRACE_MS } else { 0 }
+    let needs_grace = target.profile_mode == .ExistingSignedIn || target.profile_mode == .Persistent
+    let grace = if needs_grace { SIGNED_IN_SIGTERM_GRACE_MS } else { 0 }
     let killed = if target.pid == 0 { false } else { BrowserLauncher.terminate(target.pid, grace) }
     let cleaned: u64 = 0
     if target.profile_mode == .Isolated {
@@ -583,11 +734,14 @@ pub struct BrowserSessionManager {
     priv active: Vec<BrowserTarget> = []
     priv pending_reap: Vec<BrowserTarget> = []
     priv configured_binary: Option<str> = .None
+    priv persistent_profiles_root: Option<str> = .None
 }
 
 /// Creates an empty browser session manager.
 pub fn BrowserSessionManager.new() -> BrowserSessionManager {
-    BrowserSessionManager { active: [], pending_reap: [], configured_binary: .None }
+    BrowserSessionManager {
+        active: [], pending_reap: [], configured_binary: .None, persistent_profiles_root: .None
+    }
 }
 
 /// Configures a local daemon-side browser executable allowlist override (such as `DRACUA_CHROME_BIN`).
@@ -604,6 +758,35 @@ pub fn BrowserSessionManager.set_configured_binary(mut m: BrowserSessionManager,
 /// Returns the daemon-side configured browser executable override, if any.
 pub fn BrowserSessionManager.configured_binary(m: BrowserSessionManager) -> Option<str> {
     m.configured_binary.clone()
+}
+
+/// Configures the base directory for named persistent browser profiles
+/// (typically `~/Library/Application Support/dracua/profiles`).
+pub fn BrowserSessionManager.set_persistent_profiles_root(
+    mut m: BrowserSessionManager,
+    root: Option<str>
+) {
+    m.persistent_profiles_root = match root {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let clean = if trimmed.len() > 1 && trimmed.ends_with("/") {
+                trimmed[0..trimmed.len() - 1].clone()
+            } else {
+                trimmed
+            }
+            if is_normalized_abs_path(clean) && !dracua.core.is_forbidden_default_chrome_profile_dir(clean) {
+                .Some(clean)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns the configured persistent profiles root directory, if any.
+pub fn BrowserSessionManager.persistent_profiles_root(m: BrowserSessionManager) -> Option<str> {
+    m.persistent_profiles_root.clone()
 }
 
 /// Number of currently live browser targets tracked across all sessions.
@@ -668,8 +851,8 @@ pub fn BrowserSessionManager.open_for_session(
     grant: Option<dracua.core.ProfileGrant>,
     now_ms: u64
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
-    let target = spawn_isolated_chrome_with_config(
-        manifest, session_id, cfg, grant, now_ms, m.configured_binary
+    let target = spawn_browser_with_config(
+        manifest, session_id, cfg, grant, now_ms, m.configured_binary, m.persistent_profiles_root
     )?
     m.active.push(target.clone())
     .Ok(target)

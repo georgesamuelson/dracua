@@ -226,10 +226,24 @@ priv fn opt_bool_field(obj: std.json.Value, key: str) -> Result<Option<bool>, st
     }
 }
 
+priv fn opt_str_vec_field(obj: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    match try obj.get(key) {
+        .Err(_) => .Ok([]),
+        .Ok(val) => {
+            if val.is_null() { return .Ok([]) }
+            let .Ok(items) = try std.json.decode<Vec<str>>(val.encode()) else {
+                return .Err("$key must be an array of strings")
+            }
+            .Ok(items)
+        }
+    }
+}
+
 priv fn is_grant_action(name: str) -> bool {
     name == "grant_foreground" || name == "grant_foreground_once" ||
         name == "grant_destructive" || name == "grant_destructive_once" ||
-        name.starts_with("grant_browser_profile")
+        name.starts_with("grant_browser_profile") ||
+        name.starts_with("grant_persistent_browser_profile")
 }
 
 /// Dispatches one daemon IPC request over either the local Unix socket (production) or the
@@ -425,19 +439,37 @@ priv fn dispatch_browser(
         let .Ok(mute_audio) = opt_bool_field(args, "mute_audio") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "mute_audio must be a boolean" })
         }
+        let .Ok(allowed_domains) = opt_str_vec_field(args, "allowed_domains") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "allowed_domains must be an array of strings" })
+        }
         let .Ok(url) = opt_str_field(args, "url") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "url must be a string" })
         }
         if strategy is .Some(s) {
-            if s != "isolated_new" && s != "isolated_named" && s != "existing_profile_granted" {
+            if s != "isolated_new" && s != "isolated_named" && s != "persistent"
+                && s != "existing_profile_granted" {
                 return .Err(RpcFault { code: INVALID_PARAMS, message: "unknown profile_strategy" })
             }
         }
-        if strategy == .Some("existing_profile_granted") && grant.is_none() {
+        let is_persistent = strategy == .Some("persistent")
+        let is_existing = strategy == .Some("existing_profile_granted")
+        if is_persistent {
+            let missing_name = match profile_name {
+                .None => true,
+                .Some(n) => n.trim().is_empty(),
+            }
+            let missing_grant = match grant {
+                .None => true,
+                .Some(g) => g.trim().is_empty(),
+            }
+            if missing_name || missing_grant {
+                return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
+            }
+        }
+        if is_existing && grant.is_none() {
             return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
         }
-        let is_existing = strategy == .Some("existing_profile_granted")
-        if !is_existing && (headless == .Some(false) || mute_audio == .Some(false)) {
+        if !is_existing && !is_persistent && (headless == .Some(false) || mute_audio == .Some(false)) {
             return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
         }
         if url is .Some(nav_url) {
@@ -463,9 +495,20 @@ priv fn dispatch_browser(
             }
             return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, list_req), false))
         }
+        let mode: dracua.core.BrowserProfileMode = if is_persistent {
+            .Persistent
+        } else if is_existing {
+            .ExistingSignedIn
+        } else {
+            .Isolated
+        }
         let open_cfg = dracua.daemon.BrowserOpenConfig {
-            profile_mode: if is_existing { .ExistingSignedIn } else { .Isolated }
-            user_data_dir: if is_existing { profile_name } else { .None }
+            profile_mode: mode
+            profile_name: if is_persistent { profile_name.clone() } else { .None }
+            user_data_dir: if is_existing { profile_name.clone() } else { .None }
+            headless: headless ?? true
+            mute_audio: mute_audio ?? true
+            allowed_domains: allowed_domains
             profile_grant_id: grant
             url: url.clone()
         }
@@ -784,7 +827,7 @@ priv fn handle_tools_call(
     if action == "grant_destructive" || action == "grant_destructive_once" {
         return .Ok(tool_refusal(.DestructiveConfirmationRequired, .Policy, label))
     }
-    if action.starts_with("grant_browser_profile") {
+    if action.starts_with("grant_browser_profile") || action.starts_with("grant_persistent_browser_profile") {
         return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
     }
 

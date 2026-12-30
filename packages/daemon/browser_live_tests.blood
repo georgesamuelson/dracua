@@ -346,3 +346,68 @@ test "handle_browser_act resolves CSS selector for click, type, select, and poin
         assert dest_resp.refusal_code == .Some(.DestructiveConfirmationRequired)
     }
 }
+
+test "handle_browser_navigate enforces allowed_domains on persistent targets without dispatching Page.navigate on refusal" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let profile_dir = "$root/work"
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = wall_ms()
+
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..live_browser_manifest("nav-allow")
+        }
+        let .Ok(sess) = st.create_session(m, "tok-nav") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+        let .Ok(gid) = st.grant_persistent_browser_profile(
+            sess.session_id, profile_dir, ["example.com", "*.example.com"], false, 60_000, approval
+        ) else { fail std.NotFound {} }
+
+        assert st.open_browser(sess.session_id, "tok-nav", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work")
+            profile_grant_id: .Some(gid)
+        }).is_ok()
+
+        // Allowlisted exact host, strict subdomain, and about:blank succeed.
+        assert handle_browser_navigate(
+            mut st, sess.session_id, "tok-nav", BrowserNavigateParams { url: "https://example.com/ok" }
+        ).is_ok()
+        assert handle_browser_navigate(
+            mut st, sess.session_id, "tok-nav", BrowserNavigateParams { url: "https://sub.example.com/ok" }
+        ).is_ok()
+        assert handle_browser_navigate(
+            mut st, sess.session_id, "tok-nav", BrowserNavigateParams { url: "about:blank" }
+        ).is_ok()
+
+        let calls_before_refusals = LiveBrowserTestBus.load().cdp_calls.len()
+
+        // Unallowlisted host, suffix spoof, and @ userinfo bypass are refused WITHOUT sending Page.navigate.
+        let blocked_urls: Vec<str> = [
+            "https://evil.com/steal"
+            "https://evil-example.com/"
+            "https://example.com@evil.com/"
+        ]
+        for bad_url in blocked_urls {
+            let res = handle_browser_navigate(
+                mut st, sess.session_id, "tok-nav", BrowserNavigateParams { url: bad_url.clone() }
+            )
+            assert res.is_err()
+            let .Err(env) = res else { fail std.NotFound {} }
+            assert env.code == .ProfileGrantRequired
+            assert env.hint.reason.contains("allowed_domains")
+        }
+
+        // Zero CDP calls were dispatched for any of the refused URLs.
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before_refusals
+    }
+}

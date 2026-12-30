@@ -1,0 +1,14 @@
+{
+  "session_label": "work-web",
+  "action": "open",
+  "profile_strategy": "persistent",
+  "profile_name": "work-account",
+  "profile_grant_id": "pg1.sess_1.1",
+  "allowed_domains": [
+    "example.com",
+    "*.example.com"
+  ],
+  "headless": false,
+  "mute_audio": true,
+  "url": "https://app.example.com/dashboard"
+}

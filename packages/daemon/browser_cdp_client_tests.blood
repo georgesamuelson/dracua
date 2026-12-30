@@ -970,3 +970,101 @@ test "single-connection CdpWsConn fetches multiple boxes with getContentQuads fa
         ]
     }
 }
+
+test "verify_persistent_profile_dir creates 0700 dirs, refuses default Chrome and symlink escapes, and chrome_launch_args honors headless" {
+    let m = browser_test_manifest()
+    let now: u64 = 1_798_560_000_000
+    let granted_m = dracua.core.CapabilityManifest {
+        grant_existing_browser_profile: true
+        profile_grant_expires_at_ms: .Some(now + 120_000)
+        ..m
+    }
+    provide { std.sys.MemFs } {
+        let profile_dir = "/Users/alice/Library/Application Support/dracua/profiles/work"
+        assert verify_persistent_profile_dir(profile_dir) == .Ok(())
+        assert (try std.sys.Fs.exists(profile_dir)).unwrap_or(false)
+
+        // Default Chrome dir is refused immediately.
+        assert verify_persistent_profile_dir("/Users/alice/Library/Application Support/Google/Chrome")
+            == .Err(.BrowserEndpointMismatch)
+
+        // Leaf symlink escaping to default Chrome dir is refused.
+        std.sys.Fs.make_dir_all("/Users/alice/Library/Application Support/Google/Chrome/Default")?
+        std.sys.Fs.symlink(
+            "/Users/alice/Library/Application Support/Google/Chrome/Default"
+            "/Users/alice/Library/Application Support/dracua/profiles/escape"
+        )?
+        assert verify_persistent_profile_dir(
+            "/Users/alice/Library/Application Support/dracua/profiles/escape"
+        ) == .Err(.BrowserEndpointMismatch)
+
+        // Parent `profiles` symlink escaping to default Chrome dir is refused.
+        std.sys.Fs.make_dir_all("/Users/bob/Library/Application Support/dracua")?
+        std.sys.Fs.symlink(
+            "/Users/alice/Library/Application Support/Google/Chrome"
+            "/Users/bob/Library/Application Support/dracua/profiles"
+        )?
+        assert verify_persistent_profile_dir(
+            "/Users/bob/Library/Application Support/dracua/profiles/work"
+        ) == .Err(.BrowserEndpointMismatch)
+
+        // Visible persistent launch omits --headless=new and mock keychain flags when allow_visible == true.
+        let visible_grant = dracua.core.ProfileGrant {
+            grant_id: "pg-vis"
+            profile_dir: profile_dir.clone()
+            session_id: "s1"
+            expires_at_ms: now + 60_000
+            human_approved: true
+            allowed_domains: ["example.com"]
+            allow_visible: true
+        }
+        let visible_spec = dracua.core.BrowserLaunchSpec {
+            profile_mode: .Persistent
+            user_data_dir: profile_dir.clone()
+            headless: false
+            mute_audio: true
+            use_mock_keychain: false
+            password_store_basic: false
+            profile_grant_id: .Some("pg-vis")
+        }
+        let .Ok(prep) = prepare_chrome_launch(
+            granted_m, "s1", visible_spec, .Some(visible_grant.clone()), now
+        ) else { fail std.NotFound {} }
+        assert prep.job_root.is_none()
+        assert !prep.args.contains("--headless=new")
+        assert !prep.args.contains("--use-mock-keychain")
+        assert !prep.args.contains("--password-store=basic")
+        assert prep.args.contains("--mute-audio")
+        assert prep.args.contains("--user-data-dir=$profile_dir")
+
+        // Headless persistent launch includes --headless=new.
+        let headless_spec = dracua.core.BrowserLaunchSpec { headless: true, ..visible_spec.clone() }
+        let .Ok(prep_hl) = prepare_chrome_launch(
+            granted_m, "s1", headless_spec, .Some(visible_grant), now
+        ) else { fail std.NotFound {} }
+        assert prep_hl.args.contains("--headless=new")
+
+        // Symlinked persistent profile is refused at prepare_chrome_launch before spawning.
+        let escape_dir = "/Users/alice/Library/Application Support/dracua/profiles/escape"
+        let escape_grant = dracua.core.ProfileGrant {
+            grant_id: "pg-esc"
+            profile_dir: escape_dir.clone()
+            session_id: "s1"
+            expires_at_ms: now + 60_000
+            human_approved: true
+            allowed_domains: ["example.com"]
+            allow_visible: false
+        }
+        let escape_spec = dracua.core.BrowserLaunchSpec {
+            profile_mode: .Persistent
+            user_data_dir: escape_dir
+            headless: true
+            mute_audio: true
+            use_mock_keychain: false
+            password_store_basic: false
+            profile_grant_id: .Some("pg-esc")
+        }
+        assert prepare_chrome_launch(granted_m, "s1", escape_spec, .Some(escape_grant), now)
+            == .Err(.BrowserEndpointMismatch)
+    }
+}

@@ -1252,8 +1252,9 @@ pub layer PageLoopbackCdpTransport(
 /// Validates `spec` against policy and builds deterministic Chromium launch flags.
 /// Isolated profiles emit `--headless=new`, `--mute-audio`, `--use-mock-keychain`,
 /// `--password-store=basic`, loopback-only `--remote-debugging-address`, and `--user-data-dir=<temp>`.
-/// Existing signed-in profiles (with a valid human-approved `ProfileGrant`) do NOT force
-/// `--use-mock-keychain` or `--password-store=basic` so the user's keychain is never disrupted.
+/// Persistent and existing signed-in profiles (with a valid human-approved `ProfileGrant`) honor
+/// `spec.headless` and `spec.mute_audio` and do NOT emit `--use-mock-keychain` or
+/// `--password-store=basic` so stored session credentials remain usable.
 pub fn chrome_launch_args(
     manifest: dracua.core.CapabilityManifest,
     session_id: str,
@@ -1285,6 +1286,56 @@ pub struct PreparedChromeLaunch {
     pub job_root: Option<str> = .None
 }
 
+/// Verifies on the filesystem that `profile_dir` is a valid dracua-owned persistent profile path
+/// (never a default personal browser profile), refuses symlinks along every prefix (allowing only
+/// standard macOS `/tmp` -> `/private/tmp` and `/var` -> `/private/var`), creates missing
+/// directories with mode `0700`, and confirms `resolve(profile_dir)` still passes validation.
+pub fn verify_persistent_profile_dir(
+    profile_dir: str
+) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let dir = profile_dir.trim()
+    if !dracua.core.is_valid_persistent_profile_path(dir)
+        || dracua.core.is_forbidden_default_chrome_profile_dir(dir) {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    let tail = dir[1..dir.len()].clone()
+    let segs = tail.split("/")
+    let cur = ""
+    for i in 0..segs.len() {
+        cur = "$cur/${segs[i]}"
+        let is_last = i + 1 == segs.len()
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    if is_last || !is_macos_system_tmp_alias(cur) {
+                        return .Err(.BrowserEndpointMismatch)
+                    }
+                } else if st.kind != .Dir {
+                    return .Err(.BrowserEndpointMismatch)
+                }
+            }
+            .Err(e) => {
+                if e.kind != .NotFound { return .Err(.BrowserEndpointMismatch) }
+                if (try std.sys.Fs.create_dir_mode(cur, 448u32)).is_err() {
+                    return .Err(.BrowserEndpointMismatch)
+                }
+                let .Ok(created) = try std.sys.Fs.lstat(cur) else {
+                    return .Err(.BrowserEndpointMismatch)
+                }
+                if created.kind != .Dir { return .Err(.BrowserEndpointMismatch) }
+            }
+        }
+    }
+    let .Ok(resolved) = try std.sys.Fs.resolve(dir) else {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    if !dracua.core.is_valid_persistent_profile_path(resolved)
+        || dracua.core.is_forbidden_default_chrome_profile_dir(resolved) {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    .Ok(())
+}
+
 /// Extracts the `/.../dracua-cdp-job-<id>` job root directory containing `profile_dir`, if any.
 pub fn derive_isolated_job_root(profile_dir: str) -> Option<str> {
     if !is_normalized_abs_path(profile_dir) { return .None }
@@ -1302,8 +1353,9 @@ pub fn derive_isolated_job_root(profile_dir: str) -> Option<str> {
     found
 }
 
-/// Validates policy, builds Chromium launch flags, and runs `verify_isolated_launch_dir` right before
-/// spawning Chrome for isolated profiles so symlink escapes are refused before process creation.
+/// Validates policy, builds Chromium launch flags, and runs pre-launch filesystem verification
+/// (`verify_isolated_launch_dir` for isolated profiles, `verify_persistent_profile_dir` for
+/// persistent profiles) so symlink escapes are refused before process creation.
 pub fn prepare_chrome_launch(
     manifest: dracua.core.CapabilityManifest,
     session_id: str,
@@ -1320,6 +1372,8 @@ pub fn prepare_chrome_launch(
         }
         verify_isolated_launch_dir(profile_dir, jr)?
         job_root = .Some(jr)
+    } else if spec.profile_mode == .Persistent {
+        verify_persistent_profile_dir(profile_dir)?
     }
     .Ok(PreparedChromeLaunch { args: args, profile_dir: profile_dir, job_root: job_root })
 }

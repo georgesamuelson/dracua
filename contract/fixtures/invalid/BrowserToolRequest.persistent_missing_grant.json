@@ -1,0 +1,13 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/profile_grant_id",
+    "reason": "Persistent browser profile requests require a daemon-minted profile_grant_id."
+  },
+  "data": {
+    "session_label": "work-web",
+    "action": "open",
+    "profile_strategy": "persistent",
+    "profile_name": "work-account"
+  }
+}

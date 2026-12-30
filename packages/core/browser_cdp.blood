@@ -3,11 +3,13 @@ namespace dracua.core
 // Pure Rung 3 Browser DevTools Protocol (CDP) policy, command framing, ARIA snapshot builder, and
 // `Browser` layer. Stays strictly pure (`caps: []`, zero `ffi:`, zero host `needs`).
 
-/// Whether a browser session launches an isolated temporary profile or attaches to an existing signed-in one.
+/// Whether a browser session launches an isolated temporary profile, a dracua-owned persistent
+/// profile, or attaches to an existing signed-in profile.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum BrowserProfileMode {
     Isolated
+    Persistent
     ExistingSignedIn
 }
 
@@ -24,10 +26,12 @@ pub struct BrowserLaunchSpec {
     pub remote_debugging_host: str = "127.0.0.1"
     pub remote_debugging_port: u64 = 0
     @std.Json(omit_empty) pub profile_grant_id: Option<str> = .None
+    @std.Json(omit_empty) pub allowed_domains: Vec<str> = []
 }
 
-/// Human-approved, expiring grant required before any session may open an existing signed-in profile.
-/// Intentionally does not implement `std.Json` so it cannot be forged from an RPC or MCP payload.
+/// Human-approved, expiring grant required before any session may open a persistent or existing
+/// signed-in browser profile. Intentionally does not implement `std.Json` so it cannot be forged
+/// from an RPC or MCP payload.
 @derive(Eq, Show)
 pub struct ProfileGrant {
     pub grant_id: str
@@ -35,6 +39,8 @@ pub struct ProfileGrant {
     pub session_id: str
     pub expires_at_ms: u64
     pub human_approved: bool
+    pub allowed_domains: Vec<str> = []
+    pub allow_visible: bool = false
 }
 
 /// Returns `true` only for literal loopback addresses (`127.0.0.1`, `::1`, or `[::1]`).
@@ -166,13 +172,309 @@ pub fn is_valid_isolated_profile_path(path: str) -> bool {
     idx + 1 < segs.len()
 }
 
+priv fn is_normalized_abs_core_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") { return false }
+    if path.contains("\0") || path.contains("\\") { return false }
+    let tail = path[1..path.len()].clone()
+    let segs = tail.split("/")
+    if segs.is_empty() { return false }
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+/// Returns `true` only when `name` is 1..=64 ASCII `[a-zA-Z0-9_-]` characters.
+pub fn is_valid_persistent_profile_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        if !is_ascii_job_id_char(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn normalized_path_segments_lower(path: str) -> Vec<str> {
+    let norm = std.text.ascii_lower_str(path.trim()).replace("\\", "/")
+    let out: Vec<str> = []
+    for seg in norm.split("/") {
+        if !seg.is_empty() { out.push(seg.clone()) }
+    }
+    out
+}
+
+/// Returns `true` when `path` points to (or inside) a default personal browser profile directory
+/// on macOS, Linux, or Windows (Chrome, Chromium, Brave, or Edge), checked case-insensitively.
+pub fn is_forbidden_default_chrome_profile_dir(path: str) -> bool {
+    let segs = normalized_path_segments_lower(path)
+    let n = segs.len()
+    for i in 0..n {
+        let s0 = segs[i]
+        // macOS default browser data directories.
+        if s0 == "library" && i + 2 < n && segs[i + 1] == "application support" {
+            let s2 = segs[i + 2]
+            if s2 == "chromium" || s2 == "bravesoftware"
+                || s2 == "microsoft edge" || s2.starts_with("microsoft edge ") {
+                return true
+            }
+            if s2 == "google" && i + 3 < n {
+                let s3 = segs[i + 3]
+                if s3 == "chrome" || s3.starts_with("chrome ") { return true }
+            }
+        }
+        // Linux default browser data directories.
+        if s0 == ".config" && i + 1 < n {
+            let s1 = segs[i + 1]
+            if s1 == "google-chrome" || s1.starts_with("google-chrome-")
+                || s1 == "chromium" || s1 == "bravesoftware"
+                || s1 == "microsoft-edge" || s1.starts_with("microsoft-edge-") {
+                return true
+            }
+        }
+        // Windows default browser data directories.
+        if s0 == "appdata" && i + 2 < n && segs[i + 1] == "local" {
+            let s2 = segs[i + 2]
+            if s2 == "chromium" || s2 == "bravesoftware" { return true }
+            if s2 == "google" && i + 3 < n {
+                let s3 = segs[i + 3]
+                if s3 == "chrome" || s3.starts_with("chrome ") { return true }
+            }
+            if s2 == "microsoft" && i + 3 < n {
+                let s3 = segs[i + 3]
+                if s3 == "edge" || s3.starts_with("edge ") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `"<home_dir>/Library/Application Support/dracua/profiles"` after verifying `home_dir`
+/// is a normalized absolute path with no `..`, NUL, or default browser profile segments.
+pub fn persistent_profiles_root(home_dir: str) -> Result<str, RefusalCode> {
+    if !is_normalized_abs_core_path(home_dir) || is_forbidden_default_chrome_profile_dir(home_dir) {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    .Ok("$home_dir/Library/Application Support/dracua/profiles")
+}
+
+/// Validates `home_dir` and `profile_name` and returns `"<root>/<profile_name>"`.
+pub fn persistent_profile_dir(home_dir: str, profile_name: str) -> Result<str, RefusalCode> {
+    let root = persistent_profiles_root(home_dir)?
+    if !is_valid_persistent_profile_name(profile_name) {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    .Ok("$root/$profile_name")
+}
+
+/// Returns `true` only when `path` is a normalized absolute path, is not a default personal
+/// browser profile directory, and ends with `/dracua/profiles/<valid_name>`.
+pub fn is_valid_persistent_profile_path(path: str) -> bool {
+    if !is_normalized_abs_core_path(path) || is_forbidden_default_chrome_profile_dir(path) {
+        return false
+    }
+    let tail = path[1..path.len()].clone()
+    let segs = tail.split("/")
+    let n = segs.len()
+    if n < 3 { return false }
+    segs[n - 3] == "dracua" && segs[n - 2] == "profiles" && is_valid_persistent_profile_name(segs[n - 1])
+}
+
+priv fn is_valid_ascii_hostname_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 { return false }
+    if label.byte(0) == '-' || label.byte(label.len() - 1) == '-' { return false }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_ascii_hostname(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.starts_with(".") || host.ends_with(".") { return false }
+    let labels = host.split(".")
+    if labels.is_empty() { return false }
+    for label in labels {
+        if !is_valid_ascii_hostname_label(label) { return false }
+    }
+    true
+}
+
+priv fn is_valid_port_str(port_str: str) -> bool {
+    if port_str.is_empty() || port_str.len() > 5 { return false }
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(port_str)
+    let .Some(port) = parsed else { return false }
+    port >= 1 && port <= 65535
+}
+
+priv fn is_valid_ipv6_literal(inner: str) -> bool {
+    if inner.is_empty() || inner.len() > 45 || !inner.contains(":") { return false }
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || b == ':' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Trims, ASCII-lowercases, and validates one domain allowlist pattern (`example.com` or strict
+/// subdomain wildcard `*.example.com` with at least two labels after `*.`). Refuses `*`, `*.com`,
+/// empty labels, schemes, ports, paths, `@`, whitespace, and control characters.
+pub fn normalize_domain_pattern(raw: str) -> Result<str, RefusalCode> {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err(.ProfileGrantRequired) }
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 253 { return .Err(.ProfileGrantRequired) }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let is_wildcard = lower.starts_with("*.")
+    let host = if is_wildcard {
+        lower[2..lower.len()].clone()
+    } else {
+        lower.clone()
+    }
+    if !is_valid_ascii_hostname(host) { return .Err(.ProfileGrantRequired) }
+    if is_wildcard {
+        let labels = host.split(".")
+        if labels.len() < 2 { return .Err(.ProfileGrantRequired) }
+    }
+    .Ok(lower)
+}
+
+/// Validates that `url` uses `http://` or `https://`, extracts its normalized lowercase host,
+/// strips an optional valid `:port`, handles bracketed IPv6 literals (`[::1]`), and strictly
+/// rejects any `@` userinfo in the authority.
+pub fn extract_url_host(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let after_scheme: str = if lower.starts_with("https://") {
+        trimmed[8..trimmed.len()].clone()
+    } else if lower.starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else {
+        return .None
+    }
+    if after_scheme.is_empty() { return .None }
+
+    let auth_end = after_scheme.len()
+    for i in 0..after_scheme.len() {
+        let b = after_scheme.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = after_scheme[0..auth_end].clone()
+    if authority.is_empty() { return .None }
+    if authority.contains("@") || authority.contains("\\") || authority.contains(" ")
+        || authority.contains("\t") {
+        return .None
+    }
+
+    if authority.starts_with("[") {
+        let close: Option<u64> = .None
+        for i in 1..authority.len() {
+            if authority.byte(i) == ']' {
+                close = .Some(i)
+                break
+            }
+        }
+        let .Some(end_bracket) = close else { return .None }
+        let inner = std.text.ascii_lower_str(authority[1..end_bracket].clone())
+        if !is_valid_ipv6_literal(inner) { return .None }
+        if end_bracket + 1 < authority.len() {
+            if authority.byte(end_bracket + 1) != ':' { return .None }
+            let port_str = authority[end_bracket + 2..authority.len()].clone()
+            if !is_valid_port_str(port_str) { return .None }
+        }
+        return .Some("[$inner]")
+    }
+
+    let colon: Option<u64> = .None
+    for i in 0..authority.len() {
+        if authority.byte(i) == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let host_raw = match colon {
+        .Some(sep) => {
+            let port_str = authority[sep + 1..authority.len()].clone()
+            if !is_valid_port_str(port_str) { return .None }
+            authority[0..sep].clone()
+        }
+        .None => authority.clone(),
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    if !is_valid_ascii_hostname(host) { return .None }
+    .Some(host)
+}
+
+priv fn host_matches_domain_pattern(host: str, norm_pat: str) -> bool {
+    if norm_pat.starts_with("*.") {
+        let suffix = norm_pat[1..norm_pat.len()].clone()
+        host.len() > suffix.len() && host.ends_with(suffix)
+    } else {
+        host == norm_pat
+    }
+}
+
+/// Returns `true` for exact `about:blank` (case-insensitive) or when `extract_url_host(url)` matches
+/// at least one valid normalized pattern in `allowed_domains`. Empty `allowed_domains` returns `false`.
+pub fn url_matches_allowed_domains(url: str, allowed_domains: Vec<str>) -> bool {
+    let trimmed = url.trim()
+    if std.text.ascii_lower_str(trimmed) == "about:blank" { return true }
+    if allowed_domains.is_empty() { return false }
+    let .Some(host) = extract_url_host(trimmed) else { return false }
+    for raw_pat in allowed_domains {
+        let .Ok(pat) = normalize_domain_pattern(raw_pat) else { continue }
+        if host_matches_domain_pattern(host, pat) { return true }
+    }
+    false
+}
+
+/// Returns `true` when `requested` is a valid domain pattern identical to or strictly narrower than
+/// at least one valid pattern in `grant_domains`.
+pub fn domain_pattern_covered_by(requested: str, grant_domains: Vec<str>) -> bool {
+    let .Ok(req) = normalize_domain_pattern(requested) else { return false }
+    let req_is_wild = req.starts_with("*.")
+    let req_base = if req_is_wild { req[2..req.len()].clone() } else { req.clone() }
+    for raw_g in grant_domains {
+        let .Ok(g) = normalize_domain_pattern(raw_g) else { continue }
+        if req == g { return true }
+        if g.starts_with("*.") {
+            let g_suffix = g[1..g.len()].clone()
+            if req_base.len() > g_suffix.len() && req_base.ends_with(g_suffix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Enforces deny-by-default Rung 3 launch policy:
 /// - Remote debugging host must be loopback-only (`127.0.0.1` or `::1`).
 /// - Isolated profiles require all safe flags (`headless`, `mute_audio`, `use_mock_keychain`,
 ///   and `password_store_basic`) and a normalized absolute `user_data_dir` strictly inside a
 ///   `dracua-cdp-job-<id>` directory.
-/// - Existing signed-in profiles are refused with `ProfileGrantRequired` unless the manifest enables them,
-///   its grant window is unexpired, and a matching, unexpired, human-approved `ProfileGrant` is supplied.
+/// - Persistent profiles refuse default personal browser directories and invalid persistent paths
+///   (`BrowserEndpointMismatch`), require an unexpired manifest grant window and a matching,
+///   unexpired, human-approved `ProfileGrant` with non-empty valid `allowed_domains`, require every
+///   caller-requested domain pattern to be covered by the grant, and require `allow_visible: true`
+///   whenever `headless` is `false`.
+/// - Existing signed-in profiles refuse default personal browser directories (`BrowserEndpointMismatch`),
+///   require a matching, unexpired, human-approved `ProfileGrant`, and require `allow_visible: true`
+///   whenever `headless` is `false`.
 pub fn validate_browser_launch(
     manifest: CapabilityManifest,
     session_id: str,
@@ -195,7 +497,10 @@ pub fn validate_browser_launch(
             }
             .Ok(())
         }
-        .ExistingSignedIn => {
+        .Persistent => {
+            if is_forbidden_default_chrome_profile_dir(dir) || !is_valid_persistent_profile_path(dir) {
+                return .Err(.BrowserEndpointMismatch)
+            }
             let manifest_until = manifest.profile_grant_expires_at_ms ?? 0
             if !manifest.grant_existing_browser_profile || now_ms >= manifest_until {
                 return .Err(.ProfileGrantRequired)
@@ -207,6 +512,40 @@ pub fn validate_browser_launch(
                 return .Err(.ProfileGrantRequired)
             }
             if g.profile_dir.trim() != dir || now_ms >= g.expires_at_ms {
+                return .Err(.ProfileGrantRequired)
+            }
+            if g.allowed_domains.is_empty() { return .Err(.ProfileGrantRequired) }
+            for gd in g.allowed_domains {
+                if normalize_domain_pattern(gd).is_err() { return .Err(.ProfileGrantRequired) }
+            }
+            for req_d in spec.allowed_domains {
+                if !domain_pattern_covered_by(req_d, g.allowed_domains) {
+                    return .Err(.ProfileGrantRequired)
+                }
+            }
+            if !spec.headless && !g.allow_visible {
+                return .Err(.ProfileGrantRequired)
+            }
+            .Ok(())
+        }
+        .ExistingSignedIn => {
+            if is_forbidden_default_chrome_profile_dir(dir) {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            let manifest_until = manifest.profile_grant_expires_at_ms ?? 0
+            if !manifest.grant_existing_browser_profile || now_ms >= manifest_until {
+                return .Err(.ProfileGrantRequired)
+            }
+            let .Some(req_id) = spec.profile_grant_id else { return .Err(.ProfileGrantRequired) }
+            if req_id.is_empty() { return .Err(.ProfileGrantRequired) }
+            let .Some(g) = grant else { return .Err(.ProfileGrantRequired) }
+            if !g.human_approved || g.grant_id != req_id || g.session_id != session_id {
+                return .Err(.ProfileGrantRequired)
+            }
+            if g.profile_dir.trim() != dir || now_ms >= g.expires_at_ms {
+                return .Err(.ProfileGrantRequired)
+            }
+            if !spec.headless && !g.allow_visible {
                 return .Err(.ProfileGrantRequired)
             }
             .Ok(())
