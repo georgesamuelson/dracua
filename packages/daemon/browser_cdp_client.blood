@@ -542,17 +542,14 @@ pub fn WsTextAssembler.push(
     }
 }
 
-/// Runs one RFC 6455 handshake + CDP command/reply exchange over an already-connected loopback socket `fd`,
-/// enforcing a hard monotonic deadline, fresh per-frame random 4-byte masks, and fragmented text reassembly.
-pub fn cdp_exchange_over_fd_with_deadline(
+priv fn ws_handshake_over_fd_with_deadline(
     fd: std.os.Fd,
     host: str,
     port: u64,
     path: str,
     sec_key_b64: str,
-    cmd: dracua.core.CdpCommand,
     deadline_mono_ms: u64
-) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+) -> Result<std.bytes.Bytes, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Clock } {
     let req = ws_handshake_request(host, port, path, sec_key_b64)?
     net_send_with_deadline(fd, std.bytes.of_str(req), deadline_mono_ms)?
 
@@ -575,8 +572,15 @@ pub fn cdp_exchange_over_fd_with_deadline(
     // Keep any bytes that arrived right after the HTTP 101 headers.
     let rest = std.bytes.Bytes.with_capacity(pending.len() - hend)
     rest.push_bytes(pending.view_of()[hend..pending.len()])
-    pending = rest
+    .Ok(rest)
+}
 
+priv fn ws_exchange_cmd_over_fd_with_deadline(
+    fd: std.os.Fd,
+    mut pending: std.bytes.Bytes,
+    cmd: dracua.core.CdpCommand,
+    deadline_mono_ms: u64
+) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     // Send the CDP JSON-RPC command in a masked text frame with a fresh random 4-byte mask.
     let cmd_mask = random_ws_mask()?
     let encoded_cmd = dracua.core.encode_cdp_command(cmd)
@@ -622,6 +626,21 @@ pub fn cdp_exchange_over_fd_with_deadline(
     .Err(.BrowserCdpUnavailable)
 }
 
+/// Runs one RFC 6455 handshake + CDP command/reply exchange over an already-connected loopback socket `fd`,
+/// enforcing a hard monotonic deadline, fresh per-frame random 4-byte masks, and fragmented text reassembly.
+pub fn cdp_exchange_over_fd_with_deadline(
+    fd: std.os.Fd,
+    host: str,
+    port: u64,
+    path: str,
+    sec_key_b64: str,
+    cmd: dracua.core.CdpCommand,
+    deadline_mono_ms: u64
+) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let pending = ws_handshake_over_fd_with_deadline(fd, host, port, path, sec_key_b64, deadline_mono_ms)?
+    ws_exchange_cmd_over_fd_with_deadline(fd, mut pending, cmd, deadline_mono_ms)
+}
+
 /// Runs one RFC 6455 handshake + CDP command/reply exchange over `fd` using `DEFAULT_CDP_TIMEOUT_MS`.
 pub fn cdp_exchange_over_fd(
     fd: std.os.Fd,
@@ -645,6 +664,66 @@ priv fn send_close_quiet(
     net_send_with_deadline(fd, close_frame.view_of(), close_deadline).is_ok()
 }
 
+/// Reusable single-connection loopback RFC 6455 WebSocket channel for multi-step CDP sequences.
+/// Declared `linear` so Blood's type system guarantees `cdp_close_ws` closes the socket on every path.
+pub linear struct CdpWsConn {
+    fd: std.os.Fd
+    pending: std.bytes.Bytes
+    next_id: u64
+}
+
+/// Opens a loopback-only RFC 6455 WebSocket connection and completes the HTTP 101 upgrade before `deadline_mono_ms`.
+pub fn cdp_open_ws_with_deadline(
+    ws_url: str,
+    deadline_mono_ms: u64
+) -> Result<CdpWsConn, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let rem_ms = deadline_mono_ms.saturating_sub(mono_ms())
+    if rem_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    let (host, port, path) = dracua.core.validate_cdp_ws_url(ws_url)?
+    let addr = loopback_socket_addr(host, port)?
+    let .Ok(nonce) = try std.sys.Random.bytes(16) else { return .Err(.BrowserCdpUnavailable) }
+    let sec_key = base64_encode(nonce.view_of())
+
+    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(ms_to_timespec(rem_ms))) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(.BrowserCdpUnavailable)
+    }
+    match ws_handshake_over_fd_with_deadline(fd, host, port, path, sec_key, deadline_mono_ms) {
+        .Ok(pending) => .Ok(CdpWsConn { fd: move fd, pending: pending, next_id: 1 }),
+        .Err(code) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err(code)
+        }
+    }
+}
+
+/// Sends one CDP JSON-RPC command over an open `CdpWsConn` with monotonically increasing request IDs
+/// and waits for its matching reply before `deadline_mono_ms`.
+pub fn cdp_ws_call_with_deadline(
+    mut conn: CdpWsConn,
+    method: str,
+    params_json: str,
+    deadline_mono_ms: u64
+) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let id = conn.next_id
+    conn.next_id = conn.next_id.saturating_add(1)
+    let cmd = dracua.core.CdpCommand { id: id, method: method.clone(), params: params_json.clone() }
+    ws_exchange_cmd_over_fd_with_deadline(conn.fd, mut conn.pending, cmd, deadline_mono_ms)
+}
+
+/// Sends a best-effort RFC 6455 Close frame and closes the underlying loopback socket.
+pub fn cdp_close_ws(
+    move conn: CdpWsConn,
+    deadline_mono_ms: u64
+) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let CdpWsConn { fd, .. } = move conn
+    let _ = send_close_quiet(fd, deadline_mono_ms)
+    std.sys.Net.close_quiet(move fd)
+}
+
 /// Connects to a loopback-only DevTools WebSocket URL with explicit monotonic connect/read deadlines,
 /// sends one CDP command using fresh per-frame random masks, and closes the socket cleanly.
 pub fn cdp_call_loopback_with_timeout(
@@ -653,22 +732,11 @@ pub fn cdp_call_loopback_with_timeout(
     timeout_ms: u64
 ) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
-    let (host, port, path) = dracua.core.validate_cdp_ws_url(ws_url)?
-    let addr = loopback_socket_addr(host, port)?
-    let .Ok(nonce) = try std.sys.Random.bytes(16) else { return .Err(.BrowserCdpUnavailable) }
-    let sec_key = base64_encode(nonce.view_of())
-
     let deadline_mono_ms = mono_ms().saturating_add(timeout_ms)
-    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(ms_to_timespec(timeout_ms))) else {
-        return .Err(.BrowserCdpUnavailable)
-    }
-    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
-        std.sys.Net.close_quiet(move fd)
-        return .Err(.BrowserCdpUnavailable)
-    }
-    let result = cdp_exchange_over_fd_with_deadline(fd, host, port, path, sec_key, cmd, deadline_mono_ms)
-    let _ = send_close_quiet(fd, deadline_mono_ms)
-    std.sys.Net.close_quiet(move fd)
+    let conn = cdp_open_ws_with_deadline(ws_url, deadline_mono_ms)?
+    conn.next_id = cmd.id
+    let result = cdp_ws_call_with_deadline(mut conn, cmd.method, cmd.params, deadline_mono_ms)
+    cdp_close_ws(move conn, deadline_mono_ms)
     result
 }
 
@@ -678,6 +746,121 @@ pub fn cdp_call_loopback(
     cmd: dracua.core.CdpCommand
 ) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     cdp_call_loopback_with_timeout(ws_url, cmd, DEFAULT_CDP_TIMEOUT_MS)
+}
+
+/// One resolved viewport CSS bounding box for a DOM-backed CDP element.
+@derive(Eq, Show)
+pub struct CdpElementBox {
+    pub element_id: u64
+    pub rect: dracua.core.NormalizedRect
+}
+
+priv fn resolve_selector_over_conn(
+    mut conn: CdpWsConn,
+    trimmed_selector: str,
+    deadline_mono_ms: u64
+) -> Result<u64, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let doc_cmd = dracua.core.cdp_dom_get_document(1, 0)
+    let doc_reply = cdp_ws_call_with_deadline(mut conn, doc_cmd.method, doc_cmd.params, deadline_mono_ms)?
+    if doc_reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+    let root_node_id = dracua.core.parse_dom_document_root_node_id(doc_reply.result)?
+
+    let q_cmd = dracua.core.cdp_dom_query_selector(2, root_node_id, trimmed_selector)
+    let q_reply = cdp_ws_call_with_deadline(mut conn, q_cmd.method, q_cmd.params, deadline_mono_ms)?
+    if q_reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+    let node_id = dracua.core.parse_dom_query_selector_node_id(q_reply.result)?
+
+    let desc_cmd = dracua.core.cdp_dom_describe_node(3, node_id)
+    let desc_reply = cdp_ws_call_with_deadline(mut conn, desc_cmd.method, desc_cmd.params, deadline_mono_ms)?
+    if desc_reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+    dracua.core.parse_dom_describe_backend_node_id(desc_reply.result)
+}
+
+/// Resolves a CSS selector against a loopback DevTools page over ONE reusable `CdpWsConn`:
+/// `DOM.getDocument(depth: 0)` -> `DOM.querySelector(rootNodeId, selector)` -> `DOM.describeNode(nodeId)`.
+/// Keeping all three calls on one WebSocket connection prevents Chromium from resetting session-scoped
+/// `nodeId` handles across reconnects, and closes `CdpWsConn` cleanly on every path.
+pub fn cdp_resolve_selector_on_page_with_timeout(
+    ws_url: str,
+    tab_id: Option<str>,
+    selector: str,
+    timeout_ms: u64
+) -> Result<u64, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    let trimmed = dracua.core.validate_cdp_selector(selector)?
+    let deadline_mono_ms = mono_ms().saturating_add(timeout_ms)
+    let page_ws_url = resolve_page_ws_url_with_timeout(ws_url, tab_id, timeout_ms)?
+    let conn = cdp_open_ws_with_deadline(page_ws_url, deadline_mono_ms)?
+    let result = resolve_selector_over_conn(mut conn, trimmed, deadline_mono_ms)
+    cdp_close_ws(move conn, deadline_mono_ms)
+    result
+}
+
+priv fn fetch_boxes_over_conn(
+    mut conn: CdpWsConn,
+    backend_ids: Vec<u64>,
+    deadline_mono_ms: u64
+) -> Vec<CdpElementBox> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let boxes: Vec<CdpElementBox> = []
+    for bid in backend_ids {
+        if bid == 0 || dracua.core.is_cdp_synthetic_node_id(bid) { continue }
+        if mono_ms() >= deadline_mono_ms { break }
+
+        let found_rect: Option<dracua.core.NormalizedRect> = .None
+        let box_cmd = dracua.core.cdp_dom_get_box_model(1, bid)
+        match cdp_ws_call_with_deadline(mut conn, box_cmd.method, box_cmd.params, deadline_mono_ms) {
+            .Ok(reply) => {
+                if reply.error.is_none() {
+                    found_rect = dracua.core.parse_box_model_rect(reply.result)
+                }
+            }
+            .Err(_) => { break }
+        }
+
+        if found_rect.is_none() {
+            if mono_ms() >= deadline_mono_ms { break }
+            let quads_cmd = dracua.core.cdp_dom_get_content_quads(2, bid)
+            match cdp_ws_call_with_deadline(mut conn, quads_cmd.method, quads_cmd.params, deadline_mono_ms) {
+                .Ok(reply) => {
+                    if reply.error.is_none() {
+                        found_rect = dracua.core.parse_box_model_rect(reply.result)
+                    }
+                }
+                .Err(_) => { break }
+            }
+        }
+
+        if found_rect is .Some(rect) {
+            boxes.push(CdpElementBox { element_id: bid, rect: rect })
+        }
+    }
+    boxes
+}
+
+/// Fetches viewport CSS bounding boxes for multiple DOM-backed `backend_ids` over ONE reusable `CdpWsConn`
+/// using `DOM.getBoxModel` with `DOM.getContentQuads` fallback. Hidden or failing nodes are skipped cleanly
+/// without aborting the loop, and `CdpWsConn` is always closed once at the end.
+pub fn cdp_fetch_boxes_on_page_with_timeout(
+    ws_url: str,
+    tab_id: Option<str>,
+    backend_ids: Vec<u64>,
+    timeout_ms: u64
+) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    let _ = dracua.core.validate_cdp_ws_url(ws_url)?
+    let has_valid = for bid in backend_ids {
+        if bid > 0 && !dracua.core.is_cdp_synthetic_node_id(bid) { break true }
+    } else {
+        false
+    }
+    if !has_valid { return .Ok([]) }
+
+    let deadline_mono_ms = mono_ms().saturating_add(timeout_ms)
+    let page_ws_url = resolve_page_ws_url_with_timeout(ws_url, tab_id, timeout_ms)?
+    let conn = cdp_open_ws_with_deadline(page_ws_url, deadline_mono_ms)?
+    let boxes = fetch_boxes_over_conn(mut conn, backend_ids, deadline_mono_ms)
+    cdp_close_ws(move conn, deadline_mono_ms)
+    .Ok(boxes)
 }
 
 /// Real `dracua.core.CdpTransport` layer backed by loopback RFC 6455 WebSocket calls.

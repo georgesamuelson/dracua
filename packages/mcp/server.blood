@@ -542,13 +542,20 @@ priv fn dispatch_browser(
         let .Ok(snapshot_format) = opt_str_field(args, "snapshot_format") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "snapshot_format must be a string" })
         }
+        let .Ok(include_boxes) = opt_bool_field(args, "include_boxes") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "include_boxes must be a boolean" })
+        }
         let req = dracua.daemon.IpcRequest {
             id: 1
             method: "browser_snapshot"
             session_label: .Some(label.clone())
             caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.BrowserSnapshotParams {
-                target_id: target_id, tab_id: tab_id, depth: depth, snapshot_format: snapshot_format
+                target_id: target_id
+                tab_id: tab_id
+                depth: depth
+                snapshot_format: snapshot_format
+                include_boxes: include_boxes ?? false
             })
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
@@ -557,6 +564,9 @@ priv fn dispatch_browser(
     // Remaining actions: click, type, select, pointer, eval_readonly, screenshot.
     let .Ok(element_ref) = opt_str_field(args, "element_ref") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "element_ref must be a string" })
+    }
+    let .Ok(selector) = opt_str_field(args, "selector") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "selector must be a string" })
     }
     let .Ok(text) = opt_str_field(args, "text") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "text must be a string" })
@@ -593,6 +603,7 @@ priv fn dispatch_browser(
             tab_id: tab_id
             action: action.clone()
             element_ref: element_ref
+            selector: selector
             text: text
             value: value
             secret: secret ?? false

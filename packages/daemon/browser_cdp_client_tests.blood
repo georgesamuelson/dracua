@@ -705,3 +705,268 @@ test "DaemonBrowser and LiveCdpBrowser fail closed when no browser target is att
         assert disp.refusal == .Some(.BrowserCdpUnavailable)
     }
 }
+
+priv struct PersistentWsServerLog {
+    accepted_conns: u64 = 0
+    commands: Vec<str> = []
+    done: bool = false
+}
+
+priv fn serve_one_cdp_ws_conn(
+    move conn_fd: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<PersistentWsServerLog>>,
+    deadline_mono_ms: u64
+) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(conn_fd, true)
+    // Strictly per-TCP-connection DOMAgent state (resets on reconnect, matching real Chromium).
+    let doc_fetched = false
+    let queried_node_id: u64 = 0
+
+    let rx = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    while header_end.is_none() && rx.len() < 16_384 {
+        let chunk = std.bytes.Bytes.new()
+        let .Ok(n) = net_recv_with_deadline(conn_fd, mut chunk, deadline_mono_ms) else {
+            std.sys.Net.close_quiet(move conn_fd)
+            return
+        }
+        if n == 0 {
+            std.sys.Net.close_quiet(move conn_fd)
+            return
+        }
+        rx.push_bytes(chunk.view_of())
+        header_end = find_header_end(rx.view_of())
+    }
+    let .Some(hend) = header_end else {
+        std.sys.Net.close_quiet(move conn_fd)
+        return
+    }
+    let hdr_buf = std.bytes.Bytes.with_capacity(hend)
+    hdr_buf.push_bytes(rx.view_of()[0..hend])
+    let .Ok(req) = try hdr_buf.to_str() else {
+        std.sys.Net.close_quiet(move conn_fd)
+        return
+    }
+    let .Some(key) = extract_sec_ws_key(req) else {
+        std.sys.Net.close_quiet(move conn_fd)
+        return
+    }
+    let acc = ws_compute_accept_key(key)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $acc\r\n\r\n"
+    if net_send_with_deadline(conn_fd, std.bytes.of_str(resp), deadline_mono_ms).is_err() {
+        std.sys.Net.close_quiet(move conn_fd)
+        return
+    }
+
+    let rest = std.bytes.Bytes.with_capacity(rx.len() - hend)
+    rest.push_bytes(rx.view_of()[hend..rx.len()])
+    rx = rest
+
+    while mono_ms() < deadline_mono_ms {
+        match decode_ws_frame(rx.view_of()) {
+            .Ok(dec) => {
+                let tail = std.bytes.Bytes.with_capacity(rx.len() - dec.consumed)
+                tail.push_bytes(rx.view_of()[dec.consumed..rx.len()])
+                rx = tail
+
+                if dec.frame.opcode == .Close { break }
+                if dec.frame.opcode != .Text { continue }
+                let .Ok(text) = try std.text.from_utf8(dec.frame.payload) else { break }
+                let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(text) else { break }
+                std.sync.Shared.with_mutex(shared) { mut l =>
+                    l.commands.push("${cmd.id}:${cmd.method}")
+                }
+
+                let reply_json = if cmd.method == "DOM.getDocument" {
+                    doc_fetched = true
+                    queried_node_id = 0
+                    "{\"id\":${cmd.id},\"result\":{\"root\":{\"nodeId\":101,\"backendNodeId\":700}}}"
+                } else if cmd.method == "DOM.querySelector" {
+                    if !doc_fetched || !cmd.params.contains("\"nodeId\":101") {
+                        "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"Could not find node with given id\"}}"
+                    } else if cmd.params.contains("\"#go\"") {
+                        queried_node_id = 202
+                        "{\"id\":${cmd.id},\"result\":{\"nodeId\":202}}"
+                    } else {
+                        "{\"id\":${cmd.id},\"result\":{\"nodeId\":0}}"
+                    }
+                } else if cmd.method == "DOM.describeNode" {
+                    if !doc_fetched || queried_node_id != 202 || !cmd.params.contains("\"nodeId\":202") {
+                        "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"Could not find node with given id\"}}"
+                    } else {
+                        "{\"id\":${cmd.id},\"result\":{\"node\":{\"nodeId\":202,\"backendNodeId\":702}}}"
+                    }
+                } else if cmd.method == "DOM.getBoxModel" {
+                    if cmd.params.contains("701") {
+                        "{\"id\":${cmd.id},\"result\":{\"model\":{\"content\":[10,20,110,20,110,50,10,50]}}}"
+                    } else if cmd.params.contains("702") {
+                        "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"Could not compute box model.\"}}"
+                    } else if cmd.params.contains("706") {
+                        "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"Could not compute box model.\"}}"
+                    } else if cmd.params.contains("707") {
+                        "{\"id\":${cmd.id},\"result\":{\"model\":{\"border\":[40,80,140,80,140,120,40,120]}}}"
+                    } else {
+                        "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"Unknown node\"}}"
+                    }
+                } else if cmd.method == "DOM.getContentQuads" {
+                    if cmd.params.contains("702") {
+                        "{\"id\":${cmd.id},\"result\":{\"quads\":[[15,70,135,70,135,106,15,106]]}}"
+                    } else {
+                        "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"Could not compute content quads.\"}}"
+                    }
+                } else {
+                    "{\"id\":${cmd.id},\"result\":{}}"
+                }
+
+                let wire = encode_ws_frame(
+                    WsFrame { fin: true, opcode: .Text, payload: std.bytes.of_str(reply_json) }
+                    .None
+                )
+                if net_send_with_deadline(conn_fd, wire.view_of(), deadline_mono_ms).is_err() { break }
+            }
+            .Err(.Incomplete) => {
+                let chunk = std.bytes.Bytes.new()
+                let .Ok(n) = net_recv_with_deadline(conn_fd, mut chunk, deadline_mono_ms) else { break }
+                if n == 0 { break }
+                rx.push_bytes(chunk.view_of())
+            }
+            .Err(_) => { break }
+        }
+    }
+    std.sys.Net.close_quiet(move conn_fd)
+}
+
+priv fn run_persistent_ws_server(
+    listener: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<PersistentWsServerLog>>,
+    deadline_mono_ms: u64
+) needs { std.sys.Net, std.sys.Clock } {
+    while mono_ms() < deadline_mono_ms {
+        match try std.sys.Net.accept(listener) {
+            .Ok(conn_fd) => {
+                std.sync.Shared.with_mutex(shared) { mut l => l.accepted_conns += 1 }
+                serve_one_cdp_ws_conn(move conn_fd, shared, deadline_mono_ms)
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    let is_done = std.sync.Shared.with_mutex(shared) { mut l => l.done }
+                    if is_done { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+}
+
+test "single-connection CdpWsConn resolves selector without losing per-socket DOM nodeId state" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, SequenceRandom, std.sys.Clock.Live } {
+        let bind_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+            port: 0u16
+        }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_ws_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/p1"
+        let shared = std.sync.Shared.new_mutex(PersistentWsServerLog {})
+        let deadline = mono_ms().saturating_add(4_000)
+
+        let resolved: Result<u64, dracua.core.RefusalCode> = .Err(.BrowserCdpUnavailable)
+        let conns_after_resolve: u64 = 0
+        let cmds: Vec<str> = []
+        let reconnect_reply: Result<dracua.core.CdpReply, dracua.core.RefusalCode> = .Err(.BrowserCdpUnavailable)
+        let conns_after_reconnect: u64 = 0
+        scope {
+            let server = fork { run_persistent_ws_server(listener, shared, deadline) }
+
+            resolved = cdp_resolve_selector_on_page_with_timeout(page_ws_url, .None, "#go", 2_000)
+            let snap = std.sync.Shared.with_mutex(shared) { mut l =>
+                (l.accepted_conns, l.commands.clone())
+            }
+            conns_after_resolve = snap.0
+            cmds = snap.1
+            // Prove the server truly resets `doc_fetched` on a fresh TCP connection (like Chromium).
+            reconnect_reply = cdp_call_loopback_with_timeout(
+                page_ws_url, dracua.core.cdp_dom_query_selector(1, 101, "#go"), 2_000
+            )
+            conns_after_reconnect = std.sync.Shared.with_mutex(shared) { mut l => l.accepted_conns }
+            std.sync.Shared.with_mutex(shared) { mut l => l.done = true }
+            std.tasks.Task.join_ok(move server)
+        }
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+
+        assert resolved == .Ok(702)
+        assert conns_after_resolve == 1
+        assert cmds == ["1:DOM.getDocument", "2:DOM.querySelector", "3:DOM.describeNode"]
+        let .Ok(err_reply) = reconnect_reply else { fail std.NotFound {} }
+        assert err_reply.error.is_some()
+        assert conns_after_reconnect == 2
+    }
+}
+
+test "single-connection CdpWsConn fetches multiple boxes with getContentQuads fallback and skips hidden nodes" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, SequenceRandom, std.sys.Clock.Live } {
+        let bind_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+            port: 0u16
+        }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_ws_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/p1"
+        let shared = std.sync.Shared.new_mutex(PersistentWsServerLog {})
+        let deadline = mono_ms().saturating_add(4_000)
+
+        let ids: Vec<u64> = [701, 702, 706, dracua.core.CDP_SYNTHETIC_NODE_ID_MIN + 5, 707]
+        let boxes_res: Result<Vec<CdpElementBox>, dracua.core.RefusalCode> = .Err(.BrowserCdpUnavailable)
+        scope {
+            let server = fork { run_persistent_ws_server(listener, shared, deadline) }
+
+            boxes_res = cdp_fetch_boxes_on_page_with_timeout(page_ws_url, .None, ids, 2_000)
+            std.sync.Shared.with_mutex(shared) { mut l => l.done = true }
+            std.tasks.Task.join_ok(move server)
+        }
+        std.sys.Net.close_quiet(move listener)
+        let (conns, cmds) = std.sync.Shared.with_mutex(shared) { mut l =>
+            (l.accepted_conns, l.commands.clone())
+        }
+        std.sync.Shared.release_mutex(move shared)
+
+        let .Ok(boxes) = boxes_res else { fail std.NotFound {} }
+        assert boxes.len() == 3
+        assert boxes[0].element_id == 701
+        assert boxes[0].rect.x == 10.0 && boxes[0].rect.y == 20.0
+            && boxes[0].rect.width == 100.0 && boxes[0].rect.height == 30.0
+        assert boxes[1].element_id == 702
+        assert boxes[1].rect.x == 15.0 && boxes[1].rect.y == 70.0
+            && boxes[1].rect.width == 120.0 && boxes[1].rect.height == 36.0
+        assert boxes[2].element_id == 707
+        assert boxes[2].rect.x == 40.0 && boxes[2].rect.y == 80.0
+            && boxes[2].rect.width == 100.0 && boxes[2].rect.height == 40.0
+
+        assert conns == 1
+        assert cmds == [
+            "1:DOM.getBoxModel"
+            "2:DOM.getBoxModel"
+            "3:DOM.getContentQuads"
+            "4:DOM.getBoxModel"
+            "5:DOM.getContentQuads"
+            "6:DOM.getBoxModel"
+        ]
+    }
+}

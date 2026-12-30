@@ -214,7 +214,12 @@ test "tools/call refuses apps list, apps session_status, and computer session wi
 priv struct McpFakeBrowserState {
     next_pid: u64 = 52_000
     clicked: bool = false
+    click_count: u64 = 0
     typed_val: str = ""
+    name_val: str = ""
+    note_val: str = ""
+    focused_backend_id: u64 = 0
+    form_mode: bool = false
     current_url: str = "https://example.com"
     eval_reply: Option<str> = .None
     cdp_calls: Vec<str> = []
@@ -230,6 +235,151 @@ priv layer McpFakeBrowserBus.Memory(move st: McpFakeBrowserState): McpFakeBrowse
     let cell: std.sync.Mutex<McpFakeBrowserState> = std.sync.Mutex.new(move st)
     fn load() -> McpFakeBrowserState { cell.with { mut s => s.clone() } }
     fn store(st: McpFakeBrowserState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv fn mcp_fake_cdp_send(
+    method: str,
+    params_json: str
+) -> Result<str, dracua.core.RefusalCode> needs { McpFakeBrowserBus } {
+    let st = McpFakeBrowserBus.load()
+    st.cdp_calls.push("$method $params_json")
+    if method == "Page.navigate" {
+        if (try std.json.Value.parse(params_json)) is .Ok(v) {
+            if (try v.get("url")) is .Ok(uv) {
+                if uv.as_str() is .Some(u) { st.current_url = u }
+            }
+        }
+        McpFakeBrowserBus.store(st)
+        return .Ok("{\"frameId\":\"f-1\"}")
+    }
+    if method == "Accessibility.getFullAXTree" {
+        if st.form_mode {
+            let status_label = if st.click_count > 0 { "Continued ${st.click_count}" } else { "Continue" }
+            let name_v = st.name_val.clone()
+            let note_v = st.note_val.clone()
+            McpFakeBrowserBus.store(st)
+            return .Ok(std.text.join([
+                "{\"nodes\":["
+                "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Form Demo\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"],\"backendDOMNodeId\":600},"
+                "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":\"$name_v\"},\"backendDOMNodeId\":601},"
+                "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Note\"},\"value\":{\"type\":\"string\",\"value\":\"$note_v\"},\"backendDOMNodeId\":602},"
+                "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$status_label\"},\"backendDOMNodeId\":603},"
+                "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Submit Form\"},\"backendDOMNodeId\":604},"
+                "{\"nodeId\":\"6\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete\"},\"backendDOMNodeId\":605},"
+                "{\"nodeId\":\"7\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Hidden Action\"},\"backendDOMNodeId\":606}"
+                "]}"
+            ], ""))
+        }
+        let btn_label = if st.clicked { "Opened" } else { "Next" }
+        let val_text = st.typed_val.clone()
+        McpFakeBrowserBus.store(st)
+        return .Ok(std.text.join([
+            "{\"nodes\":["
+            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Example\"},\"childIds\":[\"2\",\"3\",\"4\"],\"backendDOMNodeId\":500},"
+            "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$btn_label\"},\"backendDOMNodeId\":501},"
+            "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Notes\"},\"value\":{\"type\":\"string\",\"value\":\"$val_text\"},\"backendDOMNodeId\":502},"
+            "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete account\"},\"backendDOMNodeId\":503}"
+            "]}"
+        ], ""))
+    }
+    if method == "DOM.getDocument" {
+        McpFakeBrowserBus.store(st)
+        return .Ok("{\"root\":{\"nodeId\":1,\"backendNodeId\":600,\"nodeType\":9,\"nodeName\":\"#document\"}}")
+    }
+    if method == "DOM.querySelector" {
+        McpFakeBrowserBus.store(st)
+        if params_json.contains("\"#name\"") { return .Ok("{\"nodeId\":11}") }
+        if params_json.contains("\"#note\"") { return .Ok("{\"nodeId\":12}") }
+        if params_json.contains("\"#go\"") { return .Ok("{\"nodeId\":13}") }
+        if params_json.contains("\"#submit\"") { return .Ok("{\"nodeId\":14}") }
+        if params_json.contains("\"#del\"") { return .Ok("{\"nodeId\":15}") }
+        return .Ok("{\"nodeId\":0}")
+    }
+    if method == "DOM.describeNode" {
+        McpFakeBrowserBus.store(st)
+        if params_json.contains("\"nodeId\":11") { return .Ok("{\"node\":{\"nodeId\":11,\"backendNodeId\":601}}") }
+        if params_json.contains("\"nodeId\":12") { return .Ok("{\"node\":{\"nodeId\":12,\"backendNodeId\":602}}") }
+        if params_json.contains("\"nodeId\":13") { return .Ok("{\"node\":{\"nodeId\":13,\"backendNodeId\":603}}") }
+        if params_json.contains("\"nodeId\":14") { return .Ok("{\"node\":{\"nodeId\":14,\"backendNodeId\":604}}") }
+        if params_json.contains("\"nodeId\":15") { return .Ok("{\"node\":{\"nodeId\":15,\"backendNodeId\":605}}") }
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if method == "DOM.focus" {
+        if params_json.contains("601") { st.focused_backend_id = 601 }
+        if params_json.contains("602") { st.focused_backend_id = 602 }
+        McpFakeBrowserBus.store(st)
+        return .Ok("{}")
+    }
+    if method == "DOM.scrollIntoViewIfNeeded" {
+        McpFakeBrowserBus.store(st)
+        return .Ok("{}")
+    }
+    if method == "DOM.getBoxModel" {
+        let is_form = st.form_mode
+        McpFakeBrowserBus.store(st)
+        if is_form {
+            // Hidden node 606 returns CDP error (display: none).
+            if params_json.contains("606") { return .Err(.BrowserCdpUnavailable) }
+            // Button 603 exercises DOM.getContentQuads fallback by failing DOM.getBoxModel.
+            if params_json.contains("603") { return .Err(.BrowserCdpUnavailable) }
+            if params_json.contains("601") {
+                return .Ok("{\"model\":{\"content\":[20,30,220,30,220,62,20,62]}}")
+            }
+            if params_json.contains("602") {
+                return .Ok("{\"model\":{\"content\":[20,80,220,80,220,140,20,140]}}")
+            }
+            if params_json.contains("604") {
+                return .Ok("{\"model\":{\"border\":[20,160,160,160,160,196,20,196]}}")
+            }
+            if params_json.contains("605") {
+                return .Ok("{\"model\":{\"content\":[180,160,280,160,280,196,180,196]}}")
+            }
+            return .Ok("{\"model\":{\"content\":[0,0,800,0,800,600,0,600]}}")
+        }
+        return .Ok("{\"model\":{\"content\":[10,20,110,20,110,60,10,60]}}")
+    }
+    if method == "DOM.getContentQuads" {
+        let is_form = st.form_mode
+        McpFakeBrowserBus.store(st)
+        if is_form && params_json.contains("603") {
+            return .Ok("{\"quads\":[[20,210,140,210,140,246,20,246]]}")
+        }
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if method == "Input.dispatchMouseEvent" {
+        if params_json.contains("\"mouseReleased\"") {
+            st.clicked = true
+            st.click_count += 1
+        }
+        McpFakeBrowserBus.store(st)
+        return .Ok("{}")
+    }
+    if method == "Input.insertText" {
+        if (try std.json.Value.parse(params_json)) is .Ok(v) {
+            if (try v.get("text")) is .Ok(tv) {
+                if tv.as_str() is .Some(t) {
+                    st.typed_val = t.clone()
+                    if st.focused_backend_id == 601 { st.name_val = t.clone() }
+                    if st.focused_backend_id == 602 { st.note_val = t.clone() }
+                }
+            }
+        }
+        McpFakeBrowserBus.store(st)
+        return .Ok("{}")
+    }
+    if method == "Runtime.evaluate" {
+        let reply = (st.eval_reply ?? "{\"result\":{\"type\":\"string\",\"value\":\"ready\"}}").clone()
+        McpFakeBrowserBus.store(st)
+        return .Ok(reply)
+    }
+    McpFakeBrowserBus.store(st)
+    .Ok("{}")
+}
+
+priv layer McpFakeCdpTransport: dracua.core.CdpTransport needs { McpFakeBrowserBus } {
+    fn send_cdp(_target_id: str, method: str, params_json: str) -> Result<str, dracua.core.RefusalCode> {
+        mcp_fake_cdp_send(method, params_json)
+    }
 }
 
 priv layer McpFakeBrowserLauncher: dracua.daemon.BrowserLauncher needs { McpFakeBrowserBus, std.sys.Fs } {
@@ -279,55 +429,37 @@ priv layer McpFakeBrowserLauncher: dracua.daemon.BrowserLauncher needs { McpFake
         params_json: str,
         _timeout_ms: u64
     ) -> Result<str, dracua.core.RefusalCode> {
-        let st = McpFakeBrowserBus.load()
-        st.cdp_calls.push("$method $params_json")
-        if method == "Page.navigate" {
-            if (try std.json.Value.parse(params_json)) is .Ok(v) {
-                if (try v.get("url")) is .Ok(uv) {
-                    if uv.as_str() is .Some(u) { st.current_url = u }
+        mcp_fake_cdp_send(method, params_json)
+    }
+
+    fn cdp_resolve_selector(
+        ws_url: str,
+        _tab_id: Option<str>,
+        selector: str,
+        _timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode> {
+        let _ = dracua.core.validate_cdp_ws_url(ws_url)?
+        provide { McpFakeCdpTransport } {
+            dracua.core.cdp_resolve_selector("mcp-fake", selector)
+        }
+    }
+
+    fn cdp_fetch_boxes(
+        ws_url: str,
+        _tab_id: Option<str>,
+        backend_ids: Vec<u64>,
+        _timeout_ms: u64
+    ) -> Result<Vec<dracua.daemon.CdpElementBox>, dracua.core.RefusalCode> {
+        let _ = dracua.core.validate_cdp_ws_url(ws_url)?
+        let boxes: Vec<dracua.daemon.CdpElementBox> = []
+        provide { McpFakeCdpTransport } {
+            for bid in backend_ids {
+                if dracua.core.cdp_fetch_element_box("mcp-fake", bid) is .Some(rect) {
+                    boxes.push(dracua.daemon.CdpElementBox { element_id: bid, rect: rect })
                 }
             }
-            McpFakeBrowserBus.store(st)
-            return .Ok("{\"frameId\":\"f-1\"}")
         }
-        if method == "Accessibility.getFullAXTree" {
-            let btn_label = if st.clicked { "Opened" } else { "Next" }
-            let val_text = st.typed_val.clone()
-            McpFakeBrowserBus.store(st)
-            return .Ok(std.text.join([
-                "{\"nodes\":["
-                "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Example\"},\"childIds\":[\"2\",\"3\",\"4\"],\"backendDOMNodeId\":500},"
-                "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$btn_label\"},\"backendDOMNodeId\":501},"
-                "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Notes\"},\"value\":{\"type\":\"string\",\"value\":\"$val_text\"},\"backendDOMNodeId\":502},"
-                "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete account\"},\"backendDOMNodeId\":503}"
-                "]}"
-            ], ""))
-        }
-        if method == "DOM.getBoxModel" {
-            McpFakeBrowserBus.store(st)
-            return .Ok("{\"model\":{\"content\":[10,20,110,20,110,60,10,60]}}")
-        }
-        if method == "Input.dispatchMouseEvent" {
-            if params_json.contains("\"mouseReleased\"") { st.clicked = true }
-            McpFakeBrowserBus.store(st)
-            return .Ok("{}")
-        }
-        if method == "Input.insertText" {
-            if (try std.json.Value.parse(params_json)) is .Ok(v) {
-                if (try v.get("text")) is .Ok(tv) {
-                    if tv.as_str() is .Some(t) { st.typed_val = t }
-                }
-            }
-            McpFakeBrowserBus.store(st)
-            return .Ok("{}")
-        }
-        if method == "Runtime.evaluate" {
-            let reply = (st.eval_reply ?? "{\"result\":{\"type\":\"string\",\"value\":\"ready\"}}").clone()
-            McpFakeBrowserBus.store(st)
-            return .Ok(reply)
-        }
-        McpFakeBrowserBus.store(st)
-        .Ok("{}")
+        .Ok(boxes)
     }
 }
 
@@ -696,5 +828,153 @@ test "MCP and daemon browser navigate and open refuse disallowed URL schemes whi
         let .Some(r_blank) = handle_line(cfg, mut st, ok_blank) else { fail std.NotFound {} }
         assert r_blank.contains("\"isError\":false")
         assert r_blank.contains("about:blank")
+    }
+}
+
+test "MCP dom_snapshot with include_boxes populates viewport bounds and skips hidden nodes cleanly" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true })
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        assert st.create_session(browser_mcp_manifest("boxes-qa"), TEST_CALLER).is_ok()
+        let cfg = local_cfg(.Some("boxes-qa"))
+
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":120,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"boxes-qa\",\"action\":\"open\",\"url\":\"https://example.com/form\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+
+        let snap_req = "{\"jsonrpc\":\"2.0\",\"id\":121,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"boxes-qa\",\"action\":\"dom_snapshot\",\"include_boxes\":true}}}"
+        let .Some(r_snap) = handle_line(cfg, mut st, snap_req) else { fail std.NotFound {} }
+        assert r_snap.contains("\"isError\":false")
+        let snap: dracua.daemon.BrowserSnapshotResult = std.json.decode(extract_tool_text(r_snap)?)?
+
+        let saw_name_box = false
+        let saw_quads_btn_box = false
+        let saw_border_btn_box = false
+        let saw_hidden_clean = false
+        for e in snap.elements {
+            if e.element_id == 601 {
+                assert e.bounds_known
+                let .Some(b) = e.bounds else { fail std.NotFound {} }
+                assert b.coord_space == .ViewportCss
+                assert b.display_id == "viewport"
+                assert b.x == 20.0 && b.y == 30.0 && b.width == 200.0 && b.height == 32.0
+                saw_name_box = true
+            }
+            if e.element_id == 603 {
+                assert e.bounds_known
+                let .Some(b) = e.bounds else { fail std.NotFound {} }
+                assert b.coord_space == .ViewportCss
+                assert b.display_id == "viewport"
+                assert b.x == 20.0 && b.y == 210.0 && b.width == 120.0 && b.height == 36.0
+                saw_quads_btn_box = true
+            }
+            if e.element_id == 604 {
+                assert e.bounds_known
+                let .Some(b) = e.bounds else { fail std.NotFound {} }
+                assert b.coord_space == .ViewportCss
+                assert b.display_id == "viewport"
+                assert b.x == 20.0 && b.y == 160.0 && b.width == 140.0 && b.height == 36.0
+                saw_border_btn_box = true
+            }
+            if e.element_id == 606 {
+                assert !e.bounds_known
+                assert e.bounds.is_none()
+                saw_hidden_clean = true
+            }
+        }
+        assert saw_name_box && saw_quads_btn_box && saw_border_btn_box && saw_hidden_clean
+    }
+}
+
+test "MCP browser form fill confirms type and click by element_ref and selector while preserving destructive refusal" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true })
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        assert st.create_session(browser_mcp_manifest("form-qa"), TEST_CALLER).is_ok()
+        let cfg = local_cfg(.Some("form-qa"))
+
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":130,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"form-qa\",\"action\":\"open\",\"url\":\"https://example.com/form\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+
+        // 1. Type #name via selector -> confirmed.
+        let type_name = "{\"jsonrpc\":\"2.0\",\"id\":131,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"form-qa\",\"action\":\"type\",\"selector\":\"#name\",\"text\":\"George\"}}}"
+        let .Some(r_name) = handle_line(cfg, mut st, type_name) else { fail std.NotFound {} }
+        assert r_name.contains("\"isError\":false")
+        let ans_name: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_name)?)?
+        assert ans_name.outcome == .Confirmed
+        assert McpFakeBrowserBus.load().name_val == "George"
+
+        // 2. Type #note via selector -> confirmed.
+        let type_note = "{\"jsonrpc\":\"2.0\",\"id\":132,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"form-qa\",\"action\":\"type\",\"selector\":\"#note\",\"text\":\"Hello from dracua\"}}}"
+        let .Some(r_note) = handle_line(cfg, mut st, type_note) else { fail std.NotFound {} }
+        assert r_note.contains("\"isError\":false")
+        let ans_note: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_note)?)?
+        assert ans_note.outcome == .Confirmed
+        assert McpFakeBrowserBus.load().note_val == "Hello from dracua"
+
+        // 3. Click non-destructive <button id="go">Continue</button> via element_ref -> confirmed (via DOM.getContentQuads fallback!).
+        let click_ref = "{\"jsonrpc\":\"2.0\",\"id\":133,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"form-qa\",\"action\":\"click\",\"element_ref\":\"cdp_dom:603\"}}}"
+        let .Some(r_ref) = handle_line(cfg, mut st, click_ref) else { fail std.NotFound {} }
+        assert r_ref.contains("\"isError\":false")
+        let ans_ref: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_ref)?)?
+        assert ans_ref.outcome == .Confirmed
+        assert ans_ref.rung_used == .BrowserCdp
+
+        // 4. Click non-destructive <button id="go">Continue</button> via selector: "#go" -> confirmed!
+        let click_sel = "{\"jsonrpc\":\"2.0\",\"id\":134,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"form-qa\",\"action\":\"click\",\"selector\":\"#go\"}}}"
+        let .Some(r_sel) = handle_line(cfg, mut st, click_sel) else { fail std.NotFound {} }
+        assert r_sel.contains("\"isError\":false")
+        let ans_sel: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_sel)?)?
+        assert ans_sel.outcome == .Confirmed
+        assert ans_sel.rung_used == .BrowserCdp
+
+        let saw_scroll = false
+        let saw_quads = false
+        let saw_pressed = false
+        let saw_released = false
+        for c in McpFakeBrowserBus.load().cdp_calls {
+            if c.starts_with("DOM.scrollIntoViewIfNeeded") && c.contains("603") { saw_scroll = true }
+            if c.starts_with("DOM.getContentQuads") && c.contains("603") { saw_quads = true }
+            if c.starts_with("Input.dispatchMouseEvent") && c.contains("\"mousePressed\"") { saw_pressed = true }
+            if c.starts_with("Input.dispatchMouseEvent") && c.contains("\"mouseReleased\"") { saw_released = true }
+        }
+        assert saw_scroll && saw_quads && saw_pressed && saw_released
+
+        // 5. Clicking destructive "Submit Form" or "Delete" STILL refuses with destructive_confirmation_required (NEVER invalid_coordinates).
+        let clicks_before_dest = McpFakeBrowserBus.load().click_count
+        let submit_sel = "{\"jsonrpc\":\"2.0\",\"id\":135,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"form-qa\",\"action\":\"click\",\"selector\":\"#submit\"}}}"
+        let .Some(r_sub) = handle_line(cfg, mut st, submit_sel) else { fail std.NotFound {} }
+        assert r_sub.contains("\"isError\":true")
+        assert r_sub.contains("destructive_confirmation_required")
+        assert !r_sub.contains("invalid_coordinates")
+
+        let del_sel = "{\"jsonrpc\":\"2.0\",\"id\":136,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"form-qa\",\"action\":\"click\",\"selector\":\"#del\"}}}"
+        let .Some(r_del) = handle_line(cfg, mut st, del_sel) else { fail std.NotFound {} }
+        assert r_del.contains("\"isError\":true")
+        assert r_del.contains("destructive_confirmation_required")
+        assert !r_del.contains("invalid_coordinates")
+
+        let sub_ref = "{\"jsonrpc\":\"2.0\",\"id\":137,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"form-qa\",\"action\":\"click\",\"element_ref\":\"cdp_dom:604\"}}}"
+        let .Some(r_sub_ref) = handle_line(cfg, mut st, sub_ref) else { fail std.NotFound {} }
+        assert r_sub_ref.contains("\"isError\":true")
+        assert r_sub_ref.contains("destructive_confirmation_required")
+        assert !r_sub_ref.contains("invalid_coordinates")
+
+        assert McpFakeBrowserBus.load().click_count == clicks_before_dest
     }
 }

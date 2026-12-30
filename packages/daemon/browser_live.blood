@@ -191,6 +191,9 @@ pub struct BrowserNavigateResult {
     @std.Json(omit_empty) pub frame_id: Option<str> = .None
 }
 
+/// Maximum number of DOM box queries issued during one `dom_snapshot(include_boxes: true)` call.
+pub const MAX_SNAPSHOT_BOX_QUERIES: u64 = 64
+
 /// Parameters for `browser_snapshot`.
 @derive(Eq, Show, std.Json)
 pub struct BrowserSnapshotParams {
@@ -198,6 +201,7 @@ pub struct BrowserSnapshotParams {
     @std.Json(omit_empty) pub tab_id: Option<str> = .None
     @std.Json(omit_empty) pub depth: Option<u64> = .None
     @std.Json(omit_empty) pub snapshot_format: Option<str> = .None
+    pub include_boxes: bool = false
 }
 
 /// Redacted CDP DOM/ARIA snapshot returned by `browser_snapshot`.
@@ -220,6 +224,7 @@ pub struct BrowserActParams {
     @std.Json(omit_empty) pub tab_id: Option<str> = .None
     pub action: str
     @std.Json(omit_empty) pub element_ref: Option<str> = .None
+    @std.Json(omit_empty) pub selector: Option<str> = .None
     @std.Json(omit_empty) pub text: Option<str> = .None
     @std.Json(omit_empty) pub value: Option<str> = .None
     pub secret: bool = false
@@ -434,9 +439,47 @@ pub fn handle_browser_snapshot(
             dracua.core.Browser.read_page(1, budget)
         }
     }
-    let tree = match read_res {
-        .Ok(t) => ctx.redact_tree(t),
+    let raw_tree = match read_res {
+        .Ok(t) => t,
         .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) }
+    }
+    let tree = ctx.redact_tree(raw_tree)
+    if params.include_boxes {
+        let elems = tree.elements.clone()
+        let ids: Vec<u64> = []
+        // Pass 1: prioritize interactive DOM-backed elements so controls get boxes before the cap.
+        for e in elems {
+            if ids.len() >= MAX_SNAPSHOT_BOX_QUERIES { break }
+            if dracua.core.is_cdp_actionable_dom_element(e) && e.interactive == .Some(true) {
+                if !ids.contains(e.element_id) { ids.push(e.element_id) }
+            }
+        }
+        // Pass 2: collect remaining actionable DOM-backed elements up to the query cap.
+        for e in elems {
+            if ids.len() >= MAX_SNAPSHOT_BOX_QUERIES { break }
+            if dracua.core.is_cdp_actionable_dom_element(e) && e.interactive != .Some(true) {
+                if !ids.contains(e.element_id) { ids.push(e.element_id) }
+            }
+        }
+        if !ids.is_empty() {
+            if BrowserLauncher.cdp_fetch_boxes(
+                target.ws_url, params.tab_id, ids, DEFAULT_CDP_TIMEOUT_MS
+            ) is .Ok(boxes) {
+                for b in boxes {
+                    for i in 0..elems.len() {
+                        if elems[i].element_id == b.element_id {
+                            let cur = elems[i].clone()
+                            elems[i] = dracua.core.UIElement {
+                                bounds_known: true
+                                bounds: .Some(b.rect.clone())
+                                ..cur
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tree = dracua.core.TreeRead { elements: elems, ..tree }
     }
     .Ok(BrowserSnapshotResult {
         session_label: ctx.session_label.clone()
@@ -574,7 +617,21 @@ pub fn handle_browser_act(
         },
         .None => .None,
     }
-    if (op == .Click || op == .Select || op == .Hover) && elem_id.is_none() {
+    let pending_selector: Option<str> = if elem_id.is_none() {
+        match params.selector {
+            .Some(raw_sel) => {
+                let trimmed = raw_sel.trim()
+                if trimmed.is_empty() || trimmed.len() > 2_048 || trimmed.contains("\0") {
+                    return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
+                }
+                .Some(trimmed)
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if (op == .Click || op == .Select || op == .Hover) && elem_id.is_none() && pending_selector.is_none() {
         return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
     }
     let input = dracua.core.InputAction { op: op }
@@ -602,6 +659,29 @@ pub fn handle_browser_act(
                     return .Ok(std.json.encode(dracua.core.make_refused(
                         base, code, .Dispatch, dracua.core.refusal_hint(code, ctx.session_label)
                     )))
+                }
+            }
+            if elem_id.is_none() {
+                if pending_selector is .Some(sel) {
+                    match BrowserLauncher.cdp_resolve_selector(
+                        target.ws_url, params.tab_id, sel, DEFAULT_CDP_TIMEOUT_MS
+                    ) {
+                        .Ok(bid) => { elem_id = .Some(bid) }
+                        .Err(code) => {
+                            let base = dracua.core.ResponseBase {
+                                session_label: ctx.session_label.clone()
+                                session_id: session_id.clone()
+                                rung_used: .BrowserCdp
+                                duration_ms: mono_ms().saturating_sub(start_mono)
+                                redacted: params.secret
+                                surface_kind: .Some(.Chromium)
+                            }
+                            return .Ok(std.json.encode(dracua.core.make_refused(
+                                base, code, .Token
+                                dracua.core.refusal_hint(code, ctx.session_label)
+                            )))
+                        }
+                    }
                 }
             }
             if elem_id is .Some(bid) {
