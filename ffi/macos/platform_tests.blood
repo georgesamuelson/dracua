@@ -1,11 +1,12 @@
 namespace dracua.macos
 
-// The plain half of each macOS layer, on canned shim answers. No test here lists a window, reads an app,
-// captures, or sends anything.
+// The plain half of each macOS layer, on canned shim answers. No test here lists windows, reads an app,
+// captures, or sends anything. The ids in the canned trees are what the shim's rules would give; the rules
+// themselves are C code in the shim.
 
 priv const WINDOWS_JSON: str = r#"[{"window_id":912,"pid":4821,"layer":0,"display_id":3,"is_on_screen":true,"x":-1280,"y":40.5,"width":840,"height":620,"bundle_id":"com.apple.TextEdit","title":"Untitled \"1\""},{"window_id":913,"pid":4821,"layer":0,"display_id":0,"is_on_screen":true,"x":0,"y":0,"width":10,"height":10,"bundle_id":"com.apple.TextEdit","title":""},{"window_id":7,"pid":90,"layer":0,"display_id":1,"is_on_screen":true,"x":0,"y":0,"width":10,"height":10,"bundle_id":"","title":""}]"#
 
-priv const TREE_JSON: str = r#"[{"index":0,"parent":null,"depth":0,"role":"AXWindow","title":"Untitled","focused":true,"x":-1280,"y":40,"width":840,"height":620,"actions":["AXRaise"]},{"index":1,"parent":0,"depth":1,"role":"AXCheckBox","title":"Wrap","enabled":true,"value":"1","actions":["AXPress"]},{"index":2,"parent":0,"depth":1,"role":"AXTextField","subrole":"AXSecureTextField","focused":true,"value":"[redacted]","value_redacted":true},{"index":3,"parent":0,"depth":1,"role":"AXStaticText","identifier":"note","value":"1","value_truncated":true}]"#
+priv const TREE_JSON: str = r#"[{"index":0,"parent":null,"element_id":40,"depth":0,"role":"AXWindow","title":"Untitled","focused":true,"x":-1280,"y":40,"width":840,"height":620,"actions":["AXRaise"]},{"index":1,"parent":0,"element_id":41,"depth":1,"role":"AXCheckBox","title":"Wrap","enabled":true,"value":"1","actions":["AXPress"]},{"index":2,"parent":0,"element_id":42,"depth":1,"role":"AXTextField","subrole":"AXSecureTextField","focused":true,"value":"[redacted]","value_redacted":true},{"index":3,"parent":0,"element_id":43,"depth":1,"role":"AXStaticText","identifier":"note","value":"1","value_truncated":true}]"#
 
 priv fn walk_stats(pending: u32, reason: u32) -> AxStats {
     AxStats {
@@ -62,7 +63,8 @@ test "a tree keeps its shape, states, and redaction" {
     let .Ok(t) = tree_of(TREE_JSON, walk_stats(0, 0)) else { fail std.NotFound {} }
     assert t.elements.len() == 4
     assert t.elements[0].parent_id.is_none()
-    assert t.elements[1].parent_id == .Some(0)
+    assert t.elements[1].element_id == 41
+    assert t.elements[1].parent_id == .Some(40)
     assert t.elements[1].checked == .Some(.Checked)
     assert t.elements[1].interactive == .Some(true)
     assert !t.elements[1].bounds_known
@@ -73,9 +75,91 @@ test "a tree keeps its shape, states, and redaction" {
     assert t.elements[3].value_truncated == .Some(true)
     assert t.elements[3].ax_identifier == .Some("note")
     for e in t.elements { assert e.echo_risk }
-    assert t.focus_element_id == .Some(2)
+    assert t.focus_element_id == .Some(42)
     assert t.ax_coverage == 1.0
     assert !t.truncated
+}
+
+/// The id of the element with this title, or 0.
+priv fn id_titled(t: dracua.core.TreeRead, title: str) -> u64 {
+    for e in t.elements { if e.title == .Some(title.clone()) { return e.element_id } }
+    0
+}
+
+/// Two buttons in a group. Then a new button is inserted ahead of them, so every later index moves by one.
+priv const BEFORE_JSON: str = r#"[{"index":0,"parent":null,"element_id":500,"depth":0,"role":"AXWindow","title":"Untitled"},{"index":1,"parent":0,"element_id":510,"depth":1,"role":"AXGroup"},{"index":2,"parent":1,"element_id":521,"depth":2,"role":"AXButton","title":"Save","actions":["AXPress"]},{"index":3,"parent":1,"element_id":522,"depth":2,"role":"AXButton","title":"Delete","focused":true,"actions":["AXPress"]}]"#
+
+priv const AFTER_JSON: str = r#"[{"index":0,"parent":null,"element_id":500,"depth":0,"role":"AXWindow","title":"Untitled"},{"index":1,"parent":0,"element_id":511,"depth":1,"role":"AXButton","title":"New"},{"index":2,"parent":0,"element_id":510,"depth":1,"role":"AXGroup"},{"index":3,"parent":2,"element_id":521,"depth":2,"role":"AXButton","title":"Save","actions":["AXPress"]},{"index":4,"parent":2,"element_id":522,"depth":2,"role":"AXButton","title":"Delete","focused":true,"actions":["AXPress"]}]"#
+
+test "an inserted element does not change what another element's id means" {
+    let .Ok(before) = tree_of(BEFORE_JSON, walk_stats(0, 0)) else { fail std.NotFound {} }
+    let .Ok(after) = tree_of(AFTER_JSON, walk_stats(0, 0)) else { fail std.NotFound {} }
+    for title in ["Save", "Delete"] { assert id_titled(before, title) == id_titled(after, title) }
+    // The index of "Delete" before is the index of "Save" after, and nothing may carry an index.
+    assert before.elements[3].parent_id == .Some(510)
+    assert after.elements[3].parent_id == .Some(510)
+    assert before.focus_element_id == .Some(522)
+    assert after.focus_element_id == before.focus_element_id
+}
+
+/// The titles in `live` that the core's own matcher takes for the element titled `title` in `seen`.
+priv fn matches_for(seen: dracua.core.TreeRead, title: str, live: dracua.core.TreeRead) -> Vec<str> {
+    let out: Vec<str> = []
+    for known in seen.elements {
+        if known.title == .Some(title.clone()) {
+            for e in live.elements {
+                if dracua.core.same_element(dracua.core.identify("v1", known), e) { out.push((e.title ?? "").clone()) }
+            }
+        }
+    }
+    out
+}
+
+test "an action aimed before an insertion finds its own element, or none, but never another" {
+    let .Ok(before) = tree_of(BEFORE_JSON, walk_stats(0, 0)) else { fail std.NotFound {} }
+    let .Ok(after) = tree_of(AFTER_JSON, walk_stats(0, 0)) else { fail std.NotFound {} }
+    for title in ["Untitled", "Save", "Delete"] { assert matches_for(before, title, after) == [title.clone()] }
+    // A twin took the old button's role, title, parent, and index. The shim gives a twin an id of its own.
+    let twin = BEFORE_JSON.replace("\"element_id\":522", "\"element_id\":523")
+    let .Ok(replaced) = tree_of(twin, walk_stats(0, 0)) else { fail std.NotFound {} }
+    assert id_titled(replaced, "Delete") == 523
+    assert matches_for(before, "Delete", replaced).is_empty()
+    assert matches_for(before, "Save", replaced) == ["Save"]
+}
+
+test "an element the shim no longer knows is refused with nothing sent" {
+    provide { Native } {
+        // Process 0 is refused first, and with a real one there is no snapshot here to find an id in.
+        for element_id in [0u64, 522u64, JSON_SAFE_MASK] {
+            assert perform_ax(0, 912, "AXPress", "", element_id).status == ERR_INVALID_ARG
+        }
+    }
+    let gone = ax_dispatch(.AxAction, ERR_ELEMENT_STALE, false)
+    assert gone.delivered == .NotDelivered
+    assert gone.refusal == .Some(.StaleElementToken)
+    assert gone.events_sent == 0
+}
+
+test "a tree whose ids could name the wrong element is refused whole" {
+    let bad = [
+        BEFORE_JSON.replace("\"element_id\":522", "\"element_id\":521")
+        BEFORE_JSON.replace("\"element_id\":522", "\"element_id\":0")
+        BEFORE_JSON.replace("\"element_id\":522", "\"element_id\":9007199254740992")
+        BEFORE_JSON.replace("\"element_id\":522,", "")
+        BEFORE_JSON.replace("\"index\":1,\"parent\":0", "\"index\":1,\"parent\":1")
+    ]
+    for json in bad {
+        assert json != BEFORE_JSON
+        assert tree_of(json, walk_stats(0, 0)) == .Err(.AxTreeUnavailable)
+    }
+}
+
+test "the core sees human input as a count that never goes down" {
+    provide { Native, MacInput } {
+        // No window has this id, so nothing is credited to it, and typing during the test changes nothing.
+        let first = dracua.core.Input.human_events(4294967295)
+        for _ in 0..20 { assert dracua.core.Input.human_events(4294967295) >= first }
+    }
 }
 
 test "a partial tree says why and how much is missing" {
@@ -152,11 +236,31 @@ test "a click is measured from the window's corner" {
     assert right.button == 1
 }
 
+test "modifiers reach clicks and named keys as one bitmask" {
+    let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
+    assert modifier_mask([]) == 0
+    assert modifier_mask([.Cmd]) == 1
+    assert modifier_mask([.Shift]) == 2
+    assert modifier_mask([.Option]) == 4
+    assert modifier_mask([.Ctrl]) == 8
+    assert modifier_mask([.Ctrl, .Cmd, .Option, .Shift, .Cmd]) == 15
+    let click = dracua.core.InputAction { op: .Click, at: .Some((-1270.0, 60.5)), modifiers: [.Cmd, .Shift] }
+    assert plan_event(click, w) == .Ok(ShimEvent { kind: EVENT_MOUSE_CLICK, x: 10.0, y: 20.0, modifiers: 3 })
+    let back = dracua.core.InputAction { op: .Key, text: "left", modifiers: [.Option] }
+    let sent = ShimEvent { kind: EVENT_KEY_CODE, button: 123, modifiers: 4 }
+    assert plan_event(back, w) == .Ok(sent.clone())
+    assert plan_event(dracua.core.InputAction { op: .KeyCombo, ..back.clone() }, w) == .Ok(sent)
+}
+
 test "the shim is never asked for input it cannot send" {
     let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
     let at: Option<(f64, f64)> = .Some((-1270.0, 60.0))
     assert plan_event(dracua.core.InputAction { op: .Click }, w) == .Err(.InvalidCoordinates)
-    assert plan_event(dracua.core.InputAction { op: .Click, at: at, modifiers: [.Cmd] }, w) == .Err(.UnsupportedAction)
+    let shifted = dracua.core.InputAction { op: .Type, text: "a", modifiers: [.Shift] }
+    assert plan_event(shifted, w) == .Err(.UnsupportedAction)
+    // Where a letter sits depends on the keyboard layout.
+    let save = dracua.core.InputAction { op: .KeyCombo, text: "s", modifiers: [.Cmd] }
+    assert plan_event(save, w) == .Err(.UnsupportedAction)
     assert plan_event(dracua.core.InputAction { op: .Drag, at: at }, w) == .Err(.UnsupportedAction)
     assert plan_event(dracua.core.InputAction { op: .Scroll, at: at }, w) == .Err(.UnsupportedAction)
     assert plan_event(dracua.core.InputAction { op: .Key, text: "no such key" }, w) == .Err(.UnsupportedAction)
@@ -192,8 +296,8 @@ test "the doctor's facts carry the probe's meaning, not its numbers" {
         accessibility_scope: 1, screen_recording: 0, direct_capture: 0, codesign_kind: 2
         skylight_event_post: 1, cg_event_post_fallback: 1, virtual_display_avail: 0, reserved: 0
     }
-    let facts = doctor_facts(2, DoctorReport { probe: probe, bundle_id: "dracua" }, [])
-    assert facts.abi_version == 2
+    let facts = doctor_facts(3, DoctorReport { probe: probe, bundle_id: "dracua" }, [])
+    assert facts.abi_version == 3
     assert facts.accessibility_scope == .PerApp
     assert facts.screen_recording == .NotDetermined
     assert facts.codesign_kind == .Cdhash

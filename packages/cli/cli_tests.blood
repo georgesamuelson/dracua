@@ -30,7 +30,7 @@ priv fn sample_facts() -> dracua.macos.DoctorFacts {
         x: 0.0, y: 0.0, width: 1440.0, height: 900.0, coord_space: .LogicalScreen, display_id: "7"
     }
     dracua.macos.DoctorFacts {
-        abi_version: 2
+        abi_version: 3
         protocol: dracua.core.PROTOCOL
         accessibility_scope: .PerApp
         screen_recording: .NotDetermined
@@ -65,7 +65,7 @@ test "version has two spellings and one answer" {
         let st = test_store()
         for verb in ["version", "--version"] {
             assert run([verb.clone()], mut st, MINE)? == 0
-            assert printed() == "dracua 0.1.0-dev protocol=1 macos_abi=2\n"
+            assert printed() == "dracua 0.1.0-dev protocol=1 macos_abi=3\n"
             std.sys.Stdio.Capture.clear_stdout()
         }
         assert complained().is_empty()
@@ -77,7 +77,7 @@ test "help names every command, and no command at all means help" {
         let st = test_store()
         assert run([], mut st, MINE)? == 0
         let bare = printed()
-        for verb in ["daemon", "start", "stop", "doctor", "ps", "inspect", "capture", "act", "version", "help"] {
+        for verb in ["daemon", "start", "stop", "doctor", "setup", "ps", "inspect", "capture", "act", "version", "help"] {
             assert bare.contains(verb)
         }
         for verb in ["help", "--help"] {
@@ -282,6 +282,71 @@ test "a failed probe is a command error, never an empty report" {
     }
 }
 
+// ---------------------------------------------------------------- setup
+
+priv fn setup_states(f: dracua.macos.DoctorFacts) -> Vec<SetupState> {
+    let out: Vec<SetupState> = []
+    for s in setup_report(f).steps { out.push(s.state) }
+    out
+}
+
+test "setup on a new Mac names each step, and signing comes first" {
+    let fresh = dracua.macos.DoctorFacts { accessibility_scope: .None, ..sample_facts() }
+    assert setup_states(fresh) == [.Needed, .Needed, .Needed, .Check]
+    provide { std.sys.Stdio.Capture } {
+        assert print_setup(.Ok(fresh), false)? == 0
+        let text = printed()
+        assert text.contains("1. Sign dracua with a certificate that lasts\n   [needed] now: cdhash\n")
+        assert text.contains("\"Dracua Local Signing\"")
+        assert text.contains("ffi/macos/build.sh --sign")
+        assert text.contains("Device Control and Data Access")
+        assert text.contains("System & App Protection Override")
+        assert text.contains("Screen & System Audio Recording")
+        assert text.contains("[check] now: not_determined")
+        assert text.contains(MCP_CLIENT_CONFIG)
+        assert text.contains("macOS may report that app's permissions")
+        assert complained().is_empty()
+    }
+}
+
+test "setup says nothing more about a step that is done, and never calls per-app access done" {
+    let ready = dracua.macos.DoctorFacts {
+        accessibility_scope: .AllApps, screen_recording: .Granted, codesign_kind: .CertificateLeaf, ..sample_facts()
+    }
+    assert setup_states(ready) == [.Done, .Done, .Done, .Check]
+    for s in setup_report(ready).steps { assert s.instructions.is_empty() == (s.state == .Done) }
+    assert setup_states(sample_facts())[1] == .Check
+    let some = setup_report(sample_facts()).steps[1].clone()
+    assert std.text.join(some.instructions, " ").contains("ax_not_authorized_for_target")
+}
+
+test "setup JSON holds the steps and a client configuration that starts dracua mcp" {
+    provide { std.sys.Stdio.Capture } {
+        assert print_setup(.Ok(sample_facts()), true)? == 0
+        let whole = std.json.Value.parse(printed())?
+        assert whole.encode().contains("\"mcpServers\":{\"dracua\":{\"command\":\"dracua\",\"args\":[\"mcp\"]}}")
+        for id in ["code_signing", "accessibility", "screen_recording", "direct_capture"] {
+            assert whole.encode().contains("\"id\":\"$id\"")
+        }
+        assert whole.encode().contains("\"state\":\"needed\",\"found\":\"cdhash\"")
+    }
+}
+
+test "setup admits it when this build has no MCP server to start" {
+    let report = setup_report(sample_facts())
+    assert report.mcp_server_available == serves_mcp()
+    assert setup_text(SetupReport { mcp_server_available: false, ..report.clone() }).contains("no 'dracua mcp' command yet")
+    assert !setup_text(SetupReport { mcp_server_available: true, ..report.clone() }).contains("no 'dracua mcp' command yet")
+}
+
+test "setup fails like doctor when the probe fails" {
+    provide { std.sys.Stdio.Capture } {
+        assert print_setup(.Err(-99), true)? == 1
+        assert printed().is_empty()
+        assert complained().contains("dracua setup: the macOS probe failed with status -99")
+    }
+}
+
 // ---------------------------------------------------------------- ps
 
 test "ps lists sessions and never their caller token" {
@@ -425,6 +490,8 @@ test "a badly formed command exits 1, does nothing, and never repeats a value" {
             ["capture", "--session", "qa", "--app", APP, "--window-id", "912"]
             ["capture", "--app", APP]
             ["doctor", "private-value"]
+            ["setup", "private-value"]
+            ["setup", "--session", "qa"]
             ["version", "--json"]
         ]
         for args in bad { assert run(args, mut st, MINE)? == 1 }

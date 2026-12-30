@@ -59,6 +59,37 @@ were also looked up directly, outside dracua.
 - **`doctor` on a local build:** signing is `cdhash`, so a permission given to one build is not expected
   to carry over to the next (not tested). `direct_capture` is always `not_determined`, because only a real capture can tell.
 
+### What macOS ABI 3 can do
+
+2026-12-29, macOS 27.2.1 (26B131), `arm64`, dracua 0.1.0-dev. This is what the code does. The checks
+used made-up elements and windows. Events were built but never sent. No app has received any of it, so every
+app row above stays "Untested".
+
+- **A click names its window.** `window_id` picks the window, so two windows of one app that overlap are no
+  longer refused. The window must belong to the process, be on screen on the normal layer, and contain the
+  point.
+- **Keys do not name a window.** They go to the process, and the app hands them to its own key window. For an
+  app with several windows, that may not be the window that was asked for. Test this before any app row
+  lists keys as working.
+- **Modifiers** (Command, Shift, Option, and Control) are marked on clicks and on named keys, such as Return,
+  Tab, and the arrows. Typed text takes none. Letter shortcuts, such as Command-S, are refused with
+  `unsupported_action`, because a letter's key code depends on the keyboard layout.
+- **A person's input** comes from the counters macOS keeps for key and mouse-button presses. Reading them
+  raises no prompt. They cover the whole Mac, so dracua credits a press to a window only while that window's
+  app is in front. Pointer movement and scrolling do not count. Untested: whether macOS adds dracua's own
+  background events to these counters. If it does, dracua would report itself as a person.
+- **Elements keep their id.** `element_id` is a fingerprint of the parent, role, subrole, and identifier (or
+  title), plus a number that tells twins apart. An inserted or removed element changes no other id, and a
+  new element gets an id that was never used. Right before an action, the shim reads the element again and refuses
+  with `stale_element_token` if it is gone or no longer matches.
+- **Limits of the id.** Some apps may build new elements for every read. Their ids stay in place while the
+  whole read is unchanged. Once anything visible changes, every rebuilt element gets a new id and counts as
+  added, so more is reported as changed than a person would see. A reused list row with the same identifier or
+  title and a different value keeps its id. All of this is untested in real apps.
+- **Settings names:** in the text files of this build, the Accessibility page is called "Device Control and
+  Data Access", and the capture page is "Screen & System Audio Recording". Nobody has checked the screen
+  itself. "System & App Protection Override" is expected from macOS 27.3 and has not been seen here.
+
 ### macOS 27 behavior to test first
 
 - Accessibility permission can apply app by app on newer 27 releases (`ax_not_authorized_for_target`). A

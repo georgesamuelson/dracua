@@ -1,0 +1,8 @@
+# 2026-12-29: before the fix (issue #7), element_id was the index in one read, so an inserted element moved
+# every later id: "Save" was 2 before and 3 after, which made 3 mean "Delete" first and "Save" next.
+dracua.macos.an inserted element does not change what another element's id means (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.an inserted element does not change what another element's id means (ffi/macos/platform_tests.blood:95)
+2 != 3
+
+  rerun: blood test 'dracua.macos.an inserted element does not change what another element'\''s id means' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

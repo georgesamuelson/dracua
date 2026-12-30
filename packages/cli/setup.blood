@@ -1,0 +1,169 @@
+namespace dracua.cli
+
+// `dracua setup`: what is left to do on this Mac, and the text an MCP client needs. It is advice only. It
+// reads the same facts as `doctor`, changes nothing, opens nothing, and never raises a prompt. A person
+// gives every permission.
+
+/// Where one step stands. `Check` means that dracua cannot tell by reading.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum SetupState {
+    Done
+    Needed
+    Check
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SetupStep {
+    id: str
+    title: str
+    state: SetupState
+    /// What the probe reported, under the contract's name.
+    found: str
+    /// What a person does next. Empty when the step is done.
+    instructions: Vec<str>
+}
+
+/// What `dracua setup --json` prints.
+@derive(Eq, Show, std.Json)
+priv struct SetupReport {
+    note: str
+    steps: Vec<SetupStep>
+    /// Whether this build has the command that the client configuration starts.
+    mcp_server_available: bool
+    @std.Json(raw) mcp_client_config: str
+}
+
+/// A permission belongs to the app responsible for the process, so "granted" may not be dracua's own.
+priv const WHOSE_PERMISSION: str = "When a terminal or another app starts dracua, macOS may report that app's permissions here, not dracua's own."
+
+/// The usual shape for a client that starts a stdio server.
+priv const MCP_CLIENT_CONFIG: str = r#"{
+  "mcpServers": {
+    "dracua": {
+      "command": "dracua",
+      "args": ["mcp"]
+    }
+  }
+}"#
+
+/// Whether `dracua help` lists the MCP server. The help text is the one list of commands.
+priv fn serves_mcp() -> bool { USAGE.contains("\n  mcp ") }
+
+priv fn setup_step(id: str, title: str, state: SetupState, found: str, instructions: Vec<str>) -> SetupStep {
+    SetupStep {
+        id: id.clone()
+        title: title.clone()
+        state: state
+        found: found.clone()
+        instructions: if state == .Done { [] } else { instructions.clone() }
+    }
+}
+
+/// Signing comes first, because macOS ties each permission to the signature.
+priv fn signing_step(kind: dracua.core.CodesignKind) -> SetupStep {
+    let lasting = kind == .CertificateLeaf || kind == .DeveloperId
+    setup_step("code_signing", "Sign dracua with a certificate that lasts", if lasting { .Done } else { .Needed }, plain(kind), [
+        "Do this first. Without a lasting certificate, macOS can forget the permissions below after each build."
+        "Open Keychain Access and choose Keychain Access > Certificate Assistant > Create a Certificate."
+        "Name it \"Dracua Local Signing\", with the identity type Self-Signed Root and the certificate type Code Signing."
+        "In the dracua repository, run: ffi/macos/build.sh --sign"
+        "Keep the certificate. A new one makes macOS ask for every permission again."
+    ])
+}
+
+priv fn accessibility_step(scope: dracua.core.TrustScope, bundle_id: str) -> SetupStep {
+    let state: SetupState = match scope {
+        .AllApps | .NotApplicable => .Done,
+        // Some apps are allowed and others are not, so this is never "all set".
+        .PerApp => .Check,
+        .None => .Needed,
+    }
+    let who = if bundle_id.is_empty() || bundle_id == "dracua" { "dracua" } else { "dracua (${std.json.encode(bundle_id.clone())})" }
+    let steps: Vec<str> = if scope == .PerApp {
+        [
+            "macOS allows dracua to control some apps and not others. It refuses the rest with ax_not_authorized_for_target."
+            "Open System Settings and look for System & App Protection Override, the name expected from macOS 27.3."
+            "Find $who, and choose At Any Time for each app you want it to control. Ask First gives only 24 hours."
+        ]
+    } else {
+        [
+            "Open System Settings > Privacy & Security, and then the page for apps that can control your Mac."
+            "Its name depends on the version: Accessibility, or Device Control and Data Access in the text of macOS 27.2.1."
+            "From macOS 27.3, look for System & App Protection Override, and choose which apps dracua may control."
+            "Add $who and turn it on."
+            "Allow dracua itself, not your terminal. A terminal's permission is not dracua's."
+        ]
+    }
+    setup_step("accessibility", "Let dracua control apps (Accessibility)", state, plain(scope), steps)
+}
+
+priv fn screen_step(seen: dracua.core.PermissionState) -> SetupStep {
+    let state: SetupState = if seen == .Granted || seen == .NotApplicable { .Done } else { .Needed }
+    setup_step("screen_recording", "Let dracua take pictures of windows (Screen Recording)", state, plain(seen), [
+        "Only pictures and window titles need this. Skip it if you want neither."
+        "Open System Settings > Privacy & Security > Screen & System Audio Recording, and turn on dracua."
+        "If dracua is not listed, that is expected for now. macOS may not list a plain program, only a signed app."
+        "Then quit and restart whatever started dracua."
+    ])
+}
+
+priv fn direct_capture_step(seen: dracua.core.DirectCaptureState) -> SetupStep {
+    let state: SetupState = match seen {
+        .Granted | .NotApplicable => .Done,
+        .Required | .Denied => .Needed,
+        .NotDetermined => .Check,
+    }
+    setup_step("direct_capture", "Answer macOS when it asks about direct capture", state, plain(seen), [
+        "This is separate from Screen Recording, and only a real capture can show where it stands."
+        "macOS may ask at the first capture, and again later. Only you can answer."
+        "Until you allow it, a capture is refused with direct_capture_consent_required."
+    ])
+}
+
+priv fn setup_report(f: dracua.macos.DoctorFacts) -> SetupReport {
+    SetupReport {
+        note: WHOSE_PERMISSION.clone()
+        steps: [
+            signing_step(f.codesign_kind)
+            accessibility_step(f.accessibility_scope, f.bundle_id)
+            screen_step(f.screen_recording)
+            direct_capture_step(f.direct_capture)
+        ]
+        mcp_server_available: serves_mcp()
+        mcp_client_config: MCP_CLIENT_CONFIG.clone()
+    }
+}
+
+priv fn setup_text(r: SetupReport) -> str {
+    let out = "This only reads. It changes nothing, and it never raises a prompt.\n${r.note}\n"
+    let number: u64 = 0
+    for s in r.steps {
+        number += 1
+        let mark: view str = match s.state { .Done => "done", .Needed => "needed", .Check => "check" }
+        out.push("\n$number. ${s.title}\n   [$mark] now: ${s.found}\n")
+        for line in s.instructions { out.push("   - $line\n") }
+    }
+    out.push("\nMCP client configuration (stdio):\n\n${r.mcp_client_config}\n\n")
+    out.push("If dracua is not on your PATH, use its full path as the command.\n")
+    if !r.mcp_server_available {
+        out.push("This build has no 'dracua mcp' command yet, so a client cannot start it until a later build.\n")
+    }
+    out.push("After any change, run 'dracua setup' again.\n")
+    out
+}
+
+/// Prints what is left to do. The error is the shim's raw status.
+priv fn print_setup(
+    found: Result<dracua.macos.DoctorFacts, i32>,
+    json: bool
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match found {
+        .Ok(facts) => {
+            let report = setup_report(facts)
+            if json { print_json(std.json.encode(report))? } else { std.sys.Stdio.write_out(setup_text(report))? }
+            EXIT_OK
+        }
+        .Err(status) => command_error("setup", "the macOS probe failed with status $status"),
+    }
+}

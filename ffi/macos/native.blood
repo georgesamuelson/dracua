@@ -2,7 +2,7 @@ namespace dracua.macos
 
 /// ABI version this package was written against. Keep equal to
 /// `DRACUA_MACOS_ABI_VERSION` in `dracua_macos_abi.h`.
-pub const EXPECTED_ABI_VERSION: i32 = 2
+pub const EXPECTED_ABI_VERSION: i32 = 3
 
 /// Status codes from `dracua_macos_abi.h`.
 pub const OK: i32 = 0
@@ -18,12 +18,19 @@ pub const ERR_CAPTURE_TIMEOUT: i32 = -9
 pub const ERR_DISPLAY_ASLEEP: i32 = -10
 pub const ERR_DIRECT_CAPTURE_CONSENT: i32 = -11
 pub const ERR_ACTION_FAILED: i32 = -12
+pub const ERR_ELEMENT_STALE: i32 = -13
 pub const ERR_INTERNAL: i32 = -99
 
 /// Kinds for `send_bg_event`.
 pub const EVENT_MOUSE_CLICK: u32 = 1
 pub const EVENT_TEXT_UNICODE: u32 = 2
 pub const EVENT_KEY_CODE: u32 = 3
+
+/// Modifiers for `send_bg_event`. Add them to combine them.
+pub const MODIFIER_COMMAND: u32 = 1
+pub const MODIFIER_SHIFT: u32 = 2
+pub const MODIFIER_OPTION: u32 = 4
+pub const MODIFIER_CONTROL: u32 = 8
 
 /// Flags for `windows_json`. Add them to combine them.
 pub const WINDOWS_OFFSCREEN: u32 = 1
@@ -102,8 +109,9 @@ pub extern service Native {
     fn list_windows_json(include_offscreen: u32, mut json: [u8], mut bytes_written: u64) -> i32 = "dracua_macos_list_windows_json"
     fn frontmost_pid(mut out_pid: i32) -> i32 = "dracua_macos_frontmost_pid"
     fn ax_snapshot_json(req: AxRequest, mut stats: AxStats, mut json: [u8]) -> i32 = "dracua_macos_ax_snapshot_json"
-    fn ax_perform(pid: i32, window_id: u64, action: [u8], value: [u8], target_index: u32, mut out_ax_error: i32) -> i32 = "dracua_macos_ax_perform"
-    fn bg_event(pid: i32, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, text: [u8]) -> i32 = "dracua_macos_bg_event"
+    fn ax_perform(pid: i32, window_id: u64, action: [u8], value: [u8], element_id: u64, mut out_ax_error: i32) -> i32 = "dracua_macos_ax_perform"
+    fn bg_event(pid: i32, window_id: u64, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, modifiers: u32, text: [u8]) -> i32 = "dracua_macos_bg_event"
+    fn human_events(window_id: u64, mut out_count: u64) -> i32 = "dracua_macos_human_events"
     fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_ms: u32, mut meta: CaptureMeta, mut jpeg: [u8]) -> i32 = "dracua_macos_capture_window_jpeg"
 }
 
@@ -198,7 +206,7 @@ pub fn frontmost_pid() -> i32 needs { Native } fails { NativeError } {
     pid
 }
 
-/// Walks one app or window. Its newest snapshot is the one `perform_ax` indexes into.
+/// Walks one app or window. Its newest snapshot is the one `perform_ax` looks in.
 pub fn snapshot_ax_json(req: AxRequest) -> AxSnapshot needs { Native } fails { NativeError } {
     let size = FIRST_TEXT_BYTES * 4
     loop {
@@ -217,17 +225,26 @@ pub fn snapshot_ax_json(req: AxRequest) -> AxSnapshot needs { Native } fails { N
     }
 }
 
-/// Runs `action` on element `target_index` of the newest snapshot of the same pid and
-/// window. The action `set_value` writes `value`.
-pub fn perform_ax(pid: i32, window_id: u64, action: str, value: str, target_index: u32) -> AxOutcome needs { Native } {
+/// Runs `action` on the element with this id in the newest snapshot of the same pid and
+/// window. The action `set_value` writes `value`. `ERR_ELEMENT_STALE` means nothing was sent.
+pub fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome needs { Native } {
     let ax_error: i32 = 0
-    let status = Native.ax_perform(pid, window_id, std.bytes.of_str(action), std.bytes.of_str(value), target_index, mut ax_error)
+    let status = Native.ax_perform(pid, window_id, std.bytes.of_str(action), std.bytes.of_str(value), element_id, mut ax_error)
     AxOutcome { status: status, ax_error: ax_error }
 }
 
 /// Sends input to one process without bringing it forward. Success means sent, not received.
-pub fn send_bg_event(pid: i32, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, text: str) needs { Native } fails { NativeError } {
-    require_ok(Native.bg_event(pid, kind, local_x, local_y, button, click_count, std.bytes.of_str(text)))?
+/// `modifiers` is 0 or a sum of the `MODIFIER_*` constants.
+pub fn send_bg_event(pid: i32, window_id: u64, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, modifiers: u32, text: str) needs { Native } fails { NativeError } {
+    require_ok(Native.bg_event(pid, window_id, kind, local_x, local_y, button, click_count, modifiers, std.bytes.of_str(text)))?
+}
+
+/// Key and mouse-button presses credited to a window. Only the change between two calls means
+/// anything; see the header for what is credited.
+pub fn count_human_events(window_id: u64) -> u64 needs { Native } fails { NativeError } {
+    let count: u64 = 0
+    require_ok(Native.human_events(window_id, mut count))?
+    count
 }
 
 /// Captures one window as a JPEG. `max_edge` 0 means 1280, and `quality` 0 means 80.
@@ -286,6 +303,31 @@ test "macos doctor_probe reports the length a short buffer needed" {
         assert len == full.bundle_id.len()
         assert tiny[0] == 7
         assert probe.cg_event_post_fallback == 1
+    }
+}
+
+test "macos human_events never goes down and refuses an impossible window" {
+    provide { Native } {
+        // Window id 0 is the whole Mac. The other one belongs to nobody, so nothing is credited to it.
+        for window_id in [0u64, 4294967295u64] {
+            let last = count_human_events(window_id)?
+            for _ in 0..50 {
+                let now = count_human_events(window_id)?
+                assert now >= last
+                last = now
+            }
+        }
+        let count: u64 = 7
+        assert Native.human_events(4294967296, mut count) == ERR_INVALID_ARG
+        assert count == 0
+    }
+}
+
+test "macos bg_event refuses bad arguments before it looks at any window" {
+    provide { Native } {
+        // Process 0 is never a target, so nothing here can be sent even if a check were missing.
+        assert Native.bg_event(0, 1, EVENT_KEY_CODE, 0.0, 0.0, 36, 1, 0, []) == ERR_INVALID_ARG
+        assert Native.bg_event(0, 1, EVENT_KEY_CODE, 0.0, 0.0, 36, 1, 16, []) == ERR_INVALID_ARG
     }
 }
 

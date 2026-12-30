@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
+#include <os/lock.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -30,7 +31,10 @@
 #define AX_TIMEOUT_SECONDS 0.25f
 #define TEXT_CAP_BYTES 512
 #define MAX_DISPLAYS 64
-#define SNAPSHOT_SLOTS 8
+#define SNAPSHOT_SLOTS 64 // losing a slot renews every id, so one must outlast any single step
+#define HUMAN_SLOTS 16
+#define KNOWN_ELEMENTS_LIMIT 20000
+#define ELEMENT_ID_MASK ((1ull << 53) - 1) // every JSON reader keeps these numbers exactly
 #define UNRESPONSIVE_LIMIT 3
 
 // ---------------------------------------------------------------- shared state
@@ -386,15 +390,18 @@ int32_t dracua_macos_list_windows_json(uint32_t include_offscreen, uint8_t *json
     }
 }
 
+// The process ID of the app in front, or 0.
+static int32_t front_pid(void) {
+    if (NSThread.isMainThread) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    return front && front.processIdentifier > 0 ? front.processIdentifier : 0;
+}
+
 int32_t dracua_macos_frontmost_pid(int32_t *out_pid) {
     if (!out_pid) return DRACUA_MACOS_ERR_INVALID_ARG;
-    *out_pid = 0;
     @autoreleasepool {
-        if (NSThread.isMainThread) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
-        NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
-        if (!front || front.processIdentifier <= 0) return DRACUA_MACOS_ERR_INTERNAL;
-        *out_pid = front.processIdentifier;
-        return DRACUA_MACOS_OK;
+        *out_pid = front_pid();
+        return *out_pid ? DRACUA_MACOS_OK : DRACUA_MACOS_ERR_INTERNAL;
     }
 }
 
@@ -414,14 +421,38 @@ static NSDictionary *window_of(int32_t pid, uint64_t window_id) {
 
 // ---------------------------------------------------------------- accessibility
 
-// Used only on ax_queue. Each slot keeps the elements of the newest snapshot of one target.
+// What an element_id stands for. `key` covers everything but the number that tells twins apart.
+typedef struct {
+    uint64_t id;
+    uint64_t key;
+    uint64_t parent_id; // 0 for the root
+} element_mark;
+
+// One element of a walk that has no id yet.
+typedef struct {
+    uint64_t label;  // from element_label
+    int64_t parent;  // index in the walk, or -1 for the root
+    uint64_t offset; // where its id belongs in the JSON
+} element_row;
+
+// Used only on ax_queue. Each slot keeps the newest snapshot of one target, and which real
+// element was given which id in any snapshot so far.
 static struct snapshot_slot {
     int32_t pid;
     uint64_t window_id;
-    uint64_t used; // 0 for an empty slot
+    uint64_t used;                // 0 for an empty slot
+    uint64_t epoch;               // mixed into every id
+    uint64_t floor;               // the first number for a key that is not in `next`
+    uint64_t peak;                // no number this high was given out yet
+    bool ready;                   // false once a newer read has started, until it succeeds
     CFArrayRef elements;
+    CFDataRef marks;              // one element_mark for each of `elements`
+    CFDataRef content;            // the snapshot's JSON without its ids
+    CFMutableDictionaryRef known; // element -> CFData holding its element_mark
+    CFMutableDictionaryRef next;  // key -> the next number for a twin; both are plain integers
 } g_slots[SNAPSHOT_SLOTS];
 static uint64_t g_slot_clock;
+static uint64_t g_epoch; // rises when a history is forgotten, so ids from before it cannot come back
 
 static struct snapshot_slot *find_slot(int32_t pid, uint64_t window_id) {
     for (int i = 0; i < SNAPSHOT_SLOTS; i++) {
@@ -431,24 +462,165 @@ static struct snapshot_slot *find_slot(int32_t pid, uint64_t window_id) {
 }
 
 static void drop_slot(struct snapshot_slot *slot) {
-    if (!slot) return;
+    if (slot->used) g_epoch++;
     if (slot->elements) CFRelease(slot->elements);
+    if (slot->marks) CFRelease(slot->marks);
+    if (slot->content) CFRelease(slot->content);
+    if (slot->known) CFRelease(slot->known);
+    if (slot->next) CFRelease(slot->next);
     memset(slot, 0, sizeof *slot);
 }
 
-static void remember(int32_t pid, uint64_t window_id, NSArray *elements) {
+// The slot for a target, with its history. A new target takes the slot that was idle longest.
+static struct snapshot_slot *open_slot(int32_t pid, uint64_t window_id) {
     struct snapshot_slot *slot = find_slot(pid, window_id);
     if (!slot) {
         slot = &g_slots[0];
         for (int i = 1; i < SNAPSHOT_SLOTS; i++) {
             if (g_slots[i].used < slot->used) slot = &g_slots[i];
         }
+        drop_slot(slot);
+        slot->pid = pid;
+        slot->window_id = window_id;
+        slot->epoch = g_epoch;
+        slot->known = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        slot->next = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
     }
-    drop_slot(slot);
-    slot->pid = pid;
-    slot->window_id = window_id;
     slot->used = ++g_slot_clock;
+    return slot;
+}
+
+static uint64_t mix(uint64_t hash, uint64_t n) {
+    hash = (hash ^ n) * 0x9E3779B97F4A7C15ull;
+    hash = (hash ^ (hash >> 30)) * 0xBF58476D1CE4E5B9ull;
+    return hash ^ (hash >> 31);
+}
+
+static uint64_t mix_text(uint64_t hash, NSString *text) {
+    NSUInteger length = text.length;
+    hash = mix(hash, length);
+    for (NSUInteger i = 0; i < length; i++) hash = mix(hash, [text characterAtIndex:i]);
+    return hash;
+}
+
+// What an element is called, apart from its parent. The root is known by its window. Its title
+// is left out, because typing can change it.
+static uint64_t element_label(bool root, NSString *role, NSString *subrole, NSString *identifier, NSString *title) {
+    uint64_t hash = mix_text(mix_text(0, role), subrole);
+    if (root) return hash;
+    return identifier.length ? mix_text(mix(hash, 1), identifier) : mix_text(mix(hash, 2), title);
+}
+
+static uint64_t element_key(uint64_t parent_id, uint64_t label) { return mix(mix(0, parent_id), label); }
+
+static bool recall(const struct snapshot_slot *slot, id element, element_mark *mark) {
+    CFDataRef data = CFDictionaryGetValue(slot->known, (__bridge CFTypeRef)element);
+    if (data) memcpy(mark, CFDataGetBytePtr(data), sizeof *mark);
+    return data != NULL;
+}
+
+static void remember(struct snapshot_slot *slot, id element, const element_mark *mark) {
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)mark, sizeof *mark);
+    CFDictionarySetValue(slot->known, (__bridge CFTypeRef)element, data);
+    CFRelease(data);
+}
+
+// Gives an element its id. One that was seen before with the same key keeps its id. Any other
+// takes a number that no twin has had yet, so it can never take over an id. On a first read
+// that number is the element's place among its twins.
+static element_mark mark_element(struct snapshot_slot *slot, id element, uint64_t parent_id, uint64_t label) {
+    uint64_t key = element_key(parent_id, label);
+    element_mark mark;
+    if (recall(slot, element, &mark) && mark.key == key) return mark;
+    mark = (element_mark){0, key, parent_id};
+    uint64_t number = (uintptr_t)CFDictionaryGetValue(slot->next, (const void *)(uintptr_t)key) ?: slot->floor;
+    while (mark.id == 0) mark.id = mix(mix(mix(0, key), slot->epoch), number++) & ELEMENT_ID_MASK;
+    CFDictionarySetValue(slot->next, (const void *)(uintptr_t)key, (const void *)(uintptr_t)number);
+    if (number > slot->peak) slot->peak = number;
+    remember(slot, element, &mark);
+    return mark;
+}
+
+// Whether a read differs from the last one in nothing it reports, and no element that is
+// already known has moved to another place in it.
+static bool same_tree(const struct snapshot_slot *slot, NSArray *elements, const element_row *rows, NSData *content) {
+    if (!slot->content || ![(__bridge NSData *)slot->content isEqualToData:content]) return false;
+    if ((NSUInteger)CFArrayGetCount(slot->elements) != elements.count) return false;
+    const element_mark *marks = (const element_mark *)(const void *)CFDataGetBytePtr(slot->marks);
+    for (NSUInteger i = 0; i < elements.count; i++) {
+        element_mark was;
+        if (recall(slot, elements[i], &was) && was.id != marks[i].id) return false;
+        if (element_key(marks[i].parent_id, rows[i].label) != marks[i].key) return false; // long titles are cut in JSON
+    }
+    return true;
+}
+
+// Forgets elements that are not in the newest snapshot. Their numbers stay used, so their ids
+// cannot come back, and every element that is still there keeps its id.
+static void compact(struct snapshot_slot *slot) {
+    const element_mark *marks = (const element_mark *)(const void *)CFDataGetBytePtr(slot->marks);
+    NSArray *elements = (__bridge NSArray *)slot->elements;
+    CFDictionaryRemoveAllValues(slot->known);
+    CFDictionaryRemoveAllValues(slot->next);
+    slot->floor = slot->peak;
+    for (NSUInteger i = 0; i < elements.count; i++) remember(slot, elements[i], &marks[i]);
+}
+
+// Gives every element of a finished walk its id, writes the ids into the JSON, and makes this
+// the slot's newest snapshot.
+//
+// Some apps build new elements for every read. New ids would then look like a change, and a
+// change is what proves that an action worked. So when a read is the same as the last one in
+// everything it reports, each new element takes over the id at its place.
+static void name_elements(struct snapshot_slot *slot, NSArray *elements, NSData *row_data, NSMutableData *json) {
+    const element_row *rows = row_data.bytes;
+    NSData *content = [json copy];
+    NSMutableData *marks = [NSMutableData dataWithLength:elements.count * sizeof(element_mark)];
+    element_mark *mark = marks.mutableBytes;
+    if (same_tree(slot, elements, rows, content)) {
+        memcpy(mark, CFDataGetBytePtr(slot->marks), marks.length);
+        for (NSUInteger i = 0; i < elements.count; i++) {
+            CFDictionaryRemoveValue(slot->known, CFArrayGetValueAtIndex(slot->elements, (CFIndex)i));
+        }
+        for (NSUInteger i = 0; i < elements.count; i++) remember(slot, elements[i], &mark[i]);
+    } else {
+        for (NSUInteger i = 0; i < elements.count; i++) {
+            mark[i] = mark_element(slot, elements[i], rows[i].parent < 0 ? 0 : mark[rows[i].parent].id, rows[i].label);
+        }
+    }
+
+    json.length = 0;
+    uint64_t from = 0;
+    for (NSUInteger i = 0; i < elements.count; i++) {
+        [json appendBytes:(const uint8_t *)content.bytes + from length:rows[i].offset - from];
+        put_int(json, "element_id", (int64_t)mark[i].id);
+        put(json, ",");
+        from = rows[i].offset;
+    }
+    [json appendBytes:(const uint8_t *)content.bytes + from length:content.length - from];
+
+    if (slot->elements) CFRelease(slot->elements);
+    if (slot->marks) CFRelease(slot->marks);
+    if (slot->content) CFRelease(slot->content);
     slot->elements = CFBridgingRetain(elements);
+    slot->marks = CFBridgingRetain(marks);
+    slot->content = CFBridgingRetain(content);
+    slot->ready = true;
+    if (CFDictionaryGetCount(slot->known) > KNOWN_ELEMENTS_LIMIT) compact(slot);
+}
+
+// The element with this id in the newest snapshot, or NULL if there is none or more than one.
+static AXUIElementRef find_element(const struct snapshot_slot *slot, uint64_t element_id, element_mark *found) {
+    if (!slot || !slot->ready || element_id == 0) return NULL;
+    const element_mark *marks = (const element_mark *)(const void *)CFDataGetBytePtr(slot->marks);
+    CFTypeRef element = NULL;
+    for (CFIndex i = 0; i < CFArrayGetCount(slot->elements); i++) {
+        if (marks[i].id != element_id) continue;
+        if (element) return NULL;
+        element = CFArrayGetValueAtIndex(slot->elements, i);
+        *found = marks[i];
+    }
+    return (AXUIElementRef)element;
 }
 
 static int32_t ax_status(AXError error) {
@@ -594,7 +766,8 @@ enum {
 static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *stats, NSMutableData *out,
                     uint64_t started) {
     uint64_t deadline = started + req->time_budget_ms;
-    drop_slot(find_slot(req->pid, req->window_id));
+    struct snapshot_slot *slot = find_slot(req->pid, req->window_id);
+    if (slot) slot->ready = false;
     int32_t status = ax_preflight(req->pid);
     if (status != DRACUA_MACOS_OK) return status;
 
@@ -620,6 +793,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
     NSMutableArray<NSArray *> *queue = [NSMutableArray arrayWithObject:@[ root, @-1, @0, @NO ]];
     NSMutableSet *seen = [NSMutableSet setWithObject:root];
     NSMutableArray *elements = [NSMutableArray array];
+    NSMutableData *rows = [NSMutableData data];
     NSUInteger head = 0;
     uint32_t reason = DRACUA_MACOS_TRUNCATED_NONE, skipped = 0;
     int silent = 0;
@@ -659,24 +833,26 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             NSString *subrole = as_text(v[ATTR_SUBROLE]);
             bool secure = [subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole] ||
                           [role isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole];
+            NSString *title = as_text(v[ATTR_TITLE]), *identifier = as_text(v[ATTR_IDENTIFIER]);
             NSUInteger index = elements.count;
+            int parent = [entry[1] intValue];
             [elements addObject:node];
 
             put(out, index ? ",{" : "{");
             put_int(out, "index", (int64_t)index);
             put(out, ",");
-            if ([entry[1] intValue] < 0) put(out, "\"parent\":null");
-            else put_int(out, "parent", [entry[1] intValue]);
+            if (parent < 0) put(out, "\"parent\":null");
+            else put_int(out, "parent", parent);
             put(out, ",");
+            element_row row = {element_label(parent < 0, role, subrole, identifier, title), parent, out.length};
+            [rows appendBytes:&row length:sizeof row];
             put_int(out, "depth", depth);
             put_text(out, "role", role);
             if (subrole.length) put_text(out, "subrole", subrole);
-            NSString *text = as_text(v[ATTR_TITLE]);
-            if (text.length) put_text(out, "title", text);
-            text = as_text(v[ATTR_DESCRIPTION]);
+            if (title.length) put_text(out, "title", title);
+            NSString *text = as_text(v[ATTR_DESCRIPTION]);
             if (text.length) put_text(out, "description", text);
-            text = as_text(v[ATTR_IDENTIFIER]);
-            if (text.length) put_text(out, "identifier", text);
+            if (identifier.length) put_text(out, "identifier", identifier);
 
             static const struct { int attribute; const char *key; } flags[] = {
                 {ATTR_ENABLED, "enabled"}, {ATTR_FOCUSED, "focused"}, {ATTR_SELECTED, "selected"},
@@ -753,7 +929,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
     stats->nodes_pending = clamp_u32(skipped + (queue.count - head));
     stats->truncation_reason = reason;
     stats->truncated = reason != DRACUA_MACOS_TRUNCATED_NONE;
-    remember(req->pid, req->window_id, elements);
+    name_elements(open_slot(req->pid, req->window_id), elements, rows, out);
     return DRACUA_MACOS_OK;
 }
 
@@ -808,7 +984,7 @@ typedef struct {
     uint64_t window_id;
     __unsafe_unretained NSString *action;
     __unsafe_unretained NSString *value;
-    uint32_t index;
+    uint64_t element_id;
     AXError error;
     int32_t status;
     __unsafe_unretained dispatch_semaphore_t done;
@@ -828,21 +1004,30 @@ static bool role_takes_number(NSString *role) {
 static int32_t perform(perform_job *job) {
     int32_t status = ax_preflight(job->pid);
     if (status != DRACUA_MACOS_OK) return status;
-    struct snapshot_slot *slot = find_slot(job->pid, job->window_id);
-    if (!slot || job->index >= (uint64_t)CFArrayGetCount(slot->elements)) return DRACUA_MACOS_ERR_INVALID_ARG;
     if (job->window_id != 0 && !window_of(job->pid, job->window_id)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    element_mark mark;
+    AXUIElementRef element = find_element(find_slot(job->pid, job->window_id), job->element_id, &mark);
+    if (!element) return DRACUA_MACOS_ERR_ELEMENT_STALE;
 
-    AXUIElementRef element = (AXUIElementRef)CFArrayGetValueAtIndex(slot->elements, (CFIndex)job->index);
+    // The app may have changed or reused the element since the snapshot, so look once more.
+    // Nothing has been sent yet, so any doubt here is a plain refusal.
+    NSArray *names = @[
+        (__bridge NSString *)kAXRoleAttribute, (__bridge NSString *)kAXSubroleAttribute,
+        (__bridge NSString *)kAXTitleAttribute, (__bridge NSString *)kAXIdentifierAttribute
+    ];
+    NSArray *v = nil;
     AXUIElementSetMessagingTimeout(element, AX_TIMEOUT_SECONDS);
+    job->error = read_attributes(element, names, &v);
+    if (job->error == kAXErrorAPIDisabled) return ax_status(job->error);
+    if (job->error != kAXErrorSuccess) return DRACUA_MACOS_ERR_ELEMENT_STALE;
+    NSString *role = as_text(v[0]) ?: @"AXUnknown";
+    uint64_t label = element_label(mark.parent_id == 0, role, as_text(v[1]), as_text(v[3]), as_text(v[2]));
+    if (element_key(mark.parent_id, label) != mark.key) return DRACUA_MACOS_ERR_ELEMENT_STALE;
+
     if (![job->action isEqualToString:@"set_value"]) {
         job->error = AXUIElementPerformAction(element, (__bridge CFStringRef)job->action);
         return ax_status(job->error);
     }
-
-    CFTypeRef raw_role = NULL;
-    job->error = AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &raw_role);
-    NSString *role = as_text(raw_role ? CFBridgingRelease(raw_role) : nil);
-    if (job->error != kAXErrorSuccess) return ax_status(job->error);
     id value = job->value;
     if (role_takes_number(role)) {
         NSScanner *scanner = [NSScanner scannerWithString:job->value];
@@ -864,7 +1049,7 @@ static void run_perform(void *context) {
 }
 
 int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *action_utf8, size_t action_len,
-                                const uint8_t *value_utf8, size_t value_len, uint32_t target_index,
+                                const uint8_t *value_utf8, size_t value_len, uint64_t element_id,
                                 int32_t *out_ax_error) {
     if (!out_ax_error) return DRACUA_MACOS_ERR_INVALID_ARG;
     *out_ax_error = 0;
@@ -876,7 +1061,7 @@ int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *
         NSString *value __attribute__((objc_precise_lifetime)) = text_from(value_utf8, value_len);
         if (!action.length || !value) return DRACUA_MACOS_ERR_INVALID_ARG;
         dispatch_semaphore_t done __attribute__((objc_precise_lifetime)) = dispatch_semaphore_create(0);
-        perform_job job = {pid, window_id, action, value, target_index, kAXErrorSuccess, DRACUA_MACOS_ERR_INTERNAL,
+        perform_job job = {pid, window_id, action, value, element_id, kAXErrorSuccess, DRACUA_MACOS_ERR_INTERNAL,
                            done};
         dispatch_async_f(g_shim.ax_queue, &job, run_perform);
         dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
@@ -896,16 +1081,42 @@ static int32_t post_all(int32_t pid, CFArrayRef events) {
     return DRACUA_MACOS_OK;
 }
 
-static bool add_event(CFMutableArrayRef events, CGEventRef event) {
+// Turns DRACUA_MACOS_MODIFIER_* into event flags. False for an unknown one.
+static bool modifier_flags(uint32_t modifiers, CGEventFlags *flags) {
+    static const struct { uint32_t modifier; CGEventFlags flag; } known[] = {
+        {DRACUA_MACOS_MODIFIER_COMMAND, kCGEventFlagMaskCommand},
+        {DRACUA_MACOS_MODIFIER_SHIFT, kCGEventFlagMaskShift},
+        {DRACUA_MACOS_MODIFIER_OPTION, kCGEventFlagMaskAlternate},
+        {DRACUA_MACOS_MODIFIER_CONTROL, kCGEventFlagMaskControl},
+    };
+    *flags = 0;
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) {
+        if (modifiers & known[i].modifier) *flags |= known[i].flag;
+        modifiers &= ~known[i].modifier;
+    }
+    return modifiers == 0;
+}
+
+static bool add_event(CFMutableArrayRef events, CGEventRef event, CGEventFlags flags) {
     if (!event) return false;
-    CGEventSetFlags(event, 0); // keys the user is holding must not change the meaning
+    CGEventSetFlags(event, flags); // keys the user is holding must not change the meaning
     CFArrayAppendValue(events, event);
     CFRelease(event);
     return true;
 }
 
-static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, int32_t pid, CGPoint local,
-                           uint32_t button, uint32_t clicks) {
+// Whether a click at a window-local point can go to this window, and where that is on screen.
+static bool window_takes_click(NSDictionary *window, CGPoint local, CGPoint *global) {
+    CGRect bounds = window_bounds(window);
+    *global = CGPointMake(bounds.origin.x + local.x, bounds.origin.y + local.y);
+    return [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] &&
+           [window[(__bridge NSString *)kCGWindowLayer] intValue] == 0 &&
+           [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] > 0 && local.x < bounds.size.width &&
+           local.y < bounds.size.height;
+}
+
+static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, NSDictionary *window, CGPoint local,
+                           uint32_t button, uint32_t clicks, CGEventFlags flags) {
     static const CGEventType down[] = {kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown};
     static const CGEventType up[] = {kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp};
     if (clicks == 0) clicks = 1;
@@ -914,23 +1125,9 @@ static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, in
     }
     if (!g_shim.set_window_location) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
 
-    NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    uint32_t window_id = 0, matches = 0;
-    CGPoint global = CGPointZero;
-    for (NSDictionary *window in windows) {
-        if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
-            [window[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
-            [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) {
-            continue;
-        }
-        CGRect bounds = window_bounds(window);
-        if (local.x >= bounds.size.width || local.y >= bounds.size.height) continue;
-        matches++;
-        window_id = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-        global = CGPointMake(bounds.origin.x + local.x, bounds.origin.y + local.y);
-    }
-    if (matches != 1) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    CGPoint global;
+    if (!window_takes_click(window, local, &global)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    uint32_t window_id = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
 
     for (uint32_t click = 1; click <= clicks; click++) {
         for (int release = 0; release < 2; release++) {
@@ -941,7 +1138,7 @@ static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, in
             CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, window_id);
             CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, window_id);
             g_shim.set_window_location(event, local);
-            add_event(events, event);
+            add_event(events, event, flags);
         }
     }
     return DRACUA_MACOS_OK;
@@ -959,50 +1156,129 @@ static int32_t build_text(CGEventSourceRef source, CFMutableArrayRef events, NSS
             CGEventRef event = CGEventCreateKeyboardEvent(source, 0, !release);
             if (!event) return DRACUA_MACOS_ERR_INTERNAL;
             CGEventKeyboardSetUnicodeString(event, count, units);
-            add_event(events, event);
+            add_event(events, event, 0);
         }
         start += count;
     }
     return DRACUA_MACOS_OK;
 }
 
-static int32_t build_keys(CGEventSourceRef source, CFMutableArrayRef events, uint32_t key, uint32_t presses) {
+static int32_t build_keys(CGEventSourceRef source, CFMutableArrayRef events, uint32_t key, uint32_t presses,
+                          CGEventFlags flags) {
     if (key > 0x7F || presses > 100) return DRACUA_MACOS_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < (presses ? presses : 1); i++) {
-        if (!add_event(events, CGEventCreateKeyboardEvent(source, (CGKeyCode)key, true)) ||
-            !add_event(events, CGEventCreateKeyboardEvent(source, (CGKeyCode)key, false))) {
+        if (!add_event(events, CGEventCreateKeyboardEvent(source, (CGKeyCode)key, true), flags) ||
+            !add_event(events, CGEventCreateKeyboardEvent(source, (CGKeyCode)key, false), flags)) {
             return DRACUA_MACOS_ERR_INTERNAL;
         }
     }
     return DRACUA_MACOS_OK;
 }
 
-int32_t dracua_macos_bg_event(int32_t pid, uint32_t kind, double local_x, double local_y, uint32_t button,
-                              uint32_t click_count, const uint8_t *text_utf8, size_t text_len) {
-    if (!process_exists(pid)) return DRACUA_MACOS_ERR_INVALID_ARG;
+int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x, double local_y,
+                              uint32_t button, uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
+                              size_t text_len) {
+    CGEventFlags flags;
+    if (!process_exists(pid) || window_id == 0 || !modifier_flags(modifiers, &flags)) return DRACUA_MACOS_ERR_INVALID_ARG;
     if (kind < DRACUA_MACOS_EVENT_MOUSE_CLICK || kind > DRACUA_MACOS_EVENT_KEY_CODE) return DRACUA_MACOS_ERR_INVALID_ARG;
-    if (kind != DRACUA_MACOS_EVENT_TEXT_UNICODE && text_len > 0) return DRACUA_MACOS_ERR_INVALID_ARG;
+    // Text says exactly what to type, so a modifier could only change its meaning.
+    if (kind == DRACUA_MACOS_EVENT_TEXT_UNICODE ? modifiers != 0 : text_len > 0) return DRACUA_MACOS_ERR_INVALID_ARG;
     @autoreleasepool {
         shim_init();
         if (!g_shim.skylight_post && !g_shim.public_post) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
         if (!CGPreflightPostEventAccess()) return DRACUA_MACOS_ERR_PERMISSION_MISSING;
         NSString *text = text_from(text_utf8, text_len);
         if (!text) return DRACUA_MACOS_ERR_INVALID_ARG;
+        NSDictionary *window = window_of(pid, window_id);
+        if (!window) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
         CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
         if (!source) return DRACUA_MACOS_ERR_INTERNAL;
         CFMutableArrayRef events = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
         int32_t status;
         if (kind == DRACUA_MACOS_EVENT_MOUSE_CLICK) {
-            status = build_click(source, events, pid, CGPointMake(local_x, local_y), button, click_count);
+            status = build_click(source, events, window, CGPointMake(local_x, local_y), button, click_count, flags);
         } else if (kind == DRACUA_MACOS_EVENT_TEXT_UNICODE) {
             status = build_text(source, events, text);
         } else {
-            status = build_keys(source, events, button, click_count);
+            status = build_keys(source, events, button, click_count, flags);
         }
         if (status == DRACUA_MACOS_OK) status = post_all(pid, events);
         CFRelease(events);
         CFRelease(source);
         return status;
+    }
+}
+
+// ---------------------------------------------------------------- a person's input
+
+static const CGEventType g_human_types[] = {
+    kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown};
+#define HUMAN_TYPES (sizeof g_human_types / sizeof g_human_types[0])
+
+typedef struct {
+    uint64_t window_id;
+    uint64_t used; // 0 for an empty slot
+    uint64_t seen; // the whole Mac's count at the last call
+    uint64_t count;
+    bool in_front;
+} human_slot;
+
+// Guarded by `lock`.
+static struct {
+    os_unfair_lock lock;
+    uint32_t raw[HUMAN_TYPES];
+    uint64_t total;
+    uint64_t clock;
+    human_slot slots[HUMAN_SLOTS];
+} g_human = {.lock = OS_UNFAIR_LOCK_INIT};
+
+// Adds what changed since the last call. The counters are 32 bits wide and may wrap around.
+static uint64_t human_total(const uint32_t raw[HUMAN_TYPES]) {
+    for (size_t i = 0; i < HUMAN_TYPES; i++) {
+        g_human.total += (uint32_t)(raw[i] - g_human.raw[i]);
+        g_human.raw[i] = raw[i];
+    }
+    return g_human.total;
+}
+
+// The count for one window. A new window starts at the whole Mac's count, which no window's
+// own count can pass, so a window that lost its slot never goes down.
+static uint64_t human_credit(uint64_t window_id, uint64_t total, bool in_front) {
+    human_slot *slot = &g_human.slots[0];
+    for (size_t i = 0; i < HUMAN_SLOTS; i++) {
+        human_slot *other = &g_human.slots[i];
+        if (other->used && other->window_id == window_id) {
+            slot = other;
+            break;
+        }
+        if (other->used < slot->used) slot = other;
+    }
+    if (!slot->used || slot->window_id != window_id) *slot = (human_slot){window_id, 0, total, total, in_front};
+    if (in_front || slot->in_front) slot->count += total - slot->seen;
+    slot->seen = total;
+    slot->in_front = in_front;
+    slot->used = ++g_human.clock;
+    return slot->count;
+}
+
+int32_t dracua_macos_human_events(uint64_t window_id, uint64_t *out_count) {
+    if (!out_count) return DRACUA_MACOS_ERR_INVALID_ARG;
+    *out_count = 0;
+    if (window_id > UINT32_MAX) return DRACUA_MACOS_ERR_INVALID_ARG;
+    @autoreleasepool {
+        bool in_front = window_id == 0;
+        if (!in_front) {
+            int32_t front = front_pid();
+            in_front = front && window_of(front, window_id);
+        }
+        os_unfair_lock_lock(&g_human.lock);
+        uint32_t raw[HUMAN_TYPES];
+        for (size_t i = 0; i < HUMAN_TYPES; i++) {
+            raw[i] = CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, g_human_types[i]);
+        }
+        *out_count = human_credit(window_id, human_total(raw), in_front);
+        os_unfair_lock_unlock(&g_human.lock);
+        return DRACUA_MACOS_OK;
     }
 }
 

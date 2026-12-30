@@ -23,11 +23,13 @@ priv struct ShimWindow {
     title: str
 }
 
-/// One element as the shim's JSON lists it. The root's `parent` is null.
+/// One element as the shim's JSON lists it. The root's `parent` is null. `index` and `parent` count within
+/// this one read, and `element_id` is the name that lasts.
 @derive(std.Json)
 priv struct ShimElement {
     index: u64
     parent: Option<u64> = .None
+    element_id: u64
     depth: u64
     role: str
     subrole: Option<str> = .None
@@ -66,6 +68,7 @@ priv fn refusal_for(status: i32, fallback: dracua.core.RefusalCode) -> dracua.co
     if status == ERR_CAPTURE_TIMEOUT { return .CaptureTimeout }
     if status == ERR_DISPLAY_ASLEEP { return .DisplayAsleep }
     if status == ERR_DIRECT_CAPTURE_CONSENT { return .DirectCaptureConsentRequired }
+    if status == ERR_ELEMENT_STALE { return .StaleElementToken }
     fallback
 }
 
@@ -205,7 +208,7 @@ priv fn ax_dispatch(route: dracua.core.Route, status: i32, activated: bool) -> d
             route: route, delivered: .Unknown, events_sent: 1, activation_detected: activated
         }
     }
-    // The shim answers "invalid argument" when it no longer holds the element.
+    // Every other status comes from a check the shim makes before it sends anything.
     not_sent(route, refusal_for(status, .StaleElementToken))
 }
 
@@ -220,15 +223,15 @@ priv fn check_state(role: str, value: Option<str>) -> Option<dracua.core.CheckSt
     .None
 }
 
-priv fn ui_element(e: ShimElement, display_id: str) -> dracua.core.UIElement {
+priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> dracua.core.UIElement {
     let bounds: Option<dracua.core.NormalizedRect> = .None
     if e.x is .Some(x) {
         bounds = .Some(screen_rect(x, e.y ?? 0.0, e.width ?? 0.0, e.height ?? 0.0, display_id))
     }
     dracua.core.UIElement {
         element_token: ""
-        element_id: e.index
-        parent_id: e.parent
+        element_id: e.element_id
+        parent_id: parent_id
         depth: .Some(e.depth)
         role: e.role.clone()
         subrole: e.subrole.clone()
@@ -260,9 +263,9 @@ priv fn truncation(reason: u32) -> Option<dracua.core.TruncationReason> {
 
 /// Builds the core's tree from the shim's snapshot.
 ///
-/// `element_id` is the element's index in this one read, because the shim reports no lasting identity. After
-/// the tree changes, the same number can mean another element. The changed `revision` is the only guard, so
-/// an action must be refused when the revision is not the one its view was taken at.
+/// `element_id` is the shim's fingerprint, so it stays with its element when others come and go, and the
+/// parent and the focus are named the same way. A tree where an id is missing, repeated, or out of range, or
+/// where a parent does not come first, could name the wrong element, so the whole tree is refused.
 priv fn decode_tree(
     json: str,
     stats: AxStats,
@@ -272,10 +275,20 @@ priv fn decode_tree(
     let .Ok(rows) = try std.json.decode<Vec<ShimElement>>(json) else { return .Err(.AxTreeUnavailable) }
     let elements: Vec<dracua.core.UIElement> = []
     let focus: Option<u64> = .None
+    let ids: Set<u64> = Set.new()
     for e in rows {
+        if e.element_id == 0 || e.element_id > JSON_SAFE_MASK || ids.contains(e.element_id) {
+            return .Err(.AxTreeUnavailable)
+        }
+        ids.insert(e.element_id)
+        let parent_id: Option<u64> = .None
+        if e.parent is .Some(at) {
+            if at >= elements.len() { return .Err(.AxTreeUnavailable) }
+            parent_id = .Some(elements[at].element_id)
+        }
         // The walk goes level by level, so the last focused element is the deepest one.
-        if e.focused ?? false { focus = .Some(e.index) }
-        elements.push(ui_element(e, display_id))
+        if e.focused ?? false { focus = .Some(e.element_id) }
+        elements.push(ui_element(e, parent_id, display_id))
     }
     let visited = stats.nodes_visited.to_u64()
     let pending = stats.nodes_pending.to_u64()
@@ -321,9 +334,8 @@ priv fn perform_on(
     value: str
 ) -> dracua.core.Dispatch needs { Native } {
     let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
-    if element_id > std.u32.MAX.to_u64() { return not_sent(route, .StaleElementToken) }
     let before = front_pid()
-    let done = perform_ax(w.pid.to_i32(), window_id, action, value, element_id.to_u32())
+    let done = perform_ax(w.pid.to_i32(), window_id, action, value, element_id)
     ax_dispatch(route, done.status, came_forward(before, front_pid(), w.pid))
 }
 
@@ -389,6 +401,7 @@ priv struct ShimEvent {
     y: f64 = 0.0
     button: u32 = 0
     count: u32 = 1
+    modifiers: u32 = 0
     text: str = ""
 }
 
@@ -416,13 +429,24 @@ priv fn button_code(b: dracua.core.MouseButton) -> u32 {
     match b { .Left => 0, .Right => 1, .Middle => 2 }
 }
 
-/// Turns an action into one shim event, or says why the shim cannot send it. It cannot hold a modifier key,
-/// drag, scroll, or hover.
+/// The shim's bitmask for a list of modifiers. Naming one twice changes nothing.
+priv fn modifier_mask(held: Vec<dracua.core.Modifier>) -> u32 {
+    let mask: u32 = 0
+    if held.contains(.Cmd) { mask += MODIFIER_COMMAND }
+    if held.contains(.Shift) { mask += MODIFIER_SHIFT }
+    if held.contains(.Option) { mask += MODIFIER_OPTION }
+    if held.contains(.Ctrl) { mask += MODIFIER_CONTROL }
+    mask
+}
+
+/// Turns an action into one shim event, or says why the shim cannot send it. It cannot drag, scroll, or
+/// hover. A letter key has no code here, because its place depends on the keyboard layout: the key that is A
+/// on one layout is Q on another, and Command-Q is not a small mistake.
 priv fn plan_event(
     a: dracua.core.InputAction,
     window: dracua.core.NormalizedRect
 ) -> Result<ShimEvent, dracua.core.RefusalCode> {
-    if !a.modifiers.is_empty() { return .Err(.UnsupportedAction) }
+    let mask = modifier_mask(a.modifiers)
     match a.op {
         .Click | .DoubleClick | .RightClick => {
             let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
@@ -433,16 +457,17 @@ priv fn plan_event(
                 y: y
                 button: if a.op == .RightClick { 1 } else { button_code(a.button) }
                 count: if a.op == .DoubleClick { 2 } else { std.num.clamp(a.count, 1, 3).to_u32() }
+                modifiers: mask
             })
         }
         .Type => {
-            if a.text.is_empty() { return .Err(.UnsupportedAction) }
+            if a.text.is_empty() || mask != 0 { return .Err(.UnsupportedAction) }
             .Ok(ShimEvent { kind: EVENT_TEXT_UNICODE, text: a.text.clone() })
         }
-        .Key => {
+        .Key | .KeyCombo => {
             let .Some(code) = key_code(a.text) else { return .Err(.UnsupportedAction) }
             .Ok(ShimEvent {
-                kind: EVENT_KEY_CODE, button: code, count: std.num.clamp(a.count, 1, 100).to_u32()
+                kind: EVENT_KEY_CODE, button: code, count: std.num.clamp(a.count, 1, 100).to_u32(), modifiers: mask
             })
         }
         _ => .Err(.UnsupportedAction),
@@ -459,7 +484,7 @@ pub layer MacInput: dracua.core.Input needs { Native } {
             .Ok(e) => {
                 let before = front_pid()
                 try {
-                    send_bg_event(pid.to_i32(), e.kind, e.x, e.y, e.button, e.count, e.text)?
+                    send_bg_event(pid.to_i32(), window_id, e.kind, e.x, e.y, e.button, e.count, e.modifiers, e.text)?
                     // One request went out. The shim may post several events for it.
                     dracua.core.Dispatch {
                         route: route
@@ -478,9 +503,11 @@ pub layer MacInput: dracua.core.Input needs { Native } {
     fn post_foreground(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
         not_sent(.ForegroundHid, .UnsupportedAction)
     }
-    /// The shim cannot watch for a person's input yet, so this never moves. It must not be read as proof that
-    /// nobody touched the window.
-    fn human_events(_window_id: u64) -> u64 { 0 }
+    /// Key and mouse-button presses while the window's app was in front, so work in another app does not count.
+    /// The shim refuses only an id that no window can have, and nobody can touch a window that is not there.
+    fn human_events(window_id: u64) -> u64 {
+        try { count_human_events(window_id)? } catch { NativeError { .. } => 0 }
+    }
 }
 
 // ---------------------------------------------------------------- capture and browser
