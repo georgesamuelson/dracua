@@ -3,7 +3,8 @@
     "schema_version": "0.2.0-draft",
     "protocol": 1,
     "disclosure": "Simulated from static contract fixtures. No live desktop is being controlled.",
-    "source": "Canonical payloads match contract/fixtures/valid/ActionResponse.*.json; additional scenarios are illustrative schema-valid ActionResponse payloads."
+    "source": "Canonical payloads match contract/fixtures/valid/ActionResponse.*.json; additional scenarios are illustrative schema-valid ActionResponse payloads.",
+    "opt_in_session_note": "Separate opted-in session created with background_only: false. No CLI or RPC command mints foreground grants yet."
   },
   "opt_in_session": {
     "label": "frontend-fg-optin",
@@ -21,8 +22,7 @@
       "max_actions": 1,
       "require_human_approval": true
     },
-    "rung_ceiling": "rung4_foreground_hid",
-    "note": "Separate opted-in session created with background_only: false. No CLI or RPC command mints foreground grants yet."
+    "rung_ceiling": "rung4_foreground_hid"
   },
   "session": {
     "label": "frontend-qa",
@@ -163,7 +163,7 @@
       "exit_code": 4,
       "payload_kind": "canonical",
       "canonical_fixture": "ActionResponse.unverifiable_canvas.json",
-      "summary": "Background event reached an opaque or echo-risk surface without an independent trustworthy state readback.",
+      "summary": "Rung 2 per-PID event reached an Electron echo-risk surface without an independent trustworthy state readback.",
       "view_lifecycle": {
         "consumed_view_id": "v1.fqa001.2.4821",
         "token_state": "spent atomically on dispatch",
@@ -222,7 +222,7 @@
       "exit_code": 5,
       "payload_kind": "canonical",
       "canonical_fixture": "ActionResponse.suspected_noop_echo.json",
-      "summary": "Event reached the target process, yet two consecutive stable readback samples showed zero UI change.",
+      "summary": "Rung 2 per-PID event reached Chromium web content, yet two consecutive stable readback samples showed zero UI change (escalate to Rung 3 CDP).",
       "view_lifecycle": {
         "consumed_view_id": "v1.fqa001.3.4821",
         "token_state": "spent atomically on dispatch",
