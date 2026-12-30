@@ -330,10 +330,17 @@ pub fn execute_script(
     let timeout_ms = std.num.min(call.caps.timeout_ms, SCRIPT_MAX_TIMEOUT_MS)
     let max_iterations = std.num.min(call.caps.max_iterations, SCRIPT_MAX_ITERATIONS_CEILING)
 
+    let deadline = start.mono_ms.saturating_add(timeout_ms)
     let state = ScriptState {
-        scope: StepScope { bound: view.clone(), revision_bound: view_id.is_some(), capture: capture, step_count: 1 }
+        scope: StepScope {
+            bound: view.clone()
+            revision_bound: view_id.is_some()
+            capture: capture
+            step_count: 1
+            deadline_mono_ms: .Some(deadline)
+        }
         capture_id: capture_id
-        deadline_mono_ms: start.mono_ms.saturating_add(timeout_ms)
+        deadline_mono_ms: deadline
         max_steps: max_steps
         max_calls: max_calls
         max_iterations: max_iterations
@@ -423,20 +430,24 @@ pub fn execute_script(
     }
     let new_view: Option<str> = if fresh is .Some(v) { .Some(v.view_id.clone()) } else { .None }
 
-    // A script whose only instructions were satisfied conditions with no steps still returns an honest answer.
+    // A script that executed zero action or wait steps has no change to confirm.
     let run = match state.last {
         .Some(last_run) => last_run.clone(),
         .None => StepRun {
-            outcome: .Confirmed
+            outcome: .Unverifiable
             rung: .Accessibility
             evidence: Evidence {
                 kind: .AxDiff
-                trustworthy: true
-                changed: true
+                trustworthy: false
+                changed: false
                 checked_at_ms: .Some(Ticker.now().wall_ms)
                 stable_samples: .Some(1)
                 surface_kind: .Some(state.scope.bound.window.surface_kind)
             }
+            hint: .Some(unverified_hint(
+                "The script completed without executing any action or wait steps.",
+                ctx.session_label
+            ))
             after: state.tree.clone()
         }
     }

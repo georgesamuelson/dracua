@@ -23,6 +23,13 @@ priv fn effective_wait_timeout(step: ActionStep, m: CapabilityManifest) -> u64 {
     std.num.min(std.num.min(from_expect, MAX_WAIT_TIMEOUT_MS), session_cap)
 }
 
+priv fn predicates_check_absence(preds: [VerifyPredicate]) -> bool {
+    for p in preds {
+        if p.gone == .Some(true) || p.exists == .Some(false) { return true }
+    }
+    false
+}
+
 /// Runs `wait_for_element` or `wait_for_settle` using `Accessibility.wait_settled` and fresh reads until
 /// the predicate or settle criteria hold, a person intervenes, the window changes, or the deadline passes.
 priv fn run_wait_step(
@@ -38,11 +45,30 @@ priv fn run_wait_step(
 
     let predicates: Vec<VerifyPredicate> = step.expect.clone()
     let target_id: Option<u64> = step.element_id
-    if target_id.is_none() {
-        if step.element_token is .Some(token) {
-            for known in bound.elements {
-                if known.element_token == token { target_id = .Some(known.element_id) }
+    let bound_element: Option<ElementIdentity> = .None
+    let explicit_token: Option<str> = step.element_token.clone()
+    if explicit_token is .Some(token) {
+        let .Some(vid) = view_id_of_element(token) else {
+            return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
+        }
+        if vid != bound.view_id {
+            return refuse(.StaleViewId, .Token, .Accessibility, surface, label)
+        }
+        for known in bound.elements {
+            if known.element_token == token {
+                bound_element = .Some(known.clone())
+                break
             }
+        }
+        let .Some(ident) = bound_element else {
+            return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
+        }
+        if target_id is .Some(eid) {
+            if eid != ident.element_id {
+                return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
+            }
+        } else {
+            target_id = .Some(ident.element_id)
         }
     }
     if step.op == .WaitForElement && predicates.is_empty() {
@@ -52,10 +78,22 @@ priv fn run_wait_step(
             return refuse(.UnsupportedAction, .Policy, .Accessibility, surface, label)
         }
     }
+    let checks_absence = predicates_check_absence(predicates)
+    let target_only = target_id.is_some()
 
     let timeout_ms = effective_wait_timeout(step, ctx.manifest)
     let start = Ticker.now()
-    let deadline = start.mono_ms.saturating_add(timeout_ms)
+    if scope.deadline_mono_ms is .Some(cap) {
+        if start.mono_ms >= cap {
+            return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+        }
+    }
+    let step_deadline = start.mono_ms.saturating_add(timeout_ms)
+    let deadline = if scope.deadline_mono_ms is .Some(cap) {
+        std.num.min(step_deadline, cap)
+    } else {
+        step_deadline
+    }
     let required_samples: u64 = if step.op == .WaitForSettle {
         std.num.clamp(step.stable_samples ?? 2, 1, 10)
     } else {
@@ -71,7 +109,12 @@ priv fn run_wait_step(
     let last_verdict: PredicateVerdict = .Unsatisfied
 
     while polls < MAX_WAIT_POLLS {
-        // Check human takeover and live window before every read.
+        // Check script time cap, human takeover, and live window before every read.
+        if scope.deadline_mono_ms is .Some(cap) {
+            if Ticker.now().mono_ms >= cap {
+                return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+            }
+        }
         if Input.human_events(window_id) != touched {
             return refuse(.UserInterference, .WindowWatch, .Accessibility, surface, label)
         }
@@ -90,13 +133,33 @@ priv fn run_wait_step(
         let now = Ticker.now()
         polls += 1
 
+        if scope.deadline_mono_ms is .Some(cap) {
+            if now.mono_ms >= cap {
+                return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+            }
+        }
+
+        if explicit_token is .Some(token) {
+            if bound_element is .Some(ident) {
+                if polls == 1 && !checks_absence {
+                    if resolve_element(bound, token, tree.revision, tree.elements) is .Err(code) {
+                        return refuse(code, .Token, .Accessibility, surface, label)
+                    }
+                } else if find_by_id(tree.elements, ident.element_id) is .Some(live_e) {
+                    if !same_element(ident, live_e) {
+                        return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
+                    }
+                }
+            }
+        }
+
         let matches_condition = false
         if step.op == .WaitForSettle {
             let same_as_prev = if last_tree is .Some(prev) { prev == tree } else { false }
             let pred_ok = if predicates.is_empty() {
                 true
             } else {
-                last_verdict = evaluate_predicates(predicates, tree, window, target_id, ctx)
+                last_verdict = evaluate_predicates_scoped(predicates, tree, window, target_id, target_only, ctx)
                 last_verdict == .Satisfied
             }
             if pred_ok {
@@ -111,7 +174,7 @@ priv fn run_wait_step(
                 stable_count = 0
             }
         } else {
-            last_verdict = evaluate_predicates(predicates, tree, window, target_id, ctx)
+            last_verdict = evaluate_predicates_scoped(predicates, tree, window, target_id, target_only, ctx)
             if last_verdict == .Satisfied {
                 let same_as_prev = if last_tree is .Some(prev) { prev == tree } else { true }
                 if stable_count == 0 || !same_as_prev {
@@ -148,10 +211,20 @@ priv fn run_wait_step(
         let remaining = deadline.saturating_sub(now.mono_ms)
         let before_wait = now.mono_ms
         Accessibility.wait_settled(window_id, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+        if scope.deadline_mono_ms is .Some(cap) {
+            if Ticker.now().mono_ms >= cap {
+                return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+            }
+        }
         if Ticker.now().mono_ms <= before_wait && remaining > 0 { break }
     }
 
     let end = Ticker.now()
+    if scope.deadline_mono_ms is .Some(cap) {
+        if end.mono_ms >= cap {
+            return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+        }
+    }
     let reason = if step.op == .WaitForSettle {
         "The window did not settle before the wait deadline."
     } else if last_verdict == .Unknown {

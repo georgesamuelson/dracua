@@ -7,10 +7,11 @@ keep your mouse and keyboard. It works with any model because there is no model 
 
 > **Status: Phase 2 (Wave 2 in progress).** The pinned Blood `0.0.26` workspace, contract
 > (`contract/schema.json` `0.2.0-draft`, protocol 1), macOS shim (ABI version 3), local Unix-socket
-> daemon, action ladder, `VerifyPredicate` expectations, event-driven waits, bounded `run_script`,
-> interactive site, and all 12 gate checks are in place (`FAILS: 0`). Today `dracua daemon`, `dracua start`,
-> `dracua stop`, `dracua doctor`, `dracua setup`, `dracua ps`, `dracua inspect`, `dracua act`,
-> `dracua capture`, `dracua version`, and `dracua help` work.
+> daemon, action ladder, `VerifyPredicate` expectations, state-predicate waits (fresh reads and polls up
+> to a monotonic deadline, with no fixed sleeps), bounded `run_script` in `dracua.core` (not yet exposed
+> as a CLI command), interactive site, and all 12 gate checks are in place (`FAILS: 0`). Today
+> `dracua daemon`, `dracua start`, `dracua stop`, `dracua doctor`, `dracua setup`, `dracua ps`,
+> `dracua inspect`, `dracua act`, `dracua capture`, `dracua version`, and `dracua help` work.
 
 ## What it will do
 

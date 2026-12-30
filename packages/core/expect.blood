@@ -61,12 +61,12 @@ priv fn find_by_id(elements: [UIElement], target_id: u64) -> Option<UIElement> {
     .None
 }
 
-/// Evaluates one `VerifyPredicate` against a fresh read. Unknown is never treated as satisfied.
-pub fn evaluate_predicate(
+priv fn evaluate_predicate_scoped(
     pred: VerifyPredicate,
     tree: TreeRead,
     window: WindowMeta,
     target_id: Option<u64>,
+    target_only: bool,
     ctx: SessionContext
 ) -> PredicateVerdict {
     if !has_any_constraint(pred) { return .Unsatisfied }
@@ -81,10 +81,14 @@ pub fn evaluate_predicate(
     let checks_elements = has_element_criteria(pred) || pred.exists.is_some() || pred.gone.is_some()
     if !checks_elements { return .Satisfied }
 
-    let blind = (window.surface_kind == .CanvasGpu || window.surface_kind == .Sparse) && tree.elements.is_empty()
-    if blind { return .Unknown }
-
+    let blind = window.surface_kind == .CanvasGpu || window.surface_kind == .Sparse
+        || tree.truncated || tree.elements.is_empty()
     let want_absent = pred.gone == .Some(true) || pred.exists == .Some(false)
+    if want_absent && blind { return .Unknown }
+    if (window.surface_kind == .CanvasGpu || window.surface_kind == .Sparse) && tree.elements.is_empty() {
+        return .Unknown
+    }
+
     let matched = false
     if !has_element_criteria(pred) {
         if target_id is .Some(tid) {
@@ -92,7 +96,7 @@ pub fn evaluate_predicate(
         } else {
             matched = !tree.elements.is_empty()
         }
-    } else if !has_selector_criteria(pred) && target_id is .Some(tid) {
+    } else if (target_only || !has_selector_criteria(pred)) && target_id is .Some(tid) {
         if find_by_id(tree.elements, tid) is .Some(e) {
             matched = element_matches_predicate(e, pred, ctx)
         }
@@ -107,11 +111,42 @@ pub fn evaluate_predicate(
 
     if want_absent {
         if matched { return .Unsatisfied }
-        if tree.truncated { return .Unknown }
+        if blind { return .Unknown }
         return .Satisfied
     }
     if matched { return .Satisfied }
     if tree.truncated { .Unknown } else { .Unsatisfied }
+}
+
+/// Evaluates one `VerifyPredicate` against a fresh read. Unknown is never treated as satisfied.
+pub fn evaluate_predicate(
+    pred: VerifyPredicate,
+    tree: TreeRead,
+    window: WindowMeta,
+    target_id: Option<u64>,
+    ctx: SessionContext
+) -> PredicateVerdict {
+    evaluate_predicate_scoped(pred, tree, window, target_id, false, ctx)
+}
+
+/// Evaluates a list of `VerifyPredicate` values, optionally restricted to `target_id` only.
+priv fn evaluate_predicates_scoped(
+    preds: [VerifyPredicate],
+    tree: TreeRead,
+    window: WindowMeta,
+    target_id: Option<u64>,
+    target_only: bool,
+    ctx: SessionContext
+) -> PredicateVerdict {
+    let saw_unknown = false
+    for p in preds {
+        match evaluate_predicate_scoped(p, tree, window, target_id, target_only, ctx) {
+            .Satisfied => {}
+            .Unsatisfied => { return .Unsatisfied }
+            .Unknown => { saw_unknown = true }
+        }
+    }
+    if saw_unknown { .Unknown } else { .Satisfied }
 }
 
 /// Evaluates a list of `VerifyPredicate` values. Every predicate must be satisfied; any unknown verdict
@@ -123,15 +158,7 @@ pub fn evaluate_predicates(
     target_id: Option<u64>,
     ctx: SessionContext
 ) -> PredicateVerdict {
-    let saw_unknown = false
-    for p in preds {
-        match evaluate_predicate(p, tree, window, target_id, ctx) {
-            .Satisfied => {}
-            .Unsatisfied => { return .Unsatisfied }
-            .Unknown => { saw_unknown = true }
-        }
-    }
-    if saw_unknown { .Unknown } else { .Satisfied }
+    evaluate_predicates_scoped(preds, tree, window, target_id, false, ctx)
 }
 
 /// Maximum wait timeout across a step's `expect` predicates, bounded by contract limits.

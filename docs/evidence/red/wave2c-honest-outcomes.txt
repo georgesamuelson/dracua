@@ -1,0 +1,42 @@
+query-v2 test scope=workspace
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.absence predicates return Unknown on empty, truncated, or blind trees (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.absence predicates return Unknown on empty, truncated, or blind trees (packages/core/script_waits_tests.blood:635)
+
+  rerun: blood test 'dracua.core.absence predicates return Unknown on empty, truncated, or blind trees' --engine native
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.execute_script monotonic time cap limits waits and expect readbacks (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.execute_script monotonic time cap limits waits and expect readbacks (packages/core/script_waits_tests.blood:705)
+
+  rerun: blood test 'dracua.core.execute_script monotonic time cap limits waits and expect readbacks' --engine native
+dracua.core.execute_script with zero executed steps returns Unverifiable with changed false (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.execute_script with zero executed steps returns Unverifiable with changed false (packages/core/script_waits_tests.blood:678)
+
+  rerun: blood test 'dracua.core.execute_script with zero executed steps returns Unverifiable with changed false' --engine native
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.pre-satisfied expect with unrelated ticking-clock update returns Unverifiable (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.pre-satisfied expect with unrelated ticking-clock update returns Unverifiable (packages/core/script_waits_tests.blood:559)
+
+  rerun: blood test 'dracua.core.pre-satisfied expect with unrelated ticking-clock update returns Unverifiable' --engine native
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wait_for_element refuses foreign or stale element_token instead of scanning whole tree (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.wait_for_element refuses foreign or stale element_token instead of scanning whole tree (packages/core/script_waits_tests.blood:577)
+
+  rerun: blood test 'dracua.core.wait_for_element refuses foreign or stale element_token instead of scanning whole tree' --engine native
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.core.window closing with expect returns Unverifiable instead of Confirmed (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.window closing with expect returns Unverifiable instead of Confirmed (packages/core/script_waits_tests.blood:539)
+
+  rerun: blood test 'dracua.core.window closing with expect returns Unverifiable instead of Confirmed' --engine native
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=244 executed=112 passed=238 failed=6 skipped=0 refused=0 cached=132

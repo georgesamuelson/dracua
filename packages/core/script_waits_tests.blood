@@ -392,10 +392,10 @@ test "execute_script enforces step cap, call cap, and monotonic time budget" {
         assert a.failure_stage == .Some(.Budget)
     }
 
-    // Monotonic time budget exceeded between steps stops with Partial + ScriptLimitExceeded.
+    // Monotonic time budget exceeded before the second step dispatches stops with Partial + ScriptLimitExceeded.
     let slow = FakeWorld {
         script: [toggle, write]
-        timeline: [FakeTiming { read: 3, effect: .AdvanceClock { ms: 2_000 } }]
+        timeline: [FakeTiming { read: 4, effect: .AdvanceClock { ms: 2_000 } }]
         ..fake_textedit()
     }
     provide { FakeDesktop.Memory(slow), FakePlatform } {
@@ -518,5 +518,247 @@ test "execute_script RepeatUntil stops when condition holds and refuses over-cap
         assert a.refusal_code == .Some(.ScriptLimitExceeded)
         assert a.failure_stage == .Some(.Budget)
         assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------- Wave 2C review regression tests
+
+test "window closing with expect returns Unverifiable instead of Confirmed" {
+    let w = FakeWorld { script: [FakeStep { effect: .CloseWindow }], ..fake_textedit() }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .AxPress
+            element_id: .Some(1)
+            expect: [VerifyPredicate { label_contains: .Some("Saved OK"), exists: .Some(true) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "pre-satisfied expect with unrelated ticking-clock update returns Unverifiable" {
+    let w = fake_textedit()
+    w.tree.elements.push(UIElement { value: .Some("10:00:01"), ..fake_element(9, "AXStaticText", "Clock", []) })
+    w.script = [FakeStep { effect: .SetValue { element_id: 9, value: "10:00:02" } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .AxPress
+            element_id: .Some(1)
+            expect: [VerifyPredicate { label_contains: .Some("Save") }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "wait_for_element refuses foreign or stale element_token instead of scanning whole tree" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForElement
+            element_token: .Some("v1.other.1.1")
+            timeout_ms: .Some(5)
+            expect: [VerifyPredicate { enabled: .Some(true) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.failure_stage == .Some(.Token)
+        assert a.refusal_code == .Some(.StaleElementToken) || a.refusal_code == .Some(.StaleViewId)
+    }
+
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForElement
+            element_token: .Some("v1.other.1.1:1")
+            timeout_ms: .Some(5)
+            expect: [VerifyPredicate { enabled: .Some(true) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.failure_stage == .Some(.Token)
+        assert a.refusal_code == .Some(.StaleViewId)
+    }
+
+    // Valid element_token waiting for gone: true only checks that element_id, not unrelated elements.
+    let w_gone = fake_textedit()
+    w_gone.tree.elements.push(fake_element(30, "AXStaticText", "Loading", []))
+    w_gone.tree.elements.push(fake_element(31, "AXStaticText", "Loading", []))
+    w_gone.timeline = [FakeTiming { read: 2, effect: .RemoveElement { element_id: 30 } }]
+    provide { FakeDesktop.Memory(w_gone), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let .Some(vid) = view else { fail std.NotFound {} }
+        let step = ActionStep {
+            op: .WaitForElement
+            element_token: .Some(element_token_for(vid, 30))
+            timeout_ms: .Some(5)
+            expect: [VerifyPredicate { label_contains: .Some("Loading"), gone: .Some(true) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+    }
+}
+
+test "absence predicates return Unknown on empty, truncated, or blind trees" {
+    let w = fake_textedit()
+    w.tree.elements = []
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForElement
+            timeout_ms: .Some(5)
+            expect: [VerifyPredicate { label_contains: .Some("Loading"), gone: .Some(true) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    let base = fake_textedit()
+    let .Some(win) = base.window else { fail std.NotFound {} }
+    let ctx = sw_ctx()
+    let empty_tree = TreeRead { elements: [], ..base.tree.clone() }
+    assert evaluate_predicate(
+        VerifyPredicate { label_contains: .Some("Loading"), gone: .Some(true) }, empty_tree, win, .None, ctx
+    ) == .Unknown
+    assert evaluate_predicate(
+        VerifyPredicate { label_contains: .Some("Loading"), exists: .Some(false) }, empty_tree, win, .None, ctx
+    ) == .Unknown
+
+    let canvas_win = WindowMeta { surface_kind: .CanvasGpu, ..win.clone() }
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("AXDialog"), gone: .Some(true) }, base.tree, canvas_win, .None, ctx
+    ) == .Unknown
+    let sparse_win = WindowMeta { surface_kind: .Sparse, ..win.clone() }
+    assert evaluate_predicate(
+        VerifyPredicate { role: .Some("AXDialog"), exists: .Some(false) }, base.tree, sparse_win, .None, ctx
+    ) == .Unknown
+}
+
+test "execute_script with zero executed steps returns Unverifiable with changed false" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            instructions: [
+                .IfPredicate {
+                    condition: [VerifyPredicate { label_contains: .Some("Nope") }]
+                    then_steps: [ActionStep { op: .AxPress, element_id: .Some(1) }]
+                    else_steps: []
+                }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        assert FakeDesktop.load().sent.is_empty()
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.changed
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "execute_script monotonic time cap limits waits and expect readbacks" {
+    // Wait step cannot outlive the script's monotonic timeout_ms.
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            caps: ScriptCaps { timeout_ms: 10 }
+            instructions: [
+                .Step {
+                    step: ActionStep {
+                        op: .WaitForElement
+                        timeout_ms: .Some(200)
+                        expect: [VerifyPredicate { label_contains: .Some("Never") }]
+                    }
+                }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.ScriptLimitExceeded)
+        assert a.failure_stage == .Some(.Budget)
+        assert a.duration_ms <= 10
+    }
+
+    // Wait step cannot confirm after the script's monotonic timeout_ms has already elapsed.
+    let w_late = fake_textedit()
+    w_late.timeline = [FakeTiming { read: 100, effect: .AddElement { element: fake_element(25, "AXStaticText", "Ready", []) } }]
+    provide { FakeDesktop.Memory(w_late), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            caps: ScriptCaps { timeout_ms: 10 }
+            instructions: [
+                .Step {
+                    step: ActionStep {
+                        op: .WaitForElement
+                        timeout_ms: .Some(200)
+                        expect: [VerifyPredicate { label_contains: .Some("Ready") }]
+                    }
+                }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.ScriptLimitExceeded)
+        assert a.failure_stage == .Some(.Budget)
+        assert a.duration_ms <= 10
+    }
+
+    // Post-action expect readback loop is also bounded by the script's monotonic timeout_ms.
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            caps: ScriptCaps { timeout_ms: 5 }
+            instructions: [
+                .Step {
+                    step: ActionStep {
+                        op: .AxPress
+                        element_id: .Some(1)
+                        expect: [VerifyPredicate { label_contains: .Some("Never"), timeout_ms: .Some(500) }]
+                    }
+                }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert a.refusal_code == .Some(.ScriptLimitExceeded)
+        assert a.failure_stage == .Some(.Budget)
+        assert a.duration_ms <= 5
     }
 }
