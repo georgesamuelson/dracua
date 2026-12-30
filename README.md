@@ -9,14 +9,17 @@ window, while you keep your mouse and keyboard. It works with any model because 
 
 **[Launch the live interactive 3D showcase ->](https://georgesamuelson.github.io/dracua/)**
 
-> **Honest status (Phase 3 foundation verified in Tier 1).**
+> **Honest status (Tier 1 verified; first live macOS 27.2.1 Tier 2 results logged 2026-12-30).**
 > Blood `0.0.26` · MIT License · Protocol `1` (`contract/schema.json` `0.2.0-draft`) · macOS ABI `v4` ·
-> Windows ABI `v1` · Linux ABI `v1` · C embedding ABI `v1` · **`398` Tier 1 Blood tests** · **`17` blocking
-> gate rows (`FAILS: 0`)** · **`84` gate selftest cases (`0` wrong)**.
+> Windows ABI `v1` · Linux ABI `v1` · C embedding ABI `v1` · **`402` Tier 1 Blood tests** · **`17` blocking
+> gate rows (`FAILS: 0`)** · **`85` gate selftest cases (`0` wrong)**.
 >
-> All deterministic Tier 1 tests, sanitizer checks, schema checks, and C11 smoke tests pass locally on macOS.
-> Live OS app rows in [docs/action-support.md](docs/action-support.md) remain **`Untested`** pending
-> owner-authorized Tier 2 runs on a disposable window.
+> All deterministic Tier 1 tests, sanitizer checks, schema checks, C11 smoke tests, and `Dracua.app` bundle
+> checks pass locally on macOS. Live macOS `27.2.1` (`26B131`, `arm64`) Tier 2 background runs for
+> Calculator, TextEdit, Finder, Outlook read-only `inspect`, guardrails, `dracua mcp`, `Dracua.app` idle
+> footprint, and isolated Chrome CDP lifecycle churn are logged in
+> [docs/action-support.md](docs/action-support.md); all other macOS apps, Rung 2/Rung 4, Windows, and Linux
+> rows remain **`Untested`**.
 
 ## Why dracua
 
@@ -57,7 +60,7 @@ blood build dracua.cli.main -o ./dracua
 ```
 
 `./scripts/check.sh` is the single blocking gate across all `17` rows and exits `0` only at `FAILS: 0`.
-Run `bash scripts/gate/selftest.sh` (`84` break-and-verify cases) after any gate change.
+Run `bash scripts/gate/selftest.sh` (`85` break-and-verify cases) after any gate change.
 
 ## Shipped commands
 
@@ -101,21 +104,26 @@ Contract and C header artifacts live alongside the workspace in `contract/schema
 
 ## Live Mac & Isolated Chrome Stopwatch Benchmark
 
-Real stopwatch measurements will be recorded once George authorizes Tier 2 runs on a disposable macOS window
-and an isolated Chrome profile. Until those runs are captured and logged with OS build dates in
-[docs/action-support.md](docs/action-support.md), every cell stays honestly marked pending.
+Measured `2026-12-30` on macOS `27.2.1` (`26B131`, `arm64`) via `Dracua.app`'s bundled
+`Contents/Helpers/dracua` under `background_only: true`. Full run details and caveats live in
+[docs/action-support.md](docs/action-support.md).
 
 | Benchmark Scenario | `dracua` | Screenshot-first baseline driver | Verification Status |
 |---|---|---|---|
-| Background `ax_press` on disposable native app (focus untouched) | Pending Tier 2 live Mac run | Pending Tier 2 live Mac run | Untested |
-| Text-only element snapshot payload (`image_bytes: 0`) | Pending Tier 2 live Mac run | Pending Tier 2 live Mac run | Untested |
-| Isolated Chrome Rung 3 CDP click + DOM verify | Pending Tier 2 live Mac run | Pending Tier 2 live Mac run | Untested |
-| Mid-flight window move (`window_changed` halt) | Pending Tier 2 live Mac run | Pending Tier 2 live Mac run | Untested |
-| Human takeover interruption (`user_interference`) | Pending Tier 2 live Mac run | Pending Tier 2 live Mac run | Untested |
-| Secret input redaction check before disk | Pending Tier 2 live Mac run | Pending Tier 2 live Mac run | Untested |
+| `Dracua.app` TCC inheritance + idle footprint | `41.8 MB` combined RSS (`28.7 MB` AppKit UI at `0.0%` CPU + `13.1 MB` Blood daemon) | Pending paired run | Verified `2026-12-30` |
+| `dracua mcp` cold boot (`initialize` + `tools/list` + `resources/list`) | `10.0 ms` median (`8.8 ms` min), `3` tools, `16,974 bytes` (`~4.2k` tokens) | Pending paired run | Verified `2026-12-30` |
+| Calculator background Rung 1 `ax_press` (`Multiply`, `6`, `Equals`) | `75.6–151.5 ms`, `outcome: confirmed`, `0` focus steals, live `AXStaticText` readback | Pending paired run | Verified `2026-12-30` |
+| TextEdit 5-step background `inspect` + `ax_set_value` (`image_bytes: 0`) | `679.6 ms` total (`126.3 ms` median/step), `33.4 KB` total payload, `0` focus steals, live readback verified (re-test after AppKit trait rebuild expected `confirmed`) | Pending paired run | Verified `2026-12-30` |
+| Finder background read-only `inspect` | `177.4 ms`, `15` elements, `0` focus steals | Pending paired run | Verified `2026-12-30` |
+| Outlook background read-only `inspect` | `172.8 ms`, `16` elements (`New Mail` `AXButton`, `AXTextField`), `0` focus steals (writes `Untested`) | Pending paired run | Verified `2026-12-30` |
+| Policy and token guardrails (4 refusals) | Stale `view_id` `16.2 ms`, disallowed app `11.5 ms`, Rung 4 under `background_only: true` `33.2 ms`, `capture` without Screen Recording `17.0 ms` | Pending paired run | Verified `2026-12-30` |
+| 5-cycle isolated Chrome CDP churn (`open` + `dom_snapshot` + `eval_readonly` + `close`) | `867.8 ms` median (`1,924.7 ms` cold cycle 1, `827.7 ms` min), `0` leftover temp profiles, `0` leftover Chrome processes | Pending paired run | Verified `2026-12-30` |
+| Mid-flight window move (`window_changed` halt) | Pending Tier 2 live Mac run | Pending paired run | Untested |
+| Human takeover interruption (`user_interference`) | Pending Tier 2 live Mac run | Pending paired run | Untested |
 
-> **Honesty note:** No live macOS, Windows, or Linux desktop app has been driven by dracua yet. All live OS
-> app rows in [docs/action-support.md](docs/action-support.md) remain `Untested` pending Tier 2.
+> **Honesty note:** Only the macOS `27.2.1` (`26B131`) rows marked `Verified 2026-12-30` above have been
+> measured on a live Mac. All other macOS apps, Rung 2/Rung 4 rows, Outlook write actions, CDP input
+> actions, Windows, and Linux rows in [docs/action-support.md](docs/action-support.md) remain `Untested`.
 
 ## Upcoming Phase 4: `Dracua.app`
 

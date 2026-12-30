@@ -8,11 +8,12 @@ cd "$(dirname "$0")/../.."
 APP=apps/Dracua
 PLIST=$APP/Resources/Info.plist
 BUILD=$APP/Scripts/build-app.sh
+ICON_SCRIPT=$APP/Scripts/make-icon.swift
 XCODE=/Applications/Xcode.app/Contents/Developer
 
 fail() { echo "$1"; exit 1; }
 
-for f in "$APP/Package.swift" "$PLIST" "$APP/Resources/Dracua.entitlements" "$BUILD"; do
+for f in "$APP/Package.swift" "$PLIST" "$APP/Resources/Dracua.entitlements" "$BUILD" "$ICON_SCRIPT"; do
   [ -f "$f" ] || fail "missing $f"
 done
 
@@ -21,13 +22,14 @@ plist() { plutil -extract "$2" raw "$1" 2>/dev/null || true; }
 check_plist() { # FILE
   [ "$(plist "$1" CFBundleIdentifier)" = com.dracua.app ] || fail "$1: CFBundleIdentifier must be com.dracua.app"
   [ "$(plist "$1" CFBundleExecutable)" = Dracua ] || fail "$1: CFBundleExecutable must be Dracua"
+  [ "$(plist "$1" CFBundleIconFile)" = Dracua ] || fail "$1: CFBundleIconFile must be Dracua"
   [ "$(plist "$1" LSUIElement)" = true ] || fail "$1: LSUIElement must be true"
 }
 check_plist "$PLIST"
 if hits=$(grep -nE '\.(package|product|binaryTarget|plugin)[[:space:]]*\(' "$APP/Package.swift"); then
   fail "Package.swift has an outside dependency: $(head -1 <<< "$hits")"
 fi
-if hits=$(grep -rnE 'AXUIElement|CGEventPost|SLPS|\.post(ToPid)?[[:space:]]*\([[:space:]]*(tap:|[A-Za-z_]*[Pp]id)|CGEventTapCreate|\.tapCreate' "$APP/Sources"); then
+if hits=$(grep -rnE 'AXUIElement|CGEventPost|SLPS|\.post(ToPid)?[[:space:]]*\([[:space:]]*(tap:|[A-Za-z_]*[Pp]id)|CGEventTapCreate|\.tapCreate' "$APP/Sources" "$ICON_SCRIPT"); then
   fail "the app must hold no automation code: $(head -1 <<< "$hits")"
 fi
 if grep -nF -- '--deep' "$BUILD"; then fail "$BUILD must sign from the inside out, never with --deep"; fi
@@ -67,6 +69,9 @@ count=$(sed -nE 's/.*Test run with ([1-9][0-9]*) tests?.* passed.*/\1/p' "$TMP_S
 check_plist "$BUNDLE/Contents/Info.plist"
 [ "$(ls "$BUNDLE/Contents/MacOS")" = Dracua ] || fail "Contents/MacOS must hold only Dracua"
 [ "$(ls "$BUNDLE/Contents/Helpers")" = dracua ] || fail "Contents/Helpers must hold only dracua"
+ICNS=$BUNDLE/Contents/Resources/Dracua.icns
+[ -s "$ICNS" ] || fail "missing or empty Contents/Resources/Dracua.icns"
+[ "$(head -c 4 "$ICNS")" = icns ] || fail "Contents/Resources/Dracua.icns lacks Apple icns magic"
 for signed in "$BUNDLE/Contents/Helpers/dracua" "$BUNDLE"; do
   codesign --verify --strict "$signed" 2> "$TMP_SCRATCH/sign.log" || { cat "$TMP_SCRATCH/sign.log"; fail "bad signature: ${signed#"$TMP_SCRATCH/"}"; }
 done

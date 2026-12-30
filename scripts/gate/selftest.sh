@@ -140,6 +140,8 @@ catches "C ABI export symbol mismatch" "disagree on ABI symbols" $CABI
 # G4-APP-BUNDLE
 fresh; plutil -remove LSUIElement apps/Dracua/Resources/Info.plist
 catches "missing LSUIElement in the app's Info.plist" "LSUIElement must be true" $APP_BUNDLE
+fresh; plutil -remove CFBundleIconFile apps/Dracua/Resources/Info.plist
+catches "missing CFBundleIconFile in the app's Info.plist" "CFBundleIconFile must be Dracua" $APP_BUNDLE
 fresh; echo 'let leaked: AXUIElement? = nil' >> apps/Dracua/Sources/DracuaAppCore/Support.swift
 catches "automation API leaked into the app" "must hold no automation code" $APP_BUNDLE
 fresh; sed -i '' 's/codesign --force --timestamp=none/codesign --force --deep --timestamp=none/' apps/Dracua/Scripts/build-app.sh

@@ -1,0 +1,13 @@
+# 2026-12-30: before the fix, macOS windows defaulted to SurfaceKind.Unknown and echo_risk: true
+# across decode_windows, MacWindows.traits_of, and decode_tree, so TextEdit ax_set_value returned
+# OutcomeStatus.Unverifiable even after live readback showed the new value.
+query-v2 test scope=workspace
+dracua.macos.Safari, Electron, and unknown bundles stay unverifiable on ax_set_value (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.Safari, Electron, and unknown bundles stay unverifiable on ax_set_value (ffi/macos/platform_tests.blood:507)
+
+  rerun: blood test 'dracua.macos.Safari, Electron, and unknown bundles stay unverifiable on ax_set_value' --engine native
+dracua.macos.TextEdit ax_set_value confirms when readback changes on native AppKit (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.TextEdit ax_set_value confirms when readback changes on native AppKit (ffi/macos/platform_tests.blood:497)
+
+  rerun: blood test 'dracua.macos.TextEdit ax_set_value confirms when readback changes on native AppKit' --engine native
+listed=0 picked=2 executed=2 passed=0 failed=2 skipped=0 refused=0

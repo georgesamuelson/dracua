@@ -16,7 +16,7 @@ priv fn walk_stats(pending: u32, reason: u32) -> AxStats {
 }
 
 priv fn tree_of(json: str, stats: AxStats) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
-    decode_tree(json, stats, dracua.core.SnapshotOptions {}.budget(), "3")
+    decode_tree(json, stats, dracua.core.SnapshotOptions {}.budget(), "3", true)
 }
 
 test "the window list keeps order, negative origins, and quoted titles" {
@@ -30,7 +30,8 @@ test "the window list keeps order, negative origins, and quoted titles" {
     assert found[0].window_bounds.coord_space == .LogicalScreen
     assert found[0].display_id == "3"
     assert found[1].display_id == "0"
-    assert found[0].surface_kind == .Unknown
+    assert found[0].surface_kind == .NativeAppkit
+    assert found[2].surface_kind == .Unknown
 }
 
 test "an unreadable window list is empty" {
@@ -43,6 +44,7 @@ test "an app is listed once, and never without a bundle id" {
     let apps = apps_of(decode_windows(WINDOWS_JSON))
     assert apps.len() == 1
     assert apps[0].app_bundle_id == "com.apple.TextEdit"
+    assert apps[0].surface_kind == .NativeAppkit
 }
 
 test "a display reports points and pixels apart, under the same id windows use" {
@@ -396,4 +398,181 @@ test "the doctor's facts carry the probe's meaning, not its numbers" {
     assert facts.codesign_kind == .Cdhash
     assert facts.skylight_event_post
     assert !facts.virtual_display_avail
+}
+
+priv struct CannedMacState {
+    bundle_id: str
+    field_value: str
+}
+
+priv layer CannedMacShim(move initial: CannedMacState): MacShim {
+    let cell: std.sync.Mutex<CannedMacState> = std.sync.Mutex.new(move initial)
+    fn list_windows_json(_flags: u32) -> Result<str, i32> {
+        let bundle = cell.with { s => s.bundle_id.clone() }
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":${std.json.encode(bundle)},\"title\":\"Untitled\"}]")
+    }
+    fn frontmost_pid() -> Result<i32, i32> {
+        .Ok(1)
+    }
+    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> {
+        let val = cell.with { s => s.field_value.clone() }
+        let payload = "[{\"index\":0,\"parent\":null,\"element_id\":40,\"depth\":0,\"role\":\"AXWindow\",\"title\":\"Untitled\",\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"actions\":[\"AXRaise\"]},{\"index\":1,\"parent\":0,\"element_id\":41,\"depth\":1,\"role\":\"AXTextArea\",\"title\":\"Document\",\"enabled\":true,\"focused\":true,\"value\":${std.json.encode(val)},\"actions\":[]}]"
+        let stats = AxStats {
+            nodes_visited: 2, nodes_pending: 0, truncated: 0
+            truncation_reason: 0, elapsed_ms: 4, bytes_written: payload.len().to_u32()
+        }
+        .Ok(AxSnapshot { stats: stats, json: payload })
+    }
+    fn perform_ax(_pid: i32, _window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome {
+        if action == "set_value" && element_id == 41 {
+            cell.with { mut s => s.field_value = value.clone() }
+            return AxOutcome { status: OK, ax_error: 0 }
+        }
+        AxOutcome { status: ERR_UNSUPPORTED, ax_error: 0 }
+    }
+    fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
+        ERR_UNSUPPORTED
+    }
+}
+
+priv layer CannedMacDisplays: dracua.core.Displays {
+    fn list() -> Vec<dracua.core.DisplayInfo> {
+        [display_info(Display {
+            display_id: 3, is_main: 1, x: 0.0, y: 0.0, width: 1440.0, height: 900.0
+            pixel_width: 2880, pixel_height: 1800, scale_factor: 2.0
+        })]
+    }
+    fn generation() -> u64 { 1 }
+}
+
+priv layer CannedMacInput: dracua.core.Input {
+    fn post_background(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        not_sent(.MacosPidEvent, .BackgroundUnavailable)
+    }
+    fn post_foreground(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        not_sent(.ForegroundHid, .BackgroundUnavailable)
+    }
+    fn human_events(_window_id: u64) -> u64 { 0 }
+}
+
+priv layer FixedMacTicker: dracua.core.Ticker {
+    fn now() -> dracua.core.Now {
+        dracua.core.Now { wall_ms: 1_798_560_000_000, mono_ms: 5_000 }
+    }
+}
+
+priv fn run_set_value_for_bundle(bundle_id: str, new_value: str) -> dracua.core.ActionResponse fails { std.NotFound } {
+    let state = CannedMacState { bundle_id: bundle_id.clone(), field_value: "before" }
+    let manifest = dracua.core.CapabilityManifest {
+        label: "mac-traits"
+        mode: .Background
+        allow_apps: [bundle_id.clone()]
+        background_only: true
+    }
+    let seed: [u8; 16] = b"macos-trait-seed"
+    let reg = dracua.core.TokenRegistry.new(std.crypto.SipKey.from_bytes(seed))
+    let ctx = dracua.core.SessionContext {
+        session_label: "mac-traits"
+        session_id: "sess-traits"
+        manifest: manifest
+        last_activity_mono_ms: 5_000
+    }
+    provide { CannedMacShim(move state), FixedMacTicker } {
+        provide { MacWindowsOnShim, MacAccessibilityOnShim, CannedMacInput, CannedMacDisplays, MacBrowser } {
+            let target = dracua.core.TargetSelector { kind: .Window, window_id: .Some(912) }
+            let .Ok(snap) = dracua.core.take_snapshot(mut reg, ctx, target, dracua.core.SnapshotOptions {}) else {
+                fail std.NotFound {}
+            }
+            let tok = snap.elements[1].element_token.clone()
+            let step = dracua.core.ActionStep {
+                op: .AxSetValue
+                element_token: .Some(tok)
+                value: .Some(new_value.clone())
+            }
+            dracua.core.execute_step(mut reg, mut ctx, .Some(snap.view_id), step)
+        }
+    }
+}
+
+test "TextEdit ax_set_value confirms when readback changes on native AppKit" {
+    let resp = run_set_value_for_bundle("com.apple.TextEdit", "hello dracua")?
+    assert resp.outcome == .Confirmed
+    assert resp.evidence.kind == .ValueReadback
+    assert resp.evidence.trustworthy
+    assert resp.evidence.changed
+    assert resp.evidence.surface_kind == .Some(.NativeAppkit)
+}
+
+test "Safari, Electron, and unknown bundles stay unverifiable on ax_set_value" {
+    let vscode = run_set_value_for_bundle("com.microsoft.VSCode", "hello dracua")?
+    assert vscode.outcome == .Unverifiable
+    assert vscode.evidence.surface_kind == .Some(.Electron)
+
+    let safari = run_set_value_for_bundle("com.apple.Safari", "hello dracua")?
+    assert safari.outcome == .Unverifiable
+    assert safari.evidence.surface_kind == .Some(.NativeAppkit)
+
+    let unknown = run_set_value_for_bundle("com.example.Unknown", "hello dracua")?
+    assert unknown.outcome == .Unverifiable
+    assert unknown.evidence.surface_kind == .Some(.Unknown)
+}
+
+test "traits_for_bundle classifies native AppKit, Safari, Chromium, Electron, and unknown bundles" {
+    for native in [
+        "com.apple.TextEdit", "com.apple.finder", "com.apple.calculator", "com.apple.Notes", "com.apple.mail"
+    ] {
+        let t = traits_for_bundle(native)
+        assert t.surface_kind == .NativeAppkit
+        assert !t.echo_risk
+        assert !t.accepts_background_events
+    }
+
+    let safari = traits_for_bundle("com.apple.Safari")
+    assert safari.surface_kind == .NativeAppkit
+    assert safari.echo_risk
+    assert !safari.accepts_background_events
+
+    for browser in [
+        "com.google.Chrome", "com.google.Chrome.canary", "org.chromium.Chromium"
+        "com.brave.Browser", "com.microsoft.edgemac", "company.thebrowser.Browser"
+    ] {
+        let t = traits_for_bundle(browser)
+        assert t.surface_kind == .Chromium
+        assert t.echo_risk
+        assert !t.accepts_background_events
+    }
+
+    for electron in ["com.microsoft.VSCode", "com.tinyspeck.slackmacgap", "com.hnc.Discord"] {
+        let t = traits_for_bundle(electron)
+        assert t.surface_kind == .Electron
+        assert t.echo_risk
+        assert !t.accepts_background_events
+    }
+
+    for other in ["", "com.microsoft.Outlook", "com.example.Unknown"] {
+        let t = traits_for_bundle(other)
+        assert t.surface_kind == .Unknown
+        assert t.echo_risk
+        assert !t.accepts_background_events
+    }
+}
+
+test "decode_tree propagates echo_risk and MacWindows.traits_of falls back when window is absent" {
+    let budget = dracua.core.SnapshotOptions {}.budget()
+    let .Ok(native_tree) = decode_tree(TREE_JSON, walk_stats(0, 0), budget, "3", false) else { fail std.NotFound {} }
+    for e in native_tree.elements { assert !e.echo_risk }
+
+    let .Ok(echo_tree) = decode_tree(TREE_JSON, walk_stats(0, 0), budget, "3", true) else { fail std.NotFound {} }
+    for e in echo_tree.elements { assert e.echo_risk }
+
+    let state = CannedMacState { bundle_id: "com.apple.TextEdit", field_value: "ok" }
+    provide { CannedMacShim(move state) } {
+        provide { MacWindowsOnShim } {
+            let present = dracua.core.Windows.traits_of(912)
+            assert present.surface_kind == .NativeAppkit
+            assert !present.echo_risk
+            let absent = dracua.core.Windows.traits_of(999999)
+            assert absent == untested_traits()
+        }
+    }
 }
