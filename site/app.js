@@ -10,7 +10,7 @@ const RUNG_DETAILS = {
         status: 'Allowed',
         pill: 'status-allowed',
         wall: 'Passes background_only: true',
-        surfaceFit: 'Preferred for native_appkit (94% AX coverage)',
+        surfaceFit: 'Preferred for native_appkit',
         escalation: 'none (confirmed via ax_diff)',
         decision: 'dispatch_background',
         requiresGrant: false,
@@ -213,11 +213,18 @@ function renderLadder() {
 
   const statusText = blockedByWall ? 'Refused (Hard Wall)' : base.status;
   const pillClass = blockedByWall ? 'status-refused' : base.pill;
-  const wallText = blockedByWall
-    ? 'Blocked: background_only: true refuses Rung 4 (background_only_violation)'
-    : state.rung === 'rung4_foreground_hid'
-      ? 'background_only: false -> still requires one-shot foreground_grant_id (dies after 1 action)'
-      : base.wall;
+  let wallText;
+  if (blockedByWall) {
+    wallText = 'Blocked: background_only: true refuses Rung 4 (background_only_violation)';
+  } else if (state.rung === 'rung4_foreground_hid') {
+    wallText = 'background_only: false -> still requires one-shot foreground_grant_id (dies after 1 action)';
+  } else if (!state.backgroundOnly && state.rung === 'rung2_background_pixel' && state.surface === 'canvas_gpu') {
+    wallText = 'background_only: false -> Rung 4 still requires a one-shot foreground_grant_id (no automatic fallback)';
+  } else if (!state.backgroundOnly && base.wall === 'Passes background_only: true') {
+    wallText = 'Passes background_only: false (background rung still preferred)';
+  } else {
+    wallText = base.wall;
+  }
   const escalationText = blockedByWall
     ? 'request_foreground_permission (requires_authorization: true, retryable: false)'
     : base.escalation;

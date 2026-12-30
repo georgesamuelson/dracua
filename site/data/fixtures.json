@@ -37,25 +37,6 @@
     "record_images": "none",
     "redact_secrets": true
   },
-  "view_snapshot": {
-    "session_label": "frontend-qa",
-    "session_id": "sess_01j9dracua0001",
-    "view_id": "v1.fqa001.1.4821",
-    "view_generation": 1,
-    "ui_tree_revision": 4,
-    "display_generation": 1,
-    "captured_at_ms": 1798560000100,
-    "expires_at_ms": 1798560300100,
-    "pid": 4821,
-    "window_id": 912,
-    "app_bundle_id": "com.apple.TextEdit",
-    "window_title": "Untitled.txt",
-    "surface_kind": "native_appkit",
-    "ax_coverage": 0.94,
-    "screenshot_policy_applied": "auto",
-    "screenshot_reason": "ax_coverage_sufficient",
-    "tree_text": "[1] button \"Save\" enabled actions=[AXPress]\n[2] text_area \"Document\" focused"
-  },
   "outcomes": {
     "confirmed": {
       "exit_code": 0,

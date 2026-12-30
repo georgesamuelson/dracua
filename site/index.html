@@ -29,30 +29,31 @@
   <div class="disclosure-bar" role="note" aria-label="Simulation disclosure">
     <div class="container disclosure-inner">
       <span class="disclosure-tag">Simulated from static contract fixtures</span>
-      <span>Every interactive readout on this page replays static JSON fixtures from <code>contract/fixtures/valid/</code>. No desktop is being controlled.</span>
+      <span>The 4-rung ladder below is an illustrative routing preview; all five outcome payloads are simulated from static contract fixtures in <code>contract/fixtures/valid/</code>. No desktop is being controlled.</span>
     </div>
   </div>
 
   <main id="main">
     <section id="top" class="hero">
       <div class="container">
-        <p class="eyebrow">Model-agnostic computer-use driver</p>
+        <p class="eyebrow">Model-agnostic computer-use driver · Early Phase 1</p>
         <h1>Background first. <span class="hero-hit">Honest</span> outcomes.</h1>
         <p class="hero-lead">
-          Dracua drives desktop apps and isolated browsers without stealing your focus. Written in Blood 0.0.26 with a daemon-enforced <code>background_only</code> wall, single-use view tokens, and three compact MCP tools under 18 KB.
+          Dracua is designed to drive desktop apps and isolated browsers without stealing your focus, using a Blood 0.0.26 daemon-enforced <code>background_only</code> wall, single-use view tokens, and three compact MCP tools. Today in Early Phase 1 on macOS, the CLI runs <code>doctor</code> and <code>ps</code>, backed by a pure core with 199 deterministic tests and a pure C11 ABI v2.
         </p>
 
         <div class="badge-row" aria-label="Project metadata">
+          <span class="badge badge-accent">Early Phase 1</span>
           <span class="badge badge-accent">blood-lang 0.0.26</span>
           <span class="badge">MIT License</span>
-          <span class="badge">Pure C11 ABI v2/v3</span>
+          <span class="badge">Pure C11 ABI v2</span>
           <span class="badge">Contract 0.2.0-draft</span>
         </div>
 
         <div class="hero-actions">
           <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
           <a class="btn" href="#ladder">Explore the 4-Rung Ladder</a>
-          <a class="btn" href="#quickstart">Copy MCP Setup</a>
+          <a class="btn" href="#quickstart">CLI Quickstart</a>
         </div>
       </div>
     </section>
@@ -63,7 +64,7 @@
           <p class="section-kicker">Routing &amp; Hard-Wall Policy</p>
           <h2 id="ladder-heading">Interactive 4-Rung Action Ladder</h2>
           <p class="section-desc">
-            Select a rung, toggle <code>background_only</code>, and pick a target surface to inspect exact routing, daemon hard-wall enforcement, and escalation hints. Simulated from static contract fixtures.
+            Select a rung, toggle <code>background_only</code>, and pick a target surface to inspect illustrative routing, daemon hard-wall enforcement, and escalation hints. Illustrative routing preview, not a contract fixture.
           </p>
         </div>
 
@@ -132,8 +133,8 @@
 
           <div class="card">
             <div class="copy-card-head">
-              <h3>Simulated Routing Decision</h3>
-              <span class="disclosure-tag">Static Fixture</span>
+              <h3>Illustrative Routing Decision</h3>
+              <span class="disclosure-tag">Illustrative routing, not a contract fixture</span>
             </div>
             <pre id="ladder-json" class="code-block"><code>{
   "surface_kind": "native_appkit",
@@ -219,16 +220,43 @@
               <span class="disclosure-tag">Simulated from static contract fixtures</span>
             </div>
             <pre id="outcome-json" class="code-block"><code>{
+  "session_label": "frontend-qa",
+  "session_id": "sess_01j9dracua0001",
   "outcome": "confirmed",
   "rung_used": "rung1_accessibility",
   "route": "ax_action",
+  "duration_ms": 21,
   "evidence": {
     "kind": "ax_diff",
     "trustworthy": true,
     "changed": true,
-    "fresh_view_id": "v1.fqa001.2.4821"
+    "fresh_view_id": "v1.fqa001.2.4821",
+    "checked_at_ms": 1798560000240,
+    "stable_samples": 1,
+    "surface_kind": "native_appkit",
+    "diff": {
+      "updated_elements": 1
+    }
   },
-  "new_view_id": "v1.fqa001.2.4821"
+  "delivery_receipt": {
+    "route": "ax_action",
+    "delivered": "delivered",
+    "events_sent": 1,
+    "activation_detected": false,
+    "pointer_moved": false,
+    "restored_frontmost": false,
+    "user_interference": false,
+    "dispatch_started_at_ms": 1798560000219,
+    "dispatch_completed_at_ms": 1798560000224
+  },
+  "new_view_id": "v1.fqa001.2.4821",
+  "new_tree_revision": 5,
+  "safe_to_retry": false,
+  "redacted": false,
+  "telemetry": {
+    "tree_chars": 84,
+    "image_bytes": 0
+  }
 }</code></pre>
           </div>
         </div>
@@ -254,26 +282,26 @@
 
           <article class="pkg-card" role="listitem">
             <h3 class="pkg-name">dracua.daemon</h3>
-            <span class="pkg-cap">local socket</span>
-            <p>Session registry, caller token checks, pre-step window watch, and one-shot foreground grant accounting.</p>
+            <span class="pkg-cap">in-process today</span>
+            <p>In-process session store, caller token checks, and cursor leases today; local Unix socket transport arrives in Phase 2.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
             <h3 class="pkg-name">dracua.mcp</h3>
-            <span class="pkg-cap">3 tools &lt; 18 KB</span>
-            <p>Stdio MCP server exposing only <code>apps</code>, <code>browser</code>, and <code>computer</code> from <code>contract/schema.json</code>.</p>
+            <span class="pkg-cap">Coming in Phase 2 (Planned)</span>
+            <p>Planned stdio MCP server exposing only <code>apps</code>, <code>browser</code>, and <code>computer</code> under 18 KB from <code>contract/schema.json</code>.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
             <h3 class="pkg-name">ffi/macos</h3>
-            <span class="pkg-cap">Pure C11 ABI</span>
+            <span class="pkg-cap">Pure C11 ABI v2</span>
             <p>Isolated <code>dracua.macos</code> member wrapping Accessibility, per-PID events, ScreenCaptureKit, and TCC probes.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
             <h3 class="pkg-name">dracua.cli</h3>
             <span class="pkg-cap">exit 0/2/3/4/5</span>
-            <p>Command line for <code>doctor</code>, <code>inspect</code>, <code>act</code>, <code>capture</code>, <code>ps</code>, and <code>mcp</code> with JSON output.</p>
+            <p>Command line with working <code>doctor</code>, <code>ps</code>, <code>version</code>, and <code>help</code> today; <code>inspect</code>, <code>act</code>, and <code>capture</code> are wired for Phase 2 sessions.</p>
           </article>
         </div>
       </div>
@@ -282,10 +310,10 @@
     <section id="quickstart" class="section" aria-labelledby="quickstart-heading">
       <div class="container">
         <div class="section-head">
-          <p class="section-kicker">Local Build &amp; MCP Client</p>
-          <h2 id="quickstart-heading">Quickstart &amp; MCP Setup</h2>
+          <p class="section-kicker">Local Build &amp; Planned MCP Client</p>
+          <h2 id="quickstart-heading">Quickstart &amp; MCP Preview</h2>
           <p class="section-desc">
-            Build from the pinned Blood 0.0.26 workspace, check local permissions without triggering capture prompts, or wire the stdio MCP server into your agent host.
+            Build from the pinned Blood 0.0.26 workspace and inspect local permissions and sessions without triggering capture prompts. The stdio MCP server arrives in Phase 2.
           </p>
         </div>
 
@@ -295,17 +323,20 @@
               <h3>CLI Quickstart</h3>
               <button class="copy-btn" type="button" data-copy-target="cli-snippet">Copy</button>
             </div>
-            <pre id="cli-snippet" class="code-block"><code>blood build
-dracua doctor --json
-dracua ps --json</code></pre>
+            <pre id="cli-snippet" class="code-block"><code>blood build dracua.cli.main -o ./dracua
+./dracua doctor --json
+./dracua ps --json</code></pre>
             <div class="sr-live" aria-live="polite" data-copy-status="cli-snippet"></div>
           </div>
 
           <div class="card">
             <div class="copy-card-head">
               <h3>Stdio MCP Client Config</h3>
-              <button class="copy-btn" type="button" data-copy-target="mcp-snippet">Copy</button>
+              <span class="status-pill status-warn">Coming in Phase 2 (Planned)</span>
             </div>
+            <p class="section-desc">
+              Non-runnable preview: <code>dracua mcp</code> is planned for Phase 2 and is not yet available in the Early Phase 1 CLI.
+            </p>
             <pre id="mcp-snippet" class="code-block"><code>{
   "mcpServers": {
     "dracua": {
@@ -314,7 +345,6 @@ dracua ps --json</code></pre>
     }
   }
 }</code></pre>
-            <div class="sr-live" aria-live="polite" data-copy-status="mcp-snippet"></div>
           </div>
         </div>
       </div>
