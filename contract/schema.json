@@ -2048,7 +2048,10 @@
             "pointer",
             "eval_readonly",
             "screenshot",
-            "close"
+            "close",
+            "handoff",
+            "handoff_status",
+            "resume"
           ]
         },
         "target_id": {
@@ -2186,6 +2189,26 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "handoff_reason": {
+          "type": "string",
+          "enum": [
+            "login",
+            "two_factor",
+            "passkey",
+            "captcha",
+            "payment",
+            "other"
+          ]
+        },
+        "handoff_message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "allOf": [
@@ -2221,6 +2244,40 @@
             "required": [
               "profile_name",
               "profile_grant_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "const": "handoff"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "handoff_reason"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "const": "resume"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "handoff_id"
             ]
           }
         }

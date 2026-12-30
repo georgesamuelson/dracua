@@ -1181,3 +1181,413 @@ test "MCP browser open refuses downgrading a Persistent ProfileGrant to existing
         assert st.browsers.count() == 0
     }
 }
+
+test "MCP browser handoff end-to-end flow: validation, hard wall, pause gate, human confirmation, and resume" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true })
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+
+        let st = mcp_test_store()
+        let .Ok(sess) = st.create_session(browser_mcp_manifest("ho-mcp"), TEST_CALLER) else {
+            fail std.NotFound {}
+        }
+        let cfg = local_cfg(.Some("ho-mcp"))
+
+        // 1. Hard wall blocks confirm_browser_handoff over MCP.
+        let confirm_wall = "{\"jsonrpc\":\"2.0\",\"id\":160,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"confirm_browser_handoff\",\"handoff_id\":\"ho1.x.1\"}}}"
+        let .Some(r_wall) = handle_line(cfg, mut st, confirm_wall) else { fail std.NotFound {} }
+        assert r_wall.contains("\"isError\":true")
+        assert r_wall.contains("user_interference")
+
+        // 2. Open browser target.
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":161,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"open\",\"url\":\"https://example.com/login\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+
+        // 3. Invalid params on handoff and resume return JSON-RPC INVALID_PARAMS (-32602).
+        let bad_calls: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":162,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":163,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\",\"handoff_reason\":\"bogus\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":164,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\",\"handoff_reason\":\"login\",\"handoff_message\":\"   \"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":165,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\",\"handoff_reason\":\"login\",\"handoff_message\":123}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":166,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"resume\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":167,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"resume\",\"handoff_id\":\"\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":168,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"resume\",\"handoff_id\":99}}}"
+        ]
+        for bc in bad_calls {
+            let .Some(reply) = handle_line(cfg, mut st, bc) else { fail std.NotFound {} }
+            assert reply.contains("-32602")
+        }
+
+        // 4. Start handoff for login.
+        let ho_req = "{\"jsonrpc\":\"2.0\",\"id\":169,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\",\"handoff_reason\":\"login\",\"handoff_message\":\"Please sign in and complete passkey prompt.\",\"url\":\"https://example.com/login\"}}}"
+        let .Some(r_ho) = handle_line(cfg, mut st, ho_req) else { fail std.NotFound {} }
+        assert r_ho.contains("\"isError\":false")
+        let ho_res: dracua.daemon.BrowserHandoffResult = std.json.decode(extract_tool_text(r_ho)?)?
+        assert ho_res.handoff.status == .WaitingForHuman
+        assert !ho_res.handoff.human_confirmed
+        let hid = ho_res.handoff.handoff_id.clone()
+
+        // 5. While paused, navigate, dom_snapshot, click, type, select, pointer, eval_readonly, and screenshot are ALL refused with user_interference and ZERO CDP calls.
+        let calls_before = McpFakeBrowserBus.load().cdp_calls.len()
+        let paused_calls: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":170,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"navigate\",\"url\":\"https://example.com/after\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":171,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"dom_snapshot\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":172,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"click\",\"selector\":\"#go\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":173,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"type\",\"selector\":\"#name\",\"text\":\"Alice\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":174,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"select\",\"element_ref\":\"cdp_dom:603\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":175,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"pointer\",\"element_ref\":\"cdp_dom:603\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":176,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"eval_readonly\",\"expression\":\"1+1\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":177,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"screenshot\"}}}"
+        ]
+        for pc in paused_calls {
+            let .Some(reply) = handle_line(cfg, mut st, pc) else { fail std.NotFound {} }
+            assert reply.contains("\"isError\":true")
+            assert reply.contains("user_interference")
+            assert reply.contains(hid)
+        }
+        assert McpFakeBrowserBus.load().cdp_calls.len() == calls_before
+
+        // 6. tabs and handoff_status still work while paused.
+        let tabs_req = "{\"jsonrpc\":\"2.0\",\"id\":178,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"tabs\"}}}"
+        let .Some(r_tabs) = handle_line(cfg, mut st, tabs_req) else { fail std.NotFound {} }
+        assert r_tabs.contains("\"isError\":false")
+
+        // 7. Agent calling resume before human confirmation is refused with user_interference.
+        let resume_req = "{\"jsonrpc\":\"2.0\",\"id\":179,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"resume\",\"handoff_id\":\"$hid\"}}}"
+        let .Some(r_early) = handle_line(cfg, mut st, resume_req) else { fail std.NotFound {} }
+        assert r_early.contains("\"isError\":true")
+        assert r_early.contains("user_interference")
+
+        // 8. Human confirms via SessionStore.confirm_browser_handoff.
+        let .Some(approval) = dracua.daemon.HumanApproval.record(.LocalTty, "george", dracua.daemon.wall_ms()) else {
+            fail std.NotFound {}
+        }
+        assert st.confirm_browser_handoff(sess.session_id, hid, approval).is_ok()
+
+        // 9. handoff_status reports confirmed_ready_to_resume.
+        let st_req = "{\"jsonrpc\":\"2.0\",\"id\":180,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff_status\"}}}"
+        let .Some(r_st) = handle_line(cfg, mut st, st_req) else { fail std.NotFound {} }
+        assert r_st.contains("\"isError\":false")
+        let st_res: dracua.daemon.BrowserHandoffStatusResult = std.json.decode(extract_tool_text(r_st)?)?
+        assert st_res.status == .ConfirmedReadyToResume
+
+        // 10. resume now succeeds, and navigate, dom_snapshot, and click succeed again.
+        let .Some(r_res) = handle_line(cfg, mut st, resume_req) else { fail std.NotFound {} }
+        assert r_res.contains("\"isError\":false")
+        let res_body: dracua.daemon.BrowserHandoffResult = std.json.decode(extract_tool_text(r_res)?)?
+        assert res_body.handoff.status == .Resumed
+        assert res_body.handoff.human_confirmed
+        assert res_body.handoff.resumed_at_ms.is_some()
+
+        let nav_ok = "{\"jsonrpc\":\"2.0\",\"id\":181,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"navigate\",\"url\":\"https://example.com/dashboard\"}}}"
+        let .Some(r_nav) = handle_line(cfg, mut st, nav_ok) else { fail std.NotFound {} }
+        assert r_nav.contains("\"isError\":false")
+
+        let snap_ok = "{\"jsonrpc\":\"2.0\",\"id\":182,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"dom_snapshot\"}}}"
+        let .Some(r_snap) = handle_line(cfg, mut st, snap_ok) else { fail std.NotFound {} }
+        assert r_snap.contains("\"isError\":false")
+
+        let click_ok = "{\"jsonrpc\":\"2.0\",\"id\":183,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"click\",\"selector\":\"#go\"}}}"
+        let .Some(r_click) = handle_line(cfg, mut st, click_ok) else { fail std.NotFound {} }
+        assert r_click.contains("\"isError\":false")
+        let ans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_click)?)?
+        assert ans.outcome == .Confirmed
+    }
+}
+
+@derive(Eq, Show)
+priv struct DualDeskState {
+    chrome_window: dracua.core.WindowMeta
+    textedit_window: dracua.core.WindowMeta
+    textedit_checked: bool = false
+    textedit_rev: u64 = 4
+    ax_sent: Vec<str> = []
+}
+
+priv shareable service DualDeskBus {
+    fn load() -> DualDeskState;
+    fn store(st: DualDeskState);
+}
+
+priv layer DualDeskBus.Memory(move st: DualDeskState): DualDeskBus {
+    let cell: std.sync.Mutex<DualDeskState> = std.sync.Mutex.new(move st)
+    fn load() -> DualDeskState { cell.with { mut s => s.clone() } }
+    fn store(st: DualDeskState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv fn make_dual_desk() -> DualDeskState {
+    let main_rect = dracua.core.NormalizedRect {
+        x: 0.0, y: 0.0, width: 1512.0, height: 982.0, coord_space: .LogicalScreen, display_id: "main"
+    }
+    DualDeskState {
+        chrome_window: dracua.core.WindowMeta {
+            pid: 99_999
+            window_id: 950
+            app_bundle_id: "com.google.Chrome"
+            window_title: "Sign In - Chrome"
+            window_bounds: dracua.core.NormalizedRect { x: 40.0, y: 40.0, width: 1000.0, height: 700.0, ..main_rect.clone() }
+            display_id: "main"
+            surface_kind: .Chromium
+        }
+        textedit_window: dracua.core.WindowMeta {
+            pid: dracua.core.FAKE_PID
+            window_id: dracua.core.FAKE_WINDOW
+            app_bundle_id: "com.apple.TextEdit"
+            window_title: "Notes.txt"
+            window_bounds: dracua.core.NormalizedRect { x: 100.0, y: 100.0, width: 640.0, height: 480.0, ..main_rect }
+            display_id: "main"
+            surface_kind: .NativeAppkit
+        }
+    }
+}
+
+priv layer DualDeskWindows: dracua.core.Windows needs { DualDeskBus } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> {
+        let s = DualDeskBus.load()
+        [
+            dracua.core.AppInfo {
+                pid: s.chrome_window.pid
+                app_bundle_id: s.chrome_window.app_bundle_id.clone()
+                surface_kind: s.chrome_window.surface_kind
+            }
+            dracua.core.AppInfo {
+                pid: s.textedit_window.pid
+                app_bundle_id: s.textedit_window.app_bundle_id.clone()
+                surface_kind: s.textedit_window.surface_kind
+            }
+        ]
+    }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> {
+        let s = DualDeskBus.load()
+        [s.chrome_window.clone(), s.textedit_window.clone()]
+    }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
+        let s = DualDeskBus.load()
+        if s.chrome_window.window_id == window_id { return .Some(s.chrome_window.clone()) }
+        if s.textedit_window.window_id == window_id { return .Some(s.textedit_window.clone()) }
+        .None
+    }
+    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
+        let s = DualDeskBus.load()
+        if s.chrome_window.window_id == window_id {
+            return dracua.core.SurfaceTraits {
+                surface_kind: .Chromium
+                accepts_background_events: false
+                browser_channel: true
+            }
+        }
+        dracua.core.SurfaceTraits {
+            surface_kind: .NativeAppkit
+            accepts_background_events: true
+            browser_channel: false
+        }
+    }
+    fn frontmost_pid() -> Option<u64> { .Some(1) }
+    fn set_frame(_window_id: u64, _frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        dracua.core.Dispatch { route: .AxValue, delivered: .Delivered, events_sent: 1 }
+    }
+}
+
+priv layer DualDeskAccessibility: dracua.core.Accessibility needs { DualDeskBus } {
+    fn permissions() -> dracua.core.PermissionReport {
+        dracua.core.PermissionReport {
+            accessibility_scope: .AllApps, screen_recording: .Granted, direct_capture: .NotDetermined
+        }
+    }
+    fn read_tree(
+        window_id: u64,
+        budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        let s = DualDeskBus.load()
+        if s.chrome_window.window_id == window_id {
+            let elems: Vec<dracua.core.UIElement> = [
+                dracua.core.fake_element(1, "AXWebArea", "Login Page", [])
+            ]
+            return .Ok(dracua.core.TreeRead {
+                revision: 1
+                elements: elems
+                budget: dracua.core.SnapshotBudget { nodes_visited: 1, ..budget }
+            })
+        }
+        if s.textedit_window.window_id == window_id {
+            let state: dracua.core.CheckState = if s.textedit_checked { .Checked } else { .Unchecked }
+            let elems: Vec<dracua.core.UIElement> = [
+                dracua.core.UIElement {
+                    checked: .Some(state)
+                    ..dracua.core.fake_element(3, "AXCheckBox", "Wrap", ["AXPress"])
+                }
+            ]
+            return .Ok(dracua.core.TreeRead {
+                revision: s.textedit_rev
+                elements: elems
+                budget: dracua.core.SnapshotBudget { nodes_visited: 1, ..budget }
+            })
+        }
+        .Err(.WindowChanged)
+    }
+    fn wait_settled(_window_id: u64, _timeout_ms: u64) {}
+    fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        let s = DualDeskBus.load()
+        s.ax_sent.push("ax $window_id:$element_id $action")
+        if window_id == s.textedit_window.window_id && element_id == 3 {
+            s.textedit_checked = !s.textedit_checked
+            s.textedit_rev += 1
+        }
+        DualDeskBus.store(s)
+        dracua.core.Dispatch { route: .AxAction, delivered: .Delivered, events_sent: 1 }
+    }
+    fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
+        let s = DualDeskBus.load()
+        s.ax_sent.push("value $window_id:$element_id $value")
+        DualDeskBus.store(s)
+        dracua.core.Dispatch { route: .AxValue, delivered: .Delivered, events_sent: 1 }
+    }
+}
+
+priv layer DualDeskDisplays: dracua.core.Displays {
+    fn list() -> Vec<dracua.core.DisplayInfo> {
+        let main = dracua.core.NormalizedRect {
+            x: 0.0, y: 0.0, width: 1512.0, height: 982.0, coord_space: .LogicalScreen, display_id: "main"
+        }
+        [dracua.core.DisplayInfo {
+            display_id: "main", bounds_points: main, pixel_width: 3024, pixel_height: 1964
+            scale_factor: 2.0, is_main: true
+        }]
+    }
+    fn generation() -> u64 { 1 }
+}
+
+priv layer DualDeskInput: dracua.core.Input {
+    fn post_background(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        dracua.core.Dispatch { route: .MacosPidEvent, delivered: .NotDelivered, events_sent: 0 }
+    }
+    fn post_foreground(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        dracua.core.Dispatch { route: .ForegroundHid, delivered: .NotDelivered, events_sent: 0 }
+    }
+    fn human_events(_window_id: u64) -> u64 { 0 }
+}
+
+priv layer DualDeskCapture: dracua.core.Capture needs { DualDeskBus } {
+    fn capture_window(window_id: u64, _max_edge: u64) -> Result<dracua.core.CaptureFrame, dracua.core.RefusalCode> {
+        let s = DualDeskBus.load()
+        if s.chrome_window.window_id != window_id && s.textedit_window.window_id != window_id {
+            return .Err(.WindowChanged)
+        }
+        .Ok(dracua.core.CaptureFrame {
+            mime_type: .ImageJpeg
+            width: 1000
+            height: 700
+            original_width: 1000
+            original_height: 700
+            image_sha256: std.text.repeat("b", 64)
+        })
+    }
+}
+
+test "MCP computer Rung 3 refuses paused browser target with zero CDP calls while allowing TextEdit, staying refused before resume, and succeeding after resume" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true })
+        McpFakeBrowserLauncher
+        DualDeskBus.Memory(make_dual_desk())
+        DualDeskWindows, DualDeskAccessibility, DualDeskDisplays, DualDeskInput, DualDeskCapture
+        dracua.daemon.DaemonBrowser
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+
+        let st = mcp_test_store()
+        let m = dracua.core.CapabilityManifest {
+            label: "ho-r3"
+            mode: .Background
+            allow_apps: ["com.google.Chrome", "com.apple.TextEdit"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let .Ok(sess) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("ho-r3"))
+
+        // 1. Open browser target (PID 52_001 != Chromium window PID 99_999) and pause via handoff(login).
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":200,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"open\",\"url\":\"https://example.com/login\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+
+        let ho_req = "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"handoff\",\"handoff_reason\":\"login\",\"handoff_message\":\"Sign in manually.\"}}}"
+        let .Some(r_ho) = handle_line(cfg, mut st, ho_req) else { fail std.NotFound {} }
+        assert r_ho.contains("\"isError\":false")
+        let ho_res: dracua.daemon.BrowserHandoffResult = std.json.decode(extract_tool_text(r_ho)?)?
+        let hid = ho_res.handoff.handoff_id.clone()
+
+        // 2. While WaitingForHuman, computer snapshot + computer step on Chromium window MUST refuse user_interference with ZERO Chrome CDP calls.
+        let cdp_before = McpFakeBrowserBus.load().cdp_calls.len()
+        let chrome_snap_req = "{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"snapshot\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.google.Chrome\"}}}}"
+        let .Some(r_csnap1) = handle_line(cfg, mut st, chrome_snap_req) else { fail std.NotFound {} }
+        assert r_csnap1.contains("\"isError\":false")
+        let cview1: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_csnap1)?)?
+
+        let chrome_step1 = "{\"jsonrpc\":\"2.0\",\"id\":203,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"step\",\"view_id\":\"${cview1.view_id}\",\"step\":{\"op\":\"click\",\"element_id\":603}}}}"
+        let .Some(r_cstep1) = handle_line(cfg, mut st, chrome_step1) else { fail std.NotFound {} }
+        assert r_cstep1.contains("\"isError\":true")
+        let ans1: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_cstep1)?)?
+        assert ans1.outcome == .Refused
+        assert ans1.refusal_code == .Some(.UserInterference)
+        assert McpFakeBrowserBus.load().cdp_calls.len() == cdp_before
+
+        // 3. Unrelated TextEdit window MUST still snapshot and confirm while Chrome is paused.
+        let te_snap_req = "{\"jsonrpc\":\"2.0\",\"id\":204,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"snapshot\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"}}}}"
+        let .Some(r_tsnap) = handle_line(cfg, mut st, te_snap_req) else { fail std.NotFound {} }
+        assert r_tsnap.contains("\"isError\":false")
+        let tview: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_tsnap)?)?
+        let ttok = dracua.core.element_token_for(tview.view_id, 3)
+
+        let te_step_req = "{\"jsonrpc\":\"2.0\",\"id\":205,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_token\":\"$ttok\"}}}}"
+        let .Some(r_tstep) = handle_line(cfg, mut st, te_step_req) else { fail std.NotFound {} }
+        assert r_tstep.contains("\"isError\":false")
+        let tans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_tstep)?)?
+        assert tans.outcome == .Confirmed
+        assert McpFakeBrowserBus.load().cdp_calls.len() == cdp_before
+
+        // 4. After human confirms (ConfirmedReadyToResume) but BEFORE resume, computer step on Chromium STILL refuses with ZERO CDP calls.
+        let .Some(approval) = dracua.daemon.HumanApproval.record(.LocalTty, "george", dracua.daemon.wall_ms()) else {
+            fail std.NotFound {}
+        }
+        assert st.confirm_browser_handoff(sess.session_id, hid, approval).is_ok()
+
+        let .Some(r_csnap2) = handle_line(cfg, mut st, chrome_snap_req) else { fail std.NotFound {} }
+        assert r_csnap2.contains("\"isError\":false")
+        let cview2: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_csnap2)?)?
+
+        let chrome_step2 = "{\"jsonrpc\":\"2.0\",\"id\":206,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"step\",\"view_id\":\"${cview2.view_id}\",\"step\":{\"op\":\"click\",\"element_id\":603}}}}"
+        let .Some(r_cstep2) = handle_line(cfg, mut st, chrome_step2) else { fail std.NotFound {} }
+        assert r_cstep2.contains("\"isError\":true")
+        let ans2: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_cstep2)?)?
+        assert ans2.outcome == .Refused
+        assert ans2.refusal_code == .Some(.UserInterference)
+        assert McpFakeBrowserBus.load().cdp_calls.len() == cdp_before
+
+        // 5. After browser resume, computer snapshot + computer step on Chromium succeeds over Rung 3 CDP.
+        let resume_req = "{\"jsonrpc\":\"2.0\",\"id\":207,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"resume\",\"handoff_id\":\"$hid\"}}}"
+        let .Some(r_res) = handle_line(cfg, mut st, resume_req) else { fail std.NotFound {} }
+        assert r_res.contains("\"isError\":false")
+
+        let .Some(r_csnap3) = handle_line(cfg, mut st, chrome_snap_req) else { fail std.NotFound {} }
+        assert r_csnap3.contains("\"isError\":false")
+        let cview3: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_csnap3)?)?
+
+        let chrome_step3 = "{\"jsonrpc\":\"2.0\",\"id\":208,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"step\",\"view_id\":\"${cview3.view_id}\",\"step\":{\"op\":\"click\",\"element_id\":603}}}}"
+        let .Some(r_cstep3) = handle_line(cfg, mut st, chrome_step3) else { fail std.NotFound {} }
+        assert r_cstep3.contains("\"isError\":false")
+        let ans3: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_cstep3)?)?
+        assert ans3.outcome == .Confirmed
+        assert ans3.rung_used == .BrowserCdp
+        assert McpFakeBrowserBus.load().cdp_calls.len() > cdp_before
+    }
+}

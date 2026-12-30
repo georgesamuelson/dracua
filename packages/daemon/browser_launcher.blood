@@ -888,6 +888,15 @@ pub fn BrowserSessionManager.list_for_session(m: BrowserSessionManager, session_
     out
 }
 
+/// Returns all live browser targets across all sessions matching `pid`.
+pub fn BrowserSessionManager.targets_for_pid(m: BrowserSessionManager, pid: u64) -> Vec<BrowserTarget> {
+    let out: Vec<BrowserTarget> = []
+    for t in m.active {
+        if t.pid == pid { out.push(t.clone()) }
+    }
+    out
+}
+
 /// Finds a live browser target owned by `session_id`, preferring `target_id` if given or `pid` if given.
 pub fn BrowserSessionManager.find_for_session(
     m: BrowserSessionManager,

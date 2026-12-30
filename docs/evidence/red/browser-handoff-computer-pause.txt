@@ -1,0 +1,44 @@
+query-v2 test scope=workspace
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.IPC inspect, capture, and act refuse UserInterference on a paused browser PID (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.IPC inspect, capture, and act refuse UserInterference on a paused browser PID (packages/daemon/ipc_tests.blood:922)
+
+  rerun: blood test 'dracua.daemon.IPC inspect, capture, and act refuse UserInterference on a paused browser PID' --engine native
+dracua.daemon.browser handoff redacts secrets in tab_id and late-registered secrets across status, idempotent handoff, pause refusal, and resume (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.browser handoff redacts secrets in tab_id and late-registered secrets across status, idempotent handoff, pause refusal, and resume (packages/daemon/browser_live_tests.blood:1298)
+
+  rerun: blood test 'dracua.daemon.browser handoff redacts secrets in tab_id and late-registered secrets across status, idempotent handoff, pause refusal, and resume' --engine native
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.paused browser PID blocks inspect, capture, act, and act_live without spending tokens or leaking cross-session details while allowing TextEdit and unpaused sibling targets (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.paused browser PID blocks inspect, capture, act, and act_live without spending tokens or leaking cross-session details while allowing TextEdit and unpaused sibling targets (packages/daemon/browser_live_tests.blood:1123)
+
+  rerun: blood test 'dracua.daemon.paused browser PID blocks inspect, capture, act, and act_live without spending tokens or leaking cross-session details while allowing TextEdit and unpaused sibling targets' --engine native
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.mcp.MCP computer Rung 3 refuses paused browser target with zero CDP calls while allowing TextEdit, staying refused before resume, and succeeding after resume (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.MCP computer Rung 3 refuses paused browser target with zero CDP calls while allowing TextEdit, staying refused before resume, and succeeding after resume (packages/mcp/server_tests.blood:1538)
+
+  rerun: blood test 'dracua.mcp.MCP computer Rung 3 refuses paused browser target with zero CDP calls while allowing TextEdit, staying refused before resume, and succeeding after resume' --engine native
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=447 executed=236 passed=443 failed=4 skipped=0 refused=0 cached=211

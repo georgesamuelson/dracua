@@ -1,0 +1,9 @@
+{
+  "session_label": "work-web",
+  "action": "handoff",
+  "target_id": "cdp_sess_1_52001",
+  "tab_id": "tab-login",
+  "handoff_reason": "login",
+  "handoff_message": "Please complete sign-in and two-factor verification in the browser window.",
+  "url": "https://app.example.com/login"
+}

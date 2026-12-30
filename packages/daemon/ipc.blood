@@ -197,6 +197,11 @@ pub fn dispatch_ipc(
             id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, req.session_label ?? "")
         )
     }
+    if m.starts_with("confirm_browser_handoff") || m == "browser_handoff_confirm" {
+        return env_err(
+            id, dracua.core.refusal_envelope(.UserInterference, .Policy, req.session_label ?? "")
+        )
+    }
 
     if m == "ping" {
         return ok_resp(id, "{\"protocol\":${protocol()},\"status\":\"ok\"}")
@@ -317,6 +322,50 @@ pub fn dispatch_ipc(
         }
         return match handle_browser_act(mut st, sid, req.caller_token ?? "", act_params) {
             .Ok(body) => ok_resp(id, body),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_handoff" {
+        let .Ok(ho_params) = try std.json.decode<BrowserHandoffParams>(req.params) else {
+            return msg_err(id, "invalid browser_handoff parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_browser_handoff(mut st, sid, req.caller_token ?? "", ho_params) {
+            .Ok(res) => ok_resp(id, std.json.encode(res)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_handoff_status" {
+        let st_params = if req.params.is_empty() {
+            BrowserHandoffStatusParams {}
+        } else {
+            let .Ok(parsed) = try std.json.decode<BrowserHandoffStatusParams>(req.params) else {
+                return msg_err(id, "invalid browser_handoff_status parameters")
+            }
+            parsed
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_browser_handoff_status(mut st, sid, req.caller_token ?? "", st_params) {
+            .Ok(res) => ok_resp(id, std.json.encode(res)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_handoff_resume" {
+        let .Ok(res_params) = try std.json.decode<BrowserHandoffResumeParams>(req.params) else {
+            return msg_err(id, "invalid browser_handoff_resume parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_browser_handoff_resume(mut st, sid, req.caller_token ?? "", res_params) {
+            .Ok(res) => ok_resp(id, std.json.encode(res)),
             .Err(env) => env_err(id, env),
         }
     }

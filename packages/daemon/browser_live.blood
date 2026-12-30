@@ -253,6 +253,340 @@ pub struct BrowserScreenshotResult {
     pub data_base64: str
 }
 
+/// Parameters for `browser_handoff`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserHandoffParams {
+    @std.Json(omit_empty) pub target_id: Option<str> = .None
+    @std.Json(omit_empty) pub tab_id: Option<str> = .None
+    pub reason: dracua.core.HandoffReason
+    @std.Json(omit_empty) pub message: Option<str> = .None
+    @std.Json(omit_empty) pub url: Option<str> = .None
+}
+
+/// Parameters for `browser_handoff_status`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserHandoffStatusParams {
+    @std.Json(omit_empty) pub target_id: Option<str> = .None
+}
+
+/// Parameters for `browser_handoff_resume`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserHandoffResumeParams {
+    @std.Json(omit_empty) pub target_id: Option<str> = .None
+    pub handoff_id: str
+}
+
+/// Result of `browser_handoff` and `browser_handoff_resume`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserHandoffResult {
+    pub session_label: str
+    pub session_id: str
+    pub target_id: str
+    pub handoff: dracua.core.BrowserHandoff
+    pub prompt: str
+}
+
+/// Result of `browser_handoff_status`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserHandoffStatusResult {
+    pub session_label: str
+    pub session_id: str
+    pub target_id: str
+    pub status: dracua.core.HandoffStatus
+    @std.Json(omit_empty) pub handoff: Option<dracua.core.BrowserHandoff> = .None
+    @std.Json(omit_empty) pub prompt: Option<str> = .None
+}
+
+/// Redacts every user-facing text field (`tab_id`, `message`, and `url`) on `h` against the
+/// session's current secret list, re-truncating `message` to `MAX_HANDOFF_MESSAGE_BYTES`.
+priv fn redact_handoff(
+    ctx: dracua.core.SessionContext,
+    h: dracua.core.BrowserHandoff
+) -> dracua.core.BrowserHandoff {
+    let clean_tab: Option<str> = match h.tab_id {
+        .Some(t) => .Some(ctx.redact(t)),
+        .None => .None,
+    }
+    let clean_msg: Option<str> = match h.message {
+        .Some(m) => .Some(dracua.core.truncate_utf8_bytes(ctx.redact(m), dracua.core.MAX_HANDOFF_MESSAGE_BYTES)),
+        .None => .None,
+    }
+    let clean_url: Option<str> = match h.url {
+        .Some(u) => .Some(ctx.redact(u)),
+        .None => .None,
+    }
+    dracua.core.BrowserHandoff {
+        tab_id: clean_tab
+        message: clean_msg
+        url: clean_url
+        ..h.clone()
+    }
+}
+
+/// Returns a hard `UserInterference` refusal envelope when `target_id` currently has an active
+/// blocking handoff (`.WaitingForHuman` or `.ConfirmedReadyToResume` before `resume` completes).
+priv fn handoff_pause_refusal(
+    st: SessionStore,
+    session_id: str,
+    session_label: str,
+    target_id: str
+) -> Option<dracua.core.ErrorEnvelope> {
+    let .Some(raw_h) = active_browser_handoff_for_target(st, session_id, target_id) else { return .None }
+    if !dracua.core.is_handoff_blocking(raw_h) { return .None }
+    let h = match session_context_of(st, session_id) {
+        .Some(ctx) => redact_handoff(ctx, raw_h),
+        .None => raw_h,
+    }
+    let hint = dracua.core.handoff_escalation_hint(h, session_label)
+    .Some(dracua.core.ErrorEnvelope {
+        code: .UserInterference
+        message: hint.reason.clone()
+        hint: hint
+        failure_stage: .Policy
+        session_label: .Some(session_label.clone())
+        session_id: .Some(session_id.clone())
+    })
+}
+
+/// Resolves an explicit session-owned `target_id`, or the session's sole live target when omitted.
+priv fn resolve_handoff_target(
+    st: SessionStore,
+    session_id: str,
+    target_id: Option<str>
+) -> Result<BrowserTarget, dracua.core.RefusalCode> {
+    if target_id is .Some(tid) {
+        return match st.browsers.find_for_session(session_id, .Some(tid.clone()), .None) {
+            .Some(t) => .Ok(t),
+            .None => .Err(.BrowserCdpUnavailable),
+        }
+    }
+    let targets = st.browsers.list_for_session(session_id)
+    if targets.is_empty() { return .Err(.BrowserCdpUnavailable) }
+    if targets.len() == 1 { return .Ok(targets[0].clone()) }
+    .Err(.UnsupportedAction)
+}
+
+/// Pauses automation on a session-owned browser target so a human can complete login, two-factor
+/// verification, passkey, CAPTCHA, payment, or another human-only step.
+pub fn handle_browser_handoff(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    params: BrowserHandoffParams
+) -> Result<BrowserHandoffResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(ctx) = session_context_of(st, session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let target = match resolve_handoff_target(st, session_id, params.target_id) {
+        .Ok(t) => t,
+        .Err(code) => {
+            let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
+            return .Err(refused(code, stage, ctx.session_label, session_id))
+        }
+    }
+    let valid_msg = match dracua.core.validate_handoff_message(params.message) {
+        .Ok(m) => m,
+        .Err(code) => { return .Err(refused(code, .Policy, ctx.session_label, session_id)) }
+    }
+    let valid_url: Option<str> = match params.url {
+        .Some(raw_url) => match dracua.core.validate_browser_navigation_url(raw_url) {
+            .Ok(u) => .Some(u),
+            .Err(code) => { return .Err(refused(code, .Policy, ctx.session_label, session_id)) }
+        },
+        .None => .None,
+    }
+    if active_browser_handoff_for_target(st, session_id, target.target_id) is .Some(existing) {
+        if dracua.core.is_handoff_blocking(existing) {
+            let safe_existing = redact_handoff(ctx, existing)
+            let hint = dracua.core.handoff_escalation_hint(safe_existing, ctx.session_label)
+            return .Ok(BrowserHandoffResult {
+                session_label: ctx.session_label.clone()
+                session_id: session_id.clone()
+                target_id: target.target_id.clone()
+                handoff: safe_existing
+                prompt: hint.reason
+            })
+        }
+    }
+    let redacted_msg: Option<str> = match valid_msg {
+        .Some(m) => .Some(dracua.core.truncate_utf8_bytes(ctx.redact(m), dracua.core.MAX_HANDOFF_MESSAGE_BYTES)),
+        .None => .None,
+    }
+    let resolved_tab: Option<str> = params.tab_id.clone()
+    let redacted_url: Option<str> = match valid_url {
+        .Some(u) => .Some(ctx.redact(u)),
+        .None => {
+            let probed: Option<str> = .None
+            if BrowserLauncher.cdp_list_targets(target.ws_url, DEFAULT_CDP_TIMEOUT_MS) is .Ok(pages) {
+                let picked: Option<CdpPageTarget> = .None
+                if resolved_tab is .Some(want) {
+                    for p in pages {
+                        if p.id == want {
+                            picked = .Some(p.clone())
+                            break
+                        }
+                    }
+                } else if !pages.is_empty() {
+                    picked = .Some(pages[0].clone())
+                }
+                if picked is .Some(page) {
+                    if resolved_tab.is_none() && dracua.core.validate_handoff_message(.Some(page.id.clone())).is_ok() {
+                        resolved_tab = .Some(page.id.trim())
+                    }
+                    if dracua.core.validate_browser_navigation_url(page.url).is_ok() {
+                        probed = .Some(ctx.redact(page.url.trim()))
+                    }
+                }
+            }
+            probed
+        }
+    }
+    let redacted_tab: Option<str> = match resolved_tab {
+        .Some(t) => .Some(ctx.redact(t)),
+        .None => .None,
+    }
+    let handoff_id = next_browser_handoff_id(mut st, session_id)
+    let handoff = match dracua.core.begin_handoff(
+        handoff_id, session_id, target.target_id, redacted_tab,
+        params.reason, redacted_msg, redacted_url, wall_ms()
+    ) {
+        .Ok(h) => redact_handoff(ctx, h),
+        .Err(code) => { return .Err(refused(code, .Policy, ctx.session_label, session_id)) }
+    }
+    set_active_browser_handoff(mut st, handoff)
+    let hint = dracua.core.handoff_escalation_hint(handoff, ctx.session_label)
+    .Ok(BrowserHandoffResult {
+        session_label: ctx.session_label.clone()
+        session_id: session_id.clone()
+        target_id: target.target_id.clone()
+        handoff: handoff
+        prompt: hint.reason
+    })
+}
+
+/// Reports the current handoff status for a session-owned browser target without leaking other sessions.
+pub fn handle_browser_handoff_status(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    params: BrowserHandoffStatusParams
+) -> Result<BrowserHandoffStatusResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(ctx) = session_context_of(st, session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let target = match resolve_handoff_target(st, session_id, params.target_id) {
+        .Ok(t) => t,
+        .Err(code) => {
+            let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
+            return .Err(refused(code, stage, ctx.session_label, session_id))
+        }
+    }
+    match active_browser_handoff_for_target(st, session_id, target.target_id) {
+        .Some(raw_h) => {
+            let h = redact_handoff(ctx, raw_h)
+            let hint = dracua.core.handoff_escalation_hint(h, ctx.session_label)
+            .Ok(BrowserHandoffStatusResult {
+                session_label: ctx.session_label.clone()
+                session_id: session_id.clone()
+                target_id: target.target_id.clone()
+                status: h.status
+                handoff: .Some(h)
+                prompt: .Some(hint.reason)
+            })
+        }
+        .None => .Ok(BrowserHandoffStatusResult {
+            session_label: ctx.session_label.clone()
+            session_id: session_id.clone()
+            target_id: target.target_id.clone()
+            status: .None
+        }),
+    }
+}
+
+/// Resumes automation on a session-owned browser target after the human has confirmed completion via
+/// `SessionStore.confirm_browser_handoff`. Refuses with `.UserInterference` if not human-confirmed.
+pub fn handle_browser_handoff_resume(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    params: BrowserHandoffResumeParams
+) -> Result<BrowserHandoffResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(ctx) = session_context_of(st, session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let hid = params.handoff_id.trim()
+    if hid.is_empty() {
+        return .Err(refused(.UserInterference, .Policy, ctx.session_label, session_id))
+    }
+    let active: dracua.core.BrowserHandoff = match params.target_id {
+        .Some(tid) => {
+            let .Some(target) = st.browsers.find_for_session(session_id, .Some(tid.clone()), .None) else {
+                return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+            }
+            let .Some(h) = active_browser_handoff_for_target(st, session_id, target.target_id) else {
+                return .Err(refused(.UserInterference, .Policy, ctx.session_label, session_id))
+            }
+            if h.handoff_id != hid {
+                return .Err(refused(.UserInterference, .Policy, ctx.session_label, session_id))
+            }
+            h
+        }
+        .None => {
+            let .Some(h) = find_handoff_by_id(st, session_id, hid) else {
+                return .Err(refused(.UserInterference, .Policy, ctx.session_label, session_id))
+            }
+            if st.browsers.find_for_session(session_id, .Some(h.target_id.clone()), .None).is_none() {
+                clear_browser_handoff_for_target(mut st, session_id, h.target_id)
+                return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+            }
+            h
+        }
+    }
+    match dracua.core.resume_handoff(active, session_id, active.target_id, hid, wall_ms()) {
+        .Ok(resumed) => {
+            let safe_resumed = redact_handoff(ctx, resumed)
+            clear_browser_handoff_for_target(mut st, session_id, safe_resumed.target_id)
+            .Ok(BrowserHandoffResult {
+                session_label: ctx.session_label.clone()
+                session_id: session_id.clone()
+                target_id: safe_resumed.target_id.clone()
+                handoff: safe_resumed.clone()
+                prompt: "Browser handoff ${safe_resumed.handoff_id} resumed after human confirmation."
+            })
+        }
+        .Err(code) => {
+            if !active.human_confirmed {
+                let safe_active = redact_handoff(ctx, active)
+                let hint = dracua.core.handoff_escalation_hint(safe_active, ctx.session_label)
+                return .Err(dracua.core.ErrorEnvelope {
+                    code: .UserInterference
+                    message: hint.reason.clone()
+                    hint: hint
+                    failure_stage: .Policy
+                    session_label: .Some(ctx.session_label.clone())
+                    session_id: .Some(session_id.clone())
+                })
+            }
+            .Err(refused(code, .Policy, ctx.session_label, session_id))
+        }
+    }
+}
+
 @derive(Eq, Show, std.Json)
 priv struct NavigateReplyBody {
     @std.Json(omit_empty) frameId: Option<str> = .None
@@ -389,6 +723,9 @@ pub fn handle_browser_navigate(
     let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
         return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
     }
+    if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
+        return .Err(env)
+    }
     if !target.allowed_domains.is_empty() {
         if !dracua.core.url_matches_allowed_domains(url, target.allowed_domains) {
             let base_env = refused(.ProfileGrantRequired, .Policy, ctx.session_label, session_id)
@@ -441,6 +778,9 @@ pub fn handle_browser_snapshot(
     }
     let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
         return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+    }
+    if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
+        return .Err(env)
     }
     let base_budget = dracua.core.SnapshotOptions {}.budget()
     let depth = match params.depth {
@@ -543,6 +883,9 @@ pub fn handle_browser_act(
 
     let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
         return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+    }
+    if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
+        return .Err(env)
     }
 
     if params.action == "eval_readonly" {

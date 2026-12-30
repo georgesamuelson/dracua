@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/handoff_reason",
+    "reason": "Browser handoff requests require handoff_reason."
+  },
+  "data": {
+    "session_label": "work-web",
+    "action": "handoff",
+    "target_id": "cdp_sess_1_52001"
+  }
+}

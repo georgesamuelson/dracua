@@ -1,0 +1,131 @@
+namespace dracua.core
+
+// Pure Tier 1 unit tests for the browser human-handoff state machine (zero host services, caps: []).
+
+test "HandoffReason and HandoffStatus encode to exact snake_case wire names and round-trip" {
+    let reasons: Vec<HandoffReason> = [.Login, .TwoFactor, .Passkey, .Captcha, .Payment, .Other]
+    for r in reasons {
+        let encoded = std.json.encode(r)
+        assert encoded == "\"${handoff_reason_name(r)}\""
+        let decoded: HandoffReason = std.json.decode(encoded)?
+        assert decoded == r
+        assert parse_handoff_reason(handoff_reason_name(r)) == .Some(r)
+    }
+    assert parse_handoff_reason("unknown_reason").is_none()
+
+    let statuses: Vec<HandoffStatus> = [.None, .WaitingForHuman, .ConfirmedReadyToResume, .Resumed]
+    for s in statuses {
+        let encoded = std.json.encode(s)
+        assert encoded == "\"${handoff_status_name(s)}\""
+        let decoded: HandoffStatus = std.json.decode(encoded)?
+        assert decoded == s
+    }
+}
+
+test "validate_handoff_message accepts valid text and rejects blank, >512 bytes, and control chars" {
+    assert validate_handoff_message(.None) == .Ok(.None)
+    assert validate_handoff_message(.Some("  Please solve the CAPTCHA.  ")) == .Ok(.Some("Please solve the CAPTCHA."))
+
+    // Empty and whitespace-only rejected.
+    assert validate_handoff_message(.Some("")) == .Err(.UnsupportedAction)
+    assert validate_handoff_message(.Some("    ")) == .Err(.UnsupportedAction)
+
+    // Control characters (< 32 and 127) rejected.
+    assert validate_handoff_message(.Some("line1\nline2")) == .Err(.UnsupportedAction)
+    assert validate_handoff_message(.Some("tab\there")) == .Err(.UnsupportedAction)
+    assert validate_handoff_message(.Some("cr\rhere")) == .Err(.UnsupportedAction)
+    assert validate_handoff_message(.Some("nul\0here")) == .Err(.UnsupportedAction)
+    assert validate_handoff_message(.Some("del\x7fhere")) == .Err(.UnsupportedAction)
+
+    // Exact 512 bytes accepted; 513 bytes rejected.
+    let buf512 = std.bytes.Bytes.with_capacity(512)
+    for _i in 0..512 { buf512.push_byte('a') }
+    let s512 = buf512.to_str()?
+    assert validate_handoff_message(.Some(s512.clone())) == .Ok(.Some(s512.clone()))
+
+    let s513 = "${s512}b"
+    assert validate_handoff_message(.Some(s513)) == .Err(.UnsupportedAction)
+}
+
+test "begin_handoff -> confirm_handoff_by_human -> resume_handoff lifecycle and fail-closed guards" {
+    let .Ok(h) = begin_handoff(
+        "ho1.sess_1.1", "sess_1", "cdp_sess_1_52001", .Some("tab-1"),
+        .TwoFactor, .Some("Complete two-factor prompt"), .Some("https://app.example.com/2fa"), 1_000
+    ) else { fail std.NotFound {} }
+
+    assert h.status == .WaitingForHuman
+    assert !h.human_confirmed
+    assert h.started_at_ms == 1_000
+    assert h.confirmed_at_ms.is_none()
+    assert h.resumed_at_ms.is_none()
+    assert is_handoff_blocking(h)
+
+    // JSON round-trip preserves every field.
+    let encoded = std.json.encode(h)
+    let decoded: BrowserHandoff = std.json.decode(encoded)?
+    assert decoded == h
+
+    // Hint names handoff_id, reason, tab_id, url, and instructs agent to pause.
+    let wait_hint = handoff_escalation_hint(h, "work-web")
+    assert wait_hint.recommended_action == .RequestHumanTakeover
+    assert wait_hint.reason_code == .Some("user_interference")
+    assert wait_hint.requires_authorization
+    assert wait_hint.retryable
+    assert wait_hint.reason.contains("ho1.sess_1.1")
+    assert wait_hint.reason.contains("two_factor")
+    assert wait_hint.reason.contains("tab-1")
+    assert wait_hint.reason.contains("https://app.example.com/2fa")
+    assert wait_hint.reason.contains("Pause")
+    let .Some(nc) = wait_hint.next_call else { fail std.NotFound {} }
+    assert nc.tool == .Browser
+    assert nc.args.contains("handoff_status")
+
+    // Resume BEFORE human confirmation MUST fail closed with UserInterference.
+    assert resume_handoff(h, "sess_1", "cdp_sess_1_52001", "ho1.sess_1.1", 1_100) == .Err(.UserInterference)
+
+    // Forged human_confirmed flag with wrong status still fails closed.
+    let forged = BrowserHandoff { human_confirmed: true, ..h.clone() }
+    assert resume_handoff(forged, "sess_1", "cdp_sess_1_52001", "ho1.sess_1.1", 1_100) == .Err(.UserInterference)
+
+    // Human confirm fails closed on wrong session, wrong handoff_id, or backwards clock.
+    assert confirm_handoff_by_human(h, "sess_other", "ho1.sess_1.1", 1_200) == .Err(.UserInterference)
+    assert confirm_handoff_by_human(h, "sess_1", "ho1.sess_1.99", 1_200) == .Err(.UserInterference)
+    assert confirm_handoff_by_human(h, "sess_1", "ho1.sess_1.1", 999) == .Err(.UserInterference)
+
+    // Valid human confirmation transitions to ConfirmedReadyToResume (still blocking until resume).
+    let .Ok(confirmed) = confirm_handoff_by_human(h, "sess_1", "ho1.sess_1.1", 1_500) else {
+        fail std.NotFound {}
+    }
+    assert confirmed.status == .ConfirmedReadyToResume
+    assert confirmed.human_confirmed
+    assert confirmed.confirmed_at_ms == .Some(1_500)
+    assert confirmed.resumed_at_ms.is_none()
+    assert is_handoff_blocking(confirmed)
+
+    // Re-confirming an already confirmed handoff fails closed.
+    assert confirm_handoff_by_human(confirmed, "sess_1", "ho1.sess_1.1", 1_600) == .Err(.UserInterference)
+
+    let ready_hint = handoff_escalation_hint(confirmed, "work-web")
+    assert ready_hint.recommended_action == .WaitForUser
+    assert !ready_hint.requires_authorization
+    assert ready_hint.reason.contains("ho1.sess_1.1")
+    assert ready_hint.reason.contains("resume")
+
+    // Resume fails closed on wrong session_id, wrong target_id, wrong handoff_id, or backwards clock.
+    assert resume_handoff(confirmed, "sess_other", "cdp_sess_1_52001", "ho1.sess_1.1", 2_000) == .Err(.UserInterference)
+    assert resume_handoff(confirmed, "sess_1", "cdp_sess_1_99999", "ho1.sess_1.1", 2_000) == .Err(.UserInterference)
+    assert resume_handoff(confirmed, "sess_1", "cdp_sess_1_52001", "ho1.sess_1.99", 2_000) == .Err(.UserInterference)
+    assert resume_handoff(confirmed, "sess_1", "cdp_sess_1_52001", "ho1.sess_1.1", 1_400) == .Err(.UserInterference)
+
+    // Valid resume transitions to Resumed and releases the pause gate.
+    let .Ok(resumed) = resume_handoff(confirmed, "sess_1", "cdp_sess_1_52001", "ho1.sess_1.1", 2_000) else {
+        fail std.NotFound {}
+    }
+    assert resumed.status == .Resumed
+    assert resumed.human_confirmed
+    assert resumed.resumed_at_ms == .Some(2_000)
+    assert !is_handoff_blocking(resumed)
+
+    // Resuming an already-resumed handoff fails closed.
+    assert resume_handoff(resumed, "sess_1", "cdp_sess_1_52001", "ho1.sess_1.1", 2_100) == .Err(.UserInterference)
+}

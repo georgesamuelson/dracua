@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/handoff_id",
+    "reason": "Browser resume requests require handoff_id."
+  },
+  "data": {
+    "session_label": "work-web",
+    "action": "resume",
+    "target_id": "cdp_sess_1_52001"
+  }
+}
