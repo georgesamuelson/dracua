@@ -9,12 +9,14 @@ cd "$(dirname "$0")/../.."
 DIR=ffi/windows
 HDR=$DIR/dracua_windows_abi.h
 INT_HDR=$DIR/dracua_windows_internal.h
+WORKER_HDR=$DIR/dracua_windows_worker.hpp
 CORE=$DIR/dracua_windows_core.c
 WIN32=$DIR/dracua_windows_win32.cpp
 UNIT=$DIR/shim_unit_test.c
+WORKER_UNIT=$DIR/tests/windows_worker_test.cpp
 fail() { echo "$1"; exit 1; }
 
-for f in "$HDR" "$INT_HDR" "$CORE" "$WIN32" "$UNIT" "$DIR/package.blood" "$DIR/native.blood"; do
+for f in "$HDR" "$INT_HDR" "$WORKER_HDR" "$CORE" "$WIN32" "$UNIT" "$WORKER_UNIT" "$DIR/package.blood" "$DIR/native.blood"; do
   [ -f "$f" ] || fail "missing $f"
 done
 
@@ -23,6 +25,9 @@ if hits=$(grep -nE '^[[:space:]]*#[[:space:]]*include' "$HDR" | grep -vE '<std(i
 fi
 if hits=$(grep -nE '(^|[^A-Za-z0-9_])(windows\.h|HWND|HANDLE|DWORD|BOOL|HRESULT|LPARAM|WPARAM|RECT|POINT|HMONITOR|HDC|HHOOK|WCHAR|LPWSTR|LPCWSTR|IUIAutomation|UINT|ULONG|WINAPI|CALLBACK|SAFEARRAY|BSTR|VARIANT)([^A-Za-z0-9_]|$)' "$HDR"); then
   fail "$HDR leaks a Win32 or COM type: $(echo "$hits" | head -1)"
+fi
+if hits=$(grep -nE '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"](windows|dwmapi|oleauto|uiautomation|wincodec|wtsapi32|d3d11|dxgi|roapi|winstring|wrl/|winrt/|shellscalingapi)' "$WORKER_HDR"); then
+  fail "$WORKER_HDR must contain zero Win32 or COM headers: $(echo "$hits" | head -1)"
 fi
 
 clang -x c -fsyntax-only -std=c11 -Wall -Wextra -Werror "$HDR"
@@ -56,4 +61,18 @@ clang -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-saniti
 units=$(tail -1 "$TMP/unit.log")
 [[ "$units" =~ ^[1-9][0-9]*\ shim\ checks,\ 0\ failed$ ]] || fail "shim unit tests printed no result: $units"
 
-echo "pure C11 header, portable core compiles, $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version, $units"
+CXX_SDK_FLAGS=()
+if command -v xcrun >/dev/null 2>&1; then
+  SDK_PATH=$(xcrun --show-sdk-path 2>/dev/null || true)
+  if [ -n "$SDK_PATH" ] && [ -d "$SDK_PATH/usr/include/c++/v1" ]; then
+    CXX_SDK_FLAGS+=(-isystem "$SDK_PATH/usr/include/c++/v1")
+  fi
+fi
+
+clang++ -std=c++17 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+  "${CXX_SDK_FLAGS[@]}" -I"$DIR" "$WORKER_UNIT" -pthread -o "$TMP/worker_unit" || fail "$WORKER_UNIT does not build"
+ASAN_OPTIONS=detect_stack_use_after_return=1 "$TMP/worker_unit" > "$TMP/worker_unit.log" 2>&1 || { cat "$TMP/worker_unit.log"; fail "worker unit tests failed"; }
+worker_units=$(tail -1 "$TMP/worker_unit.log")
+[[ "$worker_units" =~ ^[1-9][0-9]*\ worker\ checks,\ 0\ failed$ ]] || fail "worker unit tests printed no result: $worker_units"
+
+echo "pure C11 header, portable core + C++17 worker compile, $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version, $units, $worker_units"

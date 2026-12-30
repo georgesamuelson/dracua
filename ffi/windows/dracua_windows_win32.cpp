@@ -56,19 +56,19 @@
 #include <vector>
 
 #include "dracua_windows_internal.h"
+#include "dracua_windows_worker.hpp"
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
 
 constexpr uint32_t kUiaTimeoutMs = 2000;
+constexpr uint32_t kMaxSnapshotWatchdogMs = 30000;
 constexpr size_t kMaxWindowSlots = 16;
 constexpr size_t kMaxQuarantinedWorkers = 32;
 constexpr size_t kMaxValueBytes = 512;
 
 std::once_flag g_dpi_once;
-std::atomic<uint64_t> g_slot_epoch{1};
-std::atomic<uint32_t> g_quarantined_workers{0};
 
 void ensure_dpi_awareness() {
     std::call_once(g_dpi_once, []() {
@@ -340,164 +340,102 @@ struct CachedElementEntry {
     std::string name;
 };
 
-struct UiaSlotWorker {
-    int32_t pid = 0;
-    uint64_t window_id = 0;
-    uint64_t epoch = 0;
-    uint64_t lru_clock = 0;
-    std::atomic<bool> quarantined{false};
-
-    std::mutex mu;
-    std::condition_variable cv;
-    bool has_job = false;
-    bool done_job = false;
-    std::function<int32_t(IUIAutomation2 *, IUIAutomationCacheRequest *,
-                          std::unordered_map<uint64_t, CachedElementEntry> &)>
-        job;
-    int32_t job_result = DRACUA_WINDOWS_ERR_INTERNAL;
-
-    void start_thread() {
-        std::thread([this]() {
-            HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            ComPtr<IUIAutomation2> uia;
-            ComPtr<IUIAutomationCacheRequest> req;
-            std::unordered_map<uint64_t, CachedElementEntry> live_elements;
-
-            if (SUCCEEDED(hr)) {
-                if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
-                                               IID_PPV_ARGS(&uia)))) {
-                    uia->put_AutoSetFocus(FALSE);
-                    uia->put_ConnectionTimeout(kUiaTimeoutMs);
-                    uia->put_TransactionTimeout(kUiaTimeoutMs);
-                    if (SUCCEEDED(uia->CreateCacheRequest(&req))) {
-                        req->put_TreeScope(TreeScope_Subtree);
-                        req->put_AutomationElementMode(AutomationElementMode_Full);
-                        const PROPERTYID props[] = {
-                            UIA_RuntimeIdPropertyId,
-                            UIA_BoundingRectanglePropertyId,
-                            UIA_ProcessIdPropertyId,
-                            UIA_ControlTypePropertyId,
-                            UIA_LocalizedControlTypePropertyId,
-                            UIA_NamePropertyId,
-                            UIA_HasKeyboardFocusPropertyId,
-                            UIA_IsKeyboardFocusablePropertyId,
-                            UIA_IsEnabledPropertyId,
-                            UIA_AutomationIdPropertyId,
-                            UIA_ClassNamePropertyId,
-                            UIA_HelpTextPropertyId,
-                            UIA_IsControlElementPropertyId,
-                            UIA_IsContentElementPropertyId,
-                            UIA_IsPasswordPropertyId,
-                            UIA_NativeWindowHandlePropertyId,
-                            UIA_IsOffscreenPropertyId,
-                            UIA_FrameworkIdPropertyId,
-                            UIA_ItemStatusPropertyId,
-                            UIA_ValueValuePropertyId,
-                            UIA_ToggleToggleStatePropertyId,
-                            UIA_ExpandCollapseExpandCollapseStatePropertyId,
-                            UIA_SelectionItemIsSelectedPropertyId,
-                        };
-                        for (PROPERTYID prop : props) req->AddProperty(prop);
-                        const PATTERNID pats[] = {
-                            UIA_InvokePatternId,         UIA_ValuePatternId,
-                            UIA_ExpandCollapsePatternId, UIA_SelectionItemPatternId,
-                            UIA_TogglePatternId,
-                        };
-                        for (PATTERNID pat : pats) req->AddPattern(pat);
-                    }
-                }
-            }
-
-            while (!quarantined.load(std::memory_order_acquire)) {
-                std::function<int32_t(IUIAutomation2 *, IUIAutomationCacheRequest *,
-                                      std::unordered_map<uint64_t, CachedElementEntry> &)>
-                    current;
-                {
-                    std::unique_lock<std::mutex> lock(mu);
-                    cv.wait(lock, [this]() { return has_job || quarantined.load(); });
-                    if (quarantined.load()) break;
-                    current = std::move(job);
-                    has_job = false;
-                }
-                int32_t res = DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
-                if (uia && req && current) {
-                    res = current(uia.Get(), req.Get(), live_elements);
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mu);
-                    job_result = res;
-                    done_job = true;
-                }
-                cv.notify_all();
-            }
-
-            live_elements.clear();
-            req.Reset();
-            uia.Reset();
-            if (SUCCEEDED(hr)) CoUninitialize();
-        }).detach();
-    }
-
-    int32_t run_with_watchdog(
-        std::function<int32_t(IUIAutomation2 *, IUIAutomationCacheRequest *,
-                              std::unordered_map<uint64_t, CachedElementEntry> &)>
-            fn,
-        uint32_t timeout_ms) {
-        std::unique_lock<std::mutex> lock(mu);
-        done_job = false;
-        job = std::move(fn);
-        has_job = true;
-        cv.notify_one();
-        if (!cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                         [this]() { return done_job; })) {
-            quarantined.store(true, std::memory_order_release);
-            g_quarantined_workers.fetch_add(1, std::memory_order_relaxed);
-            return DRACUA_WINDOWS_ERR_WIN_UIA_TIMEOUT;
-        }
-        return job_result;
-    }
+struct UiaThreadContext {
+    HRESULT com_hr = E_FAIL;
+    ComPtr<IUIAutomation2> uia;
+    ComPtr<IUIAutomationCacheRequest> req;
+    std::unordered_map<uint64_t, CachedElementEntry> live_elements;
 };
 
-std::mutex g_slots_mu;
-uint64_t g_slots_clock = 0;
-std::vector<std::shared_ptr<UiaSlotWorker>> g_slots;
+bool init_uia_thread_context(UiaThreadContext &ctx) {
+    ctx.com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(ctx.com_hr)) return false;
 
-std::shared_ptr<UiaSlotWorker> acquire_slot(int32_t pid, uint64_t window_id) {
-    std::lock_guard<std::mutex> lock(g_slots_mu);
-    for (auto it = g_slots.begin(); it != g_slots.end();) {
-        if ((*it)->quarantined.load(std::memory_order_acquire)) {
-            it = g_slots.erase(it);
-        } else {
-            ++it;
-        }
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&ctx.uia))) ||
+        !ctx.uia) {
+        return false;
     }
-    for (auto &slot : g_slots) {
-        if (slot->pid == pid && slot->window_id == window_id) {
-            slot->lru_clock = ++g_slots_clock;
-            return slot;
-        }
+    ctx.uia->put_AutoSetFocus(FALSE);
+    ctx.uia->put_ConnectionTimeout(kUiaTimeoutMs);
+    ctx.uia->put_TransactionTimeout(kUiaTimeoutMs);
+    if (FAILED(ctx.uia->CreateCacheRequest(&ctx.req)) || !ctx.req) {
+        return false;
     }
-    if (g_quarantined_workers.load(std::memory_order_relaxed) >= kMaxQuarantinedWorkers) {
-        return nullptr;
+    ctx.req->put_TreeScope(TreeScope_Subtree);
+    ctx.req->put_AutomationElementMode(AutomationElementMode_Full);
+    const PROPERTYID props[] = {
+        UIA_RuntimeIdPropertyId,
+        UIA_BoundingRectanglePropertyId,
+        UIA_ProcessIdPropertyId,
+        UIA_ControlTypePropertyId,
+        UIA_LocalizedControlTypePropertyId,
+        UIA_NamePropertyId,
+        UIA_HasKeyboardFocusPropertyId,
+        UIA_IsKeyboardFocusablePropertyId,
+        UIA_IsEnabledPropertyId,
+        UIA_AutomationIdPropertyId,
+        UIA_ClassNamePropertyId,
+        UIA_HelpTextPropertyId,
+        UIA_IsControlElementPropertyId,
+        UIA_IsContentElementPropertyId,
+        UIA_IsPasswordPropertyId,
+        UIA_NativeWindowHandlePropertyId,
+        UIA_IsOffscreenPropertyId,
+        UIA_FrameworkIdPropertyId,
+        UIA_ItemStatusPropertyId,
+        UIA_ValueValuePropertyId,
+        UIA_ToggleToggleStatePropertyId,
+        UIA_ExpandCollapseExpandCollapseStatePropertyId,
+        UIA_SelectionItemIsSelectedPropertyId,
+    };
+    for (PROPERTYID prop : props) ctx.req->AddProperty(prop);
+    const PATTERNID pats[] = {
+        UIA_InvokePatternId,         UIA_ValuePatternId,
+        UIA_ExpandCollapsePatternId, UIA_SelectionItemPatternId,
+        UIA_TogglePatternId,
+    };
+    for (PATTERNID pat : pats) ctx.req->AddPattern(pat);
+    return true;
+}
+
+void uninit_uia_thread_context(UiaThreadContext &ctx) {
+    ctx.live_elements.clear();
+    ctx.req.Reset();
+    ctx.uia.Reset();
+    if (SUCCEEDED(ctx.com_hr)) {
+        CoUninitialize();
+        ctx.com_hr = E_FAIL;
     }
-    if (g_slots.size() >= kMaxWindowSlots) {
-        auto oldest = std::min_element(
-            g_slots.begin(), g_slots.end(),
-            [](const auto &a, const auto &b) { return a->lru_clock < b->lru_clock; });
-        if (oldest != g_slots.end()) {
-            (*oldest)->quarantined.store(true, std::memory_order_release);
-            (*oldest)->cv.notify_all();
-            g_slots.erase(oldest);
-        }
-    }
-    auto fresh = std::make_shared<UiaSlotWorker>();
-    fresh->pid = pid;
-    fresh->window_id = window_id;
-    fresh->epoch = g_slot_epoch.fetch_add(1, std::memory_order_relaxed);
-    fresh->lru_clock = ++g_slots_clock;
-    fresh->start_thread();
-    g_slots.push_back(fresh);
-    return fresh;
+}
+
+using WinUiaPool = dracua::windows::UiaWorkerPool<UiaThreadContext>;
+
+WinUiaPool &uia_worker_pool() {
+    static WinUiaPool *pool = []() {
+        dracua::windows::WorkerPoolConfig cfg{};
+        cfg.max_window_slots = kMaxWindowSlots;
+        cfg.max_quarantined_workers = static_cast<uint32_t>(kMaxQuarantinedWorkers);
+        cfg.default_timeout_ms = kUiaTimeoutMs;
+        cfg.watchdog_headroom_ms = kUiaTimeoutMs;
+        cfg.max_watchdog_ms = kMaxSnapshotWatchdogMs;
+        cfg.timeout_status = DRACUA_WINDOWS_ERR_WIN_UIA_TIMEOUT;
+        cfg.unresponsive_status = DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
+        cfg.internal_status = DRACUA_WINDOWS_ERR_INTERNAL;
+        return new WinUiaPool(cfg, init_uia_thread_context, uninit_uia_thread_context);
+    }();
+    return *pool;
+}
+
+INPUT make_modifier_key_input(uint16_t vk, bool key_up) {
+    INPUT in = {};
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = static_cast<WORD>(vk);
+    DWORD flags = 0;
+    if (vk == DRACUA_WIN_VK_LWIN) flags |= KEYEVENTF_EXTENDEDKEY;
+    if (key_up) flags |= KEYEVENTF_KEYUP;
+    in.ki.dwFlags = flags;
+    return in;
 }
 
 std::string control_type_name(CONTROLTYPEID ct) {
@@ -667,62 +605,107 @@ int32_t capture_via_wgc(HWND hwnd, uint32_t timeout_ms, std::vector<uint8_t> &ou
     /* Keep border enabled by default so we never raise a borderless consent prompt. */
     session.IsCursorCaptureEnabled(false);
 
-    std::mutex mu;
-    std::condition_variable cv;
-    bool got_frame = false;
-    int32_t capture_status = DRACUA_WINDOWS_ERR_CAPTURE_TIMEOUT;
+    struct WgcFrameState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool completed = false;
+        bool canceled = false;
+        int32_t status = DRACUA_WINDOWS_ERR_CAPTURE_TIMEOUT;
+        ComPtr<ID3D11Device> d3d_device;
+        ComPtr<ID3D11DeviceContext> d3d_ctx;
+        std::vector<uint8_t> bgra;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+    auto state = std::make_shared<WgcFrameState>();
+    state->d3d_device = d3d_device;
+    state->d3d_ctx = d3d_ctx;
 
-    auto token = pool.FrameArrived([&](auto const &sender, auto const &) {
-        auto frame = sender.TryGetNextFrame();
-        if (!frame) return;
-        auto surface = frame.Surface();
-        auto access =
-            surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-        ComPtr<ID3D11Texture2D> tex;
-        if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&tex)))) {
-            D3D11_TEXTURE2D_DESC desc = {};
-            tex->GetDesc(&desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            desc.MiscFlags = 0;
-            ComPtr<ID3D11Texture2D> staging;
-            if (SUCCEEDED(d3d_device->CreateTexture2D(&desc, nullptr, &staging))) {
-                d3d_ctx->CopyResource(staging.Get(), tex.Get());
-                D3D11_MAPPED_SUBRESOURCE mapped = {};
-                if (SUCCEEDED(d3d_ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                    uint32_t row_bytes = desc.Width * 4u;
-                    out_bgra.resize(static_cast<size_t>(row_bytes) * desc.Height);
-                    for (uint32_t r = 0; r < desc.Height; r++) {
-                        memcpy(out_bgra.data() + static_cast<size_t>(r) * row_bytes,
-                               static_cast<const uint8_t *>(mapped.pData) +
-                                   static_cast<size_t>(r) * mapped.RowPitch,
-                               row_bytes);
+    auto token = pool.FrameArrived([state](auto const &sender, auto const &) {
+        try {
+            {
+                std::lock_guard<std::mutex> lock(state->mu);
+                if (state->completed || state->canceled) return;
+            }
+            auto frame = sender.TryGetNextFrame();
+            if (!frame) return;
+            auto surface = frame.Surface();
+            auto access =
+                surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+            ComPtr<ID3D11Texture2D> tex;
+            std::vector<uint8_t> local_bgra;
+            uint32_t local_w = 0;
+            uint32_t local_h = 0;
+            int32_t local_status = DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+            if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&tex)))) {
+                D3D11_TEXTURE2D_DESC desc = {};
+                tex->GetDesc(&desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                desc.MiscFlags = 0;
+                ComPtr<ID3D11Texture2D> staging;
+                if (SUCCEEDED(state->d3d_device->CreateTexture2D(&desc, nullptr, &staging))) {
+                    state->d3d_ctx->CopyResource(staging.Get(), tex.Get());
+                    D3D11_MAPPED_SUBRESOURCE mapped = {};
+                    if (SUCCEEDED(
+                            state->d3d_ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                        uint32_t row_bytes = desc.Width * 4u;
+                        local_bgra.resize(static_cast<size_t>(row_bytes) * desc.Height);
+                        for (uint32_t r = 0; r < desc.Height; r++) {
+                            memcpy(local_bgra.data() + static_cast<size_t>(r) * row_bytes,
+                                   static_cast<const uint8_t *>(mapped.pData) +
+                                       static_cast<size_t>(r) * mapped.RowPitch,
+                                   row_bytes);
+                        }
+                        state->d3d_ctx->Unmap(staging.Get(), 0);
+                        local_w = desc.Width;
+                        local_h = desc.Height;
+                        local_status = DRACUA_WINDOWS_OK;
                     }
-                    d3d_ctx->Unmap(staging.Get(), 0);
-                    *out_w = desc.Width;
-                    *out_h = desc.Height;
-                    capture_status = DRACUA_WINDOWS_OK;
                 }
             }
+            {
+                std::lock_guard<std::mutex> lock(state->mu);
+                if (!state->completed && !state->canceled) {
+                    state->bgra = std::move(local_bgra);
+                    state->width = local_w;
+                    state->height = local_h;
+                    state->status = local_status;
+                    state->completed = true;
+                }
+            }
+            state->cv.notify_one();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(state->mu);
+            if (!state->completed && !state->canceled) {
+                state->status = DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+                state->completed = true;
+            }
+            state->cv.notify_one();
         }
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            got_frame = true;
-        }
-        cv.notify_one();
     });
 
     session.StartCapture();
+    int32_t final_status = DRACUA_WINDOWS_ERR_CAPTURE_TIMEOUT;
     {
-        std::unique_lock<std::mutex> lock(mu);
-        cv.wait_for(lock, std::chrono::milliseconds(timeout_ms == 0 ? 5000u : timeout_ms),
-                    [&]() { return got_frame; });
+        std::unique_lock<std::mutex> lock(state->mu);
+        state->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms == 0 ? 5000u : timeout_ms),
+                           [&state]() { return state->completed; });
+        if (state->completed && state->status == DRACUA_WINDOWS_OK) {
+            out_bgra = std::move(state->bgra);
+            *out_w = state->width;
+            *out_h = state->height;
+            final_status = DRACUA_WINDOWS_OK;
+        } else {
+            state->canceled = true;
+            final_status = state->completed ? state->status : DRACUA_WINDOWS_ERR_CAPTURE_TIMEOUT;
+        }
     }
     pool.FrameArrived(token);
     session.Close();
     pool.Close();
-    return capture_status;
+    return final_status;
 }
 
 int32_t capture_via_print_window(HWND hwnd, std::vector<uint8_t> &out_bgra, uint32_t *out_w,
@@ -780,670 +763,838 @@ int32_t dracua_windows_abi_version(void) { return DRACUA_WINDOWS_ABI_VERSION; }
 
 int32_t dracua_windows_doctor_probe(dracua_windows_doctor_t *out, uint8_t *app_buf, size_t app_cap,
                                     uint64_t *app_len) {
-    ensure_dpi_awareness();
-    if (!out || !app_len) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    try {
+        ensure_dpi_awareness();
+        if (!out || !app_len) return DRACUA_WINDOWS_ERR_INVALID_ARG;
 
-    memset(out, 0, sizeof(*out));
-    out->accessibility_scope = 3; /* not_applicable */
-    out->screen_recording = 3;    /* not_applicable */
-    out->direct_capture = 3;      /* not_applicable */
-    out->codesign_kind = 0;       /* unknown */
-    out->uia_available = 1;
-    out->wgc_available =
-        winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported() ? 1 : 0;
-    out->wgc_borderless_available = 0;
-    out->reserved = 0;
+        memset(out, 0, sizeof(*out));
+        out->accessibility_scope = 3; /* not_applicable */
+        out->screen_recording = 3;    /* not_applicable */
+        out->direct_capture = 3;      /* not_applicable */
+        out->codesign_kind = 0;       /* unknown */
+        out->uia_available = 1;
+        out->wgc_available =
+            winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported() ? 1 : 0;
+        out->wgc_borderless_available = 0;
+        out->reserved = 0;
 
-    wchar_t path_buf[MAX_PATH] = {};
-    DWORD n = GetModuleFileNameW(nullptr, path_buf, MAX_PATH);
-    std::string app = wide_to_utf8(path_buf, static_cast<int>(n));
-    return dracua_win_copy_utf8_buf(reinterpret_cast<const uint8_t *>(app.data()), app.size(),
-                                    app_buf, app_cap, app_len);
+        wchar_t path_buf[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameW(nullptr, path_buf, MAX_PATH);
+        std::string app = wide_to_utf8(path_buf, static_cast<int>(n));
+        return dracua_win_copy_utf8_buf(reinterpret_cast<const uint8_t *>(app.data()), app.size(),
+                                        app_buf, app_cap, app_len);
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
+    }
 }
 
 int32_t dracua_windows_list_displays(dracua_windows_display_t *out, size_t cap,
                                      uint64_t *out_count) {
-    if (!out_count) return DRACUA_WINDOWS_ERR_INVALID_ARG;
-    auto list = enumerate_displays();
-    *out_count = static_cast<uint64_t>(list.size());
-    size_t to_copy = std::min(cap, list.size());
-    if (to_copy > 0) {
-        if (!out) return DRACUA_WINDOWS_ERR_INVALID_ARG;
-        memcpy(out, list.data(), to_copy * sizeof(dracua_windows_display_t));
+    try {
+        if (!out_count) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        auto list = enumerate_displays();
+        *out_count = static_cast<uint64_t>(list.size());
+        size_t to_copy = std::min(cap, list.size());
+        if (to_copy > 0) {
+            if (!out) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+            memcpy(out, list.data(), to_copy * sizeof(dracua_windows_display_t));
+        }
+        return list.size() > cap ? DRACUA_WINDOWS_ERR_BUFFER_TOO_SMALL : DRACUA_WINDOWS_OK;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
     }
-    return list.size() > cap ? DRACUA_WINDOWS_ERR_BUFFER_TOO_SMALL : DRACUA_WINDOWS_OK;
 }
 
 int32_t dracua_windows_list_windows_json(uint32_t include_offscreen, uint8_t *json_buf,
                                          size_t json_cap, uint64_t *bytes_written) {
-    ensure_dpi_awareness();
-    if (!bytes_written) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    try {
+        ensure_dpi_awareness();
+        if (!bytes_written) return DRACUA_WINDOWS_ERR_INVALID_ARG;
 
-    auto displays = enumerate_displays();
-    struct WalkCtx {
-        uint32_t flags;
-        const std::vector<dracua_windows_display_t> *displays;
-        std::string json;
-        bool first = true;
-    } ctx{include_offscreen, &displays, "[", true};
+        auto displays = enumerate_displays();
+        struct WalkCtx {
+            uint32_t flags;
+            const std::vector<dracua_windows_display_t> *displays;
+            std::string json;
+            bool first = true;
+        } ctx{include_offscreen, &displays, "[", true};
 
-    EnumWindows(
-        [](HWND hwnd, LPARAM lparam) -> BOOL {
-            auto *c = reinterpret_cast<WalkCtx *>(lparam);
-            BOOL visible = IsWindowVisible(hwnd);
-            DWORD cloaked = 0;
-            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-            bool on_screen = (visible != FALSE) && (cloaked == 0) && !IsIconic(hwnd);
-            if (!on_screen && (c->flags & DRACUA_WINDOWS_WINDOWS_OFFSCREEN) == 0) {
-                return TRUE;
-            }
-
-            RECT rc = {};
-            if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
-                if (!GetWindowRect(hwnd, &rc)) return TRUE;
-            }
-            int w = rc.right - rc.left;
-            int h = rc.bottom - rc.top;
-            if (w <= 0 || h <= 0) return TRUE;
-
-            DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            if (pid == 0) return TRUE;
-
-            std::string exe_path;
-            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (proc) {
-                wchar_t pbuf[MAX_PATH] = {};
-                DWORD plen = MAX_PATH;
-                if (QueryFullProcessImageNameW(proc, 0, pbuf, &plen)) {
-                    exe_path = wide_to_utf8(pbuf, static_cast<int>(plen));
+        EnumWindows(
+            [](HWND hwnd, LPARAM lparam) -> BOOL {
+                auto *c = reinterpret_cast<WalkCtx *>(lparam);
+                BOOL visible = IsWindowVisible(hwnd);
+                DWORD cloaked = 0;
+                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+                bool on_screen = (visible != FALSE) && (cloaked == 0) && !IsIconic(hwnd);
+                if (!on_screen && (c->flags & DRACUA_WINDOWS_WINDOWS_OFFSCREEN) == 0) {
+                    return TRUE;
                 }
-                CloseHandle(proc);
-            }
 
-            wchar_t tbuf[512] = {};
-            int tlen = GetWindowTextW(hwnd, tbuf, 512);
-            std::string title = wide_to_utf8(tbuf, tlen);
+                RECT rc = {};
+                if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc,
+                                                 sizeof(rc)))) {
+                    if (!GetWindowRect(hwnd, &rc)) return TRUE;
+                }
+                int w = rc.right - rc.left;
+                int h = rc.bottom - rc.top;
+                if (w <= 0 || h <= 0) return TRUE;
 
-            uint32_t display_id = 0;
-            size_t idx = 0;
-            double cx = static_cast<double>(rc.left) + static_cast<double>(w) * 0.5;
-            double cy = static_cast<double>(rc.top) + static_cast<double>(h) * 0.5;
-            if (dracua_win_find_display_for_phys_point(c->displays->data(), c->displays->size(), cx,
-                                                       cy, &idx) == DRACUA_WINDOWS_OK) {
-                display_id = (*c->displays)[idx].display_id;
-            }
+                DWORD pid = 0;
+                GetWindowThreadProcessId(hwnd, &pid);
+                if (pid == 0) return TRUE;
 
-            if (!c->first) c->json.push_back(',');
-            c->first = false;
-            char head[256];
-            snprintf(head, sizeof(head),
-                     "{\"window_id\":%llu,\"pid\":%lu,\"layer\":0,\"display_id\":%u,"
-                     "\"is_on_screen\":%s,\"x\":%ld,\"y\":%ld,\"width\":%d,\"height\":%d,"
-                     "\"bundle_id\":",
-                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd)),
-                     static_cast<unsigned long>(pid), display_id, on_screen ? "true" : "false",
-                     rc.left, rc.top, w, h);
-            c->json.append(head);
-            json_append_escaped(c->json, exe_path);
-            c->json.append(",\"title\":");
-            json_append_escaped(c->json, title);
-            c->json.push_back('}');
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&ctx));
+                std::string exe_path;
+                HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (proc) {
+                    wchar_t pbuf[MAX_PATH] = {};
+                    DWORD plen = MAX_PATH;
+                    if (QueryFullProcessImageNameW(proc, 0, pbuf, &plen)) {
+                        exe_path = wide_to_utf8(pbuf, static_cast<int>(plen));
+                    }
+                    CloseHandle(proc);
+                }
 
-    ctx.json.push_back(']');
-    return dracua_win_copy_utf8_buf(reinterpret_cast<const uint8_t *>(ctx.json.data()),
-                                    ctx.json.size(), json_buf, json_cap, bytes_written);
+                wchar_t tbuf[512] = {};
+                int tlen = GetWindowTextW(hwnd, tbuf, 512);
+                std::string title = wide_to_utf8(tbuf, tlen);
+
+                uint32_t display_id = 0;
+                size_t idx = 0;
+                double cx = static_cast<double>(rc.left) + static_cast<double>(w) * 0.5;
+                double cy = static_cast<double>(rc.top) + static_cast<double>(h) * 0.5;
+                if (dracua_win_find_display_for_phys_point(c->displays->data(), c->displays->size(),
+                                                           cx, cy, &idx) == DRACUA_WINDOWS_OK) {
+                    display_id = (*c->displays)[idx].display_id;
+                }
+
+                if (!c->first) c->json.push_back(',');
+                c->first = false;
+                char head[256];
+                snprintf(head, sizeof(head),
+                         "{\"window_id\":%llu,\"pid\":%lu,\"layer\":0,\"display_id\":%u,"
+                         "\"is_on_screen\":%s,\"x\":%ld,\"y\":%ld,\"width\":%d,\"height\":%d,"
+                         "\"bundle_id\":",
+                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd)),
+                         static_cast<unsigned long>(pid), display_id, on_screen ? "true" : "false",
+                         rc.left, rc.top, w, h);
+                c->json.append(head);
+                json_append_escaped(c->json, exe_path);
+                c->json.append(",\"title\":");
+                json_append_escaped(c->json, title);
+                c->json.push_back('}');
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&ctx));
+
+        ctx.json.push_back(']');
+        return dracua_win_copy_utf8_buf(reinterpret_cast<const uint8_t *>(ctx.json.data()),
+                                        ctx.json.size(), json_buf, json_cap, bytes_written);
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
+    }
 }
 
 int32_t dracua_windows_frontmost_pid(int32_t *out_pid) {
-    if (!out_pid) return DRACUA_WINDOWS_ERR_INVALID_ARG;
-    HWND fg = GetForegroundWindow();
-    if (!fg) {
-        *out_pid = 0;
-        return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+    try {
+        if (!out_pid) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        HWND fg = GetForegroundWindow();
+        if (!fg) {
+            *out_pid = 0;
+            return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        }
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        *out_pid = static_cast<int32_t>(pid);
+        return DRACUA_WINDOWS_OK;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
     }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    *out_pid = static_cast<int32_t>(pid);
-    return DRACUA_WINDOWS_OK;
 }
 
 int32_t dracua_windows_ax_snapshot_json(const dracua_windows_ax_req_t *req,
                                         dracua_windows_ax_stats_t *stats, uint8_t *json_buf,
                                         size_t json_cap) {
-    ensure_dpi_awareness();
-    if (!req || !stats || req->pid <= 0 || req->window_id == 0 || req->node_budget == 0 ||
-        req->time_budget_ms == 0) {
-        return DRACUA_WINDOWS_ERR_INVALID_ARG;
-    }
-    memset(stats, 0, sizeof(*stats));
+    try {
+        ensure_dpi_awareness();
+        if (!req || !stats || req->pid <= 0 || req->window_id == 0 || req->node_budget == 0 ||
+            req->time_budget_ms == 0) {
+            return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        }
+        memset(stats, 0, sizeof(*stats));
 
-    int32_t desk_status = check_live_desktop_state();
-    if (desk_status != DRACUA_WINDOWS_OK) return desk_status;
-    int32_t uipi_status = check_target_uipi(static_cast<DWORD>(req->pid));
-    if (uipi_status != DRACUA_WINDOWS_OK) return uipi_status;
+        int32_t desk_status = check_live_desktop_state();
+        if (desk_status != DRACUA_WINDOWS_OK) return desk_status;
+        int32_t uipi_status = check_target_uipi(static_cast<DWORD>(req->pid));
+        if (uipi_status != DRACUA_WINDOWS_OK) return uipi_status;
 
-    auto slot = acquire_slot(req->pid, req->window_id);
-    if (!slot) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
+        auto slot = uia_worker_pool().acquire_slot(req->pid, req->window_id);
+        if (!slot) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
 
-    std::string out_json;
-    uint32_t timeout = std::min<uint32_t>(req->time_budget_ms, kUiaTimeoutMs);
-    int32_t status = slot->run_with_watchdog(
-        [&](IUIAutomation2 *uia, IUIAutomationCacheRequest *cache_req,
-            std::unordered_map<uint64_t, CachedElementEntry> &live) -> int32_t {
-            auto start = std::chrono::steady_clock::now();
-            HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(req->window_id));
-            if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        auto budgets = dracua::windows::compute_snapshot_budgets(
+            req->time_budget_ms, kUiaTimeoutMs, kMaxSnapshotWatchdogMs);
 
-            ComPtr<IUIAutomationElement> root;
-            if (FAILED(uia->ElementFromHandleBuildCache(hwnd, cache_req, &root)) || !root) {
-                return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
-            }
+        struct SnapshotJobState {
+            uint64_t window_id = 0;
+            uint32_t node_budget = 0;
+            uint32_t depth_budget = 0;
+            uint32_t walk_budget_ms = 0;
+            uint64_t epoch = 0;
+            std::string out_json;
+            dracua_windows_ax_stats_t stats = {};
+        };
+        auto job_state = std::make_shared<SnapshotJobState>();
+        job_state->window_id = req->window_id;
+        job_state->node_budget = req->node_budget;
+        job_state->depth_budget = req->depth_budget;
+        job_state->walk_budget_ms = budgets.walk_budget_ms;
+        job_state->epoch = slot->epoch();
 
-            live.clear();
-            struct QueueNode {
-                ComPtr<IUIAutomationElement> el;
-                int64_t parent_idx;
-                uint32_t depth;
-            };
-            std::deque<QueueNode> q;
-            q.push_back({root, -1, 0});
+        int32_t status = slot->run_job(
+            job_state,
+            [](UiaThreadContext &ctx, SnapshotJobState &st) -> int32_t {
+                if (!ctx.uia || !ctx.req) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
 
-            out_json = "[";
-            uint32_t visited = 0;
-            uint32_t trunc_reason = DRACUA_WINDOWS_TRUNCATED_NONE;
-            std::unordered_map<uint64_t, uint32_t> twin_counts;
+                auto start = std::chrono::steady_clock::now();
+                HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(st.window_id));
+                if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
 
-            while (!q.empty()) {
-                auto elapsed = static_cast<uint32_t>(
+                ComPtr<IUIAutomationElement> root;
+                if (FAILED(ctx.uia->ElementFromHandleBuildCache(hwnd, ctx.req.Get(), &root)) ||
+                    !root) {
+                    return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
+                }
+
+                ctx.live_elements.clear();
+                struct QueueNode {
+                    ComPtr<IUIAutomationElement> el;
+                    int64_t parent_idx;
+                    uint32_t depth;
+                };
+                std::deque<QueueNode> q;
+                q.push_back({root, -1, 0});
+
+                st.out_json = "[";
+                uint32_t visited = 0;
+                uint32_t trunc_reason = DRACUA_WINDOWS_TRUNCATED_NONE;
+                std::unordered_map<uint64_t, uint32_t> twin_counts;
+
+                while (!q.empty()) {
+                    auto elapsed = static_cast<uint32_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count());
+                    if (elapsed >= st.walk_budget_ms) {
+                        trunc_reason = DRACUA_WINDOWS_TRUNCATED_TIME;
+                        break;
+                    }
+                    if (visited >= st.node_budget) {
+                        trunc_reason = DRACUA_WINDOWS_TRUNCATED_NODES;
+                        break;
+                    }
+
+                    QueueNode cur = std::move(q.front());
+                    q.pop_front();
+
+                    CONTROLTYPEID ct = 0;
+                    cur.el->get_CachedControlType(&ct);
+                    BSTR bname = nullptr;
+                    cur.el->get_CachedName(&bname);
+                    std::string name = bname ? wide_to_utf8(bname) : std::string();
+                    if (bname) SysFreeString(bname);
+
+                    BSTR baid = nullptr;
+                    cur.el->get_CachedAutomationId(&baid);
+                    std::string aid = baid ? wide_to_utf8(baid) : std::string();
+                    if (baid) SysFreeString(baid);
+
+                    BOOL is_pwd = FALSE;
+                    cur.el->get_CachedIsPassword(&is_pwd);
+                    BOOL enabled = TRUE;
+                    cur.el->get_CachedIsEnabled(&enabled);
+                    BOOL focused = FALSE;
+                    cur.el->get_CachedHasKeyboardFocus(&focused);
+                    RECT bounds = {};
+                    bool has_bounds = SUCCEEDED(cur.el->get_CachedBoundingRectangle(&bounds));
+
+                    SAFEARRAY *rid_arr = nullptr;
+                    std::vector<int32_t> rid_vec;
+                    if (SUCCEEDED(cur.el->GetRuntimeId(&rid_arr)) && rid_arr) {
+                        LONG lb = 0, ub = -1;
+                        SafeArrayGetLBound(rid_arr, 1, &lb);
+                        SafeArrayGetUBound(rid_arr, 1, &ub);
+                        int32_t *raw = nullptr;
+                        if (ub >= lb &&
+                            SUCCEEDED(
+                                SafeArrayAccessData(rid_arr, reinterpret_cast<void **>(&raw)))) {
+                            rid_vec.assign(raw, raw + (ub - lb + 1));
+                            SafeArrayUnaccessData(rid_arr);
+                        }
+                        SafeArrayDestroy(rid_arr);
+                    }
+
+                    uint64_t base_hash = dracua_win_hash_runtime_id(
+                        st.epoch, rid_vec.data(), rid_vec.size(), 0);
+                    uint32_t twin = twin_counts[base_hash]++;
+                    uint64_t eid = dracua_win_hash_runtime_id(
+                        st.epoch, rid_vec.data(), rid_vec.size(), twin);
+                    ctx.live_elements[eid] = {cur.el, ct, aid, name};
+
+                    int32_t redact = dracua_win_should_redact_uia_element(
+                        is_pwd ? 1 : 0, static_cast<int32_t>(ct), name.c_str(), aid.c_str());
+
+                    bool has_value = false;
+                    bool val_truncated = false;
+                    std::string value_str;
+                    if (redact) {
+                        has_value = true;
+                        value_str = "[redacted]";
+                    } else {
+                        VARIANT vval = {};
+                        if (SUCCEEDED(
+                                cur.el->GetCachedPropertyValue(UIA_ValueValuePropertyId, &vval))) {
+                            if (vval.vt == VT_BSTR && vval.bstrVal) {
+                                has_value = true;
+                                value_str = truncate_utf8(
+                                    wide_to_utf8(vval.bstrVal), kMaxValueBytes, &val_truncated);
+                            }
+                            VariantClear(&vval);
+                        }
+                    }
+
+                    if (visited > 0) st.out_json.push_back(',');
+                    char prefix[192];
+                    if (cur.parent_idx < 0) {
+                        snprintf(
+                            prefix, sizeof(prefix),
+                            "{\"index\":%u,\"parent\":null,\"element_id\":%llu,\"depth\":%u,\"role\":",
+                            visited, static_cast<unsigned long long>(eid), cur.depth);
+                    } else {
+                        snprintf(
+                            prefix, sizeof(prefix),
+                            "{\"index\":%u,\"parent\":%lld,\"element_id\":%llu,\"depth\":%u,\"role\":",
+                            visited, static_cast<long long>(cur.parent_idx),
+                            static_cast<unsigned long long>(eid), cur.depth);
+                    }
+                    st.out_json.append(prefix);
+                    json_append_escaped(st.out_json, control_type_name(ct));
+                    if (!name.empty()) {
+                        st.out_json.append(",\"title\":");
+                        json_append_escaped(st.out_json, name);
+                    }
+                    if (!aid.empty()) {
+                        st.out_json.append(",\"identifier\":");
+                        json_append_escaped(st.out_json, aid);
+                    }
+                    st.out_json.append(enabled ? ",\"enabled\":true" : ",\"enabled\":false");
+                    st.out_json.append(focused ? ",\"focused\":true" : ",\"focused\":false");
+                    if (has_bounds) {
+                        char rbuf[160];
+                        snprintf(rbuf, sizeof(rbuf),
+                                 ",\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld", bounds.left,
+                                 bounds.top, bounds.right - bounds.left,
+                                 bounds.bottom - bounds.top);
+                        st.out_json.append(rbuf);
+                    }
+                    if (has_value) {
+                        st.out_json.append(",\"value\":");
+                        json_append_escaped(st.out_json, value_str);
+                        if (val_truncated) st.out_json.append(",\"value_truncated\":true");
+                        if (redact) st.out_json.append(",\"value_redacted\":true");
+                    }
+                    st.out_json.append(",\"actions\":[]}");
+
+                    uint32_t my_idx = visited++;
+                    if (cur.depth < st.depth_budget) {
+                        ComPtr<IUIAutomationElementArray> children;
+                        if (SUCCEEDED(cur.el->GetCachedChildren(&children)) && children) {
+                            int len = 0;
+                            children->get_Length(&len);
+                            for (int i = 0; i < len; i++) {
+                                ComPtr<IUIAutomationElement> child;
+                                if (SUCCEEDED(children->GetElement(i, &child)) && child) {
+                                    q.push_back(
+                                        {child, static_cast<int64_t>(my_idx), cur.depth + 1});
+                                }
+                            }
+                        }
+                    } else {
+                        ComPtr<IUIAutomationElementArray> children;
+                        int len = 0;
+                        if (SUCCEEDED(cur.el->GetCachedChildren(&children)) && children &&
+                            SUCCEEDED(children->get_Length(&len)) && len > 0) {
+                            trunc_reason = DRACUA_WINDOWS_TRUNCATED_DEPTH;
+                        }
+                    }
+                }
+
+                st.out_json.push_back(']');
+                st.stats.nodes_visited = visited;
+                st.stats.nodes_pending = static_cast<uint32_t>(q.size());
+                st.stats.truncated = trunc_reason != DRACUA_WINDOWS_TRUNCATED_NONE ? 1u : 0u;
+                st.stats.truncation_reason = trunc_reason;
+                st.stats.elapsed_ms = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)
                         .count());
-                if (elapsed >= req->time_budget_ms) {
-                    trunc_reason = DRACUA_WINDOWS_TRUNCATED_TIME;
-                    break;
-                }
-                if (visited >= req->node_budget) {
-                    trunc_reason = DRACUA_WINDOWS_TRUNCATED_NODES;
-                    break;
-                }
+                return DRACUA_WINDOWS_OK;
+            },
+            budgets.watchdog_ms);
 
-                QueueNode cur = std::move(q.front());
-                q.pop_front();
+        if (status != DRACUA_WINDOWS_OK) return status;
 
-                CONTROLTYPEID ct = 0;
-                cur.el->get_CachedControlType(&ct);
-                BSTR bname = nullptr;
-                cur.el->get_CachedName(&bname);
-                std::string name = bname ? wide_to_utf8(bname) : std::string();
-                if (bname) SysFreeString(bname);
-
-                BSTR baid = nullptr;
-                cur.el->get_CachedAutomationId(&baid);
-                std::string aid = baid ? wide_to_utf8(baid) : std::string();
-                if (baid) SysFreeString(baid);
-
-                BOOL is_pwd = FALSE;
-                cur.el->get_CachedIsPassword(&is_pwd);
-                BOOL enabled = TRUE;
-                cur.el->get_CachedIsEnabled(&enabled);
-                BOOL focused = FALSE;
-                cur.el->get_CachedHasKeyboardFocus(&focused);
-                RECT bounds = {};
-                bool has_bounds = SUCCEEDED(cur.el->get_CachedBoundingRectangle(&bounds));
-
-                SAFEARRAY *rid_arr = nullptr;
-                std::vector<int32_t> rid_vec;
-                if (SUCCEEDED(cur.el->GetRuntimeId(&rid_arr)) && rid_arr) {
-                    LONG lb = 0, ub = -1;
-                    SafeArrayGetLBound(rid_arr, 1, &lb);
-                    SafeArrayGetUBound(rid_arr, 1, &ub);
-                    int32_t *raw = nullptr;
-                    if (ub >= lb && SUCCEEDED(SafeArrayAccessData(rid_arr, reinterpret_cast<void **>(&raw)))) {
-                        rid_vec.assign(raw, raw + (ub - lb + 1));
-                        SafeArrayUnaccessData(rid_arr);
-                    }
-                    SafeArrayDestroy(rid_arr);
-                }
-
-                uint64_t base_hash =
-                    dracua_win_hash_runtime_id(slot->epoch, rid_vec.data(), rid_vec.size(), 0);
-                uint32_t twin = twin_counts[base_hash]++;
-                uint64_t eid =
-                    dracua_win_hash_runtime_id(slot->epoch, rid_vec.data(), rid_vec.size(), twin);
-                live[eid] = {cur.el, ct, aid, name};
-
-                int32_t redact = dracua_win_should_redact_uia_element(
-                    is_pwd ? 1 : 0, static_cast<int32_t>(ct), name.c_str(), aid.c_str());
-
-                bool has_value = false;
-                bool val_truncated = false;
-                std::string value_str;
-                if (redact) {
-                    has_value = true;
-                    value_str = "[redacted]";
-                } else {
-                    VARIANT vval = {};
-                    if (SUCCEEDED(cur.el->GetCachedPropertyValue(UIA_ValueValuePropertyId, &vval))) {
-                        if (vval.vt == VT_BSTR && vval.bstrVal) {
-                            has_value = true;
-                            value_str =
-                                truncate_utf8(wide_to_utf8(vval.bstrVal), kMaxValueBytes, &val_truncated);
-                        }
-                        VariantClear(&vval);
-                    }
-                }
-
-                if (visited > 0) out_json.push_back(',');
-                char prefix[192];
-                if (cur.parent_idx < 0) {
-                    snprintf(prefix, sizeof(prefix),
-                             "{\"index\":%u,\"parent\":null,\"element_id\":%llu,\"depth\":%u,\"role\":",
-                             visited, static_cast<unsigned long long>(eid), cur.depth);
-                } else {
-                    snprintf(prefix, sizeof(prefix),
-                             "{\"index\":%u,\"parent\":%lld,\"element_id\":%llu,\"depth\":%u,\"role\":",
-                             visited, static_cast<long long>(cur.parent_idx),
-                             static_cast<unsigned long long>(eid), cur.depth);
-                }
-                out_json.append(prefix);
-                json_append_escaped(out_json, control_type_name(ct));
-                if (!name.empty()) {
-                    out_json.append(",\"title\":");
-                    json_append_escaped(out_json, name);
-                }
-                if (!aid.empty()) {
-                    out_json.append(",\"identifier\":");
-                    json_append_escaped(out_json, aid);
-                }
-                out_json.append(enabled ? ",\"enabled\":true" : ",\"enabled\":false");
-                out_json.append(focused ? ",\"focused\":true" : ",\"focused\":false");
-                if (has_bounds) {
-                    char rbuf[160];
-                    snprintf(rbuf, sizeof(rbuf), ",\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld",
-                             bounds.left, bounds.top, bounds.right - bounds.left,
-                             bounds.bottom - bounds.top);
-                    out_json.append(rbuf);
-                }
-                if (has_value) {
-                    out_json.append(",\"value\":");
-                    json_append_escaped(out_json, value_str);
-                    if (val_truncated) out_json.append(",\"value_truncated\":true");
-                    if (redact) out_json.append(",\"value_redacted\":true");
-                }
-                out_json.append(",\"actions\":[]}");
-
-                uint32_t my_idx = visited++;
-                if (cur.depth < req->depth_budget) {
-                    ComPtr<IUIAutomationElementArray> children;
-                    if (SUCCEEDED(cur.el->GetCachedChildren(&children)) && children) {
-                        int len = 0;
-                        children->get_Length(&len);
-                        for (int i = 0; i < len; i++) {
-                            ComPtr<IUIAutomationElement> child;
-                            if (SUCCEEDED(children->GetElement(i, &child)) && child) {
-                                q.push_back({child, static_cast<int64_t>(my_idx), cur.depth + 1});
-                            }
-                        }
-                    }
-                } else {
-                    ComPtr<IUIAutomationElementArray> children;
-                    int len = 0;
-                    if (SUCCEEDED(cur.el->GetCachedChildren(&children)) && children &&
-                        SUCCEEDED(children->get_Length(&len)) && len > 0) {
-                        trunc_reason = DRACUA_WINDOWS_TRUNCATED_DEPTH;
-                    }
-                }
-            }
-
-            out_json.push_back(']');
-            stats->nodes_visited = visited;
-            stats->nodes_pending = static_cast<uint32_t>(q.size());
-            stats->truncated = trunc_reason != DRACUA_WINDOWS_TRUNCATED_NONE ? 1u : 0u;
-            stats->truncation_reason = trunc_reason;
-            stats->elapsed_ms = static_cast<uint32_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - start)
-                    .count());
-            return DRACUA_WINDOWS_OK;
-        },
-        timeout);
-
-    if (status != DRACUA_WINDOWS_OK) return status;
-
-    uint64_t written = 0;
-    int32_t copy_rc = dracua_win_copy_utf8_buf(reinterpret_cast<const uint8_t *>(out_json.data()),
-                                               out_json.size(), json_buf, json_cap, &written);
-    stats->bytes_written = static_cast<uint32_t>(written);
-    return copy_rc;
+        *stats = job_state->stats;
+        uint64_t written = 0;
+        int32_t copy_rc = dracua_win_copy_utf8_buf(
+            reinterpret_cast<const uint8_t *>(job_state->out_json.data()),
+            job_state->out_json.size(), json_buf, json_cap, &written);
+        stats->bytes_written = static_cast<uint32_t>(written);
+        return copy_rc;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
+    }
 }
 
 int32_t dracua_windows_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *action_utf8,
                                   size_t action_len, const uint8_t *value_utf8, size_t value_len,
                                   uint64_t element_id, int32_t *out_ax_error) {
-    ensure_dpi_awareness();
-    if (out_ax_error) *out_ax_error = 0;
-    if (pid <= 0 || window_id == 0 || !action_utf8 || action_len == 0 || element_id == 0) {
-        return DRACUA_WINDOWS_ERR_INVALID_ARG;
-    }
+    try {
+        ensure_dpi_awareness();
+        if (out_ax_error) *out_ax_error = 0;
+        if (pid <= 0 || window_id == 0 || !action_utf8 || action_len == 0 || element_id == 0) {
+            return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        }
 
-    int32_t desk_status = check_live_desktop_state();
-    if (desk_status != DRACUA_WINDOWS_OK) return desk_status;
-    int32_t uipi_status = check_target_uipi(static_cast<DWORD>(pid));
-    if (uipi_status != DRACUA_WINDOWS_OK) return uipi_status;
-
-    auto slot = acquire_slot(pid, window_id);
-    if (!slot) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
-
-    std::string action(reinterpret_cast<const char *>(action_utf8), action_len);
-    std::wstring wvalue = utf8_to_wide(value_utf8, value_len);
-
-    return slot->run_with_watchdog(
-        [&](IUIAutomation2 *uia, IUIAutomationCacheRequest *,
-            std::unordered_map<uint64_t, CachedElementEntry> &live) -> int32_t {
-            auto it = live.find(element_id);
-            if (it == live.end()) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
-
-            ComPtr<IUIAutomationCacheRequest> check_req;
-            if (FAILED(uia->CreateCacheRequest(&check_req))) return DRACUA_WINDOWS_ERR_INTERNAL;
-            check_req->put_TreeScope(TreeScope_Element);
-            check_req->AddProperty(UIA_ControlTypePropertyId);
-            check_req->AddProperty(UIA_AutomationIdPropertyId);
-            check_req->AddProperty(UIA_NamePropertyId);
-
-            ComPtr<IUIAutomationElement> updated;
-            HRESULT hr = it->second.element->BuildUpdatedCache(check_req.Get(), &updated);
-            if (FAILED(hr) || !updated) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
-
-            CONTROLTYPEID ct = 0;
-            updated->get_CachedControlType(&ct);
-            if (ct != it->second.control_type) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
-
-            if (action == "set_value") {
-                ComPtr<IUIAutomationValuePattern> vp;
-                hr = it->second.element->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&vp));
-                if (FAILED(hr) || !vp) return DRACUA_WINDOWS_ERR_UNSUPPORTED;
-                BSTR bval = SysAllocStringLen(wvalue.data(), static_cast<UINT>(wvalue.size()));
-                hr = vp->SetValue(bval);
-                SysFreeString(bval);
-                if (out_ax_error) *out_ax_error = static_cast<int32_t>(hr);
-                return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_ACTION_FAILED;
-            }
-
-            ComPtr<IUIAutomationInvokePattern> ip;
-            hr = it->second.element->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&ip));
-            if (SUCCEEDED(hr) && ip) {
-                hr = ip->Invoke();
-                if (out_ax_error) *out_ax_error = static_cast<int32_t>(hr);
-                return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_ACTION_FAILED;
-            }
-
-            ComPtr<IUIAutomationTogglePattern> tp;
-            hr = it->second.element->GetCurrentPatternAs(UIA_TogglePatternId, IID_PPV_ARGS(&tp));
-            if (SUCCEEDED(hr) && tp) {
-                hr = tp->Toggle();
-                if (out_ax_error) *out_ax_error = static_cast<int32_t>(hr);
-                return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_ACTION_FAILED;
-            }
-
+        int32_t action_kind = dracua_win_classify_ax_action(action_utf8, action_len);
+        if (action_kind == DRACUA_WIN_ACTION_UNKNOWN) {
             return DRACUA_WINDOWS_ERR_UNSUPPORTED;
-        },
-        kUiaTimeoutMs);
+        }
+
+        int32_t desk_status = check_live_desktop_state();
+        if (desk_status != DRACUA_WINDOWS_OK) return desk_status;
+        int32_t uipi_status = check_target_uipi(static_cast<DWORD>(pid));
+        if (uipi_status != DRACUA_WINDOWS_OK) return uipi_status;
+
+        auto slot = uia_worker_pool().acquire_slot(pid, window_id);
+        if (!slot) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
+
+        struct PerformJobState {
+            uint64_t element_id = 0;
+            int32_t action_kind = DRACUA_WIN_ACTION_UNKNOWN;
+            std::wstring wvalue;
+            int32_t ax_error = 0;
+        };
+        auto job_state = std::make_shared<PerformJobState>();
+        job_state->element_id = element_id;
+        job_state->action_kind = action_kind;
+        job_state->wvalue = utf8_to_wide(value_utf8, value_len);
+
+        int32_t status = slot->run_job(
+            job_state,
+            [](UiaThreadContext &ctx, PerformJobState &st) -> int32_t {
+                if (!ctx.uia) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
+
+                auto it = ctx.live_elements.find(st.element_id);
+                if (it == ctx.live_elements.end()) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
+
+                ComPtr<IUIAutomationCacheRequest> check_req;
+                if (FAILED(ctx.uia->CreateCacheRequest(&check_req))) {
+                    return DRACUA_WINDOWS_ERR_INTERNAL;
+                }
+                check_req->put_TreeScope(TreeScope_Element);
+                check_req->AddProperty(UIA_ControlTypePropertyId);
+                check_req->AddProperty(UIA_AutomationIdPropertyId);
+                check_req->AddProperty(UIA_NamePropertyId);
+
+                ComPtr<IUIAutomationElement> updated;
+                HRESULT hr = it->second.element->BuildUpdatedCache(check_req.Get(), &updated);
+                if (FAILED(hr) || !updated) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
+
+                CONTROLTYPEID ct = 0;
+                updated->get_CachedControlType(&ct);
+                if (ct != it->second.control_type) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
+
+                switch (st.action_kind) {
+                    case DRACUA_WIN_ACTION_SET_VALUE: {
+                        ComPtr<IUIAutomationValuePattern> vp;
+                        hr = it->second.element->GetCurrentPatternAs(UIA_ValuePatternId,
+                                                                     IID_PPV_ARGS(&vp));
+                        if (FAILED(hr) || !vp) return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+                        BSTR bval = SysAllocStringLen(st.wvalue.data(),
+                                                      static_cast<UINT>(st.wvalue.size()));
+                        hr = vp->SetValue(bval);
+                        SysFreeString(bval);
+                        st.ax_error = static_cast<int32_t>(hr);
+                        return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                    }
+                    case DRACUA_WIN_ACTION_INVOKE: {
+                        ComPtr<IUIAutomationInvokePattern> ip;
+                        hr = it->second.element->GetCurrentPatternAs(UIA_InvokePatternId,
+                                                                     IID_PPV_ARGS(&ip));
+                        if (FAILED(hr) || !ip) return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+                        hr = ip->Invoke();
+                        st.ax_error = static_cast<int32_t>(hr);
+                        return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                    }
+                    case DRACUA_WIN_ACTION_TOGGLE: {
+                        ComPtr<IUIAutomationTogglePattern> tp;
+                        hr = it->second.element->GetCurrentPatternAs(UIA_TogglePatternId,
+                                                                     IID_PPV_ARGS(&tp));
+                        if (FAILED(hr) || !tp) return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+                        hr = tp->Toggle();
+                        st.ax_error = static_cast<int32_t>(hr);
+                        return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                    }
+                    case DRACUA_WIN_ACTION_PRESS: {
+                        ComPtr<IUIAutomationInvokePattern> ip;
+                        hr = it->second.element->GetCurrentPatternAs(UIA_InvokePatternId,
+                                                                     IID_PPV_ARGS(&ip));
+                        if (SUCCEEDED(hr) && ip) {
+                            hr = ip->Invoke();
+                            st.ax_error = static_cast<int32_t>(hr);
+                            return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK
+                                                 : DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                        }
+                        ComPtr<IUIAutomationTogglePattern> tp;
+                        hr = it->second.element->GetCurrentPatternAs(UIA_TogglePatternId,
+                                                                     IID_PPV_ARGS(&tp));
+                        if (SUCCEEDED(hr) && tp) {
+                            hr = tp->Toggle();
+                            st.ax_error = static_cast<int32_t>(hr);
+                            return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK
+                                                 : DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                        }
+                        return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+                    }
+                    case DRACUA_WIN_ACTION_FOCUS: {
+                        hr = it->second.element->SetFocus();
+                        st.ax_error = static_cast<int32_t>(hr);
+                        return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                    }
+                    default:
+                        return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+                }
+            },
+            kUiaTimeoutMs);
+
+        if (out_ax_error && status != DRACUA_WINDOWS_ERR_WIN_UIA_TIMEOUT) {
+            *out_ax_error = job_state->ax_error;
+        }
+        return status;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
+    }
 }
 
 int32_t dracua_windows_bg_event(int32_t pid, uint64_t window_id, uint32_t surface_kind,
                                 const dracua_windows_event_t *event, const uint8_t *text_utf8,
                                 size_t text_len) {
-    ensure_dpi_awareness();
-    if (pid <= 0 || window_id == 0 || !event) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    try {
+        ensure_dpi_awareness();
+        if (pid <= 0 || window_id == 0 || !event) return DRACUA_WINDOWS_ERR_INVALID_ARG;
 
-    int32_t is_click = (event->kind == DRACUA_WINDOWS_EVENT_MOUSE_CLICK) ? 1 : 0;
-    int32_t surf_rc =
-        dracua_win_bg_surface_allowed(surface_kind, is_click, event->local_x, event->local_y);
-    if (surf_rc != DRACUA_WINDOWS_OK) return surf_rc;
+        /* Rung 2 PostMessageW cannot hold modifiers reliably; refuse modified or unknown masks. */
+        int32_t mod_rc = dracua_win_validate_modifiers(event->modifiers, 1);
+        if (mod_rc != DRACUA_WINDOWS_OK) return mod_rc;
 
-    int32_t desk_rc = check_live_desktop_state();
-    if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
-    int32_t uipi_rc = check_target_uipi(static_cast<DWORD>(pid));
-    if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
+        int32_t is_click = (event->kind == DRACUA_WINDOWS_EVENT_MOUSE_CLICK) ? 1 : 0;
+        int32_t surf_rc =
+            dracua_win_bg_surface_allowed(surface_kind, is_click, event->local_x, event->local_y);
+        if (surf_rc != DRACUA_WINDOWS_OK) return surf_rc;
 
-    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
-    if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        int32_t desk_rc = check_live_desktop_state();
+        if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
+        int32_t uipi_rc = check_target_uipi(static_cast<DWORD>(pid));
+        if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
 
-    if (event->kind == DRACUA_WINDOWS_EVENT_MOUSE_CLICK) {
-        LPARAM lp = MAKELPARAM(static_cast<int16_t>(std::lround(event->local_x)),
-                               static_cast<int16_t>(std::lround(event->local_y)));
-        UINT down_msg = WM_LBUTTONDOWN;
-        UINT up_msg = WM_LBUTTONUP;
-        WPARAM wp = MK_LBUTTON;
-        if (event->button == 1) {
-            down_msg = WM_RBUTTONDOWN;
-            up_msg = WM_RBUTTONUP;
-            wp = MK_RBUTTON;
-        } else if (event->button == 2) {
-            down_msg = WM_MBUTTONDOWN;
-            up_msg = WM_MBUTTONUP;
-            wp = MK_MBUTTON;
-        }
-        uint32_t clicks = event->click_count == 0 ? 1u : event->click_count;
-        for (uint32_t i = 0; i < clicks; i++) {
-            if (!PostMessageW(hwnd, down_msg, wp, lp) || !PostMessageW(hwnd, up_msg, 0, lp)) {
-                return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+        HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
+        if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+
+        if (event->kind == DRACUA_WINDOWS_EVENT_MOUSE_CLICK) {
+            LPARAM lp = MAKELPARAM(static_cast<int16_t>(std::lround(event->local_x)),
+                                   static_cast<int16_t>(std::lround(event->local_y)));
+            UINT down_msg = WM_LBUTTONDOWN;
+            UINT up_msg = WM_LBUTTONUP;
+            WPARAM wp = MK_LBUTTON;
+            if (event->button == 1) {
+                down_msg = WM_RBUTTONDOWN;
+                up_msg = WM_RBUTTONUP;
+                wp = MK_RBUTTON;
+            } else if (event->button == 2) {
+                down_msg = WM_MBUTTONDOWN;
+                up_msg = WM_MBUTTONUP;
+                wp = MK_MBUTTON;
             }
-        }
-        return DRACUA_WINDOWS_OK;
-    }
-
-    if (event->kind == DRACUA_WINDOWS_EVENT_TEXT_UNICODE) {
-        std::wstring ws = utf8_to_wide(text_utf8, text_len);
-        for (wchar_t ch : ws) {
-            if (!PostMessageW(hwnd, WM_CHAR, static_cast<WPARAM>(ch), 1)) {
-                return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+            uint32_t clicks = event->click_count == 0 ? 1u : event->click_count;
+            for (uint32_t i = 0; i < clicks; i++) {
+                if (!PostMessageW(hwnd, down_msg, wp, lp) || !PostMessageW(hwnd, up_msg, 0, lp)) {
+                    return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                }
             }
+            return DRACUA_WINDOWS_OK;
         }
-        return DRACUA_WINDOWS_OK;
-    }
 
-    if (event->kind == DRACUA_WINDOWS_EVENT_KEY_CODE) {
-        uint32_t count = event->click_count == 0 ? 1u : event->click_count;
-        for (uint32_t i = 0; i < count; i++) {
-            if (!PostMessageW(hwnd, WM_KEYDOWN, static_cast<WPARAM>(event->button), 1) ||
-                !PostMessageW(hwnd, WM_KEYUP, static_cast<WPARAM>(event->button),
-                              (1u << 30) | (1u << 31) | 1u)) {
-                return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+        if (event->kind == DRACUA_WINDOWS_EVENT_TEXT_UNICODE) {
+            std::wstring ws = utf8_to_wide(text_utf8, text_len);
+            for (wchar_t ch : ws) {
+                if (!PostMessageW(hwnd, WM_CHAR, static_cast<WPARAM>(ch), 1)) {
+                    return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                }
             }
+            return DRACUA_WINDOWS_OK;
         }
-        return DRACUA_WINDOWS_OK;
-    }
 
-    return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+        if (event->kind == DRACUA_WINDOWS_EVENT_KEY_CODE) {
+            uint32_t count = event->click_count == 0 ? 1u : event->click_count;
+            for (uint32_t i = 0; i < count; i++) {
+                if (!PostMessageW(hwnd, WM_KEYDOWN, static_cast<WPARAM>(event->button), 1) ||
+                    !PostMessageW(hwnd, WM_KEYUP, static_cast<WPARAM>(event->button),
+                                  (1u << 30) | (1u << 31) | 1u)) {
+                    return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+                }
+            }
+            return DRACUA_WINDOWS_OK;
+        }
+
+        return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
+    }
 }
 
 int32_t dracua_windows_foreground_input(int32_t pid, uint64_t window_id,
                                         const dracua_windows_event_t *event,
                                         const uint8_t *text_utf8, size_t text_len) {
-    ensure_dpi_awareness();
-    if (pid <= 0 || window_id == 0 || !event) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    try {
+        ensure_dpi_awareness();
+        if (pid <= 0 || window_id == 0 || !event) return DRACUA_WINDOWS_ERR_INVALID_ARG;
 
-    int32_t desk_rc = check_live_desktop_state();
-    if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
-    int32_t uipi_rc = check_target_uipi(static_cast<DWORD>(pid));
-    if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
-
-    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
-    if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
-
-    SetForegroundWindow(hwnd);
-    if (GetForegroundWindow() != hwnd) return DRACUA_WINDOWS_ERR_NOT_IN_FRONT;
-
-    std::vector<INPUT> inputs;
-    if (event->kind == DRACUA_WINDOWS_EVENT_MOUSE_CLICK) {
-        int32_t abs_x = 0;
-        int32_t abs_y = 0;
-        int32_t rc = dracua_win_phys_to_virtual_desk_abs(
-            event->local_x, event->local_y, static_cast<double>(GetSystemMetrics(SM_XVIRTUALSCREEN)),
-            static_cast<double>(GetSystemMetrics(SM_YVIRTUALSCREEN)),
-            static_cast<double>(GetSystemMetrics(SM_CXVIRTUALSCREEN)),
-            static_cast<double>(GetSystemMetrics(SM_CYVIRTUALSCREEN)), &abs_x, &abs_y);
-        if (rc != DRACUA_WINDOWS_OK) return rc;
-
-        DWORD down_flag = MOUSEEVENTF_LEFTDOWN;
-        DWORD up_flag = MOUSEEVENTF_LEFTUP;
-        if (event->button == 1) {
-            down_flag = MOUSEEVENTF_RIGHTDOWN;
-            up_flag = MOUSEEVENTF_RIGHTUP;
-        } else if (event->button == 2) {
-            down_flag = MOUSEEVENTF_MIDDLEDOWN;
-            up_flag = MOUSEEVENTF_MIDDLEUP;
+        uint16_t mod_vks[4] = {};
+        size_t mod_count = 0;
+        int32_t mod_rc = dracua_win_modifier_vks(event->modifiers, mod_vks, &mod_count);
+        if (mod_rc != DRACUA_WINDOWS_OK) return mod_rc;
+        if (event->kind == DRACUA_WINDOWS_EVENT_TEXT_UNICODE && mod_count > 0) {
+            return DRACUA_WINDOWS_ERR_UNSUPPORTED;
         }
 
-        INPUT move = {};
-        move.type = INPUT_MOUSE;
-        move.mi.dx = abs_x;
-        move.mi.dy = abs_y;
-        move.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        inputs.push_back(move);
+        int32_t desk_rc = check_live_desktop_state();
+        if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
+        int32_t uipi_rc = check_target_uipi(static_cast<DWORD>(pid));
+        if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
 
-        uint32_t clicks = event->click_count == 0 ? 1u : event->click_count;
-        for (uint32_t i = 0; i < clicks; i++) {
-            INPUT down = move;
-            down.mi.dwFlags = down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-            INPUT up = move;
-            up.mi.dwFlags = up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-            inputs.push_back(down);
-            inputs.push_back(up);
+        HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
+        if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+
+        SetForegroundWindow(hwnd);
+        if (GetForegroundWindow() != hwnd) return DRACUA_WINDOWS_ERR_NOT_IN_FRONT;
+
+        std::vector<INPUT> inputs;
+        if (event->kind == DRACUA_WINDOWS_EVENT_MOUSE_CLICK) {
+            int32_t abs_x = 0;
+            int32_t abs_y = 0;
+            int32_t rc = dracua_win_phys_to_virtual_desk_abs(
+                event->local_x, event->local_y,
+                static_cast<double>(GetSystemMetrics(SM_XVIRTUALSCREEN)),
+                static_cast<double>(GetSystemMetrics(SM_YVIRTUALSCREEN)),
+                static_cast<double>(GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+                static_cast<double>(GetSystemMetrics(SM_CYVIRTUALSCREEN)), &abs_x, &abs_y);
+            if (rc != DRACUA_WINDOWS_OK) return rc;
+
+            DWORD down_flag = MOUSEEVENTF_LEFTDOWN;
+            DWORD up_flag = MOUSEEVENTF_LEFTUP;
+            if (event->button == 1) {
+                down_flag = MOUSEEVENTF_RIGHTDOWN;
+                up_flag = MOUSEEVENTF_RIGHTUP;
+            } else if (event->button == 2) {
+                down_flag = MOUSEEVENTF_MIDDLEDOWN;
+                up_flag = MOUSEEVENTF_MIDDLEUP;
+            }
+
+            INPUT move = {};
+            move.type = INPUT_MOUSE;
+            move.mi.dx = abs_x;
+            move.mi.dy = abs_y;
+            move.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            inputs.push_back(move);
+
+            for (size_t m = 0; m < mod_count; m++) {
+                inputs.push_back(make_modifier_key_input(mod_vks[m], false));
+            }
+
+            uint32_t clicks = event->click_count == 0 ? 1u : event->click_count;
+            for (uint32_t i = 0; i < clicks; i++) {
+                INPUT down = move;
+                down.mi.dwFlags = down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                INPUT up = move;
+                up.mi.dwFlags = up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                inputs.push_back(down);
+                inputs.push_back(up);
+            }
+
+            for (size_t m = mod_count; m > 0; m--) {
+                inputs.push_back(make_modifier_key_input(mod_vks[m - 1], true));
+            }
+        } else if (event->kind == DRACUA_WINDOWS_EVENT_TEXT_UNICODE) {
+            std::wstring ws = utf8_to_wide(text_utf8, text_len);
+            for (wchar_t ch : ws) {
+                INPUT down = {};
+                down.type = INPUT_KEYBOARD;
+                down.ki.wScan = static_cast<WORD>(ch);
+                down.ki.dwFlags = KEYEVENTF_UNICODE;
+                INPUT up = down;
+                up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                inputs.push_back(down);
+                inputs.push_back(up);
+            }
+        } else if (event->kind == DRACUA_WINDOWS_EVENT_KEY_CODE) {
+            for (size_t m = 0; m < mod_count; m++) {
+                inputs.push_back(make_modifier_key_input(mod_vks[m], false));
+            }
+
+            uint32_t count = event->click_count == 0 ? 1u : event->click_count;
+            for (uint32_t i = 0; i < count; i++) {
+                INPUT down = {};
+                down.type = INPUT_KEYBOARD;
+                down.ki.wVk = static_cast<WORD>(event->button);
+                INPUT up = down;
+                up.ki.dwFlags = KEYEVENTF_KEYUP;
+                inputs.push_back(down);
+                inputs.push_back(up);
+            }
+
+            for (size_t m = mod_count; m > 0; m--) {
+                inputs.push_back(make_modifier_key_input(mod_vks[m - 1], true));
+            }
+        } else {
+            return DRACUA_WINDOWS_ERR_UNSUPPORTED;
         }
-    } else if (event->kind == DRACUA_WINDOWS_EVENT_TEXT_UNICODE) {
-        std::wstring ws = utf8_to_wide(text_utf8, text_len);
-        for (wchar_t ch : ws) {
-            INPUT down = {};
-            down.type = INPUT_KEYBOARD;
-            down.ki.wScan = static_cast<WORD>(ch);
-            down.ki.dwFlags = KEYEVENTF_UNICODE;
-            INPUT up = down;
-            up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-            inputs.push_back(down);
-            inputs.push_back(up);
+
+        if (inputs.empty()) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+        if (sent != inputs.size()) {
+            /* Best-effort modifier release if a partial SendInput left modifiers down. */
+            if (sent > 0 && mod_count > 0) {
+                std::vector<INPUT> release;
+                release.reserve(mod_count);
+                for (size_t m = mod_count; m > 0; m--) {
+                    release.push_back(make_modifier_key_input(mod_vks[m - 1], true));
+                }
+                SendInput(static_cast<UINT>(release.size()), release.data(), sizeof(INPUT));
+            }
+            return DRACUA_WINDOWS_ERR_ACTION_FAILED;
         }
-    } else if (event->kind == DRACUA_WINDOWS_EVENT_KEY_CODE) {
-        uint32_t count = event->click_count == 0 ? 1u : event->click_count;
-        for (uint32_t i = 0; i < count; i++) {
-            INPUT down = {};
-            down.type = INPUT_KEYBOARD;
-            down.ki.wVk = static_cast<WORD>(event->button);
-            INPUT up = down;
-            up.ki.dwFlags = KEYEVENTF_KEYUP;
-            inputs.push_back(down);
-            inputs.push_back(up);
-        }
-    } else {
-        return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+        if (GetForegroundWindow() != hwnd) return DRACUA_WINDOWS_ERR_USER_INTERFERENCE;
+        return DRACUA_WINDOWS_OK;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
     }
-
-    if (inputs.empty()) return DRACUA_WINDOWS_ERR_INVALID_ARG;
-    UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
-    if (sent != inputs.size()) return DRACUA_WINDOWS_ERR_ACTION_FAILED;
-    if (GetForegroundWindow() != hwnd) return DRACUA_WINDOWS_ERR_USER_INTERFERENCE;
-    return DRACUA_WINDOWS_OK;
 }
 
 int32_t dracua_windows_set_window_frame(int32_t pid, uint64_t window_id,
                                         const dracua_windows_frame_t *frame) {
-    ensure_dpi_awareness();
-    if (pid <= 0 || window_id == 0 || !frame) return DRACUA_WINDOWS_ERR_INVALID_ARG;
-    if (!std::isfinite(frame->x) || !std::isfinite(frame->y) || !std::isfinite(frame->width) ||
-        !std::isfinite(frame->height) || frame->width <= 0.0 || frame->height <= 0.0) {
-        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    try {
+        ensure_dpi_awareness();
+        if (pid <= 0 || window_id == 0 || !frame) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        if (!std::isfinite(frame->x) || !std::isfinite(frame->y) || !std::isfinite(frame->width) ||
+            !std::isfinite(frame->height) || frame->width <= 0.0 || frame->height <= 0.0) {
+            return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        }
+
+        int32_t desk_rc = check_live_desktop_state();
+        if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
+        int32_t uipi_rc = check_target_uipi(static_cast<DWORD>(pid));
+        if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
+
+        HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
+        if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+
+        HWND before_fg = GetForegroundWindow();
+        BOOL ok = SetWindowPos(hwnd, nullptr, static_cast<int>(std::lround(frame->x)),
+                               static_cast<int>(std::lround(frame->y)),
+                               static_cast<int>(std::lround(frame->width)),
+                               static_cast<int>(std::lround(frame->height)),
+                               SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if (!ok) return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+
+        RECT visible_rc = {};
+        DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visible_rc, sizeof(visible_rc));
+        if (GetForegroundWindow() != before_fg && GetForegroundWindow() == hwnd) {
+            return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+        }
+        return DRACUA_WINDOWS_OK;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
     }
-
-    int32_t desk_rc = check_live_desktop_state();
-    if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
-    int32_t uipi_rc = check_target_uipi(static_cast<DWORD>(pid));
-    if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
-
-    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
-    if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
-
-    HWND before_fg = GetForegroundWindow();
-    BOOL ok = SetWindowPos(hwnd, nullptr, static_cast<int>(std::lround(frame->x)),
-                           static_cast<int>(std::lround(frame->y)),
-                           static_cast<int>(std::lround(frame->width)),
-                           static_cast<int>(std::lround(frame->height)),
-                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    if (!ok) return DRACUA_WINDOWS_ERR_ACTION_FAILED;
-
-    RECT visible_rc = {};
-    DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visible_rc, sizeof(visible_rc));
-    if (GetForegroundWindow() != before_fg && GetForegroundWindow() == hwnd) {
-        return DRACUA_WINDOWS_ERR_ACTION_FAILED;
-    }
-    return DRACUA_WINDOWS_OK;
 }
 
 int32_t dracua_windows_human_events(uint64_t window_id, uint64_t *out_count) {
-    if (!out_count) return DRACUA_WINDOWS_ERR_INVALID_ARG;
-    ensure_human_hooks_started();
-    if (window_id == 0) {
-        *out_count = g_human_hooks.total.load(std::memory_order_relaxed);
+    try {
+        if (!out_count) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        ensure_human_hooks_started();
+        if (window_id == 0) {
+            *out_count = g_human_hooks.total.load(std::memory_order_relaxed);
+            return DRACUA_WINDOWS_OK;
+        }
+        std::lock_guard<std::mutex> lock(g_human_hooks.mu);
+        auto it = g_human_hooks.per_window.find(window_id);
+        *out_count = (it == g_human_hooks.per_window.end()) ? 0ULL : it->second;
         return DRACUA_WINDOWS_OK;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
     }
-    std::lock_guard<std::mutex> lock(g_human_hooks.mu);
-    auto it = g_human_hooks.per_window.find(window_id);
-    *out_count = (it == g_human_hooks.per_window.end()) ? 0ULL : it->second;
-    return DRACUA_WINDOWS_OK;
 }
 
 int32_t dracua_windows_capture_window_jpeg(uint64_t window_id, uint32_t max_edge, uint32_t quality,
                                            uint32_t timeout_ms, dracua_windows_capture_t *meta,
                                            uint8_t *jpeg_buf, size_t jpeg_cap) {
-    ensure_dpi_awareness();
-    if (window_id == 0 || !meta) return DRACUA_WINDOWS_ERR_INVALID_ARG;
-    memset(meta, 0, sizeof(*meta));
+    try {
+        ensure_dpi_awareness();
+        if (window_id == 0 || !meta) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        memset(meta, 0, sizeof(*meta));
 
-    int32_t desk_rc = check_live_desktop_state();
-    if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
+        int32_t desk_rc = check_live_desktop_state();
+        if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
 
-    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
-    if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
+        if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
 
-    DWORD cloaked = 0;
-    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-    if (IsIconic(hwnd) || cloaked != 0) return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+        DWORD cloaked = 0;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        if (IsIconic(hwnd) || cloaked != 0) return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
 
-    std::vector<uint8_t> bgra;
-    uint32_t orig_w = 0;
-    uint32_t orig_h = 0;
-    int32_t cap_rc = capture_via_wgc(hwnd, timeout_ms, bgra, &orig_w, &orig_h);
-    if (cap_rc != DRACUA_WINDOWS_OK) {
-        cap_rc = capture_via_print_window(hwnd, bgra, &orig_w, &orig_h);
+        std::vector<uint8_t> bgra;
+        uint32_t orig_w = 0;
+        uint32_t orig_h = 0;
+        int32_t cap_rc = capture_via_wgc(hwnd, timeout_ms, bgra, &orig_w, &orig_h);
+        if (cap_rc != DRACUA_WINDOWS_OK) {
+            cap_rc = capture_via_print_window(hwnd, bgra, &orig_w, &orig_h);
+        }
+        if (cap_rc != DRACUA_WINDOWS_OK) return cap_rc;
+
+        std::vector<uint8_t> jpeg;
+        uint32_t out_w = 0;
+        uint32_t out_h = 0;
+        int32_t enc_rc = encode_bgra_to_jpeg(bgra.data(), orig_w, orig_h, orig_w * 4u, max_edge,
+                                             quality, jpeg, &out_w, &out_h);
+        if (enc_rc != DRACUA_WINDOWS_OK) return enc_rc;
+
+        UINT dpi = GetDpiForWindow(hwnd);
+        double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
+        meta->width = out_w;
+        meta->height = out_h;
+        meta->original_width = orig_w;
+        meta->original_height = orig_h;
+        meta->pixel_to_logical_x = (static_cast<double>(orig_w) / scale) / static_cast<double>(out_w);
+        meta->pixel_to_logical_y = (static_cast<double>(orig_h) / scale) / static_cast<double>(out_h);
+        meta->reserved = 0;
+
+        uint64_t written = 0;
+        int32_t copy_rc =
+            dracua_win_copy_utf8_buf(jpeg.data(), jpeg.size(), jpeg_buf, jpeg_cap, &written);
+        meta->bytes_written = static_cast<uint32_t>(written);
+        return copy_rc;
+    } catch (...) {
+        return DRACUA_WINDOWS_ERR_INTERNAL;
     }
-    if (cap_rc != DRACUA_WINDOWS_OK) return cap_rc;
-
-    std::vector<uint8_t> jpeg;
-    uint32_t out_w = 0;
-    uint32_t out_h = 0;
-    int32_t enc_rc =
-        encode_bgra_to_jpeg(bgra.data(), orig_w, orig_h, orig_w * 4u, max_edge, quality, jpeg,
-                            &out_w, &out_h);
-    if (enc_rc != DRACUA_WINDOWS_OK) return enc_rc;
-
-    UINT dpi = GetDpiForWindow(hwnd);
-    double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
-    meta->width = out_w;
-    meta->height = out_h;
-    meta->original_width = orig_w;
-    meta->original_height = orig_h;
-    meta->pixel_to_logical_x = (static_cast<double>(orig_w) / scale) / static_cast<double>(out_w);
-    meta->pixel_to_logical_y = (static_cast<double>(orig_h) / scale) / static_cast<double>(out_h);
-    meta->reserved = 0;
-
-    uint64_t written = 0;
-    int32_t copy_rc = dracua_win_copy_utf8_buf(jpeg.data(), jpeg.size(), jpeg_buf, jpeg_cap, &written);
-    meta->bytes_written = static_cast<uint32_t>(written);
-    return copy_rc;
 }
 
 }  // extern "C"

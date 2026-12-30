@@ -218,6 +218,58 @@ int32_t dracua_win_bg_surface_allowed(uint32_t surface_kind, int32_t has_client_
     return DRACUA_WINDOWS_OK;
 }
 
+int32_t dracua_win_validate_modifiers(uint32_t modifiers, int32_t is_background) {
+    if ((modifiers & ~DRACUA_WIN_MODIFIER_KNOWN_MASK) != 0u) {
+        return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+    }
+    if (is_background != 0 && modifiers != 0u) {
+        return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+    }
+    return DRACUA_WINDOWS_OK;
+}
+
+int32_t dracua_win_modifier_vks(uint32_t modifiers, uint16_t out_vks[4], size_t *out_count) {
+    if (!out_vks || !out_count) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    *out_count = 0;
+    int32_t rc = dracua_win_validate_modifiers(modifiers, 0);
+    if (rc != DRACUA_WINDOWS_OK) {
+        return rc;
+    }
+    size_t n = 0;
+    if ((modifiers & DRACUA_WINDOWS_MODIFIER_CONTROL) != 0u) {
+        out_vks[n++] = DRACUA_WIN_VK_CONTROL;
+    }
+    if ((modifiers & DRACUA_WINDOWS_MODIFIER_SHIFT) != 0u) {
+        out_vks[n++] = DRACUA_WIN_VK_SHIFT;
+    }
+    if ((modifiers & DRACUA_WINDOWS_MODIFIER_OPTION) != 0u) {
+        out_vks[n++] = DRACUA_WIN_VK_MENU;
+    }
+    if ((modifiers & DRACUA_WINDOWS_MODIFIER_COMMAND) != 0u) {
+        out_vks[n++] = DRACUA_WIN_VK_LWIN;
+    }
+    *out_count = n;
+    return DRACUA_WINDOWS_OK;
+}
+
+static int utf8_eq_literal(const uint8_t *buf, size_t len, const char *lit) {
+    size_t lit_len = strlen(lit);
+    if (len != lit_len) return 0;
+    return memcmp(buf, lit, lit_len) == 0;
+}
+
+int32_t dracua_win_classify_ax_action(const uint8_t *action_utf8, size_t action_len) {
+    if (!action_utf8 || action_len == 0) return DRACUA_WIN_ACTION_UNKNOWN;
+    if (utf8_eq_literal(action_utf8, action_len, "press")) return DRACUA_WIN_ACTION_PRESS;
+    if (utf8_eq_literal(action_utf8, action_len, "invoke")) return DRACUA_WIN_ACTION_INVOKE;
+    if (utf8_eq_literal(action_utf8, action_len, "toggle")) return DRACUA_WIN_ACTION_TOGGLE;
+    if (utf8_eq_literal(action_utf8, action_len, "set_value")) return DRACUA_WIN_ACTION_SET_VALUE;
+    if (utf8_eq_literal(action_utf8, action_len, "focus")) return DRACUA_WIN_ACTION_FOCUS;
+    return DRACUA_WIN_ACTION_UNKNOWN;
+}
+
 int32_t dracua_win_should_redact_uia_element(int32_t is_password, int32_t control_type_id,
                                              const char *name_utf8,
                                              const char *automation_id_utf8) {

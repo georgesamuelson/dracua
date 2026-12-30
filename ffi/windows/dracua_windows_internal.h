@@ -30,6 +30,25 @@ extern "C" {
 /* Largest exact integer representable in IEEE-754 double (2^53 - 1). */
 #define DRACUA_WIN_ELEMENT_ID_MASK 0x1FFFFFFFFFFFFFULL
 
+/* Bitmask of every modifier bit defined in dracua_windows_abi.h. */
+#define DRACUA_WIN_MODIFIER_KNOWN_MASK                                                        \
+    ((uint32_t)(DRACUA_WINDOWS_MODIFIER_COMMAND | DRACUA_WINDOWS_MODIFIER_SHIFT |             \
+                DRACUA_WINDOWS_MODIFIER_OPTION | DRACUA_WINDOWS_MODIFIER_CONTROL))
+
+/* Standard Windows virtual-key codes for modifier press/release sequencing (winuser.h). */
+#define DRACUA_WIN_VK_SHIFT 0x10u
+#define DRACUA_WIN_VK_CONTROL 0x11u
+#define DRACUA_WIN_VK_MENU 0x12u
+#define DRACUA_WIN_VK_LWIN 0x5Bu
+
+/* Allowlisted UIA action classifications for dracua_windows_ax_perform. */
+#define DRACUA_WIN_ACTION_UNKNOWN 0
+#define DRACUA_WIN_ACTION_PRESS 1
+#define DRACUA_WIN_ACTION_INVOKE 2
+#define DRACUA_WIN_ACTION_TOGGLE 3
+#define DRACUA_WIN_ACTION_SET_VALUE 4
+#define DRACUA_WIN_ACTION_FOCUS 5
+
 /* #49 Per-Monitor V2 non-overlapping coordinate math. */
 int32_t dracua_win_phys_to_local_dip(const dracua_windows_display_t *display, double phys_x,
                                      double phys_y, double *out_dip_x, double *out_dip_y);
@@ -60,6 +79,25 @@ int32_t dracua_win_check_desktop_state(int32_t input_desktop_open_ok, const char
 /* PostMessageW surface-class allowlist and int16 client coordinate bounds check. */
 int32_t dracua_win_bg_surface_allowed(uint32_t surface_kind, int32_t has_client_point,
                                       double client_x, double client_y);
+
+/*
+ * Validates an input event modifier bitmask against ABI constants. Rejects unknown bits
+ * with DRACUA_WINDOWS_ERR_UNSUPPORTED (-14), and when is_background is non-zero also
+ * rejects any non-zero modifier mask because PostMessageW cannot hold keyboard modifiers.
+ */
+int32_t dracua_win_validate_modifiers(uint32_t modifiers, int32_t is_background);
+
+/*
+ * Validates modifier bits and outputs the ordered virtual-key codes to press before a
+ * foreground SendInput action (callers emit matching KEYUP events in reverse order).
+ */
+int32_t dracua_win_modifier_vks(uint32_t modifiers, uint16_t out_vks[4], size_t *out_count);
+
+/*
+ * Classifies a UTF-8 UIA action name against the strict allowlist (press, invoke, toggle,
+ * set_value, and focus). Returns DRACUA_WIN_ACTION_UNKNOWN (0) for any other name.
+ */
+int32_t dracua_win_classify_ax_action(const uint8_t *action_utf8, size_t action_len);
 
 /* In-C UIA password and sensitive-field redaction gate. */
 int32_t dracua_win_should_redact_uia_element(int32_t is_password, int32_t control_type_id,

@@ -199,8 +199,9 @@ int32_t dracua_windows_list_windows_json(uint32_t include_offscreen, uint8_t *js
 int32_t dracua_windows_frontmost_pid(int32_t *out_pid);
 
 /*
- * Runs one cached UIA3 subtree snapshot on a dedicated per-window MTA worker with a 2,000 ms
- * watchdog and in-C password redaction. Emits a JSON array of ShimElement objects.
+ * Runs one cached UIA3 subtree snapshot on a dedicated per-window MTA worker with a bounded
+ * watchdog (time_budget_ms plus 2,000 ms headroom) and in-C password redaction. Emits a JSON
+ * array of ShimElement objects.
  */
 int32_t dracua_windows_ax_snapshot_json(const dracua_windows_ax_req_t *req,
                                         dracua_windows_ax_stats_t *stats, uint8_t *json_buf,

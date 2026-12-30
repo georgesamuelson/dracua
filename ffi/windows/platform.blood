@@ -320,7 +320,10 @@ priv fn ax_dispatch(route: dracua.core.Route, status: i32, activated: bool) -> d
             route: route, delivered: .Delivered, events_sent: 1, activation_detected: activated
         }
     }
-    if status == ERR_ACTION_FAILED || status == ERR_AX_UNRESPONSIVE || status == ERR_INTERNAL {
+    if status == ERR_ACTION_FAILED
+        || status == ERR_AX_UNRESPONSIVE
+        || status == ERR_WIN_UIA_TIMEOUT
+        || status == ERR_INTERNAL {
         return dracua.core.Dispatch {
             route: route, delivered: .Unknown, events_sent: 1, activation_detected: activated
         }
@@ -555,13 +558,15 @@ priv fn modifier_mask(held: Vec<dracua.core.Modifier>) -> u32 {
     mask
 }
 
-/// Turns an `InputAction` into a Windows shim event, refusing Alt+F4 and out-of-range clicks.
+/// Turns an `InputAction` into a Windows shim event, refusing Alt+F4, modified background
+/// messages, and out-of-range clicks.
 priv fn plan_event(
     a: dracua.core.InputAction,
     window: dracua.core.NormalizedRect,
     foreground: bool
 ) -> Result<PlannedEvent, dracua.core.RefusalCode> {
     let mask = modifier_mask(a.modifiers)
+    if !foreground && mask != 0 { return .Err(.UnsupportedAction) }
     match a.op {
         .Click | .DoubleClick | .RightClick => {
             let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }

@@ -138,9 +138,11 @@ launch policy, and marker-verified profile cleanup.
 
 2026-12-30, dracua 0.1.0-dev, Windows ABI v1 (`ffi/windows`). **All live Windows behavior remains
 Untested.** The pure-C11 ABI header, portable C11 core (`#49` non-overlapping Per-Monitor V2 transforms,
-UIPI RID matrix, secure-desktop and WTS session gate, `PostMessageW` surface allowlist, and UIA password
-redaction), and Blood `dracua.windows` platform decoders are built and verified in Tier 1 on macOS
-(`arm64`), and have not yet executed on a live Windows machine.
+UIPI RID matrix, secure-desktop and WTS session gate, `PostMessageW` surface allowlist, modifier and UIA
+action validators, and UIA password redaction), portable C++17 UIA worker pool
+(`dracua_windows_worker.hpp`), and Blood `dracua.windows` platform decoders compile and pass ASan/UBSan
+and Tier 1 tests on macOS (`arm64`). Full Win32 COM/WGC compilation (`dracua_windows_win32.cpp`) and live
+Windows desktop runs require Windows CI and remain Untested.
 
 | App or framework | Rung 1 UI Automation | Rung 2 background event | Rung 3 browser | Rung 4 foreground | Surface kind | Notes | Verified |
 |---|---|---|---|---|---|---|---|

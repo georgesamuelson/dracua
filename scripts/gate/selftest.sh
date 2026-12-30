@@ -80,6 +80,8 @@ fresh; sed -E -i '' 's/DRACUA_WINDOWS_ABI_VERSION [0-9]+$/DRACUA_WINDOWS_ABI_VER
 catches "Windows ABI version drift" "ABI version differs" $FFI_WIN
 fresh; sed -i '' 's/if (!separated) return 0;/if (!separated) return 1;/' ffi/windows/dracua_windows_core.c
 catches "Windows multi-monitor overlap guard broken" "shim unit tests failed" $FFI_WIN
+fresh; sed -i '' 's|#include <algorithm>|#include <algorithm>\n#include <windows.h>|' ffi/windows/dracua_windows_worker.hpp
+catches "windows.h leak in dracua_windows_worker.hpp" "must contain zero Win32 or COM headers" $FFI_WIN
 
 # G3
 fresh; sed -i '' 's|"https://github.com/georgesamuelson/dracua/contract/schema.json"|"https://example.invalid/schema.json"|' contract/schema.json

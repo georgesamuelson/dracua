@@ -1,0 +1,51 @@
+# 2026-12-30: Red-first evidence for Wave 5B Windows backend blockers (commit 1230275e).
+# Captures three pre-fix failures before applying fixes:
+# 1. Blood unit test: ERR_WIN_UIA_TIMEOUT (-32) from ax_perform mapped to NotDelivered instead of Unknown.
+# 2. ASan reproduction of pre-fix UiaSlotWorker timeout with [&] stack capture: stack-use-after-scope.
+# 3. ASan reproduction of pre-fix UiaSlotWorker LRU eviction with raw `this` thread capture: heap-use-after-free.
+
+## 1. Blood test failure: ERR_WIN_UIA_TIMEOUT (-32) mapped to NotDelivered
+
+```
+query-v2 test scope=reaching
+dracua.windows.timed-out UIA action (-32) maps to Unknown, never NotDelivered (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.windows:dracua.windows.timed-out UIA action (-32) maps to Unknown, never NotDelivered (ffi/windows/platform_tests.blood:229)
+
+  rerun: blood test 'dracua.windows.timed-out UIA action (-32) maps to Unknown, never NotDelivered' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+BLOOD_EXIT=1
+```
+
+## 2. ASan failure: pre-fix UiaSlotWorker timeout stack-use-after-return / stack-use-after-scope
+
+```
+=== STACK-USE-AFTER-RETURN ===
+=================================================================
+==80310==ERROR: AddressSanitizer: stack-use-after-scope on address 0x0001065f1080 at pc 0x0001048840ac bp 0x00016bbfadd0 sp 0x00016bbfa570
+WRITE of size 19 at 0x0001065f1080 thread T1
+```
+
+## 3. ASan failure: pre-fix UiaSlotWorker LRU eviction heap-use-after-free
+
+```
+=== HEAP-USE-AFTER-FREE (EVICTION) ===
+=================================================================
+==80315==ERROR: AddressSanitizer: heap-use-after-free on address 0x611000000070 at pc 0x000104fff088 bp 0x00016ae8ad70 sp 0x00016ae8ad68
+READ of size 1 at 0x611000000070 thread T1
+    #0 0x000104fff084 in bool std::__1::__cxx_atomic_load[abi:nqe220106]<bool>(std::__1::__cxx_atomic_base_impl<bool> const*, std::__1::memory_order) c11.h:81
+    #1 0x000104fff084 in std::__1::__atomic_base<bool, false>::load[abi:nqe220106](std::__1::memory_order) const atomic.h:72
+    #2 0x000104fff084 in PreFixUiaSlotWorker::start_thread()::'lambda'()::operator()() const repro_uaf.cpp:28
+    #6 0x0001059b1e64 in asan_thread_start(void*)+0x4c (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x3de64)
+    #7 0x0001979acce0 in _pthread_start+0x84 (libsystem_pthread.dylib:arm64e+0x6ce0)
+
+0x611000000070 is located 48 bytes inside of 216-byte region [0x611000000040,0x611000000118)
+freed by thread T0 here:
+    #0 0x0001059c4558 in _ZdlPv+0x74 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x50558)
+    #3 0x000104ffcbe4 in std::__1::shared_ptr<PreFixUiaSlotWorker>::reset[abi:nqe220106]() shared_ptr.h:553
+    #4 0x000104ffcbe4 in trigger_eviction_heap_uaf() repro_uaf.cpp:83
+    #5 0x000104ffcbe4 in main repro_uaf.cpp:89
+
+SUMMARY: AddressSanitizer: heap-use-after-free c11.h:81 in bool std::__1::__cxx_atomic_load[abi:nqe220106]<bool>(std::__1::__cxx_atomic_base_impl<bool> const*, std::__1::memory_order)
+==80315==ABORTING
+EVICT_EXIT=134
+```

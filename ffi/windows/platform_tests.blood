@@ -123,6 +123,20 @@ test "windows event planner maps window-local clicks, rejects out-of-range int16
 
     let alt_f4 = dracua.core.InputAction { op: .KeyCombo, text: "f4", modifiers: [.Option] }
     assert plan_event(alt_f4, w, true) == .Err(.UnsupportedAction)
+
+    // Background PostMessageW refuses modified clicks and keys instead of dropping modifiers.
+    let bg_shift_click = dracua.core.InputAction {
+        op: .Click, at: .Some((-1900.0, 150.0)), modifiers: [.Shift]
+    }
+    assert plan_event(bg_shift_click, w, false) == .Err(.UnsupportedAction)
+    let bg_ctrl_tab = dracua.core.InputAction { op: .KeyCombo, text: "tab", modifiers: [.Ctrl] }
+    assert plan_event(bg_ctrl_tab, w, false) == .Err(.UnsupportedAction)
+
+    // Foreground SendInput preserves modifier bitmasks.
+    let .Ok(fg_mod_click) = plan_event(bg_shift_click, w, true) else { fail std.NotFound {} }
+    assert fg_mod_click.event.modifiers == MODIFIER_SHIFT
+    let .Ok(fg_mod_key) = plan_event(bg_ctrl_tab, w, true) else { fail std.NotFound {} }
+    assert fg_mod_key.event.modifiers == MODIFIER_CONTROL
 }
 
 test "#49 fixed multi-monitor layout has zero overlap and exact round-trip" {
@@ -222,4 +236,28 @@ test "WinAccessibility permissions and wait_settled degrade safely on non-Window
         assert perms.direct_capture == .NotApplicable
         dracua.core.Accessibility.wait_settled(12345, 50)
     }
+}
+
+test "timed-out UIA action (-32) maps to Unknown, never NotDelivered" {
+    let timed_out = ax_dispatch(.UiaPattern, ERR_WIN_UIA_TIMEOUT, false)
+    assert timed_out.delivered == .Unknown
+    assert timed_out.events_sent == 1
+    assert timed_out.refusal.is_none()
+
+    for status in [ERR_ACTION_FAILED, ERR_AX_UNRESPONSIVE, ERR_WIN_UIA_TIMEOUT, ERR_INTERNAL] {
+        let d = ax_dispatch(.UiaPattern, status, false)
+        assert d.delivered == .Unknown
+        assert d.events_sent == 1
+        assert d.refusal.is_none()
+    }
+
+    let stale = ax_dispatch(.UiaPattern, ERR_ELEMENT_STALE, false)
+    assert stale.delivered == .NotDelivered
+    assert stale.events_sent == 0
+    assert stale.refusal == .Some(.StaleElementToken)
+
+    let unsupported = ax_dispatch(.UiaPattern, ERR_UNSUPPORTED, false)
+    assert unsupported.delivered == .NotDelivered
+    assert unsupported.events_sent == 0
+    assert unsupported.refusal == .Some(.UnsupportedAction)
 }

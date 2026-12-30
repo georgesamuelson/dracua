@@ -328,6 +328,63 @@ static void test_buffer_protocol_and_host_stubs(void) {
 #endif
 }
 
+static void test_modifiers_and_ax_action_allowlist(void) {
+    /* Valid foreground modifier masks pass, and unknown bits fail with ERR_UNSUPPORTED (-14). */
+    CHECK(dracua_win_validate_modifiers(0u, 0) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_validate_modifiers(DRACUA_WINDOWS_MODIFIER_SHIFT, 0) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_validate_modifiers(DRACUA_WIN_MODIFIER_KNOWN_MASK, 0) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_validate_modifiers(0x10u, 0) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_validate_modifiers(DRACUA_WINDOWS_MODIFIER_CONTROL | 0x80u, 0) ==
+          DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_validate_modifiers(0xFFFFFFFFu, 0) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+
+    /* Background PostMessageW accepts zero modifiers only; any non-zero mask returns -14. */
+    CHECK(dracua_win_validate_modifiers(0u, 1) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_validate_modifiers(DRACUA_WINDOWS_MODIFIER_SHIFT, 1) ==
+          DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_validate_modifiers(DRACUA_WINDOWS_MODIFIER_CONTROL, 1) ==
+          DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_validate_modifiers(DRACUA_WINDOWS_MODIFIER_OPTION, 1) ==
+          DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_validate_modifiers(DRACUA_WINDOWS_MODIFIER_COMMAND, 1) ==
+          DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_validate_modifiers(0x20u, 1) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+
+    /* Ordered modifier VK expansion for matched SendInput key-down / reverse key-up. */
+    uint16_t vks[4] = {0, 0, 0, 0};
+    size_t n = 99;
+    CHECK(dracua_win_modifier_vks(0u, vks, &n) == DRACUA_WINDOWS_OK);
+    CHECK(n == 0);
+
+    uint32_t all_mods = DRACUA_WINDOWS_MODIFIER_CONTROL | DRACUA_WINDOWS_MODIFIER_SHIFT |
+                        DRACUA_WINDOWS_MODIFIER_OPTION | DRACUA_WINDOWS_MODIFIER_COMMAND;
+    CHECK(dracua_win_modifier_vks(all_mods, vks, &n) == DRACUA_WINDOWS_OK);
+    CHECK(n == 4);
+    CHECK(vks[0] == DRACUA_WIN_VK_CONTROL);
+    CHECK(vks[1] == DRACUA_WIN_VK_SHIFT);
+    CHECK(vks[2] == DRACUA_WIN_VK_MENU);
+    CHECK(vks[3] == DRACUA_WIN_VK_LWIN);
+
+    CHECK(dracua_win_modifier_vks(0x40u, vks, &n) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(n == 0);
+    CHECK(dracua_win_modifier_vks(0u, NULL, &n) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_modifier_vks(0u, vks, NULL) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+
+    /* Strict ax_perform allowlist: only press, invoke, toggle, set_value, and focus. */
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"press", 5) == DRACUA_WIN_ACTION_PRESS);
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"invoke", 6) == DRACUA_WIN_ACTION_INVOKE);
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"toggle", 6) == DRACUA_WIN_ACTION_TOGGLE);
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"set_value", 9) ==
+          DRACUA_WIN_ACTION_SET_VALUE);
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"focus", 5) == DRACUA_WIN_ACTION_FOCUS);
+
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"", 0) == DRACUA_WIN_ACTION_UNKNOWN);
+    CHECK(dracua_win_classify_ax_action(NULL, 5) == DRACUA_WIN_ACTION_UNKNOWN);
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"Press", 5) == DRACUA_WIN_ACTION_UNKNOWN);
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"delete", 6) == DRACUA_WIN_ACTION_UNKNOWN);
+    CHECK(dracua_win_classify_ax_action((const uint8_t *)"expand", 6) == DRACUA_WIN_ACTION_UNKNOWN);
+}
+
 int main(void) {
     test_multimonitor_dip_scaling();
     test_sendinput_virtual_desk_clamping();
@@ -336,6 +393,7 @@ int main(void) {
     test_bg_surface_allowlist_and_bounds();
     test_password_redaction_and_runtime_id();
     test_buffer_protocol_and_host_stubs();
+    test_modifiers_and_ax_action_allowlist();
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
