@@ -1,0 +1,14 @@
+query-v2 test scope=workspace
+dracua.daemon.IPC browser_list requires caller authorization and never leaks another session's browser targets (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.IPC browser_list requires caller authorization and never leaks another session's browser targets (packages/daemon/browser_launcher_tests.blood:400)
+
+  rerun: blood test 'dracua.daemon.IPC browser_list requires caller authorization and never leaks another session'\''s browser targets' --engine native
+dracua.daemon.IPC browser_open refuses forged caller-supplied ProfileGrant JSON for ExistingSignedIn profiles (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.IPC browser_open refuses forged caller-supplied ProfileGrant JSON for ExistingSignedIn profiles (packages/daemon/browser_launcher_tests.blood:480)
+
+  rerun: blood test 'dracua.daemon.IPC browser_open refuses forged caller-supplied ProfileGrant JSON for ExistingSignedIn profiles' --engine native
+dracua.daemon.IPC refuses RPC self-grant attempts for grant_browser_profile methods (depth 0, Direct) native
+  fail cases=1: blood failure: test dracua.daemon.IPC refuses RPC self-grant attempts for grant_browser_profile methods returned error std.NotFound (tag 1), propagated by '?' or 'fail'
+
+  rerun: blood test 'dracua.daemon.IPC refuses RPC self-grant attempts for grant_browser_profile methods' --engine native
+listed=0 picked=19 executed=13 passed=16 failed=3 skipped=0 refused=0 cached=6

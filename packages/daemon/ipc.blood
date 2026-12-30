@@ -141,7 +141,7 @@ priv fn open_error_message(e: OpenError) -> str {
 }
 
 /// Handles one newline-delimited JSON IPC request against `st`.
-/// Never allows RPC callers to self-grant foreground or destructive approval.
+/// Never allows RPC callers to self-grant foreground, destructive, or browser profile approval.
 pub fn dispatch_ipc(
     mut st: SessionStore,
     line: str
@@ -160,13 +160,18 @@ pub fn dispatch_ipc(
     let id = req.id
     let m = req.method.clone()
 
-    // Hard security barrier: no RPC caller may self-grant foreground or destructive approval.
+    // Hard security barrier: no RPC caller may self-grant foreground, destructive, or browser profile approval.
     if m == "grant_foreground" || m == "grant_foreground_once" {
         return env_err(id, dracua.core.refusal_envelope(.ForegroundGrantRequired, .Policy, req.session_label ?? ""))
     }
     if m == "grant_destructive" || m == "grant_destructive_once" {
         return env_err(
             id, dracua.core.refusal_envelope(.DestructiveConfirmationRequired, .Policy, req.session_label ?? "")
+        )
+    }
+    if m.starts_with("grant_browser_profile") {
+        return env_err(
+            id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, req.session_label ?? "")
         )
     }
 
@@ -183,9 +188,16 @@ pub fn dispatch_ipc(
         return ok_resp(id, std.json.encode(lines))
     }
     if m == "browser_list" {
-        let _ = handle_ps(mut st)
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let res = st.list_browsers(sid, req.caller_token ?? "")
         let _ = st.reap_pending_browsers()
-        return ok_resp(id, std.json.encode(st.browsers.list()))
+        return match res {
+            .Ok(targets) => ok_resp(id, std.json.encode(targets)),
+            .Err(env) => env_err(id, env),
+        }
     }
     if m == "browser_open" {
         let cfg = if req.params.is_empty() {

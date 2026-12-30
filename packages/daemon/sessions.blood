@@ -44,6 +44,8 @@ priv struct Session {
 pub struct SessionStore {
     priv sessions: std.SecureMap<str, Session>
     priv serial: u64
+    priv profile_grants: std.SecureMap<str, dracua.core.ProfileGrant>
+    priv profile_grant_serial: u64
     pub tokens: dracua.core.TokenRegistry
     pub leases: DesktopLeaseManager
     pub browsers: BrowserSessionManager
@@ -64,6 +66,8 @@ pub fn SessionStore.new(hash_key: std.crypto.SipKey) -> SessionStore {
     SessionStore {
         sessions: std.SecureMap.with_key(hash_key)
         serial: 0
+        profile_grants: std.SecureMap.with_key(hash_key)
+        profile_grant_serial: 0
         tokens: dracua.core.TokenRegistry.new(hash_key)
         leases: DesktopLeaseManager.new(hash_key)
         browsers: BrowserSessionManager.new()
@@ -105,6 +109,7 @@ priv fn close(mut st: SessionStore, session_id: str, state: SessionState) -> boo
     let _ = st.tokens.revoke_session(session_id)
     let _ = st.leases.revoke_session(session_id)
     let _ = st.browsers.queue_session_reap(session_id)
+    st.profile_grants.retain { _, g => g.session_id != session_id }
     true
 }
 
@@ -265,6 +270,65 @@ pub fn SessionStore.grant_destructive_once(
     .Ok(st.tokens.issue_grant(session_id, .Destructive, scope, true, expires))
 }
 
+/// Mints a daemon-side, expiring grant for opening one existing signed-in browser profile directory
+/// in an active session. Only the human-facing side of the daemon calls this with a `HumanApproval`
+/// receipt; agents and RPC callers never reach it.
+pub fn SessionStore.grant_browser_profile(
+    mut st: SessionStore,
+    session_id: str,
+    profile_dir: str,
+    ttl_ms: u64,
+    approval: HumanApproval
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    if approval.approved_by.trim().is_empty() { return .Err(.ProfileGrantRequired) }
+    expire_idle(mut st)
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    match s.state {
+        .Active => {}
+        .IdleExpired => { return .Err(.SessionIdleExpired) }
+        .Ended | .PanicStopped => { return .Err(.SessionEnded) }
+    }
+    let m = s.context.manifest.clone()
+    let now = wall_ms()
+    if approval.approved_at_ms > now { return .Err(.ProfileGrantRequired) }
+    let manifest_until = m.profile_grant_expires_at_ms ?? 0
+    if !m.grant_existing_browser_profile || now >= manifest_until {
+        return .Err(.ProfileGrantRequired)
+    }
+    let dir = profile_dir.trim()
+    if dir.is_empty() || !is_normalized_abs_path(dir) || ttl_ms == 0 {
+        return .Err(.ProfileGrantRequired)
+    }
+    let expires = std.num.min(now.saturating_add(ttl_ms), manifest_until)
+    if expires <= now { return .Err(.ProfileGrantRequired) }
+    st.profile_grants.retain { _, g => now < g.expires_at_ms }
+    st.profile_grant_serial += 1
+    let grant_id = "pg1.$session_id.${st.profile_grant_serial}"
+    st.profile_grants.insert(grant_id.clone(), dracua.core.ProfileGrant {
+        grant_id: grant_id.clone()
+        profile_dir: dir
+        session_id: session_id.clone()
+        expires_at_ms: expires
+        human_approved: true
+    })
+    .Ok(grant_id)
+}
+
+priv fn lookup_profile_grant(
+    st: SessionStore,
+    session_id: str,
+    grant_id: Option<str>,
+    now_ms: u64
+) -> Option<dracua.core.ProfileGrant> {
+    let .Some(gid) = grant_id else { return .None }
+    if gid.is_empty() { return .None }
+    let .Some(found) = st.profile_grants.get_cloned_str(gid) else { return .None }
+    if !found.human_approved || found.session_id != session_id || now_ms >= found.expires_at_ms {
+        return .None
+    }
+    .Some(found)
+}
+
 /// Ends a session on its owner's word.
 pub fn SessionStore.end_session(
     mut st: SessionStore,
@@ -290,6 +354,7 @@ pub fn SessionStore.panic_stop(mut st: SessionStore) -> PanicReport {
         }
     }
     let browsers = st.browsers.queue_all_reap()
+    st.profile_grants.clear()
     PanicReport {
         sessions: stopped
         tokens: st.tokens.revoke_all()
@@ -341,10 +406,25 @@ pub fn SessionStore.open_browser(
     let label = s.context.session_label.clone()
     let manifest = s.context.manifest.clone()
     let now = wall_ms()
-    match st.browsers.open_for_session(manifest, session_id, cfg, now) {
+    let grant: Option<dracua.core.ProfileGrant> = match cfg.profile_mode {
+        .Isolated => .None,
+        .ExistingSignedIn => lookup_profile_grant(st, session_id, cfg.profile_grant_id, now),
+    }
+    match st.browsers.open_for_session(manifest, session_id, cfg, grant, now) {
         .Ok(target) => .Ok(target),
         .Err(code) => .Err(refused(code, .Policy, label, session_id)),
     }
+}
+
+/// Lists every live browser target owned by an authorized session.
+pub fn SessionStore.list_browsers(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str
+) -> Result<Vec<BrowserTarget>, dracua.core.ErrorEnvelope> needs { std.sys.Clock } {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused(code, .Policy, "", session_id)) }
+    touch(mut st, session_id)
+    .Ok(st.browsers.list_for_session(session_id))
 }
 
 /// Closes and reaps every browser target owned by an authorized session.

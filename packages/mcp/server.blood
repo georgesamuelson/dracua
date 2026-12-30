@@ -228,7 +228,8 @@ priv fn opt_bool_field(obj: std.json.Value, key: str) -> Result<Option<bool>, st
 
 priv fn is_grant_action(name: str) -> bool {
     name == "grant_foreground" || name == "grant_foreground_once" ||
-        name == "grant_destructive" || name == "grant_destructive_once"
+        name == "grant_destructive" || name == "grant_destructive_once" ||
+        name.starts_with("grant_browser_profile")
 }
 
 /// Dispatches one daemon IPC request over either the local Unix socket (production) or the
@@ -523,12 +524,16 @@ priv fn handle_tools_call(
         return .Err(RpcFault { code: INVALID_PARAMS, message: "action is required" })
     }
 
-    // Hard security wall: no MCP tool call may ever reach grant_foreground_once or grant_destructive_once.
+    // Hard security wall: no MCP tool call may ever reach grant_foreground_once, grant_destructive_once,
+    // or grant_browser_profile.
     if action == "grant_foreground" || action == "grant_foreground_once" {
         return .Ok(tool_refusal(.ForegroundGrantRequired, .Policy, label))
     }
     if action == "grant_destructive" || action == "grant_destructive_once" {
         return .Ok(tool_refusal(.DestructiveConfirmationRequired, .Policy, label))
+    }
+    if action.starts_with("grant_browser_profile") {
+        return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
     }
 
     if call.name == "apps" {

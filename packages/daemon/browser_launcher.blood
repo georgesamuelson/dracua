@@ -54,7 +54,6 @@ pub struct BrowserOpenConfig {
     pub remote_debugging_host: str = "127.0.0.1"
     pub remote_debugging_port: u64 = 0
     @std.Json(omit_empty) pub profile_grant_id: Option<str> = .None
-    @std.Json(omit_empty) pub grant: Option<dracua.core.ProfileGrant> = .None
     pub startup_timeout_ms: u64 = DEFAULT_CHROME_STARTUP_TIMEOUT_MS
 }
 
@@ -257,6 +256,7 @@ pub fn spawn_isolated_chrome(
     manifest: dracua.core.CapabilityManifest,
     session_id: str,
     cfg: BrowserOpenConfig,
+    grant: Option<dracua.core.ProfileGrant>,
     now_ms: u64
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
     let binary = discover_chrome_binary(cfg.binary_path)?
@@ -307,7 +307,7 @@ pub fn spawn_isolated_chrome(
     }
 
     // Validate policy, build launch args, and run verify_isolated_launch_dir right before spawning.
-    let prepared = match prepare_chrome_launch(manifest, session_id, spec, cfg.grant, now_ms) {
+    let prepared = match prepare_chrome_launch(manifest, session_id, spec, grant, now_ms) {
         .Ok(p) => p,
         .Err(code) => {
             let _ = cleanup_isolated_quiet(profile_dir, created_job_root)
@@ -405,9 +405,10 @@ pub fn BrowserSessionManager.open_for_session(
     manifest: dracua.core.CapabilityManifest,
     session_id: str,
     cfg: BrowserOpenConfig,
+    grant: Option<dracua.core.ProfileGrant>,
     now_ms: u64
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
-    let target = spawn_isolated_chrome(manifest, session_id, cfg, now_ms)?
+    let target = spawn_isolated_chrome(manifest, session_id, cfg, grant, now_ms)?
     m.active.push(target.clone())
     .Ok(target)
 }

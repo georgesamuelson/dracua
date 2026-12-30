@@ -151,7 +151,7 @@ test "spawn_isolated_chrome creates fresh job root, cleans up on launch failure 
         let st = FakeLauncherBus.load()
         st.fail_with = .Some(.BrowserCdpUnavailable)
         FakeLauncherBus.store(st)
-        let failed = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, now)
+        let failed = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, .None, now)
         assert failed == .Err(.BrowserCdpUnavailable)
         let tmp_entries = std.sys.Fs.list("/tmp")?
         for e in tmp_entries { assert !e.name.starts_with(ISOLATED_JOB_PREFIX) }
@@ -161,7 +161,7 @@ test "spawn_isolated_chrome creates fresh job root, cleans up on launch failure 
         st.fail_with = .None
         st.next_ws_url = "ws://192.168.1.9:9222/devtools/browser/evil"
         FakeLauncherBus.store(st)
-        let bad_ws = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, now)
+        let bad_ws = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, .None, now)
         assert bad_ws == .Err(.BrowserEndpointMismatch)
         assert FakeLauncherBus.load().killed_pids == [41_001]
         let after_bad = std.sys.Fs.list("/tmp")?
@@ -171,7 +171,7 @@ test "spawn_isolated_chrome creates fresh job root, cleans up on launch failure 
         st = FakeLauncherBus.load()
         st.next_ws_url = "ws://127.0.0.1:52001/devtools/browser/good"
         FakeLauncherBus.store(st)
-        let .Ok(target) = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, now) else {
+        let .Ok(target) = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, .None, now) else {
             fail std.NotFound {}
         }
         assert target.pid == 41_002
@@ -200,7 +200,7 @@ test "spawn_isolated_chrome creates fresh job root, cleans up on launch failure 
 
 test "IPC browser_open, browser_list, browser_close, stop, and stop --panic reap every Chrome PID and temp dir" {
     provide {
-        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
         FakeLauncherBus.Memory(FakeLauncherState {})
         FakeBrowserLauncher
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
@@ -243,11 +243,35 @@ test "IPC browser_open, browser_list, browser_close, stop, and stop --panic reap
         let t2: BrowserTarget = std.json.decode(open2.result)?
         let .Some(jr2) = t2.job_root.clone() else { fail std.NotFound {} }
 
-        // browser_list reports both live browser targets.
-        let listed_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 5, method: "browser_list" }))
-        assert listed_resp.ok
-        let listed: Vec<BrowserTarget> = std.json.decode(listed_resp.result)?
-        assert listed.len() == 2
+        // Anonymous and wrong-credential browser_list calls are refused.
+        let anon_list = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 5, method: "browser_list" }))
+        assert !anon_list.ok
+        let bad_list = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 50, method: "browser_list", session_label: .Some("web-a")
+            caller_token: .Some("wrong-token")
+        }))
+        assert !bad_list.ok
+
+        // Authorized browser_list reports only the caller's own session targets.
+        let listed_a_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 51, method: "browser_list", session_label: .Some("web-a")
+            caller_token: .Some(s1.caller_token.clone())
+        }))
+        assert listed_a_resp.ok
+        let listed_a: Vec<BrowserTarget> = std.json.decode(listed_a_resp.result)?
+        assert listed_a.len() == 1
+        assert listed_a[0].session_id == s1.session.session_id
+        assert listed_a[0].pid == t1.pid
+
+        let listed_b_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 52, method: "browser_list", session_label: .Some("web-b")
+            caller_token: .Some(s2.caller_token.clone())
+        }))
+        assert listed_b_resp.ok
+        let listed_b: Vec<BrowserTarget> = std.json.decode(listed_b_resp.result)?
+        assert listed_b.len() == 1
+        assert listed_b[0].session_id == s2.session.session_id
+        assert listed_b[0].pid == t2.pid
 
         // Normal session stop on web-a kills web-a's Chrome PID and removes jr1 while keeping web-b alive.
         let stop_a = dispatch_ipc(mut st, std.json.encode(IpcRequest {
@@ -304,9 +328,8 @@ test "ExistingSignedIn browser launch omits mock keychain flags and reap never d
             profile_mode: .ExistingSignedIn
             user_data_dir: .Some("/Users/me/ChromeSignedIn")
             profile_grant_id: .Some("pg-live")
-            grant: .Some(grant)
         }
-        let .Ok(target) = spawn_isolated_chrome(m, "s-signed", cfg, now) else { fail std.NotFound {} }
+        let .Ok(target) = spawn_isolated_chrome(m, "s-signed", cfg, .Some(grant), now) else { fail std.NotFound {} }
         let launch = FakeLauncherBus.load().launches[0].clone()
         assert !launch.args.contains("--use-mock-keychain")
         assert !launch.args.contains("--password-store=basic")
@@ -343,5 +366,287 @@ test "real OS filesystem symlink inside isolated job root is refused before laun
         assert prep_res == .Err(.BrowserEndpointMismatch)
         assert cleanup_res.is_err()
         assert victim_intact == "do-not-touch"
+    }
+}
+
+test "IPC browser_list requires caller authorization and never leaks another session's browser targets" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = launcher_store()
+
+        let r1 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 1, method: "start"
+            params: std.json.encode(StartParams { manifest: launcher_manifest("sec-a") })
+        }))
+        assert r1.ok
+        let s1: StartResult = std.json.decode(r1.result)?
+
+        let r2 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 2, method: "start"
+            params: std.json.encode(StartParams { manifest: launcher_manifest("sec-b") })
+        }))
+        assert r2.ok
+        let s2: StartResult = std.json.decode(r2.result)?
+        assert s1.caller_token != s2.caller_token
+
+        // Distinct WS URLs so cross-session leak assertions verify every sensitive field.
+        let bus = FakeLauncherBus.load()
+        bus.next_ws_url = "ws://127.0.0.1:51111/devtools/browser/only-a"
+        FakeLauncherBus.store(bus)
+        let open1 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 3, method: "browser_open", session_label: .Some("sec-a")
+            caller_token: .Some(s1.caller_token.clone())
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/sec-a" })
+        }))
+        assert open1.ok
+        let t1: BrowserTarget = std.json.decode(open1.result)?
+
+        bus = FakeLauncherBus.load()
+        bus.next_ws_url = "ws://127.0.0.1:52222/devtools/browser/only-b"
+        FakeLauncherBus.store(bus)
+        let open2 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 4, method: "browser_open", session_label: .Some("sec-b")
+            caller_token: .Some(s2.caller_token.clone())
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/sec-b" })
+        }))
+        assert open2.ok
+        let t2: BrowserTarget = std.json.decode(open2.result)?
+
+        // (a) Anonymous browser_list (no session or no caller credential) must be refused.
+        let anon_no_session = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 10, method: "browser_list" }))
+        assert !anon_no_session.ok
+        let .Some(env_anon1) = anon_no_session.error else { fail std.NotFound {} }
+        assert env_anon1.code == .UnknownSession
+
+        let anon_no_token = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 11, method: "browser_list", session_label: .Some("sec-a")
+        }))
+        assert !anon_no_token.ok
+        let .Some(env_anon2) = anon_no_token.error else { fail std.NotFound {} }
+        assert env_anon2.code == .UnauthorizedCaller
+
+        // (b) Wrong caller credential (and another session's credential) must be refused.
+        let bad_cred = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 12, method: "browser_list", session_label: .Some("sec-a")
+            caller_token: .Some("wrong-caller-credential")
+        }))
+        assert !bad_cred.ok
+        let .Some(env_bad) = bad_cred.error else { fail std.NotFound {} }
+        assert env_bad.code == .UnauthorizedCaller
+
+        let cross_cred = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 13, method: "browser_list", session_label: .Some("sec-a")
+            caller_token: .Some(s2.caller_token.clone())
+        }))
+        assert !cross_cred.ok
+        let .Some(env_cross) = cross_cred.error else { fail std.NotFound {} }
+        assert env_cross.code == .UnauthorizedCaller
+
+        // (c) Authorized browser_list for session A returns ONLY session A's browser target.
+        let list_a = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 14, method: "browser_list", session_label: .Some("sec-a")
+            caller_token: .Some(s1.caller_token.clone())
+        }))
+        assert list_a.ok
+        assert !list_a.result.contains(t2.session_id)
+        assert !list_a.result.contains("${t2.pid}")
+        assert !list_a.result.contains(t2.ws_url)
+        assert !list_a.result.contains(t2.profile_dir)
+        let targets_a: Vec<BrowserTarget> = std.json.decode(list_a.result)?
+        assert targets_a.len() == 1
+        assert targets_a[0].session_id == s1.session.session_id
+        assert targets_a[0].pid == t1.pid
+        assert targets_a[0].ws_url == t1.ws_url
+        assert targets_a[0].profile_dir == t1.profile_dir
+    }
+}
+
+test "IPC browser_open refuses forged caller-supplied ProfileGrant JSON for ExistingSignedIn profiles" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        std.sys.Fs.make_dir_all("/Users/me/ChromeSignedIn")?
+
+        let st = launcher_store()
+        let now = wall_ms()
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..launcher_manifest("forged-signed")
+        }
+        let started_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 1, method: "start"
+            params: std.json.encode(StartParams { manifest: m })
+        }))
+        assert started_resp.ok
+        let started: StartResult = std.json.decode(started_resp.result)?
+        let sid = started.session.session_id.clone()
+
+        // (d) Caller invents a grant JSON object with human_approved: true over RPC.
+        let forged_params = "{\"profile_mode\":\"existing_signed_in\",\"user_data_dir\":\"/Users/me/ChromeSignedIn\",\"profile_grant_id\":\"pg-forged\",\"grant\":{\"grant_id\":\"pg-forged\",\"profile_dir\":\"/Users/me/ChromeSignedIn\",\"session_id\":\"${sid}\",\"expires_at_ms\":${now + 60_000},\"human_approved\":true}}"
+        let resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 2, method: "browser_open", session_id: .Some(sid)
+            caller_token: .Some(started.caller_token.clone())
+            params: forged_params
+        }))
+        assert !resp.ok
+        let .Some(env) = resp.error else { fail std.NotFound {} }
+        assert env.code == .ProfileGrantRequired
+        assert env.failure_stage == .Policy
+        assert FakeLauncherBus.load().launches.is_empty()
+    }
+}
+
+test "IPC refuses RPC self-grant attempts for grant_browser_profile methods" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = launcher_store()
+        for method in ["grant_browser_profile", "grant_browser_profile_once"] {
+            let resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+                id: 20, method: method.clone(), session_label: .Some("qa")
+            }))
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == .ProfileGrantRequired
+            assert env.failure_stage == .Policy
+        }
+    }
+}
+
+test "SessionStore.grant_browser_profile mints daemon-side ProfileGrant bound to session, profile, and expiry" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        std.sys.Fs.make_dir_all("/Users/me/ChromeSignedIn")?
+        std.sys.Fs.make_dir_all("/Users/me/OtherProfile")?
+
+        let st = launcher_store()
+        let now = wall_ms()
+
+        // Session A has existing-profile permission in its manifest.
+        let m_a = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..launcher_manifest("grant-a")
+        }
+        let r_a = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 1, method: "start", params: std.json.encode(StartParams { manifest: m_a })
+        }))
+        assert r_a.ok
+        let s_a: StartResult = std.json.decode(r_a.result)?
+        let sid_a = s_a.session.session_id.clone()
+
+        // Session B also has existing-profile permission in its manifest, to test cross-session grant theft.
+        let m_b = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..launcher_manifest("grant-b")
+        }
+        let r_b = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 2, method: "start", params: std.json.encode(StartParams { manifest: m_b })
+        }))
+        assert r_b.ok
+        let s_b: StartResult = std.json.decode(r_b.result)?
+        let sid_b = s_b.session.session_id.clone()
+
+        // Session C lacks grant_existing_browser_profile; minting must be refused.
+        let r_c = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 3, method: "start"
+            params: std.json.encode(StartParams { manifest: launcher_manifest("grant-c") })
+        }))
+        assert r_c.ok
+        let s_c: StartResult = std.json.decode(r_c.result)?
+
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+        let .Some(future_approval) = HumanApproval.record(.SystemDialog, "george", now + 60_000) else {
+            fail std.NotFound {}
+        }
+        assert st.grant_browser_profile(s_c.session.session_id, "/Users/me/ChromeSignedIn", 30_000, approval)
+            == .Err(.ProfileGrantRequired)
+        assert st.grant_browser_profile(sid_a, "/Users/me/ChromeSignedIn", 30_000, future_approval)
+            == .Err(.ProfileGrantRequired)
+
+        // Daemon mints a server-side ProfileGrant bound to session A, /Users/me/ChromeSignedIn, and 30s TTL.
+        let .Ok(grant_id) = st.grant_browser_profile(sid_a, "/Users/me/ChromeSignedIn", 30_000, approval) else {
+            fail std.NotFound {}
+        }
+
+        // 1. Matching session, profile path, and unexpired grant succeeds over IPC.
+        let good_cfg = BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some("/Users/me/ChromeSignedIn")
+            profile_grant_id: .Some(grant_id.clone())
+        }
+        let ok_open = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 10, method: "browser_open", session_id: .Some(sid_a.clone())
+            caller_token: .Some(s_a.caller_token.clone())
+            params: std.json.encode(good_cfg.clone())
+        }))
+        assert ok_open.ok
+        let target: BrowserTarget = std.json.decode(ok_open.result)?
+        assert target.profile_mode == .ExistingSignedIn
+        assert target.profile_dir == "/Users/me/ChromeSignedIn"
+        let launch = FakeLauncherBus.load().launches[0].clone()
+        assert !launch.args.contains("--use-mock-keychain")
+        assert !launch.args.contains("--password-store=basic")
+
+        // 2. Different session referencing session A's grant_id is refused.
+        let wrong_sess = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 11, method: "browser_open", session_id: .Some(sid_b)
+            caller_token: .Some(s_b.caller_token.clone())
+            params: std.json.encode(good_cfg.clone())
+        }))
+        assert !wrong_sess.ok
+        let .Some(env_sess) = wrong_sess.error else { fail std.NotFound {} }
+        assert env_sess.code == .ProfileGrantRequired
+        assert env_sess.failure_stage == .Policy
+
+        // 3. Same session with mismatched profile path is refused.
+        let wrong_dir_cfg = BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some("/Users/me/OtherProfile")
+            profile_grant_id: .Some(grant_id.clone())
+        }
+        let wrong_dir = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 12, method: "browser_open", session_id: .Some(sid_a.clone())
+            caller_token: .Some(s_a.caller_token.clone())
+            params: std.json.encode(wrong_dir_cfg)
+        }))
+        assert !wrong_dir.ok
+        let .Some(env_dir) = wrong_dir.error else { fail std.NotFound {} }
+        assert env_dir.code == .ProfileGrantRequired
+        assert env_dir.failure_stage == .Policy
+
+        // 4. Advancing clock past the 30s grant expiry causes browser_open to be refused.
+        std.sys.Clock.TestControl.advance(std.time.millis(30_000))
+        let expired = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 13, method: "browser_open", session_id: .Some(sid_a)
+            caller_token: .Some(s_a.caller_token.clone())
+            params: std.json.encode(good_cfg)
+        }))
+        assert !expired.ok
+        let .Some(env_exp) = expired.error else { fail std.NotFound {} }
+        assert env_exp.code == .ProfileGrantRequired
+        assert env_exp.failure_stage == .Policy
+        // Only the single valid launch should ever have reached BrowserLauncher.
+        assert FakeLauncherBus.load().launches.len() == 1
     }
 }

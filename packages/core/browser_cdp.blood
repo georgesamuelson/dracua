@@ -27,7 +27,8 @@ pub struct BrowserLaunchSpec {
 }
 
 /// Human-approved, expiring grant required before any session may open an existing signed-in profile.
-@derive(Eq, Show, std.Json)
+/// Intentionally does not implement `std.Json` so it cannot be forged from an RPC or MCP payload.
+@derive(Eq, Show)
 pub struct ProfileGrant {
     pub grant_id: str
     pub profile_dir: str
