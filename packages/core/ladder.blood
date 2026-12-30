@@ -398,15 +398,19 @@ priv fn run_step(
     let .Some(window) = live else { return refuse(.WindowChanged, .WindowWatch, .Accessibility, surface, label) }
 
     let element: Option<UIElement> = .None
-    let named: Option<str> = step.element_token.clone()
-    if named.is_none() { if step.element_id is .Some(id) { named = .Some(element_token_for(bound.view_id, id)) } }
-    if named is .Some(token) {
-        match resolve_element(bound, token, before.revision, before.elements) {
-            .Ok(e) => { element = .Some(e.clone()) }
-            .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+    match resolve_bound_target(bound, step.element_token, step.element_id) {
+        .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+        .Ok(.Some(ident)) => {
+            match resolve_element(bound, ident.element_token, before.revision, before.elements) {
+                .Ok(e) => { element = .Some(e.clone()) }
+                .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+            }
         }
-    } else if scope.revision_bound && before.revision != bound.tree_revision {
-        return refuse(.StaleRevision, .WindowWatch, .Accessibility, surface, label)
+        .Ok(.None) => {
+            if scope.revision_bound && before.revision != bound.tree_revision {
+                return refuse(.StaleRevision, .WindowWatch, .Accessibility, surface, label)
+            }
+        }
     }
 
     let known = Windows.traits_of(window_id)
@@ -708,6 +712,14 @@ priv fn run_step(
     if blind || !seen.trustworthy {
         run.evidence.trustworthy = false
         run.hint = .Some(unverified_hint("The window shows too little to tell whether anything happened.", label))
+        return run
+    }
+    if samples < 2 {
+        run.evidence.trustworthy = false
+        run.hint = .Some(unverified_hint(
+            "The action was sent, but the readback deadline elapsed before a second matching read could confirm no change.",
+            label
+        ))
         return run
     }
     run.outcome = .SuspectedNoop

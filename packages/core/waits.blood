@@ -44,33 +44,11 @@ priv fn run_wait_step(
     let surface = bound.window.surface_kind
 
     let predicates: Vec<VerifyPredicate> = step.expect.clone()
-    let target_id: Option<u64> = step.element_id
-    let bound_element: Option<ElementIdentity> = .None
-    let explicit_token: Option<str> = step.element_token.clone()
-    if explicit_token is .Some(token) {
-        let .Some(vid) = view_id_of_element(token) else {
-            return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
-        }
-        if vid != bound.view_id {
-            return refuse(.StaleViewId, .Token, .Accessibility, surface, label)
-        }
-        for known in bound.elements {
-            if known.element_token == token {
-                bound_element = .Some(known.clone())
-                break
-            }
-        }
-        let .Some(ident) = bound_element else {
-            return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
-        }
-        if target_id is .Some(eid) {
-            if eid != ident.element_id {
-                return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
-            }
-        } else {
-            target_id = .Some(ident.element_id)
-        }
+    let bound_element: Option<ElementIdentity> = match resolve_bound_target(bound, step.element_token, step.element_id) {
+        .Ok(found) => found,
+        .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
     }
+    let target_id: Option<u64> = if bound_element is .Some(ident) { .Some(ident.element_id) } else { .None }
     if step.op == .WaitForElement && predicates.is_empty() {
         if target_id.is_some() {
             predicates.push(VerifyPredicate { exists: .Some(true) })
@@ -139,17 +117,13 @@ priv fn run_wait_step(
             }
         }
 
-        if explicit_token is .Some(token) {
-            if bound_element is .Some(ident) {
-                if polls == 1 && !checks_absence {
-                    if resolve_element(bound, token, tree.revision, tree.elements) is .Err(code) {
-                        return refuse(code, .Token, .Accessibility, surface, label)
-                    }
-                } else if find_by_id(tree.elements, ident.element_id) is .Some(live_e) {
-                    if !same_element(ident, live_e) {
-                        return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
-                    }
+        if bound_element is .Some(ident) {
+            if find_by_id(tree.elements, ident.element_id) is .Some(live_e) {
+                if !same_element(ident, live_e) {
+                    return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
                 }
+            } else if polls == 1 && !checks_absence {
+                return refuse(.StaleElementToken, .Token, .Accessibility, surface, label)
             }
         }
 

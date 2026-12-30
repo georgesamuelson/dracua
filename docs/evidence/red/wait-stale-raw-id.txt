@@ -1,0 +1,30 @@
+query-v2 test scope=workspace
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a wait with a stale raw element_id is refused at Token stage instead of confirming gone (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.a wait with a stale raw element_id is refused at Token stage instead of confirming gone (packages/core/script_waits_tests.blood:781)
+
+  rerun: blood test 'dracua.core.a wait with a stale raw element_id is refused at Token stage instead of confirming gone' --engine native
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.mismatched element_token and element_id are refused for both actions and waits (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.mismatched element_token and element_id are refused for both actions and waits (packages/core/script_waits_tests.blood:800)
+
+  rerun: blood test 'dracua.core.mismatched element_token and element_id are refused for both actions and waits' --engine native
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.slow script step cut off after one read returns Unverifiable instead of SuspectedNoop (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.slow script step cut off after one read returns Unverifiable instead of SuspectedNoop (packages/core/script_waits_tests.blood:848)
+
+  rerun: blood test 'dracua.core.slow script step cut off after one read returns Unverifiable instead of SuspectedNoop' --engine native
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=247 executed=115 passed=244 failed=3 skipped=0 refused=0 cached=132

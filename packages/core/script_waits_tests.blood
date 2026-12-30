@@ -762,3 +762,91 @@ test "execute_script monotonic time cap limits waits and expect readbacks" {
         assert a.duration_ms <= 5
     }
 }
+
+test "a wait with a stale raw element_id is refused at Token stage instead of confirming gone" {
+    let w = fake_textedit()
+    w.tree.elements.push(fake_element(47, "AXStaticText", "Loading", []))
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForElement
+            element_id: .Some(30)
+            timeout_ms: .Some(5)
+            expect: [VerifyPredicate { label_contains: .Some("Loading"), gone: .Some(true) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.failure_stage == .Some(.Token)
+        assert a.refusal_code == .Some(.StaleElementToken)
+    }
+}
+
+test "mismatched element_token and element_id are refused for both actions and waits" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let .Some(vid) = view else { fail std.NotFound {} }
+        let step = ActionStep {
+            op: .AxPress
+            element_token: .Some(element_token_for(vid, 1))
+            element_id: .Some(2)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.failure_stage == .Some(.Token)
+        assert a.refusal_code == .Some(.StaleElementToken)
+    }
+
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let .Some(vid) = view else { fail std.NotFound {} }
+        let step = ActionStep {
+            op: .WaitForElement
+            element_token: .Some(element_token_for(vid, 1))
+            element_id: .Some(2)
+            timeout_ms: .Some(5)
+            expect: [VerifyPredicate { enabled: .Some(true) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.failure_stage == .Some(.Token)
+        assert a.refusal_code == .Some(.StaleElementToken)
+    }
+}
+
+test "slow script step cut off after one read returns Unverifiable instead of SuspectedNoop" {
+    // Read 1: snapshot, Read 2: pre-action read, Read 3: first post-action read advances clock past
+    // SETTLE_TIMEOUT_MS (250ms) while staying under the script's 1000ms budget.
+    let w = FakeWorld {
+        timeline: [FakeTiming { read: 3, effect: .AdvanceClock { ms: 300 } }]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let call = ScriptCall {
+            view_id: view
+            caps: ScriptCaps { timeout_ms: 1_000 }
+            instructions: [
+                .Step { step: ActionStep { op: .AxPress, element_id: .Some(1) } }
+            ]
+        }
+        let a = execute_script(mut r, mut ctx, call)
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+        assert a.evidence.stable_samples == .Some(1)
+        assert a.step_results[0].outcome == .Unverifiable
+        let .Some(esc) = a.escalation else { fail std.NotFound {} }
+        assert !esc.reason.contains("two matching reads")
+    }
+}
