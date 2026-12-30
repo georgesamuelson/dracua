@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Proves the gate can fail. Each case breaks one thing in a temporary copy of the repository and expects
+# the matching helper to notice. Bad inputs are built here at run time, so none is ever committed.
+set -uo pipefail
+cd "$(dirname "$0")/../.." || exit 1
+ROOT=$PWD
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+BAD=0
+COUNT=0
+
+fresh() { # A clean copy with its own git index.
+  rm -rf "$TMP/repo"
+  mkdir "$TMP/repo"
+  git -C "$ROOT" ls-files -co --exclude-standard -z | (cd "$ROOT" && tar --null -cf - -T -) | tar -xf - -C "$TMP/repo"
+  cd "$TMP/repo" || exit 1
+  git init -q -b main
+}
+
+passes() { # NAME COMMAND...
+  local name=$1; shift
+  COUNT=$((COUNT + 1))
+  if "$@" > "$TMP/log" 2>&1; then echo "ok    clean copy passes: $name"; else echo "WRONG clean copy fails: $name: $(tail -1 "$TMP/log")"; BAD=$((BAD + 1)); fi
+}
+
+catches() { # NAME EXPECTED-TEXT COMMAND...
+  local name=$1 text=$2; shift 2
+  COUNT=$((COUNT + 1))
+  if "$@" > "$TMP/log" 2>&1; then
+    echo "WRONG not caught: $name"; BAD=$((BAD + 1))
+  elif ! grep -qF -- "$text" "$TMP/log"; then
+    echo "WRONG failed for another reason: $name: $(tail -1 "$TMP/log")"; BAD=$((BAD + 1))
+  else
+    echo "ok    caught: $name"
+  fi
+}
+
+FFI="bash scripts/gate/ffi-macos.sh"
+SCHEMA="node scripts/gate/schema-check.mjs"
+TALLY="bash scripts/gate/tally-blood-tests.sh"
+LIC="node scripts/gate/licenses.mjs"
+SCAN="node scripts/gate/keyscan.mjs"
+DOC="node scripts/gate/doc-hygiene.mjs --only"
+
+fresh
+passes G2-FFI-MACOS $FFI
+passes G3-SCHEMA $SCHEMA
+passes X1-LICENSES $LIC
+passes X2-KEYS $SCAN
+for mode in us-english oxford hygiene stale; do passes "doc-hygiene $mode" $DOC $mode; done
+
+# G2
+fresh; echo 'int32_t dracua_macos_extra(void);' >> ffi/macos/dracua_macos_abi.h
+catches "header symbol with no implementation" "disagree on ABI symbols" $FFI
+fresh; echo 'int32_t dracua_macos_extra(void) { return 0; }' >> ffi/macos/dracua_macos_shim.m
+catches "shim symbol missing from the header" "disagree on ABI symbols" $FFI
+fresh; echo 'typedef CFTypeRef dracua_ref;' >> ffi/macos/dracua_macos_abi.h
+catches "Core Foundation type in the header" "leaks an Objective-C or Core Foundation name" $FFI
+fresh; sed -E -i '' 's/ABI_VERSION [0-9]+$/ABI_VERSION 999/' ffi/macos/dracua_macos_abi.h
+catches "ABI version drift" "ABI version differs" $FFI
+
+# G3
+fresh; sed -i '' 's|"https://github.com/georgesamuelson/dracua/contract/schema.json"|"https://example.invalid/schema.json"|' contract/schema.json
+catches "broken schema \$id" "\$id must be https://github.com/georgesamuelson/dracua/contract/schema.json" $SCHEMA
+fresh; sed -i '' 's|"#/\$defs/ActionRung"|"#/\$defs/MissingRungDef"|' contract/schema.json
+catches "broken schema \$ref" "unresolved target" $SCHEMA
+fresh; node -e 'const fs = require("node:fs"); const s = JSON.parse(fs.readFileSync("contract/schema.json","utf8")); s.$defs.TargetSelector.minProperties = 1; fs.writeFileSync("contract/schema.json", JSON.stringify(s, null, 2));'
+catches "unsupported schema keyword" 'unsupported schema keyword "minProperties"' $SCHEMA
+fresh; node -e 'const fs = require("node:fs"); const f = "contract/fixtures/valid/CapabilityManifest.default_background.json"; const d = JSON.parse(fs.readFileSync(f,"utf8")); delete d.allow_apps; fs.writeFileSync(f, JSON.stringify(d, null, 2));'
+catches "valid fixture failing" "valid fixture failed" $SCHEMA
+fresh; node -e 'const fs = require("node:fs"); const f = "contract/fixtures/invalid/CapabilityManifest.missing_required.json"; const d = JSON.parse(fs.readFileSync(f,"utf8")); d.data.allow_apps = ["com.apple.TextEdit"]; fs.writeFileSync(f, JSON.stringify(d, null, 2));'
+catches "invalid fixture unexpectedly passing" "invalid fixture unexpectedly passed" $SCHEMA
+fresh; node -e 'const fs = require("node:fs"); const f = "contract/fixtures/invalid/CapabilityManifest.missing_required.json"; const d = JSON.parse(fs.readFileSync(f,"utf8")); d.expect_fail.keyword = "enum"; fs.writeFileSync(f, JSON.stringify(d, null, 2));'
+catches "invalid fixture failing for wrong reason" "failed for unexpected reason" $SCHEMA
+
+# BLOOD-TESTS
+printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n' > "$TMP/good.log"
+passes "tally of a passing run" $TALLY "$TMP/good.log" 0
+catches "nonzero exit with a passing summary" "exited 1" $TALLY "$TMP/good.log" 1
+printf 'listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0\n' > "$TMP/none.log"
+catches "zero tests" "no test passed" $TALLY "$TMP/none.log" 0
+printf 'something else\n' > "$TMP/odd.log"
+catches "missing summary" "printed no summary" $TALLY "$TMP/odd.log" 0
+
+# X1
+fresh; sed -i '' 's/deps: \[Dep/deps: [Dep { name: "outside.pkg" }, Dep/' packages/daemon/package.blood
+catches "dependency outside the workspace" "is not a workspace member" $LIC
+fresh; mkdir -p node_modules/copyleft; echo '{"name":"copyleft","version":"1.0.0","license":"GPL-3.0"}' > node_modules/copyleft/package.json
+catches "copyleft npm package" "is not on the permissive list" $LIC
+fresh; echo 'All rights reserved' > LICENSE
+catches "wrong root license" "must be MIT" $LIC
+
+# X2: the value is random and exists only inside the temporary copy.
+fresh; printf 'note: gh%s_%s\n' p "$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 36)" > docs/leak.md
+catches "credential-shaped string" "docs/leak.md:1" $SCAN
+fresh; echo placeholder > server.pem; git add -f server.pem
+catches "secret-shaped file name" "refused by name, not opened" $SCAN
+
+# X3 to X6
+fresh; printf 'The col%s of the window.\n' our > docs/x.md
+catches "British spelling" "docs/x.md:1" $DOC us-english
+fresh; printf 'It reads apps, browsers%s files.\n' ' and' > docs/x.md
+catches "missing serial comma" "docs/x.md:1" $DOC oxford
+fresh; printf 'It reads apps, browsers, and files. After the read, the daemon stops%s waits.\n' ' and' > docs/x.md
+passes "serial comma and an opening clause" $DOC oxford
+fresh; rm CLAUDE.md; ln -s AGENTS.md CLAUDE.md
+catches "CLAUDE.md as a symlink" "not a symlink" $DOC hygiene
+fresh; head -c 24000 /dev/zero | tr '\0' 'x' > AGENTS.md
+catches "AGENTS.md at the size limit" "must stay under 24000" $DOC hygiene
+fresh; sed -i '' '1s/why/reason/' docs/DECISIONS.tsv
+catches "decision log header" "header is wrong" $DOC hygiene
+fresh; mkdir -p recordings; echo x > recordings/a.json; git add -f recordings/a.json
+catches "tracked recording" "must never be committed" $DOC hygiene
+fresh; grep -v '^#' scripts/gate/banned-terms.txt | head -1 > docs/x.md
+catches "banned name" "docs/x.md:1: banned term" $DOC stale
+fresh; printf 'by %s%s%s\n' always the goal > docs/x.md
+catches "retired owner handle" "docs/x.md:1: retired owner handle" $DOC stale
+
+# check.sh itself: a missing compiler must be a failure, never a skipped row.
+fresh
+catches "Blood is missing" "Blood not found" env BLOOD_BIN=/nonexistent/blood ./scripts/check.sh
+
+echo "$COUNT cases, $BAD wrong"
+[ "$BAD" -eq 0 ]

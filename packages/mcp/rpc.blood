@@ -1,0 +1,100 @@
+namespace dracua.mcp
+
+// JSON-RPC 2.0 over standard input and output: one message per line, and never a line break inside one.
+
+/// The longest line the server reads. A longer one is refused before it is parsed.
+pub const MAX_FRAME_BYTES: u64 = 1_048_576
+
+/// The standard JSON-RPC error codes this server uses.
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+
+/// One incoming message. `id` and `params` hold JSON text, and an empty `id` marks a notification, which
+/// gets no reply.
+@derive(Eq, Show, std.Json)
+pub struct RpcRequest {
+    pub jsonrpc: str
+    @std.Json(omit_empty, raw) pub id: str = ""
+    pub method: str
+    @std.Json(omit_empty, raw) pub params: str = ""
+}
+
+/// Why a message could not be handled.
+@derive(Eq, Show, std.Json)
+pub struct RpcFault { pub code: i64, pub message: str }
+
+@derive(std.Json)
+priv struct ResultFrame {
+    jsonrpc: str
+    @std.Json(raw) id: str
+    @std.Json(raw) result: str
+}
+
+@derive(std.Json)
+priv struct ErrorFrame {
+    jsonrpc: str
+    @std.Json(raw) id: str
+    error: RpcFault
+}
+
+@derive(std.Json)
+priv struct ToolList { tools: Vec<ToolDescriptor> }
+
+pub fn RpcRequest.is_notification(r: RpcRequest) -> bool { r.id.is_empty() }
+
+/// MCP allows a string or a whole number as an id, and nothing else.
+priv fn id_is_valid(id: str) -> bool {
+    if id.is_empty() || id.starts_with("\"") { return true }
+    let from: u64 = if id.starts_with("-") { 1 } else { 0 }
+    if id.len() == from { return false }
+    for i in from..id.len() { if id.byte(i) < '0' || id.byte(i) > '9' { return false } }
+    true
+}
+
+/// Reads one line. The faults never quote the line, because it may hold something private.
+pub fn parse_request(line: str) -> Result<RpcRequest, RpcFault> {
+    if line.len() > MAX_FRAME_BYTES {
+        return .Err(RpcFault { code: INVALID_REQUEST, message: "the message is too long" })
+    }
+    if (try std.json.decode<std.json.Value>(line)).is_err() {
+        return .Err(RpcFault { code: PARSE_ERROR, message: "the message is not JSON" })
+    }
+    let .Ok(r) = try std.json.decode<RpcRequest>(line) else {
+        return .Err(RpcFault { code: INVALID_REQUEST, message: "the message is not a JSON-RPC request" })
+    }
+    if r.jsonrpc != "2.0" || r.method.is_empty() || !id_is_valid(r.id) {
+        return .Err(RpcFault { code: INVALID_REQUEST, message: "the message is not a JSON-RPC 2.0 request" })
+    }
+    .Ok(r)
+}
+
+/// Ends a message with its one line break. A break inside JSON text can only be spacing, because strings
+/// escape theirs, so it is safe to turn into a space.
+priv fn one_line(json: str) -> str { "${json.replace("\r", " ").replace("\n", " ")}\n" }
+
+/// A successful reply. `id` and `result` are JSON text.
+pub fn frame_result(id: str, result: str) -> str {
+    one_line(std.json.encode(ResultFrame { jsonrpc: "2.0", id: id.clone(), result: result.clone() }))
+}
+
+/// A failed reply. An empty `id` becomes `null`, for a message whose id could not be read.
+pub fn frame_error(id: str, fault: RpcFault) -> str {
+    let known = if id.is_empty() { "null" } else { id.clone() }
+    one_line(std.json.encode(ErrorFrame { jsonrpc: "2.0", id: known, error: fault.clone() }))
+}
+
+/// The result of `tools/list`, as JSON text.
+pub fn tool_list_json() -> str { std.json.encode(ToolList { tools: describe_tools() }) }
+
+/// Settles which session a call belongs to. The label the connection was opened with is the only one it may
+/// use. A request may leave the label out or repeat it, and any other label is refused.
+pub fn validate_session_binding(
+    flag_label: str,
+    body_label: Option<str>
+) -> Result<str, dracua.core.RefusalCode> {
+    if flag_label.is_empty() { return .Err(.UnknownSession) }
+    if body_label is .Some(named) { if named != flag_label { return .Err(.SessionLabelMismatch) } }
+    .Ok(flag_label.clone())
+}

@@ -1,0 +1,556 @@
+namespace dracua.daemon
+
+// Every test runs on a clock it controls and a desktop that exists only in memory.
+
+priv fn hash_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"daemon-test-seed"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+priv fn store() -> SessionStore { SessionStore.new(hash_key()) }
+
+priv const MINE: str = "caller-one"
+
+priv const THEIRS: str = "caller-two"
+
+/// Opens a session and returns its id.
+priv fn open(mut st: SessionStore, label: str, caller: str) -> str needs { std.sys.Clock } {
+    match st.create_session(dracua.core.fake_manifest(label), caller) {
+        .Ok(line) => line.session_id.clone(),
+        .Err(_) => "not opened",
+    }
+}
+
+priv fn window() -> dracua.core.TargetSelector {
+    dracua.core.TargetSelector { kind: .Window, window_id: .Some(dracua.core.FAKE_WINDOW) }
+}
+
+priv fn take(
+    mut m: DesktopLeaseManager,
+    display_id: str,
+    session_id: str
+) -> Result<DesktopLease, LeaseRefusal> needs { std.sys.Clock } {
+    m.acquire_lease(display_id, session_id, "qa", 1_000)
+}
+
+test "a session opens active and shows up in ps without its token" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(100))
+        let st = store()
+        let id = open(mut st, "frontend-qa", MINE)
+        let lines = handle_ps(mut st)
+        assert lines.len() == 1
+        assert lines[0].session_label == "frontend-qa"
+        assert lines[0].session_id == id
+        assert lines[0].state == .Active
+        assert lines[0].background_only
+        assert lines[0].created_at_ms == 100_000
+        assert !std.json.encode(lines[0].clone()).contains(MINE)
+        assert st.find_by_label("frontend-qa") == .Some(id)
+    }
+}
+
+test "a bad manifest, a missing caller, and a label in use are command errors" {
+    provide { std.sys.Clock.Test } {
+        let st = store()
+        assert st.create_session(dracua.core.fake_manifest("a b"), MINE) == .Err(.BadManifest { field: "label" })
+        assert st.create_session(dracua.core.fake_manifest("qa"), "") == .Err(.MissingCallerToken)
+        assert st.create_session(dracua.core.fake_manifest("qa"), MINE).is_ok()
+        assert st.create_session(dracua.core.fake_manifest("qa"), THEIRS) == .Err(.LabelInUse)
+        assert handle_ps(mut st).len() == 1
+    }
+}
+
+test "only the caller that opened a session may use or end it" {
+    provide { std.sys.Clock.Test } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        assert st.authorize(id, MINE).is_ok()
+        assert st.authorize(id, THEIRS) == .Err(.UnauthorizedCaller)
+        assert st.authorize(id, "") == .Err(.UnauthorizedCaller)
+        assert st.authorize("sess_0_99", MINE) == .Err(.UnknownSession)
+        assert st.end_session(id, THEIRS) == .Err(.UnauthorizedCaller)
+        assert st.authorize(id, MINE).is_ok()
+        assert st.end_session(id, MINE).is_ok()
+        assert st.authorize(id, MINE) == .Err(.SessionEnded)
+        // A stranger learns nothing about whether it ended.
+        assert st.authorize(id, THEIRS) == .Err(.UnauthorizedCaller)
+    }
+}
+
+test "a session expires exactly at its idle limit and gives up what it held" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        assert handle_inspect(mut st, id, MINE, window(), dracua.core.SnapshotOptions {}).is_ok()
+        assert take(mut st.leases, "main", id).is_ok()
+        assert st.tokens.live_views() == 1
+        std.sys.Clock.TestControl.advance(std.time.seconds(899))
+        assert st.authorize(id, MINE).is_ok()
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        assert st.authorize(id, MINE) == .Err(.SessionIdleExpired)
+        assert st.tokens.live_views() == 0
+        assert st.leases.revoke_all() == 0
+        assert handle_ps(mut st)[0].state == .IdleExpired
+        // The label is free again.
+        assert st.create_session(dracua.core.fake_manifest("qa"), THEIRS).is_ok()
+    }
+}
+
+test "using a session keeps it alive" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        for _ in 0..3 {
+            std.sys.Clock.TestControl.advance(std.time.seconds(800))
+            assert handle_inspect(mut st, id, MINE, window(), dracua.core.SnapshotOptions {}).is_ok()
+        }
+        assert handle_ps(mut st)[0].last_activity_ms == 2_400_000
+    }
+}
+
+test "a panic stop ends every session and revokes every token and lease" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        let st = store()
+        let a = open(mut st, "one", MINE)
+        let b = open(mut st, "two", THEIRS)
+        assert handle_inspect(mut st, a, MINE, window(), dracua.core.SnapshotOptions {}).is_ok()
+        assert handle_capture(mut st, b, THEIRS, window(), 1280).is_ok()
+        assert take(mut st.leases, "main", a).is_ok()
+        assert st.panic_stop() == PanicReport { sessions: 2, tokens: 2, leases: 1 }
+        assert st.tokens.live_views() == 0
+        assert st.tokens.live_captures() == 0
+        assert st.leases.holder("main").is_none()
+        assert st.authorize(a, MINE) == .Err(.SessionEnded)
+        assert st.authorize(b, THEIRS) == .Err(.SessionEnded)
+        assert st.panic_stop() == PanicReport { sessions: 0, tokens: 0, leases: 0 }
+    }
+}
+
+test "inspect returns a view for the owner and an envelope for anyone else" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        let .Ok(view) = handle_inspect(mut st, id, MINE, window(), dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert view.session_label == "qa"
+        assert view.session_id == id
+        assert !view.elements.is_empty()
+        let .Err(e) = handle_inspect(mut st, id, THEIRS, window(), dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert e.code == .UnauthorizedCaller
+        assert e.failure_stage == .Policy
+        // The refusal does not tell a stranger which label the id belongs to.
+        assert e.session_label.is_none()
+        let back: dracua.core.ErrorEnvelope = std.json.decode(std.json.encode(e))?
+        assert back == e
+    }
+}
+
+test "inspect refuses an app the session may not see, before reading it" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        let st = store()
+        let closed = dracua.core.CapabilityManifest { allow_apps: [], ..dracua.core.fake_manifest("qa") }
+        let .Ok(line) = st.create_session(closed, MINE) else { fail std.NotFound {} }
+        let .Err(e) = handle_inspect(mut st, line.session_id, MINE, window(), dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert e.code == .AppNotAllowlisted
+        assert e.session_label == .Some("qa")
+        assert dracua.core.FakeDesktop.load().reads == 0
+    }
+}
+
+test "capture reports the measured pixel ratio and stamps wall-clock time" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(7))
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        let .Ok(image) = handle_capture(mut st, id, MINE, window(), 1280) else { fail std.NotFound {} }
+        assert image.width == 1280
+        assert image.captured_at_ms == 7_000
+        assert image.pixel_to_logical_x == 840.0 / 1280.0
+        assert handle_capture(mut st, id, THEIRS, window(), 1280).is_err()
+    }
+}
+
+/// Takes a snapshot for a session and returns its view id.
+priv fn look(mut st: SessionStore, id: str, caller: str) -> Option<str> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Displays
+} {
+    match handle_inspect(mut st, id, caller, window(), dracua.core.SnapshotOptions {}) {
+        .Ok(view) => .Some(view.view_id.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn press(element_id: u64, view_id: Option<str>) -> dracua.core.ActionCall {
+    dracua.core.ActionCall {
+        steps: [dracua.core.ActionStep { op: .AxPress, element_id: .Some(element_id) }], view_id: view_id.clone()
+    }
+}
+
+/// The fake editor, with these effects for the next actions sent to it.
+priv fn desk(effects: Vec<dracua.core.FakeEffect>) -> dracua.core.FakeWorld {
+    let w = dracua.core.fake_textedit()
+    for e in effects { w.script.push(dracua.core.FakeStep { effect: e.clone() }) }
+    w
+}
+
+/// A session a person opened to foreground use. It still needs a grant for each action.
+priv fn foreground_manifest(label: str) -> dracua.core.CapabilityManifest {
+    dracua.core.CapabilityManifest {
+        background_only: false
+        rung_ceiling: .ForegroundHid
+        foreground_grant: .Some(dracua.core.ForegroundGrantPolicy {
+            enabled: true, max_actions: 1, require_human_approval: true
+        })
+        ..dracua.core.fake_manifest(label)
+    }
+}
+
+/// A click on the part of the fake editor that offers no action, with a grant id nobody issued.
+priv fn made_up_grant(view_id: Option<str>) -> dracua.core.ActionCall {
+    dracua.core.ActionCall {
+        steps: [dracua.core.ActionStep { op: .Click, element_id: .Some(5), foreground_grant_id: .Some("made-up") }]
+        view_id: view_id.clone()
+    }
+}
+
+test "act presses for the owner, confirms from a fresh read, and spends the view" {
+    provide {
+        std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(desk([.SetChecked { element_id: 3, state: .Checked }]))
+        dracua.core.FakePlatform
+    } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(5))
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        let view = look(mut st, id, MINE)
+        let .Err(no) = handle_act(mut st, id, THEIRS, press(3, view)) else { fail std.NotFound {} }
+        assert no.code == .UnauthorizedCaller
+        assert no.session_label.is_none()
+        assert dracua.core.FakeDesktop.load().sent.is_empty()
+
+        let .Ok(a) = handle_act(mut st, id, MINE, press(3, view)) else { fail std.NotFound {} }
+        assert a.outcome == .Confirmed
+        assert a.session_id == id
+        assert a.evidence.checked_at_ms == .Some(5_000)
+        assert a.new_view_id.is_some()
+        let .Ok(again) = handle_act(mut st, id, MINE, press(3, view)) else { fail std.NotFound {} }
+        assert again.refusal_code == .Some(.StaleViewId)
+        assert dracua.core.FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "act is refused once its session has ended or gone idle" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(desk([])), dracua.core.FakePlatform } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        let view = look(mut st, id, MINE)
+        std.sys.Clock.TestControl.advance(std.time.seconds(900))
+        let .Err(idle) = handle_act(mut st, id, MINE, press(3, view)) else { fail std.NotFound {} }
+        assert idle.code == .SessionIdleExpired
+        let next = open(mut st, "qa", MINE)
+        assert st.end_session(next, MINE).is_ok()
+        let .Err(ended) = handle_act(mut st, next, MINE, press(3, .None)) else { fail std.NotFound {} }
+        assert ended.code == .SessionEnded
+        assert dracua.core.FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "the rate limit holds across calls" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(desk([])), dracua.core.FakePlatform } {
+        let st = store()
+        let tight = dracua.core.CapabilityManifest { max_actions_per_minute: 1, ..dracua.core.fake_manifest("qa") }
+        let .Ok(line) = st.create_session(tight, MINE) else { fail std.NotFound {} }
+        let view = look(mut st, line.session_id, MINE)
+        let .Ok(first) = handle_act(mut st, line.session_id, MINE, press(1, view)) else { fail std.NotFound {} }
+        assert first.outcome == .SuspectedNoop
+        let .Ok(second) = handle_act(mut st, line.session_id, MINE, press(1, first.new_view_id)) else {
+            fail std.NotFound {}
+        }
+        assert second.refusal_code == .Some(.RateLimitExceeded)
+        assert second.safe_to_retry
+        std.sys.Clock.TestControl.advance(std.time.seconds(60))
+        let fresh = look(mut st, line.session_id, MINE)
+        let .Ok(third) = handle_act(mut st, line.session_id, MINE, press(1, fresh)) else { fail std.NotFound {} }
+        assert third.outcome == .SuspectedNoop
+        assert dracua.core.FakeDesktop.load().sent.len() == 2
+    }
+}
+
+test "a secret typed by act stays hidden in every later answer" {
+    provide {
+        std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(desk([.SetValue { element_id: 2, value: "plum tree" }]))
+        dracua.core.FakePlatform
+    } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        let call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep { op: .SetValue, element_id: .Some(2), value: .Some("plum tree"), secret: true }]
+            view_id: look(mut st, id, MINE)
+        }
+        let .Ok(a) = handle_act(mut st, id, MINE, call) else { fail std.NotFound {} }
+        assert a.outcome == .Confirmed
+        assert a.redacted
+        assert !std.json.encode(a).contains("plum")
+        let .Ok(view) = handle_inspect(mut st, id, MINE, window(), dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        let text = std.json.encode(view)
+        assert !text.contains("plum")
+        assert text.contains("[redacted]")
+    }
+}
+
+test "a foreground step waits for the cursor, and gives it back when it is refused" {
+    let canvas = dracua.core.fake_textedit()
+    canvas.traits_known = dracua.core.SurfaceTraits { surface_kind: .CanvasGpu }
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(canvas), dracua.core.FakePlatform } {
+        let st = store()
+        let .Ok(line) = st.create_session(foreground_manifest("qa"), MINE) else { fail std.NotFound {} }
+        let id = line.session_id.clone()
+        let view = look(mut st, id, MINE)
+        let .Ok(theirs) = take(mut st.leases, "left", "s2") else { fail std.NotFound {} }
+        let .Err(busy) = handle_act(mut st, id, MINE, made_up_grant(view)) else { fail std.NotFound {} }
+        assert busy.code == .LiveCursorLocked
+        assert busy.hint.retryable
+        assert st.leases.holder("left") == .Some(theirs.clone())
+        assert st.leases.release_lease(theirs)
+        // The view was not spent while waiting. The grant is still made up.
+        let .Ok(a) = handle_act(mut st, id, MINE, made_up_grant(view)) else { fail std.NotFound {} }
+        assert a.refusal_code == .Some(.ForegroundGrantRequired)
+        assert st.leases.holder("left").is_none()
+        assert dracua.core.FakeDesktop.load().sent.is_empty()
+
+        // A background-only session hears about its own limit, even while the cursor is taken.
+        let quiet = open(mut st, "quiet", MINE)
+        assert take(mut st.leases, "left", "s2").is_ok()
+        let .Ok(wall) = handle_act(mut st, quiet, MINE, made_up_grant(look(mut st, quiet, MINE))) else {
+            fail std.NotFound {}
+        }
+        assert wall.refusal_code == .Some(.BackgroundOnlyViolation)
+        assert st.leases.holder("left").is_some()
+    }
+}
+
+test "grant_foreground_once confirms one Rung 4 action, then refuses reuse and expiry" {
+    let canvas = desk([.AddElement { element: dracua.core.fake_element(9, "AXStaticText", "Mark", []) }])
+    canvas.traits_known = dracua.core.SurfaceTraits { surface_kind: .CanvasGpu }
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(canvas), dracua.core.FakePlatform } {
+        let st = store()
+        let quiet = open(mut st, "quiet", MINE)
+        assert st.grant_foreground_once(quiet, DEFAULT_GRANT_TTL_MS) == .Err(.BackgroundOnlyViolation)
+        assert st.grant_foreground_once("sess_missing", DEFAULT_GRANT_TTL_MS) == .Err(.UnknownSession)
+
+        let .Ok(line) = st.create_session(foreground_manifest("fg"), MINE) else { fail std.NotFound {} }
+        let id = line.session_id.clone()
+        let .Ok(grant_id) = st.grant_foreground_once(id, 10_000) else { fail std.NotFound {} }
+
+        let view = look(mut st, id, MINE)
+        let call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .Click, element_id: .Some(5), foreground_grant_id: .Some(grant_id.clone())
+            }]
+            view_id: view
+        }
+        let .Ok(first) = handle_act(mut st, id, MINE, call) else { fail std.NotFound {} }
+        assert first.outcome == .Confirmed
+        assert first.rung_used == .ForegroundHid
+        assert st.leases.holder("left").is_none()
+        assert dracua.core.FakeDesktop.load().sent.len() == 1
+        assert dracua.core.FakeDesktop.load().sent[0].starts_with("foreground 4821:912 ")
+
+        // Reusing the same grant id is refused as foreground_grant_consumed.
+        let reuse_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .Click, element_id: .Some(5), foreground_grant_id: .Some(grant_id)
+            }]
+            view_id: first.new_view_id
+        }
+        let .Ok(reused) = handle_act(mut st, id, MINE, reuse_call) else { fail std.NotFound {} }
+        assert reused.outcome == .Refused
+        assert reused.refusal_code == .Some(.ForegroundGrantConsumed)
+        assert st.leases.holder("left").is_none()
+        assert dracua.core.FakeDesktop.load().sent.len() == 1
+
+        // A grant whose TTL elapses on the test clock is refused as foreground_grant_expired.
+        let .Ok(expiring_id) = st.grant_foreground_once(id, 5_000) else { fail std.NotFound {} }
+        std.sys.Clock.TestControl.advance(std.time.millis(5_000))
+        let fresh = look(mut st, id, MINE)
+        let expired_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .Click, element_id: .Some(5), foreground_grant_id: .Some(expiring_id)
+            }]
+            view_id: fresh
+        }
+        let .Ok(expired) = handle_act(mut st, id, MINE, expired_call) else { fail std.NotFound {} }
+        assert expired.outcome == .Refused
+        assert expired.refusal_code == .Some(.ForegroundGrantExpired)
+        assert st.leases.holder("left").is_none()
+        assert dracua.core.FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "grant_destructive_once confirms one destructive action and refuses missing or reused tokens" {
+    provide {
+        std.sys.Clock.Test
+        dracua.core.FakeDesktop.Memory(desk([.RemoveElement { element_id: 2 }]))
+        dracua.core.FakePlatform
+    } {
+        let st = store()
+        let allow_del = dracua.core.CapabilityManifest { allow_destructive: true, ..dracua.core.fake_manifest("qa") }
+        let .Ok(line) = st.create_session(allow_del, MINE) else { fail std.NotFound {} }
+        let id = line.session_id.clone()
+
+        let view = look(mut st, id, MINE)
+        let .Ok(refused) = handle_act(mut st, id, MINE, press(4, view)) else { fail std.NotFound {} }
+        assert refused.outcome == .Refused
+        assert refused.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert dracua.core.FakeDesktop.load().sent.is_empty()
+
+        let scope = dracua.core.destructive_scope(.AxPress, dracua.core.FAKE_WINDOW, .Some(4))
+        let .Ok(confirm_id) = st.grant_destructive_once(id, scope, DEFAULT_GRANT_TTL_MS) else { fail std.NotFound {} }
+        let fresh = look(mut st, id, MINE)
+        let confirm_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .AxPress, element_id: .Some(4), confirm_token: .Some(confirm_id.clone())
+            }]
+            view_id: fresh
+        }
+        let .Ok(confirmed) = handle_act(mut st, id, MINE, confirm_call) else { fail std.NotFound {} }
+        assert confirmed.outcome == .Confirmed
+        assert dracua.core.FakeDesktop.load().sent == ["ax 912:4 AXPress"]
+
+        let reuse_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .AxPress, element_id: .Some(4), confirm_token: .Some(confirm_id)
+            }]
+            view_id: confirmed.new_view_id
+        }
+        let .Ok(reused) = handle_act(mut st, id, MINE, reuse_call) else { fail std.NotFound {} }
+        assert reused.outcome == .Refused
+        assert reused.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert dracua.core.FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "a person taking over during act frees that display and no other" {
+    provide {
+        std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(desk([.UserSwitchesTo { pid: 77 }])), dracua.core.FakePlatform
+    } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        let view = look(mut st, id, MINE)
+        assert take(mut st.leases, "left", "s2").is_ok()
+        assert take(mut st.leases, "main", "s3").is_ok()
+        let .Ok(a) = handle_act(mut st, id, MINE, press(1, view)) else { fail std.NotFound {} }
+        assert a.outcome == .Unverifiable
+        assert a.refusal_code == .Some(.UserInterference)
+        assert st.leases.holder("left").is_none()
+        assert st.leases.holder("main").is_some()
+        assert dracua.core.FakeDesktop.load().frontmost_pid == .Some(77)
+    }
+}
+
+test "one display has one lease, and another display has its own" {
+    provide { std.sys.Clock.Test } {
+        let m = DesktopLeaseManager.new(hash_key())
+        let .Ok(first) = take(mut m, "main", "s1") else { fail std.NotFound {} }
+        let .Err(no) = take(mut m, "main", "s2") else { fail std.NotFound {} }
+        assert no.code == .LiveCursorLocked
+        assert no.escalation.recommended_action == .WaitForUser
+        assert no.escalation.retryable
+        assert no.escalation.reason_code == .Some("live_cursor_locked")
+        // The same session cannot start a second action on the same cursor either.
+        assert take(mut m, "main", "s1").is_err()
+        assert take(mut m, "left", "s2").is_ok()
+        assert m.release_lease(first)
+        assert take(mut m, "main", "s2").is_ok()
+    }
+}
+
+test "a lease runs out on time, and its old holder cannot release the next one" {
+    provide { std.sys.Clock.Test } {
+        let m = DesktopLeaseManager.new(hash_key())
+        let .Ok(old) = take(mut m, "main", "s1") else { fail std.NotFound {} }
+        std.sys.Clock.TestControl.advance(std.time.millis(999))
+        assert take(mut m, "main", "s2").is_err()
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        let .Ok(next) = take(mut m, "main", "s2") else { fail std.NotFound {} }
+        assert !m.release_lease(old)
+        assert m.holder("main") == .Some(next.clone())
+        assert m.release_lease(next)
+        assert !m.release_lease(next)
+    }
+}
+
+test "a person taking over drops the lease on that display only" {
+    provide { std.sys.Clock.Test } {
+        let m = DesktopLeaseManager.new(hash_key())
+        let .Ok(lost) = take(mut m, "main", "s1") else { fail std.NotFound {} }
+        assert take(mut m, "left", "s2").is_ok()
+        assert m.revoke_on_user_interference("main") == .Some("s1")
+        assert m.revoke_on_user_interference("main").is_none()
+        assert !m.release_lease(lost)
+        assert m.holder("main").is_none()
+        assert m.holder("left").is_some()
+    }
+}
+
+/// A cursor, and a count of how many workers believe they hold it.
+priv struct Contest {
+    leases: DesktopLeaseManager
+    holding: u64 = 0
+    peak: u64 = 0
+    wins: u64 = 0
+}
+
+/// Tries for the cursor a few times. Between taking it and giving it back, other workers get to run.
+priv fn contend(
+    shared: std.sync.Shared<std.sync.Mutex<Contest>>,
+    session_id: str,
+    pause: u64
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..4 {
+        let got: Option<DesktopLease> = std.sync.Shared.with_mutex(shared) { mut c =>
+            match take(mut c.leases, "main", session_id) {
+                .Ok(lease) => {
+                    c.holding += 1
+                    c.wins += 1
+                    c.peak = std.num.max(c.peak, c.holding)
+                    .Some(lease.clone())
+                }
+                .Err(_) => .None,
+            }
+        }
+        std.tasks.sleep(std.time.millis(1 + pause.to_i64())) ?? ()
+        if got is .Some(lease) {
+            std.sync.Shared.with_mutex(shared) { mut c =>
+                c.holding -= 1
+                let _ = c.leases.release_lease(lease)
+            }
+        }
+    }
+}
+
+test "however the workers interleave, one of them holds the cursor" (seed: u64) {
+    provide { std.sys.Clock.Test, std.tasks.Tasks.Deterministic } {
+        let shared = std.sync.Shared.new_mutex(Contest { leases: DesktopLeaseManager.new(hash_key()) })
+        scope {
+            let a = fork { contend(shared, "s1", seed % 3) }
+            let b = fork { contend(shared, "s2", seed % 5) }
+            let c = fork { contend(shared, "s3", seed % 2) }
+            a.join_ok()
+            b.join_ok()
+            c.join_ok()
+        }
+        let seen = std.sync.Shared.with_mutex(shared) { mut c => (c.peak, c.holding, c.wins) }
+        std.sync.Shared.release_mutex(move shared)
+        assert seen.0 == 1
+        assert seen.1 == 0
+        assert seen.2 >= 4
+    }
+}

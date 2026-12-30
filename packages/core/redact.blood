@@ -1,0 +1,223 @@
+namespace dracua.core
+
+// The one redaction filter. Text goes through it in memory before it can reach a log, an error, a reply,
+// or a recording. It would rather hide too much than too little.
+
+/// What stands in for a hidden value.
+pub const REDACTED: str = "[redacted]"
+
+priv const VALUE_NAMES: [str; 12] = [
+    "password", "passwd", "passphrase", "secret", "token", "api_key", "apikey", "api-key", "access_key"
+    "private_key", "credential", "authorization"
+]
+
+priv const VALUE_PREFIXES: [str; 14] = [
+    "sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xox"
+    "AKIA", "ASIA", "AIza"
+]
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn lower_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether `want` sits in `text` at `at`.
+priv fn matches_at(text: [u8], at: u64, want: [u8]) -> bool {
+    at + want.len() <= text.len() && std.slice.eq(text[at..at + want.len()], want)
+}
+
+priv fn ends_with_name(word: [u8], name: str) -> bool {
+    if word.len() < name.len() { return false }
+    let from = word.len() - name.len()
+    for i in 0..name.len() { if lower_byte(word[from + i]) != name.byte(i) { return false } }
+    true
+}
+
+/// Whether a field with this name holds a value to hide. An element token is an address, not a secret.
+priv fn names_a_value(word: [u8]) -> bool {
+    if ends_with_name(word, "element_token") { return false }
+    for name in VALUE_NAMES { if ends_with_name(word, name) { return true } }
+    false
+}
+
+priv fn has_known_shape(word: [u8]) -> bool {
+    if word.len() < 16 { return false }
+    for prefix in VALUE_PREFIXES { if matches_at(word, 0, std.bytes.of_str(prefix)) { return true } }
+    false
+}
+
+/// Hides every registered secret, longest first at each place, including the form it takes inside JSON.
+priv fn hide_registered(text: [u8], secrets: [str]) -> std.bytes.Bytes {
+    let wanted: Vec<Vec<u8>> = []
+    for s in secrets {
+        if !s.is_empty() {
+            wanted.push(std.bytes.of_str(s))
+            let quoted = std.json.encode(s.clone())
+            if quoted.len() > s.len() + 2 { wanted.push(std.bytes.of_str(quoted[1..quoted.len() - 1])) }
+        }
+    }
+    wanted.sort_by { a, b => b.len().cmp(a.len()) }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let hit: u64 = 0
+        for w in wanted { if hit == 0 && matches_at(text, at, w) { hit = w.len() } }
+        if hit > 0 {
+            out.push_str(REDACTED)
+            at += hit
+        } else {
+            out.push_byte(text[at])
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn skip_word(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_word(text[at]) { at += 1 }
+    at
+}
+
+priv fn skip_spaces(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text[at] == ' ' || text[at] == '\t') { at += 1 }
+    at
+}
+
+/// The end of an unquoted value.
+priv fn skip_value(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let c = text[at]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ';' || c == '&' || c == '"'
+            || c == '\'' || c == '}' || c == ']' || c == ')' {
+            break
+        }
+        at += 1
+    }
+    at
+}
+
+/// The end of a quoted value, which is the closing quote or the end of the text.
+priv fn skip_quoted(text: [u8], from: u64, quote: u8) -> u64 {
+    let at = from
+    while at < text.len() && text[at] != quote {
+        at += if text[at] == '\\' && at + 1 < text.len() { 2 } else { 1 }
+    }
+    at
+}
+
+priv fn is_scheme(word: [u8]) -> bool {
+    (word.len() == 6 && ends_with_name(word, "bearer")) || (word.len() == 5 && ends_with_name(word, "basic"))
+}
+
+priv fn is_plain_literal(word: [u8]) -> bool {
+    std.slice.eq(word, b"true") || std.slice.eq(word, b"false") || std.slice.eq(word, b"null")
+}
+
+/// Where the value of a named field starts, or `.None` when no `=` or `:` follows the name.
+priv fn value_start(text: [u8], name_end: u64) -> Option<u64> {
+    let at = name_end
+    if at < text.len() && text[at] == '\\' { at += 1 }
+    if at < text.len() && (text[at] == '"' || text[at] == '\'') { at += 1 }
+    at = skip_spaces(text, at)
+    if at >= text.len() || (text[at] != '=' && text[at] != ':') { return .None }
+    .Some(skip_spaces(text, at + 1))
+}
+
+/// Hides values that look like credentials even though nobody registered them.
+priv fn hide_shapes(text: [u8]) -> std.bytes.Bytes {
+    let mark: [u8; 10] = b"[redacted]"
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if matches_at(text, at, b"-----BEGIN ") {
+            // A key block runs to its closing line, or to the end when that line is missing.
+            let stop = at + 11
+            while stop < text.len() && !matches_at(text, stop, b"-----END ") { stop += 1 }
+            if stop < text.len() {
+                stop += 9
+                while stop < text.len() && text[stop] != '-' && text[stop] != '\n' { stop += 1 }
+                while stop < text.len() && text[stop] == '-' { stop += 1 }
+            }
+            out.push_str(REDACTED)
+            at = stop
+        } else if !is_word(text[at]) {
+            out.push_byte(text[at])
+            at += 1
+        } else {
+            let end = skip_word(text, at)
+            let word = text[at..end]
+            if matches_at(word, 0, b"eyJ") && end < text.len() && text[end] == '.' && word.len() >= 10 {
+                // A signed web token: three parts joined by dots.
+                let stop = end
+                while stop < text.len() && (is_word(text[stop]) || text[stop] == '.') { stop += 1 }
+                out.push_str(REDACTED)
+                at = stop
+            } else if has_known_shape(word) {
+                out.push_str(REDACTED)
+                at = end
+            } else if is_scheme(word) && end < text.len() && text[end] == ' ' {
+                let from = skip_spaces(text, end)
+                let stop = skip_value(text, from)
+                out.push_bytes(text[at..from])
+                if stop - from >= 8 && !matches_at(text, from, mark) {
+                    out.push_str(REDACTED)
+                    at = stop
+                } else {
+                    at = from
+                }
+            } else if names_a_value(word) {
+                let from = value_start(text, end) ?? text.len()
+                if from >= text.len() || matches_at(text, from, mark) {
+                    out.push_bytes(word)
+                    at = end
+                } else {
+                    let escaped = text[from] == '\\' && from + 1 < text.len() && text[from + 1] == '"'
+                    let open = if escaped { from + 1 } else { from }
+                    let quoted = text[open] == '"' || text[open] == '\''
+                    let inner = if quoted { open + 1 } else { from }
+                    let stop = if escaped {
+                        skip_value(text, inner)
+                    } else if quoted {
+                        skip_quoted(text, inner, text[open])
+                    } else {
+                        skip_value(text, inner)
+                    }
+                    let scheme_end = skip_word(text, inner)
+                    if is_scheme(text[inner..scheme_end]) && !quoted {
+                        // `authorization: Bearer x`: the scheme branch hides what follows.
+                        out.push_bytes(text[at..inner])
+                        at = inner
+                    } else if stop == inner || is_plain_literal(text[inner..stop]) || matches_at(text, inner, mark) {
+                        out.push_bytes(text[at..stop])
+                        at = stop
+                    } else {
+                        out.push_bytes(text[at..inner])
+                        out.push_str(REDACTED)
+                        at = stop
+                    }
+                }
+            } else {
+                out.push_bytes(word)
+                at = end
+            }
+        }
+    }
+    out
+}
+
+/// Hides registered secrets only. A session that turned shape matching off still gets this.
+pub fn redact_registered(input: str, secrets: [str]) -> str {
+    hide_registered(std.bytes.of_str(input), secrets).to_str() ?? REDACTED
+}
+
+/// Hides registered secrets and anything shaped like a credential. If the result is not valid text, all of
+/// it is hidden.
+pub fn redact_text(input: str, secrets: [str]) -> str {
+    let once = hide_registered(std.bytes.of_str(input), secrets)
+    let twice = hide_shapes(once.view_of())
+    twice.to_str() ?? REDACTED
+}

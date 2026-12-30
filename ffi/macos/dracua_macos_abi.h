@@ -1,0 +1,198 @@
+/*
+ * dracua macOS shim: flat, versioned, pure C11 ABI.
+ *
+ * Only fixed-width integers, plain structs, and caller-owned buffers may cross this
+ * boundary. No Objective-C or Core Foundation type may appear in this file; the
+ * G2-FFI-MACOS gate row enforces that.
+ *
+ * Shared conventions
+ * - Every call that can fail returns a DRACUA_MACOS_* status.
+ * - Points use the logical_screen space: points from the top-left corner of the main
+ *   display. Displays to the left or above have negative coordinates.
+ * - Text is UTF-8 without a terminating NUL. JSON output is one complete array.
+ * - If a byte buffer is too small, the call returns DRACUA_MACOS_ERR_BUFFER_TOO_SMALL,
+ *   reports the size it needed, and leaves the buffer alone. A null buffer with a zero
+ *   capacity is a size query.
+ * - No call here shows a permission prompt on purpose. Calls that need a permission check
+ *   it first and return DRACUA_MACOS_ERR_PERMISSION_MISSING.
+ */
+#ifndef DRACUA_MACOS_ABI_H
+#define DRACUA_MACOS_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Raise this number whenever a prototype, struct layout, or status code changes. */
+#define DRACUA_MACOS_ABI_VERSION 2
+
+/* Status codes. */
+#define DRACUA_MACOS_OK 0
+#define DRACUA_MACOS_ERR_INVALID_ARG (-1)
+#define DRACUA_MACOS_ERR_BUFFER_TOO_SMALL (-2)
+#define DRACUA_MACOS_ERR_PERMISSION_MISSING (-3)
+#define DRACUA_MACOS_ERR_AX_NOT_AUTHORIZED_TARGET (-4)
+#define DRACUA_MACOS_ERR_AX_UNRESPONSIVE (-5)
+#define DRACUA_MACOS_ERR_WINDOW_NOT_FOUND (-6)
+#define DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE (-7)
+#define DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE (-8)
+#define DRACUA_MACOS_ERR_CAPTURE_TIMEOUT (-9)
+#define DRACUA_MACOS_ERR_DISPLAY_ASLEEP (-10)
+#define DRACUA_MACOS_ERR_DIRECT_CAPTURE_CONSENT (-11)
+#define DRACUA_MACOS_ERR_ACTION_FAILED (-12)
+#define DRACUA_MACOS_ERR_INTERNAL (-99)
+
+/* dracua_macos_ax_stats_t.truncation_reason */
+#define DRACUA_MACOS_TRUNCATED_NONE 0
+#define DRACUA_MACOS_TRUNCATED_NODES 1
+#define DRACUA_MACOS_TRUNCATED_DEPTH 2
+#define DRACUA_MACOS_TRUNCATED_TIME 3
+#define DRACUA_MACOS_TRUNCATED_UNRESPONSIVE 4
+
+/* dracua_macos_list_windows_json flags, passed in include_offscreen. */
+#define DRACUA_MACOS_WINDOWS_OFFSCREEN 1
+#define DRACUA_MACOS_WINDOWS_ALL_LAYERS 2
+
+/* dracua_macos_bg_event kinds. */
+#define DRACUA_MACOS_EVENT_MOUSE_CLICK 1
+#define DRACUA_MACOS_EVENT_TEXT_UNICODE 2
+#define DRACUA_MACOS_EVENT_KEY_CODE 3
+
+typedef struct dracua_macos_doctor {
+    int32_t accessibility_scope;    /* 0 none, 1 per_app, 2 all_apps */
+    int32_t screen_recording;       /* 0 not_determined, 1 granted, 2 denied; see doctor_probe */
+    int32_t direct_capture;         /* always 0 (not_determined) in this read-only probe */
+    int32_t codesign_kind;          /* 0 unknown, 1 unsigned, 2 cdhash, 3 certificate_leaf, 4 developer_id */
+    int32_t skylight_event_post;    /* 1 if the private per-process event call resolves */
+    int32_t cg_event_post_fallback; /* 1 if the public per-process event call resolves */
+    int32_t virtual_display_avail;  /* 1 if the virtual display class exists */
+    int32_t reserved;               /* 0 */
+} dracua_macos_doctor_t;
+
+typedef struct dracua_macos_display {
+    uint32_t display_id;
+    uint32_t is_main;
+    double x, y, width, height; /* logical_screen points */
+    uint32_t pixel_width, pixel_height;
+    double scale_factor; /* pixel width over logical width */
+} dracua_macos_display_t;
+
+typedef struct dracua_macos_ax_req {
+    int32_t pid;
+    uint32_t node_budget;    /* 1 or more */
+    uint32_t depth_budget;   /* levels below the root; 0 reads the root only */
+    uint32_t time_budget_ms; /* 1 or more */
+    uint64_t window_id;      /* 0 walks the whole app, including its menu bar */
+} dracua_macos_ax_req_t;
+
+typedef struct dracua_macos_ax_stats {
+    uint32_t nodes_visited;
+    uint32_t nodes_pending; /* known elements that were not read */
+    uint32_t truncated;     /* 1 for a partial tree */
+    uint32_t truncation_reason;
+    uint32_t elapsed_ms;
+    uint32_t bytes_written; /* written, or needed when the buffer is too small */
+} dracua_macos_ax_stats_t;
+
+typedef struct dracua_macos_capture_meta {
+    uint32_t width, height;                   /* delivered image pixels */
+    uint32_t original_width, original_height; /* full-resolution window pixels */
+    double pixel_to_logical_x;                /* logical width over delivered width */
+    double pixel_to_logical_y;                /* logical height over delivered height */
+    uint32_t bytes_written; /* written, or needed when the buffer is too small */
+    uint32_t reserved;      /* 0 */
+} dracua_macos_capture_meta_t;
+
+/* Returns DRACUA_MACOS_ABI_VERSION. Reads no OS state and raises no prompt. */
+int32_t dracua_macos_abi_version(void);
+
+/*
+ * Read-only status. It never prompts and never asks Screen Capture for content.
+ * macOS does not say whether a missing Screen Recording permission was denied or never
+ * requested, so a missing one is reported as not_determined, never as denied.
+ * bundle_buf receives the bundle identifier, or the signing identifier if there is no
+ * bundle. *bundle_len is its full length. `out` is valid even if bundle_buf is too small.
+ */
+int32_t dracua_macos_doctor_probe(dracua_macos_doctor_t *out, uint8_t *bundle_buf,
+                                  size_t bundle_cap, uint64_t *bundle_len);
+
+/*
+ * Lists online displays. *out_count is the full count. If it exceeds cap, the first cap
+ * entries are written and the call returns DRACUA_MACOS_ERR_BUFFER_TOO_SMALL.
+ */
+int32_t dracua_macos_list_displays(dracua_macos_display_t *out, size_t cap, uint64_t *out_count);
+
+/*
+ * Lists windows, front to back for those on screen. include_offscreen is a set of
+ * DRACUA_MACOS_WINDOWS_* flags; 0 means on-screen windows on the normal layer.
+ * Keys: window_id, pid, layer, display_id (0 if on no display), is_on_screen, x, y, width,
+ * height, bundle_id, title. Titles are empty without the Screen Recording permission.
+ */
+int32_t dracua_macos_list_windows_json(uint32_t include_offscreen, uint8_t *json_buf,
+                                       size_t json_cap, uint64_t *bytes_written);
+
+/*
+ * Process ID of the frontmost app. macOS refreshes this value from the main run loop. A
+ * call on the main thread services that loop once; a call from another thread can see an
+ * old value if nothing runs the main loop.
+ */
+int32_t dracua_macos_frontmost_pid(int32_t *out_pid);
+
+/*
+ * Walks one app or window breadth-first. Keys: index, parent, depth, role, and, when
+ * known, subrole, title, description, identifier, enabled, focused, selected, x, y, width,
+ * height, value, value_truncated, value_redacted, actions. Text is capped at 512 bytes.
+ * Password fields report "[redacted]", and their value is never read.
+ * The shim keeps the elements of recent snapshots so dracua_macos_ax_perform can name one.
+ */
+int32_t dracua_macos_ax_snapshot_json(const dracua_macos_ax_req_t *req,
+                                      dracua_macos_ax_stats_t *stats, uint8_t *json_buf,
+                                      size_t json_cap);
+
+/*
+ * Runs one accessibility action on the element with this index in the newest snapshot that
+ * this process took of the same pid and window_id. It never walks the tree again, so an
+ * index cannot slide to another element. With no such snapshot it returns
+ * DRACUA_MACOS_ERR_INVALID_ARG.
+ * `action` is an accessibility action name from the snapshot, or "set_value", which writes
+ * `value`. *out_ax_error is the raw accessibility error. Some apps report an error after
+ * the action worked, so read the element again before a retry.
+ * This call applies no policy: raising a window is an action too, and the daemon must
+ * refuse it for background_only sessions.
+ */
+int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *action_utf8,
+                                size_t action_len, const uint8_t *value_utf8, size_t value_len,
+                                uint32_t target_index, int32_t *out_ax_error);
+
+/*
+ * Sends input to one process without bringing it forward. DRACUA_MACOS_OK means sent, not
+ * received.
+ * mouse_click: local_x and local_y are points from the window's top-left corner. button is
+ *   0 left, 1 right, or 2 middle. click_count is 1 to 3; 0 means 1. There is no window
+ *   parameter, so exactly one on-screen, normal-layer window of the process must contain
+ *   the point. Otherwise the call returns DRACUA_MACOS_ERR_WINDOW_NOT_FOUND.
+ * text_unicode: types text_utf8. The other input arguments are ignored.
+ * key_code: button is the virtual key code, and click_count is the number of presses; 0
+ *   means 1. Modifier keys cannot be expressed, and text must be empty.
+ */
+int32_t dracua_macos_bg_event(int32_t pid, uint32_t kind, double local_x, double local_y,
+                              uint32_t button, uint32_t click_count, const uint8_t *text_utf8,
+                              size_t text_len);
+
+/*
+ * Captures one window as an sRGB JPEG without its shadow or child windows. max_edge 0 means
+ * 1280, and the image is never enlarged. quality is 1 to 100; 0 means 80. timeout_ms is 1
+ * to 60000 and covers the whole capture.
+ */
+int32_t dracua_macos_capture_window_jpeg(uint64_t window_id, uint32_t max_edge, uint32_t quality,
+                                         uint32_t timeout_ms, dracua_macos_capture_meta_t *meta,
+                                         uint8_t *jpeg_buf, size_t jpeg_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DRACUA_MACOS_ABI_H */

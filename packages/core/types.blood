@@ -1,0 +1,404 @@
+namespace dracua.core
+
+// The object types of `contract/schema.json`. A field the schema does not require is an `Option` that is
+// left out when empty, or carries the schema default. Unknown fields are refused on the way in.
+// `raw` fields hold one JSON value as text, for the objects the schema leaves open.
+
+/// Rectangle tagged with its coordinate space, display identifier, and scale ratios.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NormalizedRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub coord_space: CoordSpace
+    pub display_id: str
+    @std.Json(omit_empty) pub scale_factor: Option<f64> = .None
+    @std.Json(omit_empty) pub scale_x: Option<f64> = .None
+    @std.Json(omit_empty) pub scale_y: Option<f64> = .None
+}
+
+/// Normalized metadata for one online physical or virtual display.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DisplayInfo {
+    pub display_id: str
+    @std.Json(omit_empty) pub native_id: Option<u64> = .None
+    pub bounds_points: NormalizedRect
+    pub pixel_width: u64
+    pub pixel_height: u64
+    pub scale_factor: f64
+    @std.Json(omit_empty) pub rotation_deg: Option<u64> = .None
+    pub is_main: bool
+    pub is_virtual: bool = false
+    @std.Json(omit_empty) pub refresh_hz: Option<f64> = .None
+}
+
+/// Read-only OS permission and code-signing status returned by dracua doctor.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PermissionReport {
+    pub accessibility_scope: TrustScope
+    @std.Json(omit_empty) pub authorized_targets_missing: Vec<str> = []
+    pub screen_recording: PermissionState
+    pub direct_capture: DirectCaptureState
+    @std.Json(omit_empty) pub remote_desktop: Option<PermissionState> = .None
+    @std.Json(omit_empty) pub portal_grant: Option<PortalGrantState> = .None
+    @std.Json(omit_empty) pub codesign_requirement_kind: Option<CodesignKind> = .None
+    @std.Json(omit_empty) pub responsible_bundle_id: Option<str> = .None
+}
+
+/// Declarative UI state predicate evaluated by computer.verify or action expectations.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VerifyPredicate {
+    @std.Json(omit_empty) pub role: Option<str> = .None
+    @std.Json(omit_empty) pub label_contains: Option<str> = .None
+    @std.Json(omit_empty) pub value_equals: Option<str> = .None
+    @std.Json(omit_empty) pub text_contains: Option<str> = .None
+    @std.Json(omit_empty) pub exists: Option<bool> = .None
+    @std.Json(omit_empty) pub gone: Option<bool> = .None
+    @std.Json(omit_empty) pub enabled: Option<bool> = .None
+    @std.Json(omit_empty) pub selected: Option<bool> = .None
+    @std.Json(omit_empty) pub checked: Option<CheckState> = .None
+    @std.Json(omit_empty) pub expanded: Option<bool> = .None
+    @std.Json(omit_empty) pub window_bounds: Option<NormalizedRect> = .None
+    @std.Json(omit_empty) pub timeout_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub stable_samples: Option<u64> = .None
+}
+
+/// Falsifiable post-action observation backing an OutcomeStatus.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Evidence {
+    pub kind: EvidenceKind
+    pub trustworthy: bool
+    pub changed: bool
+    @std.Json(omit_empty) pub fresh_view_id: Option<str> = .None
+    @std.Json(omit_empty) pub checked_at_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub stable_samples: Option<u64> = .None
+    @std.Json(omit_empty) pub surface_kind: Option<SurfaceKind> = .None
+    @std.Json(omit_empty, raw) pub diff: str = ""
+    @std.Json(omit_empty) pub warnings: Vec<str> = []
+}
+
+/// Low-level transport receipt for an attempted action dispatch.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DeliveryReceipt {
+    pub route: Route
+    pub delivered: DeliveryStatus
+    @std.Json(omit_empty) pub events_sent: Option<u64> = .None
+    @std.Json(omit_empty) pub activation_detected: Option<bool> = .None
+    @std.Json(omit_empty) pub pointer_moved: Option<bool> = .None
+    @std.Json(omit_empty) pub restored_frontmost: Option<bool> = .None
+    @std.Json(omit_empty) pub user_interference: Option<bool> = .None
+    @std.Json(omit_empty) pub dispatch_started_at_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub dispatch_completed_at_ms: Option<u64> = .None
+}
+
+/// Policy-safe read or follow-up call. Never activates a window or uses Rung 4.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NextCall {
+    pub tool: ToolName
+    @std.Json(raw) pub args: str
+}
+
+/// Structured next step attached to every non-confirmed outcome.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EscalationHint {
+    pub recommended_action: EscalationAction
+    pub reason: str
+    @std.Json(omit_empty) pub reason_code: Option<str> = .None
+    @std.Json(omit_empty) pub next_rung: Option<Rung> = .None
+    pub requires_authorization: bool = false
+    pub retryable: bool = false
+    @std.Json(omit_empty) pub expires_at_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub next_call: Option<NextCall> = .None
+}
+
+/// Per-step summary emitted for batch execution.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StepResult {
+    pub index: u64
+    pub op: ActionOp
+    pub ok: bool
+    pub outcome: OutcomeStatus
+    @std.Json(omit_empty) pub refusal_code: Option<RefusalCode> = .None
+    @std.Json(omit_empty) pub failure_stage: Option<FailureStage> = .None
+    @std.Json(omit_empty) pub duration_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub escalation: Option<EscalationHint> = .None
+}
+
+/// One-shot Rung 4 foreground authorization policy inside a session manifest.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ForegroundGrantPolicy {
+    pub enabled: bool
+    pub max_actions: u64
+    @std.Json(omit_empty) pub expires_at_ms: Option<u64> = .None
+    pub require_human_approval: bool
+}
+
+/// Deny-by-default policy manifest bound to a labeled session.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CapabilityManifest {
+    pub label: str
+    pub mode: SessionMode
+    pub execution_substrate: ExecutionSubstrate = .HostDesktop
+    pub allow_apps: Vec<str>
+    @std.Json(omit_empty) pub deny_apps: Vec<str> = []
+    pub background_only: bool
+    @std.Json(omit_empty) pub foreground_grant: Option<ForegroundGrantPolicy> = .None
+    pub rung_ceiling: Rung = .BrowserCdp
+    pub allow_virtual_display: bool = true
+    pub allow_nested_helpers: bool = false
+    pub allow_clipboard: bool = false
+    pub allow_destructive: bool = false
+    pub grant_existing_browser_profile: bool = false
+    @std.Json(omit_empty) pub profile_grant_expires_at_ms: Option<u64> = .None
+    pub max_actions_per_minute: u64 = 60
+    pub max_steps_per_batch: u64 = 32
+    pub max_script_calls: u64 = 100
+    pub max_snapshot_chars: u64 = 8000
+    pub max_image_edge: u64 = 1280
+    pub idle_timeout_seconds: u64 = 900
+    pub record_trajectory: bool = false
+    pub record_images: TrajectoryImagePolicy = .None
+    pub redact_secrets: bool = true
+}
+
+/// One projected UI element inside a ViewSnapshot.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UIElement {
+    pub element_token: str
+    pub element_id: u64
+    @std.Json(omit_empty) pub parent_id: Option<u64> = .None
+    @std.Json(omit_empty) pub depth: Option<u64> = .None
+    pub role: str
+    @std.Json(omit_empty) pub subrole: Option<str> = .None
+    @std.Json(omit_empty) pub title: Option<str> = .None
+    @std.Json(omit_empty) pub description: Option<str> = .None
+    @std.Json(omit_empty) pub help: Option<str> = .None
+    @std.Json(omit_empty) pub placeholder: Option<str> = .None
+    @std.Json(omit_empty) pub value: Option<str> = .None
+    @std.Json(omit_empty) pub value_truncated: Option<bool> = .None
+    @std.Json(omit_empty) pub value_redacted: Option<bool> = .None
+    @std.Json(omit_empty) pub enabled: Option<bool> = .None
+    @std.Json(omit_empty) pub focused: Option<bool> = .None
+    @std.Json(omit_empty) pub selected: Option<bool> = .None
+    @std.Json(omit_empty) pub checked: Option<CheckState> = .None
+    @std.Json(omit_empty) pub expanded: Option<bool> = .None
+    @std.Json(omit_empty) pub interactive: Option<bool> = .None
+    pub bounds_known: bool
+    @std.Json(omit_empty) pub bounds: Option<NormalizedRect> = .None
+    pub echo_risk: bool
+    @std.Json(omit_empty) pub ax_identifier: Option<str> = .None
+    @std.Json(omit_empty) pub actions: Vec<str> = []
+}
+
+/// Single-use screenshot capture metadata and exact pixel-to-logical ratios.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CaptureInfo {
+    pub capture_id: str
+    pub mime_type: ImageMimeType
+    pub width: u64
+    pub height: u64
+    @std.Json(omit_empty) pub original_width: Option<u64> = .None
+    @std.Json(omit_empty) pub original_height: Option<u64> = .None
+    pub captured_at_ms: u64
+    pub window_geometry_at_capture: NormalizedRect
+    pub pixel_to_logical_x: f64
+    pub pixel_to_logical_y: f64
+    pub coord_space: CoordSpace
+    pub image_sha256: str
+    @std.Json(omit_empty) pub data_base64: Option<str> = .None
+    @std.Json(omit_empty) pub file_path: Option<str> = .None
+    @std.Json(omit_empty) pub clipped: Option<bool> = .None
+    @std.Json(omit_empty) pub redacted_regions: Vec<NormalizedRect> = []
+}
+
+/// Walk budgets and observed counts for a ViewSnapshot.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SnapshotBudget {
+    pub node_budget: u64
+    pub depth_budget: u64
+    pub time_budget_ms: u64
+    pub nodes_visited: u64
+    @std.Json(omit_empty) pub nodes_pending: Option<u64> = .None
+    pub elapsed_ms: u64
+}
+
+/// Compact accessibility projection and optional capture bound to a single-use view_id.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ViewSnapshot {
+    pub session_label: str
+    pub session_id: str
+    pub view_id: str
+    pub view_generation: u64
+    pub ui_tree_revision: u64
+    @std.Json(omit_empty) pub display_generation: Option<u64> = .None
+    pub captured_at_ms: u64
+    @std.Json(omit_empty) pub expires_at_ms: Option<u64> = .None
+    pub pid: u64
+    pub window_id: u64
+    @std.Json(omit_empty) pub app_bundle_id: Option<str> = .None
+    @std.Json(omit_empty) pub window_title: Option<str> = .None
+    @std.Json(omit_empty) pub window_bounds: Option<NormalizedRect> = .None
+    @std.Json(omit_empty) pub display_id: Option<str> = .None
+    @std.Json(omit_empty) pub substrate: Option<ExecutionSubstrate> = .None
+    pub surface_kind: SurfaceKind
+    @std.Json(omit_empty) pub ax_coverage: Option<f64> = .None
+    @std.Json(omit_empty) pub echo_risk: Option<bool> = .None
+    @std.Json(omit_empty) pub focus_element_id: Option<u64> = .None
+    @std.Json(omit_empty) pub tree_format: Option<TreeFormat> = .None
+    @std.Json(omit_empty) pub tree_text: Option<str> = .None
+    @std.Json(omit_empty) pub tree_chars: Option<u64> = .None
+    pub truncated: bool
+    @std.Json(omit_empty) pub truncation_reason: Option<TruncationReason> = .None
+    @std.Json(omit_empty) pub degraded_reason: Option<str> = .None
+    pub budget: SnapshotBudget
+    @std.Json(omit_empty) pub screenshot_policy_applied: Option<ScreenshotPolicy> = .None
+    @std.Json(omit_empty) pub screenshot_reason: Option<str> = .None
+    @std.Json(omit_empty) pub screenshot: Option<CaptureInfo> = .None
+    pub elements: Vec<UIElement>
+}
+
+/// One action or state-driven wait step. Fixed sleeps and silent foreground fallbacks are forbidden.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ActionStep {
+    pub op: ActionOp
+    @std.Json(omit_empty) pub element_token: Option<str> = .None
+    @std.Json(omit_empty) pub element_id: Option<u64> = .None
+    @std.Json(omit_empty) pub view_id: Option<str> = .None
+    @std.Json(omit_empty) pub capture_id: Option<str> = .None
+    @std.Json(omit_empty) pub action: Option<str> = .None
+    @std.Json(omit_empty) pub x: Option<f64> = .None
+    @std.Json(omit_empty) pub y: Option<f64> = .None
+    @std.Json(omit_empty) pub to_x: Option<f64> = .None
+    @std.Json(omit_empty) pub to_y: Option<f64> = .None
+    @std.Json(omit_empty) pub delta_x: Option<f64> = .None
+    @std.Json(omit_empty) pub delta_y: Option<f64> = .None
+    @std.Json(omit_empty) pub coord_space: Option<CoordSpace> = .None
+    @std.Json(omit_empty) pub display_id: Option<str> = .None
+    @std.Json(omit_empty) pub button: Option<MouseButton> = .None
+    @std.Json(omit_empty) pub count: Option<u64> = .None
+    @std.Json(omit_empty) pub modifiers: Vec<Modifier> = []
+    @std.Json(omit_empty) pub text: Option<str> = .None
+    @std.Json(omit_empty) pub value: Option<str> = .None
+    @std.Json(omit_empty) pub key: Option<str> = .None
+    @std.Json(omit_empty) pub literal: Option<bool> = .None
+    pub secret: bool = false
+    @std.Json(omit_empty) pub secret_ref: Option<str> = .None
+    @std.Json(omit_empty) pub window_frame: Option<NormalizedRect> = .None
+    @std.Json(omit_empty) pub expect: Vec<VerifyPredicate> = []
+    @std.Json(omit_empty) pub stable_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub stable_samples: Option<u64> = .None
+    @std.Json(omit_empty) pub timeout_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub foreground_grant_id: Option<str> = .None
+    @std.Json(omit_empty) pub confirm_token: Option<str> = .None
+}
+
+/// `telemetry` in `ActionResponse`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ActionTelemetry {
+    @std.Json(omit_empty) pub tree_chars: Option<u64> = .None
+    @std.Json(omit_empty) pub image_bytes: Option<u64> = .None
+}
+
+/// Honest response envelope for one action, batch, or script.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ActionResponse {
+    pub session_label: str
+    pub session_id: str
+    pub outcome: OutcomeStatus
+    pub rung_used: Rung
+    @std.Json(omit_empty) pub route: Option<Route> = .None
+    pub duration_ms: u64
+    pub evidence: Evidence
+    @std.Json(omit_empty) pub delivery_receipt: Option<DeliveryReceipt> = .None
+    @std.Json(omit_empty) pub refusal_code: Option<RefusalCode> = .None
+    @std.Json(omit_empty) pub failure_stage: Option<FailureStage> = .None
+    @std.Json(omit_empty) pub escalation: Option<EscalationHint> = .None
+    @std.Json(omit_empty) pub completed_steps: Option<u64> = .None
+    @std.Json(omit_empty) pub total_steps: Option<u64> = .None
+    @std.Json(omit_empty) pub failed_step_index: Option<u64> = .None
+    @std.Json(omit_empty) pub failed_step_outcome: Option<OutcomeStatus> = .None
+    @std.Json(omit_empty) pub step_results: Vec<StepResult> = []
+    @std.Json(omit_empty) pub new_view_id: Option<str> = .None
+    @std.Json(omit_empty) pub new_tree_revision: Option<u64> = .None
+    pub safe_to_retry: bool = false
+    pub redacted: bool = false
+    @std.Json(omit_empty) pub warnings: Vec<str> = []
+    @std.Json(omit_empty) pub telemetry: Option<ActionTelemetry> = .None
+}
+
+/// Structured top-level error returned when a request cannot be executed.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ErrorEnvelope {
+    pub code: RefusalCode
+    pub message: str
+    pub hint: EscalationHint
+    pub failure_stage: FailureStage
+    @std.Json(omit_empty) pub session_label: Option<str> = .None
+    @std.Json(omit_empty) pub session_id: Option<str> = .None
+    @std.Json(omit_empty) pub request_id: Option<str> = .None
+    @std.Json(omit_empty, raw) pub details: str = ""
+}
+
+/// Window or desktop target for snapshot, wait, and verify requests.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TargetSelector {
+    pub kind: TargetKind
+    @std.Json(omit_empty) pub pid: Option<u64> = .None
+    @std.Json(omit_empty) pub window_id: Option<u64> = .None
+    @std.Json(omit_empty) pub app_bundle_id: Option<str> = .None
+    @std.Json(omit_empty) pub display_id: Option<str> = .None
+}
+
+// The three types below have no definition in the schema yet. They reuse field names the schema already
+// has, and they stay out of MCP and RPC replies until the contract defines them.
+
+/// One on-screen window, described with the window fields of `ViewSnapshot`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WindowMeta {
+    pub pid: u64
+    pub window_id: u64
+    pub app_bundle_id: str
+    pub window_title: str = ""
+    pub window_bounds: NormalizedRect
+    pub display_id: str
+    pub surface_kind: SurfaceKind
+}
+
+/// One running app.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AppInfo {
+    pub pid: u64
+    pub app_bundle_id: str
+    pub surface_kind: SurfaceKind
+}
+
+/// What `dracua doctor` reads. It never raises a prompt.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DoctorReport {
+    pub permissions: PermissionReport
+    pub displays: Vec<DisplayInfo> = []
+}

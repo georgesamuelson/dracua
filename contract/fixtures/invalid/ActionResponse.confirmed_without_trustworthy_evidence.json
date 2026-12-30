@@ -1,0 +1,20 @@
+{
+  "expect_fail": {
+    "keyword": "const",
+    "path": "/evidence/trustworthy",
+    "reason": "Outcome confirmed requires trustworthy evidence."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "session_id": "sess_01j9dracua0001",
+    "outcome": "confirmed",
+    "rung_used": "rung1_accessibility",
+    "duration_ms": 18,
+    "evidence": {
+      "kind": "value_readback",
+      "trustworthy": false,
+      "changed": true,
+      "surface_kind": "electron"
+    }
+  }
+}

@@ -1,0 +1,155 @@
+namespace dracua.core
+
+// Deny by default. Every function here is pure: the caller passes in the time, the usage, and any grant.
+
+/// One action, as policy sees it.
+@derive(Eq, Show)
+pub struct PolicyRequest {
+    pub app_bundle_id: str
+    pub op: ActionOp
+    /// The rung about to be used. `.None` checks only the rules that do not depend on one.
+    pub rung: Option<Rung> = .None
+    pub step_count: u64 = 1
+    pub destructive: bool = false
+    pub destructive_scope: str = ""
+    pub confirm_grant: Option<OneShotGrant> = .None
+    pub foreground_grant: Option<OneShotGrant> = .None
+    pub existing_profile: bool = false
+}
+
+/// What the session has done lately.
+@derive(Eq, Show)
+pub struct SessionUsage {
+    pub session_id: str
+    pub idle_ms: u64 = 0
+    pub actions_last_minute: u64 = 0
+}
+
+/// Whether the manifest lets a session see or touch an app at all. Deny always wins, and it ignores case
+/// because macOS does.
+pub fn check_app(m: CapabilityManifest, app_bundle_id: str) -> Result<(), RefusalCode> {
+    for denied in m.deny_apps {
+        if std.text.eq_ignore_ascii_case(denied, app_bundle_id) { return .Err(.AppDenylisted) }
+    }
+    if app_bundle_id.is_empty() || !m.allow_apps.contains(app_bundle_id) { return .Err(.AppNotAllowlisted) }
+    .Ok(())
+}
+
+priv fn check_foreground(
+    m: CapabilityManifest,
+    grant: Option<OneShotGrant>,
+    session_id: str,
+    now_ms: u64
+) -> Result<(), RefusalCode> {
+    if m.background_only { return .Err(.BackgroundOnlyViolation) }
+    let .Some(terms) = m.foreground_grant else { return .Err(.ForegroundGrantRequired) }
+    if !terms.enabled || terms.max_actions == 0 { return .Err(.ForegroundGrantRequired) }
+    let .Some(g) = grant else { return .Err(.ForegroundGrantRequired) }
+    if g.kind != .Foreground || g.session_id != session_id { return .Err(.ForegroundGrantRequired) }
+    if terms.require_human_approval && !g.human_approved { return .Err(.ForegroundGrantRequired) }
+    if g.consumed { return .Err(.ForegroundGrantConsumed) }
+    if now_ms >= g.expires_at_ms { return .Err(.ForegroundGrantExpired) }
+    if terms.expires_at_ms is .Some(until) {
+        if now_ms >= until { return .Err(.ForegroundGrantExpired) }
+    }
+    .Ok(())
+}
+
+priv fn check_destructive(
+    m: CapabilityManifest,
+    req: PolicyRequest,
+    session_id: str,
+    now_ms: u64
+) -> Result<(), RefusalCode> {
+    let refused: Result<(), RefusalCode> = .Err(.DestructiveConfirmationRequired)
+    if !m.allow_destructive { return refused }
+    let .Some(g) = req.confirm_grant else { return refused }
+    let live = g.kind == .Destructive && g.session_id == session_id && g.human_approved && !g.consumed
+    if live && g.scope == req.destructive_scope && now_ms < g.expires_at_ms { .Ok(()) } else { refused }
+}
+
+/// Decides whether a session may take an action. The first rule that fails names the refusal.
+pub fn evaluate_policy(
+    m: CapabilityManifest,
+    req: PolicyRequest,
+    usage: SessionUsage,
+    now_ms: u64
+) -> Result<(), RefusalCode> {
+    if usage.idle_ms >= m.idle_timeout_seconds.saturating_mul(1000) { return .Err(.SessionIdleExpired) }
+    check_app(m, req.app_bundle_id)?
+    if req.step_count == 0 || req.step_count > m.max_steps_per_batch { return .Err(.BatchLimitExceeded) }
+    if usage.actions_last_minute >= m.max_actions_per_minute { return .Err(.RateLimitExceeded) }
+    if !m.allow_clipboard && (req.op == .ClipboardRead || req.op == .ClipboardWrite) {
+        return .Err(.UnsupportedAction)
+    }
+    if req.existing_profile {
+        let until = m.profile_grant_expires_at_ms ?? 0
+        if !m.grant_existing_browser_profile || now_ms >= until { return .Err(.ProfileGrantRequired) }
+    }
+    if req.rung is .Some(rung) {
+        if rung == .ForegroundHid {
+            check_foreground(m, req.foreground_grant, usage.session_id, now_ms)?
+        }
+        // The contract has no code of its own for the ceiling, so this is an action the session lacks.
+        if rung_number(rung) > rung_number(m.rung_ceiling) { return .Err(.UnsupportedAction) }
+    }
+    if req.destructive { check_destructive(m, req, usage.session_id, now_ms)? }
+    .Ok(())
+}
+
+priv fn in_range(n: u64, low: u64, high: u64) -> bool { n >= low && n <= high }
+
+priv fn label_is_valid(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 { return false }
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter && (i == 0 || (c != '.' && c != '_' && c != '-')) { return false }
+    }
+    true
+}
+
+/// The first contract rule a manifest breaks, or `.None`. Decoding checks names and types, and this checks
+/// the ranges and the label pattern that a decoder does not.
+pub fn manifest_problem(m: CapabilityManifest) -> Option<str> {
+    if !label_is_valid(m.label) { return .Some("label") }
+    if m.allow_apps.contains("") { return .Some("allow_apps") }
+    if m.deny_apps.contains("") { return .Some("deny_apps") }
+    if m.background_only && m.rung_ceiling == .ForegroundHid { return .Some("rung_ceiling") }
+    if m.foreground_grant is .Some(g) { if g.max_actions > 1 { return .Some("foreground_grant.max_actions") } }
+    if !in_range(m.max_actions_per_minute, 1, 600) { return .Some("max_actions_per_minute") }
+    if !in_range(m.max_steps_per_batch, 1, 64) { return .Some("max_steps_per_batch") }
+    if !in_range(m.max_script_calls, 1, 500) { return .Some("max_script_calls") }
+    if !in_range(m.max_snapshot_chars, 2000, 32000) { return .Some("max_snapshot_chars") }
+    if !in_range(m.max_image_edge, 256, 2576) { return .Some("max_image_edge") }
+    if !in_range(m.idle_timeout_seconds, 60, 28800) { return .Some("idle_timeout_seconds") }
+    .None
+}
+
+/// What a person approves when they confirm a destructive action: this operation on this element, and
+/// nothing else.
+pub fn destructive_scope(op: ActionOp, window_id: u64, element_id: Option<u64>) -> str {
+    let target = if element_id is .Some(id) { "$id" } else { "none" }
+    "${action_op_name(op)}:$window_id:$target"
+}
+
+priv const DESTRUCTIVE_WORDS: [str; 15] = [
+    "delete", "remove", "erase", "discard", "uninstall", "trash", "reset", "send", "submit", "pay", "buy"
+    "purchase", "transfer", "format", "revoke"
+]
+
+/// Whether a label names an action that is hard to undo. It looks for whole words.
+pub fn label_is_destructive(label: str) -> bool {
+    let word = std.bytes.Bytes.new()
+    let lowered = std.text.lower(label)
+    for i in 0..=lowered.len() {
+        let c: u8 = if i < lowered.len() { lowered.byte(i) } else { ' ' }
+        if c >= 'a' && c <= 'z' {
+            word.push_byte(c)
+        } else {
+            for bad in DESTRUCTIVE_WORDS { if std.slice.eq(word.view_of(), std.bytes.of_str(bad)) { return true } }
+            word.clear()
+        }
+    }
+    false
+}

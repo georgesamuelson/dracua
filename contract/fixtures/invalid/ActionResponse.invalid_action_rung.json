@@ -1,0 +1,19 @@
+{
+  "expect_fail": {
+    "keyword": "enum",
+    "path": "/rung_used",
+    "reason": "ActionRung only allows the four rungs of the ladder."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "session_id": "sess_01j9dracua0001",
+    "outcome": "confirmed",
+    "rung_used": "rung5_implicit_foreground",
+    "duration_ms": 15,
+    "evidence": {
+      "kind": "ax_diff",
+      "trustworthy": true,
+      "changed": true
+    }
+  }
+}

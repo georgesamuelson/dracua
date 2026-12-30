@@ -1,0 +1,2163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/georgesamuelson/dracua/contract/schema.json",
+  "title": "dracua Contract Schema",
+  "description": "Single source of truth for dracua daemon RPC, stdio MCP tools (apps, browser, and computer), versioned C ABI, and SDK bindings.",
+  "version": "0.2.0-draft",
+  "x-dracua-protocol": 1,
+  "x-dracua-namespace": "dracua",
+  "x-dracua-skills": [
+    "skill://dracua/SKILL.md",
+    "skill://dracua/action-support.md"
+  ],
+  "$defs": {
+    "SessionMode": {
+      "type": "string",
+      "description": "Session operating mode declared in the session manifest.",
+      "enum": [
+        "background",
+        "live_desktop",
+        "attached_window",
+        "headless"
+      ]
+    },
+    "ExecutionSubstrate": {
+      "type": "string",
+      "description": "Display and isolation substrate where the session executes.",
+      "enum": [
+        "host_desktop",
+        "virtual_display",
+        "second_aqua_session",
+        "headless_vm"
+      ]
+    },
+    "ActionRung": {
+      "type": "string",
+      "description": "One rung of the 4-rung action ladder.",
+      "enum": [
+        "rung1_accessibility",
+        "rung2_background_pixel",
+        "rung3_browser_cdp",
+        "rung4_foreground_hid"
+      ]
+    },
+    "OutcomeStatus": {
+      "type": "string",
+      "description": "Honest action outcome reported by dracua.",
+      "enum": [
+        "confirmed",
+        "unverifiable",
+        "suspected_noop",
+        "partial",
+        "refused"
+      ]
+    },
+    "SurfaceKind": {
+      "type": "string",
+      "description": "Detected UI toolkit or rendering surface for a target window.",
+      "enum": [
+        "native_appkit",
+        "electron",
+        "chromium",
+        "catalyst",
+        "canvas_gpu",
+        "uia_win32",
+        "uia_xaml",
+        "uia_wpf",
+        "atspi_gtk3",
+        "atspi_gtk4",
+        "atspi_qt",
+        "portal",
+        "sparse",
+        "unknown"
+      ]
+    },
+    "TrustScope": {
+      "type": "string",
+      "description": "Accessibility authorization scope reported by the OS backend.",
+      "enum": [
+        "all_apps",
+        "per_app",
+        "none",
+        "not_applicable"
+      ]
+    },
+    "FailureStage": {
+      "type": "string",
+      "description": "Pipeline stage where a refusal or failure occurred.",
+      "enum": [
+        "policy",
+        "token",
+        "window_watch",
+        "dispatch",
+        "readback",
+        "budget"
+      ]
+    },
+    "Route": {
+      "type": "string",
+      "description": "Concrete OS or protocol transport used to deliver an action.",
+      "enum": [
+        "ax_action",
+        "ax_value",
+        "macos_pid_event",
+        "cdp_input",
+        "virtual_display",
+        "foreground_hid",
+        "uia_pattern",
+        "win32_message",
+        "x11_xtest",
+        "portal_eis",
+        "portal_dbus"
+      ]
+    },
+    "DeliveryStatus": {
+      "type": "string",
+      "description": "Whether synthetic input was handed off to the OS or browser transport.",
+      "enum": [
+        "delivered",
+        "not_delivered",
+        "unknown"
+      ]
+    },
+    "CoordSpace": {
+      "type": "string",
+      "description": "Coordinate space for geometry rectangles and pointer inputs.",
+      "enum": [
+        "logical_screen",
+        "window_logical",
+        "window_relative",
+        "capture_pixels",
+        "physical_pixels",
+        "viewport_css"
+      ]
+    },
+    "ScreenshotPolicy": {
+      "type": "string",
+      "description": "When a snapshot includes a cropped window screenshot.",
+      "enum": [
+        "never",
+        "auto",
+        "always"
+      ]
+    },
+    "TrajectoryImagePolicy": {
+      "type": "string",
+      "description": "How trajectory recording handles screenshots.",
+      "enum": [
+        "none",
+        "redacted_only",
+        "full"
+      ]
+    },
+    "CheckState": {
+      "type": "string",
+      "description": "Checkbox or toggle state.",
+      "enum": [
+        "unchecked",
+        "checked",
+        "mixed"
+      ]
+    },
+    "ActionOp": {
+      "type": "string",
+      "description": "Atomic action or state-driven wait operation inside a step or batch.",
+      "enum": [
+        "ax_press",
+        "ax_action",
+        "ax_set_value",
+        "set_value",
+        "click",
+        "double_click",
+        "right_click",
+        "drag",
+        "hover",
+        "select",
+        "type",
+        "key",
+        "key_combo",
+        "scroll",
+        "focus_window",
+        "set_window_frame",
+        "wait_for_element",
+        "wait_for_settle",
+        "wait_for_window",
+        "read_element",
+        "verify",
+        "clipboard_read",
+        "clipboard_write"
+      ]
+    },
+    "RefusalCode": {
+      "type": "string",
+      "description": "Machine-readable code explaining why dracua refused an action before dispatch.",
+      "enum": [
+        "stale_view_id",
+        "stale_element_token",
+        "stale_revision",
+        "stale_capture_id",
+        "window_changed",
+        "bounds_mismatch",
+        "display_layout_changed",
+        "invalid_coordinates",
+        "coordinates_out_of_display",
+        "app_not_allowlisted",
+        "app_denylisted",
+        "background_only_violation",
+        "foreground_grant_required",
+        "foreground_grant_expired",
+        "foreground_grant_consumed",
+        "profile_grant_required",
+        "rate_limit_exceeded",
+        "batch_limit_exceeded",
+        "script_limit_exceeded",
+        "live_cursor_locked",
+        "unauthorized_caller",
+        "unknown_session",
+        "session_ended",
+        "session_idle_expired",
+        "session_label_mismatch",
+        "permission_missing",
+        "ax_not_authorized_for_target",
+        "screen_recording_missing",
+        "direct_capture_consent_required",
+        "portal_grant_required",
+        "automation_consent_required",
+        "background_unavailable",
+        "unsupported_surface",
+        "unsupported_action",
+        "pointer_reading_toolkit",
+        "window_not_key",
+        "focus_not_confirmed",
+        "window_unresponsive",
+        "ax_tree_unavailable",
+        "screen_locked",
+        "display_asleep",
+        "capture_unavailable",
+        "capture_timeout",
+        "browser_cdp_unavailable",
+        "browser_cdp_consent_required",
+        "browser_endpoint_mismatch",
+        "user_interference",
+        "integrity_level_mismatch",
+        "destructive_confirmation_required",
+        "redaction_failed"
+      ]
+    },
+    "EscalationHint": {
+      "type": "object",
+      "description": "Structured next step attached to every non-confirmed outcome.",
+      "additionalProperties": false,
+      "required": [
+        "recommended_action",
+        "reason"
+      ],
+      "properties": {
+        "recommended_action": {
+          "type": "string",
+          "enum": [
+            "re_snapshot",
+            "escalate_rung",
+            "switch_to_browser_cdp",
+            "use_virtual_display",
+            "request_foreground_permission",
+            "request_profile_grant",
+            "request_permission_grant",
+            "request_human_takeover",
+            "wait_for_user",
+            "verify_postcondition",
+            "abort"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason_code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "next_rung": {
+          "$ref": "#/$defs/ActionRung"
+        },
+        "requires_authorization": {
+          "type": "boolean",
+          "default": false
+        },
+        "retryable": {
+          "type": "boolean",
+          "default": false
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "next_call": {
+          "type": "object",
+          "description": "Policy-safe read or follow-up call. Never activates a window or uses Rung 4.",
+          "additionalProperties": false,
+          "required": [
+            "tool",
+            "args"
+          ],
+          "properties": {
+            "tool": {
+              "type": "string",
+              "enum": [
+                "apps",
+                "browser",
+                "computer"
+              ]
+            },
+            "args": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "Evidence": {
+      "type": "object",
+      "description": "Falsifiable post-action observation backing an OutcomeStatus.",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "trustworthy",
+        "changed"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "ax_diff",
+            "dom_diff",
+            "value_readback",
+            "selection_readback",
+            "window_geometry",
+            "file_system",
+            "clipboard",
+            "dispatch_only",
+            "none"
+          ]
+        },
+        "trustworthy": {
+          "type": "boolean"
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "fresh_view_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checked_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stable_samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "surface_kind": {
+          "$ref": "#/$defs/SurfaceKind"
+        },
+        "diff": {
+          "type": "object"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "DeliveryReceipt": {
+      "type": "object",
+      "description": "Low-level transport receipt for an attempted action dispatch.",
+      "additionalProperties": false,
+      "required": [
+        "route",
+        "delivered"
+      ],
+      "properties": {
+        "route": {
+          "$ref": "#/$defs/Route"
+        },
+        "delivered": {
+          "$ref": "#/$defs/DeliveryStatus"
+        },
+        "events_sent": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "activation_detected": {
+          "type": "boolean"
+        },
+        "pointer_moved": {
+          "type": "boolean"
+        },
+        "restored_frontmost": {
+          "type": "boolean"
+        },
+        "user_interference": {
+          "type": "boolean"
+        },
+        "dispatch_started_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dispatch_completed_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "StepResult": {
+      "type": "object",
+      "description": "Per-step summary emitted for batch execution.",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "op",
+        "ok",
+        "outcome"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "op": {
+          "$ref": "#/$defs/ActionOp"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "$ref": "#/$defs/OutcomeStatus"
+        },
+        "refusal_code": {
+          "$ref": "#/$defs/RefusalCode"
+        },
+        "failure_stage": {
+          "$ref": "#/$defs/FailureStage"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "escalation": {
+          "$ref": "#/$defs/EscalationHint"
+        }
+      }
+    },
+    "NormalizedRect": {
+      "type": "object",
+      "description": "Rectangle tagged with its coordinate space, display identifier, and scale ratios.",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height",
+        "coord_space",
+        "display_id"
+      ],
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number",
+          "minimum": 0
+        },
+        "height": {
+          "type": "number",
+          "minimum": 0
+        },
+        "coord_space": {
+          "$ref": "#/$defs/CoordSpace"
+        },
+        "display_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scale_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "scale_x": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "scale_y": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "DisplayInfo": {
+      "type": "object",
+      "description": "Normalized metadata for one online physical or virtual display.",
+      "additionalProperties": false,
+      "required": [
+        "display_id",
+        "bounds_points",
+        "pixel_width",
+        "pixel_height",
+        "scale_factor",
+        "is_main"
+      ],
+      "properties": {
+        "display_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "native_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bounds_points": {
+          "$ref": "#/$defs/NormalizedRect"
+        },
+        "pixel_width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pixel_height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "scale_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "rotation_deg": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 359
+        },
+        "is_main": {
+          "type": "boolean"
+        },
+        "is_virtual": {
+          "type": "boolean",
+          "default": false
+        },
+        "refresh_hz": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "PermissionReport": {
+      "type": "object",
+      "description": "Read-only OS permission and code-signing status returned by dracua doctor.",
+      "additionalProperties": false,
+      "required": [
+        "accessibility_scope",
+        "screen_recording",
+        "direct_capture"
+      ],
+      "properties": {
+        "accessibility_scope": {
+          "$ref": "#/$defs/TrustScope"
+        },
+        "authorized_targets_missing": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "screen_recording": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "denied",
+            "not_determined",
+            "not_applicable"
+          ]
+        },
+        "direct_capture": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "required",
+            "denied",
+            "not_determined",
+            "not_applicable"
+          ]
+        },
+        "remote_desktop": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "denied",
+            "not_determined",
+            "not_applicable"
+          ]
+        },
+        "portal_grant": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "required",
+            "denied",
+            "not_applicable"
+          ]
+        },
+        "codesign_requirement_kind": {
+          "type": "string",
+          "enum": [
+            "developer_id",
+            "certificate_leaf",
+            "cdhash",
+            "unsigned",
+            "unknown"
+          ]
+        },
+        "responsible_bundle_id": {
+          "type": "string"
+        }
+      }
+    },
+    "VerifyPredicate": {
+      "type": "object",
+      "description": "Declarative UI state predicate evaluated by computer.verify or action expectations.",
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label_contains": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value_equals": {
+          "type": "string"
+        },
+        "text_contains": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exists": {
+          "type": "boolean"
+        },
+        "gone": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "checked": {
+          "$ref": "#/$defs/CheckState"
+        },
+        "expanded": {
+          "type": "boolean"
+        },
+        "window_bounds": {
+          "$ref": "#/$defs/NormalizedRect"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "stable_samples": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    },
+    "VerifyResponse": {
+      "type": "object",
+      "description": "Result of evaluating declarative task postconditions.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "session_id",
+        "status",
+        "duration_ms",
+        "evidence"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "satisfied",
+            "unsatisfied",
+            "unknown"
+          ]
+        },
+        "unknown_reason": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "new_view_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "escalation": {
+          "$ref": "#/$defs/EscalationHint"
+        }
+      }
+    },
+    "ErrorEnvelope": {
+      "type": "object",
+      "description": "Structured top-level error returned when a request cannot be executed.",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "hint",
+        "failure_stage"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/RefusalCode"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hint": {
+          "$ref": "#/$defs/EscalationHint"
+        },
+        "failure_stage": {
+          "$ref": "#/$defs/FailureStage"
+        },
+        "session_label": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object"
+        }
+      }
+    },
+    "ForegroundGrantPolicy": {
+      "type": "object",
+      "description": "One-shot Rung 4 foreground authorization policy inside a session manifest.",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "max_actions",
+        "require_human_approval"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "max_actions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "require_human_approval": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "CapabilityManifest": {
+      "type": "object",
+      "description": "Deny-by-default policy manifest bound to a labeled session.",
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "mode",
+        "allow_apps",
+        "background_only"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "mode": {
+          "$ref": "#/$defs/SessionMode"
+        },
+        "execution_substrate": {
+          "$ref": "#/$defs/ExecutionSubstrate",
+          "default": "host_desktop"
+        },
+        "allow_apps": {
+          "type": "array",
+          "description": "Allowlisted bundle identifiers or executable paths. Empty means nothing is allowed.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "deny_apps": {
+          "type": "array",
+          "description": "Explicitly denied apps. Deny wins over allow_apps.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "background_only": {
+          "type": "boolean",
+          "default": true
+        },
+        "foreground_grant": {
+          "$ref": "#/$defs/ForegroundGrantPolicy"
+        },
+        "rung_ceiling": {
+          "$ref": "#/$defs/ActionRung",
+          "default": "rung3_browser_cdp"
+        },
+        "allow_virtual_display": {
+          "type": "boolean",
+          "default": true
+        },
+        "allow_nested_helpers": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_clipboard": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_destructive": {
+          "type": "boolean",
+          "default": false
+        },
+        "grant_existing_browser_profile": {
+          "type": "boolean",
+          "default": false
+        },
+        "profile_grant_expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_actions_per_minute": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "default": 60
+        },
+        "max_steps_per_batch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 32
+        },
+        "max_script_calls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 100
+        },
+        "max_snapshot_chars": {
+          "type": "integer",
+          "minimum": 2000,
+          "maximum": 32000,
+          "default": 8000
+        },
+        "max_image_edge": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 2576,
+          "default": 1280
+        },
+        "idle_timeout_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 28800,
+          "default": 900
+        },
+        "record_trajectory": {
+          "type": "boolean",
+          "default": false
+        },
+        "record_images": {
+          "$ref": "#/$defs/TrajectoryImagePolicy",
+          "default": "none"
+        },
+        "redact_secrets": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "background_only"
+            ],
+            "properties": {
+              "background_only": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rung_ceiling": {
+                "enum": [
+                  "rung1_accessibility",
+                  "rung2_background_pixel",
+                  "rung3_browser_cdp"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "UIElement": {
+      "type": "object",
+      "description": "One projected UI element inside a ViewSnapshot.",
+      "additionalProperties": false,
+      "required": [
+        "element_token",
+        "element_id",
+        "role",
+        "bounds_known",
+        "echo_risk"
+      ],
+      "properties": {
+        "element_token": {
+          "type": "string",
+          "minLength": 1
+        },
+        "element_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "parent_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subrole": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "help": {
+          "type": "string"
+        },
+        "placeholder": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "value_truncated": {
+          "type": "boolean"
+        },
+        "value_redacted": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "focused": {
+          "type": "boolean"
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "checked": {
+          "$ref": "#/$defs/CheckState"
+        },
+        "expanded": {
+          "type": "boolean"
+        },
+        "interactive": {
+          "type": "boolean"
+        },
+        "bounds_known": {
+          "type": "boolean"
+        },
+        "bounds": {
+          "$ref": "#/$defs/NormalizedRect"
+        },
+        "echo_risk": {
+          "type": "boolean"
+        },
+        "ax_identifier": {
+          "type": "string"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "CaptureInfo": {
+      "type": "object",
+      "description": "Single-use screenshot capture metadata and exact pixel-to-logical ratios.",
+      "additionalProperties": false,
+      "required": [
+        "capture_id",
+        "mime_type",
+        "width",
+        "height",
+        "captured_at_ms",
+        "window_geometry_at_capture",
+        "pixel_to_logical_x",
+        "pixel_to_logical_y",
+        "coord_space",
+        "image_sha256"
+      ],
+      "properties": {
+        "capture_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mime_type": {
+          "type": "string",
+          "enum": [
+            "image/jpeg",
+            "image/webp",
+            "image/png"
+          ]
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "original_width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "original_height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "captured_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_geometry_at_capture": {
+          "$ref": "#/$defs/NormalizedRect"
+        },
+        "pixel_to_logical_x": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pixel_to_logical_y": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "coord_space": {
+          "type": "string",
+          "enum": [
+            "capture_pixels"
+          ]
+        },
+        "image_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "data_base64": {
+          "type": "string"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "clipped": {
+          "type": "boolean"
+        },
+        "redacted_regions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NormalizedRect"
+          }
+        }
+      }
+    },
+    "SnapshotBudget": {
+      "type": "object",
+      "description": "Walk budgets and observed counts for a ViewSnapshot.",
+      "additionalProperties": false,
+      "required": [
+        "node_budget",
+        "depth_budget",
+        "time_budget_ms",
+        "nodes_visited",
+        "elapsed_ms"
+      ],
+      "properties": {
+        "node_budget": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "depth_budget": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "time_budget_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "nodes_visited": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nodes_pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ViewSnapshot": {
+      "type": "object",
+      "description": "Compact accessibility projection and optional capture bound to a single-use view_id.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "session_id",
+        "view_id",
+        "view_generation",
+        "ui_tree_revision",
+        "captured_at_ms",
+        "pid",
+        "window_id",
+        "surface_kind",
+        "truncated",
+        "budget",
+        "elements"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "view_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "view_generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ui_tree_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "display_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "captured_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "app_bundle_id": {
+          "type": "string"
+        },
+        "window_title": {
+          "type": "string"
+        },
+        "window_bounds": {
+          "$ref": "#/$defs/NormalizedRect"
+        },
+        "display_id": {
+          "type": "string"
+        },
+        "substrate": {
+          "$ref": "#/$defs/ExecutionSubstrate"
+        },
+        "surface_kind": {
+          "$ref": "#/$defs/SurfaceKind"
+        },
+        "ax_coverage": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "echo_risk": {
+          "type": "boolean"
+        },
+        "focus_element_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tree_format": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "json"
+          ]
+        },
+        "tree_text": {
+          "type": "string",
+          "maxLength": 32000
+        },
+        "tree_chars": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "truncation_reason": {
+          "type": "string",
+          "enum": [
+            "node_budget",
+            "depth_budget",
+            "time_budget",
+            "app_unresponsive",
+            "ax_unresolved",
+            "screen_locked"
+          ]
+        },
+        "degraded_reason": {
+          "type": "string"
+        },
+        "budget": {
+          "$ref": "#/$defs/SnapshotBudget"
+        },
+        "screenshot_policy_applied": {
+          "$ref": "#/$defs/ScreenshotPolicy"
+        },
+        "screenshot_reason": {
+          "type": "string"
+        },
+        "screenshot": {
+          "$ref": "#/$defs/CaptureInfo"
+        },
+        "elements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UIElement"
+          }
+        }
+      }
+    },
+    "ActionStep": {
+      "type": "object",
+      "description": "One action or state-driven wait step. Fixed sleeps and silent foreground fallbacks are forbidden.",
+      "additionalProperties": false,
+      "required": [
+        "op"
+      ],
+      "dependentRequired": {
+        "x": [
+          "y",
+          "coord_space"
+        ],
+        "y": [
+          "x",
+          "coord_space"
+        ],
+        "to_x": [
+          "to_y",
+          "coord_space"
+        ],
+        "to_y": [
+          "to_x",
+          "coord_space"
+        ]
+      },
+      "properties": {
+        "op": {
+          "$ref": "#/$defs/ActionOp"
+        },
+        "element_token": {
+          "type": "string",
+          "minLength": 1
+        },
+        "element_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "view_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capture_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "to_x": {
+          "type": "number"
+        },
+        "to_y": {
+          "type": "number"
+        },
+        "delta_x": {
+          "type": "number"
+        },
+        "delta_y": {
+          "type": "number"
+        },
+        "coord_space": {
+          "$ref": "#/$defs/CoordSpace"
+        },
+        "display_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "button": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right",
+            "middle"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "modifiers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "cmd",
+              "shift",
+              "option",
+              "ctrl"
+            ]
+          }
+        },
+        "text": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "literal": {
+          "type": "boolean"
+        },
+        "secret": {
+          "type": "boolean",
+          "default": false
+        },
+        "secret_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "window_frame": {
+          "$ref": "#/$defs/NormalizedRect"
+        },
+        "expect": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/VerifyPredicate"
+          }
+        },
+        "stable_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 2000
+        },
+        "stable_samples": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 30000
+        },
+        "foreground_grant_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confirm_token": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ActionResponse": {
+      "type": "object",
+      "description": "Honest response envelope for one action, batch, or script.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "session_id",
+        "outcome",
+        "rung_used",
+        "duration_ms",
+        "evidence"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "$ref": "#/$defs/OutcomeStatus"
+        },
+        "rung_used": {
+          "$ref": "#/$defs/ActionRung"
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "delivery_receipt": {
+          "$ref": "#/$defs/DeliveryReceipt"
+        },
+        "refusal_code": {
+          "$ref": "#/$defs/RefusalCode"
+        },
+        "failure_stage": {
+          "$ref": "#/$defs/FailureStage"
+        },
+        "escalation": {
+          "$ref": "#/$defs/EscalationHint"
+        },
+        "completed_steps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_steps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed_step_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed_step_outcome": {
+          "$ref": "#/$defs/OutcomeStatus"
+        },
+        "step_results": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/StepResult"
+          }
+        },
+        "new_view_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "new_tree_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "safe_to_retry": {
+          "type": "boolean",
+          "default": false
+        },
+        "redacted": {
+          "type": "boolean",
+          "default": false
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "telemetry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tree_chars": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "image_bytes": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "confirmed"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "properties": {
+                  "trustworthy": {
+                    "const": true
+                  },
+                  "changed": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "unverifiable",
+                  "suspected_noop",
+                  "partial",
+                  "refused"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "escalation"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "refused"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "refusal_code",
+              "failure_stage"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "partial"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "completed_steps",
+              "failed_step_index",
+              "step_results"
+            ],
+            "properties": {
+              "completed_steps": {
+                "minimum": 1
+              },
+              "step_results": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "suspected_noop"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "delivery_receipt"
+            ],
+            "properties": {
+              "evidence": {
+                "required": [
+                  "stable_samples"
+                ],
+                "properties": {
+                  "changed": {
+                    "const": false
+                  },
+                  "stable_samples": {
+                    "minimum": 2
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "TargetSelector": {
+      "type": "object",
+      "description": "Window or desktop target for snapshot, wait, and verify requests.",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "window",
+            "desktop"
+          ]
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "app_bundle_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "display_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ScriptSpec": {
+      "type": "object",
+      "description": "Bounded in-process micro-script submitted to computer.run_script.",
+      "additionalProperties": false,
+      "required": [
+        "language",
+        "code"
+      ],
+      "properties": {
+        "language": {
+          "type": "string",
+          "enum": [
+            "dracua-script"
+          ]
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        },
+        "script_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "max_iterations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 10
+        },
+        "max_calls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 100
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000,
+          "default": 15000
+        },
+        "result_max_bytes": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 65536,
+          "default": 65536
+        }
+      }
+    },
+    "ComputerToolRequest": {
+      "type": "object",
+      "description": "Request envelope for the computer MCP tool and dracua call computer.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "action"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "snapshot",
+            "step",
+            "batch",
+            "run_script",
+            "verify",
+            "wait",
+            "session"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/TargetSelector"
+        },
+        "view_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capture_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "foreground_grant_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "screenshot_policy": {
+          "$ref": "#/$defs/ScreenshotPolicy",
+          "default": "auto"
+        },
+        "include_bounds": {
+          "type": "boolean",
+          "default": false
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "since_view_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "node_budget": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "default": 150
+        },
+        "depth_budget": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 20
+        },
+        "time_budget_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 2000,
+          "default": 100
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 32000,
+          "default": 8000
+        },
+        "max_image_edge": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 2576,
+          "default": 1280
+        },
+        "tree_format": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "json"
+          ],
+          "default": "compact"
+        },
+        "step": {
+          "$ref": "#/$defs/ActionStep"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/ActionStep"
+          }
+        },
+        "script": {
+          "$ref": "#/$defs/ScriptSpec"
+        },
+        "predicates": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/VerifyPredicate"
+          }
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 30000
+        }
+      }
+    },
+    "AppsToolRequest": {
+      "type": "object",
+      "description": "Request envelope for the apps MCP tool and dracua call apps.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "action"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "launch",
+            "windows",
+            "focus",
+            "capabilities",
+            "trust",
+            "set_window_frame",
+            "menu",
+            "close_window",
+            "session_status"
+          ]
+        },
+        "bundle_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "urls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "activate": {
+          "type": "boolean",
+          "default": false
+        },
+        "new_instance": {
+          "type": "boolean",
+          "default": false
+        },
+        "include_offscreen": {
+          "type": "boolean",
+          "default": false
+        },
+        "window_frame": {
+          "$ref": "#/$defs/NormalizedRect"
+        },
+        "menu_path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "foreground_grant_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "BrowserToolRequest": {
+      "type": "object",
+      "description": "Request envelope for the browser MCP tool and dracua call browser.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "action"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "open",
+            "tabs",
+            "navigate",
+            "dom_snapshot",
+            "click",
+            "type",
+            "select",
+            "pointer",
+            "eval_readonly",
+            "screenshot",
+            "close"
+          ]
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tab_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "element_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "selector": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "secret": {
+          "type": "boolean",
+          "default": false
+        },
+        "secret_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_strategy": {
+          "type": "string",
+          "enum": [
+            "isolated_new",
+            "isolated_named",
+            "existing_profile_granted"
+          ],
+          "default": "isolated_new"
+        },
+        "profile_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_grant_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "allow_launch": {
+          "type": "boolean",
+          "default": true
+        },
+        "headless": {
+          "type": "boolean",
+          "default": true
+        },
+        "mute_audio": {
+          "type": "boolean",
+          "default": true
+        },
+        "snapshot_format": {
+          "type": "string",
+          "enum": [
+            "aria_yaml",
+            "semantic_v2",
+            "dom_refs"
+          ],
+          "default": "aria_yaml"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "include_boxes": {
+          "type": "boolean",
+          "default": false
+        },
+        "include_screenshot": {
+          "type": "boolean",
+          "default": false
+        },
+        "include_snapshot": {
+          "type": "boolean",
+          "default": true
+        },
+        "screenshot_format": {
+          "type": "string",
+          "enum": [
+            "jpeg",
+            "webp",
+            "png"
+          ],
+          "default": "jpeg"
+        },
+        "screenshot_quality": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 95,
+          "default": 80
+        },
+        "max_image_dimension": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 2576,
+          "default": 1280
+        },
+        "screenshot_clip": {
+          "$ref": "#/$defs/NormalizedRect"
+        },
+        "input_route": {
+          "type": "string",
+          "enum": [
+            "cdp_trusted",
+            "dom_event"
+          ],
+          "default": "cdp_trusted"
+        },
+        "expression": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "profile_strategy"
+            ],
+            "properties": {
+              "profile_strategy": {
+                "const": "existing_profile_granted"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "profile_grant_id"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

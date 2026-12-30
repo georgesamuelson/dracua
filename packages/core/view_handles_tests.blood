@@ -1,0 +1,352 @@
+namespace dracua.core
+
+// Deterministic Tier 1 tests for single-use view handles, capture handles, grants, element binding, and
+// window-watch checks.
+
+priv const BASE_NOW_MS: u64 = 1_798_560_000_000
+
+priv fn handle_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"view-handle-seed"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+priv fn make_registry() -> TokenRegistry { TokenRegistry.new(handle_key()) }
+
+priv fn sample_window() -> WindowMeta {
+    let .Some(w) = fake_textedit().window else {
+        return WindowMeta {
+            pid: FAKE_PID
+            window_id: FAKE_WINDOW
+            app_bundle_id: "com.apple.TextEdit"
+            window_title: "Untitled.txt"
+            window_bounds: NormalizedRect {
+                x: -1280.0, y: 40.0, width: 840.0, height: 620.0, coord_space: .LogicalScreen, display_id: "left"
+            }
+            display_id: "left"
+            surface_kind: .NativeAppkit
+        }
+    }
+    w
+}
+
+priv fn sample_tree() -> TreeRead { fake_textedit().tree }
+
+priv fn sample_frame() -> CaptureFrame {
+    CaptureFrame {
+        mime_type: .ImageJpeg
+        width: 840
+        height: 620
+        original_width: 1680
+        original_height: 1240
+        image_sha256: std.text.repeat("a", 64)
+    }
+}
+
+priv fn take_view_err(mut r: TokenRegistry, id: str, session_id: str, now_ms: u64) -> Option<RefusalCode> {
+    match move r.take_view(id, session_id, now_ms) {
+        .Ok(token) => {
+            let _ = ViewToken.consume(move token)
+            .None
+        }
+        .Err(code) => .Some(code),
+    }
+}
+
+priv fn take_capture_err(mut r: TokenRegistry, id: str, session_id: str, now_ms: u64) -> Option<RefusalCode> {
+    match move r.take_capture(id, session_id, now_ms) {
+        .Ok(token) => {
+            let _ = CaptureToken.consume(move token)
+            .None
+        }
+        .Err(code) => .Some(code),
+    }
+}
+
+test "linear view and capture tokens issue and consume cleanly" {
+    let w = sample_window()
+    let view_binding = ViewBinding {
+        view_id: "v1.s1.1.4821"
+        session_id: "s1"
+        window: w.clone()
+        tree_revision: 4
+        display_generation: 1
+        expires_at_ms: BASE_NOW_MS + VIEW_TTL_MS
+        budget: SnapshotOptions {}.budget()
+    }
+    let view_token = ViewToken.issue(move view_binding.clone())
+    let unwrapped_view = ViewToken.consume(move view_token)
+    assert unwrapped_view == view_binding
+
+    let capture_binding = CaptureBinding {
+        capture_id: "c1.s1.2.912"
+        session_id: "s1"
+        window: w.clone()
+        display_generation: 1
+        width: 840
+        height: 620
+        pixel_to_logical_x: 1.0
+        pixel_to_logical_y: 1.0
+        image_sha256: std.text.repeat("a", 64)
+        expires_at_ms: BASE_NOW_MS + VIEW_TTL_MS
+    }
+    let capture_token = CaptureToken.issue(move capture_binding.clone())
+    let unwrapped_capture = CaptureToken.consume(move capture_token)
+    assert unwrapped_capture == capture_binding
+}
+
+test "views and captures are single-use and refuse double-spend" {
+    let r = make_registry()
+    let w = sample_window()
+    let view = r.issue_view("s1", w, sample_tree(), 1, BASE_NOW_MS)
+    assert r.live_views() == 1
+    assert r.peek_view(view.view_id, "s1", BASE_NOW_MS) == .Ok(view.clone())
+    assert r.live_views() == 1
+
+    match move r.take_view(view.view_id, "s1", BASE_NOW_MS) {
+        .Ok(token) => { assert ViewToken.consume(move token) == view }
+        .Err(_) => { fail std.NotFound {} }
+    }
+    assert r.live_views() == 0
+    assert r.peek_view(view.view_id, "s1", BASE_NOW_MS) == .Err(.StaleViewId)
+    assert take_view_err(mut r, view.view_id, "s1", BASE_NOW_MS) == .Some(.StaleViewId)
+    assert take_view_err(mut r, "v1.missing.1.1", "s1", BASE_NOW_MS) == .Some(.StaleViewId)
+
+    let cap = r.issue_capture("s1", w, 1, sample_frame(), BASE_NOW_MS)
+    assert r.live_captures() == 1
+    assert r.peek_capture(cap.capture_id, "s1", BASE_NOW_MS) == .Ok(cap.clone())
+
+    match move r.take_capture(cap.capture_id, "s1", BASE_NOW_MS) {
+        .Ok(token) => { assert CaptureToken.consume(move token) == cap }
+        .Err(_) => { fail std.NotFound {} }
+    }
+    assert r.live_captures() == 0
+    assert r.peek_capture(cap.capture_id, "s1", BASE_NOW_MS) == .Err(.StaleCaptureId)
+    assert take_capture_err(mut r, cap.capture_id, "s1", BASE_NOW_MS) == .Some(.StaleCaptureId)
+    assert take_capture_err(mut r, "c1.missing.1.1", "s1", BASE_NOW_MS) == .Some(.StaleCaptureId)
+}
+
+test "another session cannot peek or spend a view or capture" {
+    let r = make_registry()
+    let w = sample_window()
+    let view = r.issue_view("s1", w, sample_tree(), 1, BASE_NOW_MS)
+    let cap = r.issue_capture("s1", w, 1, sample_frame(), BASE_NOW_MS)
+
+    assert r.peek_view(view.view_id, "s2", BASE_NOW_MS) == .Err(.UnauthorizedCaller)
+    assert take_view_err(mut r, view.view_id, "s2", BASE_NOW_MS) == .Some(.UnauthorizedCaller)
+    assert r.peek_capture(cap.capture_id, "s2", BASE_NOW_MS) == .Err(.UnauthorizedCaller)
+    assert take_capture_err(mut r, cap.capture_id, "s2", BASE_NOW_MS) == .Some(.UnauthorizedCaller)
+
+    // The owner's handles remain unspent after the unauthorized attempts.
+    assert r.live_views() == 1
+    assert r.live_captures() == 1
+    assert take_view_err(mut r, view.view_id, "s1", BASE_NOW_MS).is_none()
+    assert take_capture_err(mut r, cap.capture_id, "s1", BASE_NOW_MS).is_none()
+}
+
+test "views and captures expire at their TTL boundary" {
+    let r = make_registry()
+    let w = sample_window()
+    let view = r.issue_view("s1", w, sample_tree(), 1, BASE_NOW_MS)
+    let cap = r.issue_capture("s1", w, 1, sample_frame(), BASE_NOW_MS)
+    let just_before = BASE_NOW_MS + VIEW_TTL_MS - 1
+    let at_expiry = BASE_NOW_MS + VIEW_TTL_MS
+
+    assert r.peek_view(view.view_id, "s1", just_before).is_ok()
+    assert r.peek_capture(cap.capture_id, "s1", just_before).is_ok()
+    assert r.peek_view(view.view_id, "s1", at_expiry) == .Err(.StaleViewId)
+    assert take_view_err(mut r, view.view_id, "s1", at_expiry) == .Some(.StaleViewId)
+    assert r.peek_capture(cap.capture_id, "s1", at_expiry) == .Err(.StaleCaptureId)
+    assert take_capture_err(mut r, cap.capture_id, "s1", at_expiry) == .Some(.StaleCaptureId)
+
+    r.purge_expired(at_expiry)
+    assert r.live_views() == 0
+    assert r.live_captures() == 0
+}
+
+test "a newer view or capture for the same window replaces the older one in that session" {
+    let r = make_registry()
+    let w1 = sample_window()
+    let w2 = WindowMeta { window_id: 999, ..w1.clone() }
+
+    let v1 = r.issue_view("s1", w1, sample_tree(), 1, BASE_NOW_MS)
+    let v_other_session = r.issue_view("s2", w1, sample_tree(), 1, BASE_NOW_MS)
+    let v_other_window = r.issue_view("s1", w2, sample_tree(), 1, BASE_NOW_MS)
+    let v2 = r.issue_view("s1", w1, sample_tree(), 1, BASE_NOW_MS + 10)
+
+    assert r.peek_view(v1.view_id, "s1", BASE_NOW_MS + 10) == .Err(.StaleViewId)
+    assert r.peek_view(v2.view_id, "s1", BASE_NOW_MS + 10).is_ok()
+    assert r.peek_view(v_other_session.view_id, "s2", BASE_NOW_MS + 10).is_ok()
+    assert r.peek_view(v_other_window.view_id, "s1", BASE_NOW_MS + 10).is_ok()
+
+    let c1 = r.issue_capture("s1", w1, 1, sample_frame(), BASE_NOW_MS)
+    let c2 = r.issue_capture("s1", w1, 1, sample_frame(), BASE_NOW_MS + 10)
+    assert r.peek_capture(c1.capture_id, "s1", BASE_NOW_MS + 10) == .Err(.StaleCaptureId)
+    assert r.peek_capture(c2.capture_id, "s1", BASE_NOW_MS + 10).is_ok()
+}
+
+test "element tokens bind to tree revision and exact element identity" {
+    assert element_token_for("v1.s1.1.4821", 3) == "v1.s1.1.4821:3"
+    assert view_id_of_element("v1.s1.1.4821:3") == .Some("v1.s1.1.4821")
+    assert view_id_of_element("bad-token").is_none()
+    assert view_id_of_element(":3").is_none()
+    assert view_id_of_element("v1.s1.1.4821:").is_none()
+    assert view_id_of_element("a:b:c").is_none()
+
+    let r = make_registry()
+    let tree = sample_tree()
+    let bound = r.issue_view("s1", sample_window(), tree, 1, BASE_NOW_MS)
+    let tok = element_token_for(bound.view_id, 1)
+
+    // Exact match resolves cleanly.
+    let .Ok(found) = resolve_element(bound, tok, tree.revision, tree.elements) else { fail std.NotFound {} }
+    assert found.element_id == 1
+    assert found.role == "AXButton"
+
+    // Any revision change refuses the element token.
+    assert resolve_element(bound, tok, tree.revision + 1, tree.elements) == .Err(.StaleElementToken)
+
+    // Changing role, parent_id, or ax_identifier refuses the element token.
+    let bad_role = tree.elements.clone()
+    bad_role[0] = UIElement { role: "AXStaticText", ..bad_role[0].clone() }
+    assert resolve_element(bound, tok, tree.revision, bad_role) == .Err(.StaleElementToken)
+
+    let bad_parent = tree.elements.clone()
+    bad_parent[0] = UIElement { parent_id: .Some(99), ..bad_parent[0].clone() }
+    assert resolve_element(bound, tok, tree.revision, bad_parent) == .Err(.StaleElementToken)
+
+    let bad_ident = tree.elements.clone()
+    bad_ident[0] = UIElement { ax_identifier: .Some("other-id"), ..bad_ident[0].clone() }
+    assert resolve_element(bound, tok, tree.revision, bad_ident) == .Err(.StaleElementToken)
+
+    // Unknown element token or removed element is refused.
+    assert resolve_element(bound, element_token_for(bound.view_id, 999), tree.revision, tree.elements)
+        == .Err(.StaleElementToken)
+    assert resolve_element(bound, tok, tree.revision, []) == .Err(.StaleElementToken)
+}
+
+test "check_window and watch_window agree on moved, resized, invalid, and display-changed windows" {
+    let base = sample_window()
+    let b = base.window_bounds.clone()
+
+    let within_tolerance = WindowMeta {
+        window_bounds: NormalizedRect { x: b.x + 0.25, y: b.y - 0.25, ..b.clone() }, ..base.clone()
+    }
+    let moved = WindowMeta {
+        window_bounds: NormalizedRect { x: b.x + 40.0, y: b.y - 15.0, ..b.clone() }, ..base.clone()
+    }
+    let resized = WindowMeta {
+        window_bounds: NormalizedRect { width: b.width + 20.0, ..b.clone() }, ..base.clone()
+    }
+    let moved_and_resized = WindowMeta {
+        window_bounds: NormalizedRect { x: b.x + 10.0, height: b.height + 10.0, ..b.clone() }, ..base.clone()
+    }
+    let unsane = WindowMeta {
+        window_bounds: NormalizedRect { width: -10.0, ..b.clone() }, ..base.clone()
+    }
+    let other_window = WindowMeta { window_id: base.window_id + 1, ..base.clone() }
+    let other_pid = WindowMeta { pid: base.pid + 1, ..base.clone() }
+    let other_app = WindowMeta { app_bundle_id: "com.apple.Notes", ..base.clone() }
+    let other_display = WindowMeta { display_id: "main", ..base.clone() }
+
+    let cases: Vec<(Option<WindowMeta>, u64, Result<(), RefusalCode>)> = [
+        (.Some(base.clone()), 1, .Ok(()))
+        (.Some(within_tolerance), 1, .Ok(()))
+        (.None, 1, .Err(.WindowChanged))
+        (.Some(other_window), 1, .Err(.WindowChanged))
+        (.Some(other_pid), 1, .Err(.WindowChanged))
+        (.Some(other_app), 1, .Err(.WindowChanged))
+        (.Some(moved), 1, .Err(.WindowChanged))
+        (.Some(resized), 1, .Err(.BoundsMismatch))
+        (.Some(moved_and_resized), 1, .Err(.BoundsMismatch))
+        (.Some(unsane), 1, .Err(.BoundsMismatch))
+        (.Some(base.clone()), 2, .Err(.DisplayLayoutChanged))
+        (.Some(other_display), 1, .Err(.DisplayLayoutChanged))
+    ]
+    for c in cases {
+        let checked = check_window(base, 1, c.0.clone(), c.1)
+        let watched = watch_window(base, 1, c.0, c.1)
+        assert checked == c.2
+        assert watched == checked
+    }
+}
+
+test "grants are single-use and session or panic revocation clears all handles" {
+    let r = make_registry()
+    let w = sample_window()
+    let _ = r.issue_view("s1", w, sample_tree(), 1, BASE_NOW_MS)
+    let _ = r.issue_capture("s1", w, 1, sample_frame(), BASE_NOW_MS)
+    let g1 = r.issue_grant("s1", .Foreground, "", true, BASE_NOW_MS + 10_000)
+    let g2 = r.issue_grant("s2", .Destructive, "ax_press:912:4", true, BASE_NOW_MS + 10_000)
+
+    let .Some(found) = r.peek_grant(g1) else { fail std.NotFound {} }
+    assert !found.consumed
+    assert found.kind == .Foreground
+    assert r.spend_grant(g1)
+    assert !r.spend_grant(g1)
+    assert !r.spend_grant("g1.missing.99")
+    let .Some(spent) = r.peek_grant(g1) else { fail std.NotFound {} }
+    assert spent.consumed
+
+    // Consumed grants stay visible past expiry until the grace window ends.
+    r.purge_expired(BASE_NOW_MS + 10_000)
+    assert r.peek_grant(g1).is_some()
+
+    // Revoking s1 clears s1's view, capture, and grant without touching s2.
+    assert r.revoke_session("s1") == 3
+    assert r.live_views() == 0
+    assert r.live_captures() == 0
+    assert r.peek_grant(g1).is_none()
+    assert r.peek_grant(g2).is_some()
+
+    // Panic stop clears everything that remains.
+    let _ = r.issue_view("s2", w, sample_tree(), 1, BASE_NOW_MS)
+    assert r.revoke_all() == 2
+    assert r.live_views() == 0
+    assert r.peek_grant(g2).is_none()
+}
+
+test "single-use view and capture handles never confirm twice across sessions" (seed: u64, mut t: std.Tape) {
+    let r = make_registry()
+    let w = sample_window()
+    let tree = sample_tree()
+    let frame = sample_frame()
+    let now = BASE_NOW_MS + (seed % 10_000)
+
+    for _ in 0..(1 + t.pick(8)) {
+        let owner = if t.pick(2) == 0 { "s1" } else { "s2" }
+        let stranger = if owner == "s1" { "s2" } else { "s1" }
+        let use_capture = t.pick(2) == 1
+        let dt = match t.pick(4) {
+            0 => 0,
+            1 => VIEW_TTL_MS - 1,
+            2 => VIEW_TTL_MS,
+            _ => VIEW_TTL_MS + 1_000,
+        }
+        let check_at = now + dt
+
+        if !use_capture {
+            let v = r.issue_view(owner, w, tree, 1, now)
+            // Another session never takes the view and never spends it.
+            assert take_view_err(mut r, v.view_id, stranger, now) == .Some(.UnauthorizedCaller)
+            let first = take_view_err(mut r, v.view_id, owner, check_at)
+            if dt < VIEW_TTL_MS {
+                assert first.is_none()
+            } else {
+                assert first == .Some(.StaleViewId)
+            }
+            // A second take by the owner is always refused, whether the first succeeded or expired.
+            assert take_view_err(mut r, v.view_id, owner, check_at) == .Some(.StaleViewId)
+        } else {
+            let c = r.issue_capture(owner, w, 1, frame, now)
+            assert take_capture_err(mut r, c.capture_id, stranger, now) == .Some(.UnauthorizedCaller)
+            let first = take_capture_err(mut r, c.capture_id, owner, check_at)
+            if dt < VIEW_TTL_MS {
+                assert first.is_none()
+            } else {
+                assert first == .Some(.StaleCaptureId)
+            }
+            assert take_capture_err(mut r, c.capture_id, owner, check_at) == .Some(.StaleCaptureId)
+        }
+        now += 1
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "session_label": "frontend-qa",
+  "action": "snapshot",
+  "target": {
+    "kind": "window",
+    "app_bundle_id": "com.apple.TextEdit"
+  },
+  "screenshot_policy": "auto",
+  "include_bounds": false,
+  "node_budget": 150,
+  "depth_budget": 20,
+  "time_budget_ms": 100,
+  "max_chars": 8000,
+  "tree_format": "compact"
+}

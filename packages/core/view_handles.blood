@@ -1,0 +1,349 @@
+namespace dracua.core
+
+// Single-use tokens, in two layers. Inside the process, `ViewToken` and `CaptureToken` are linear: using
+// one twice, or forgetting to use one, does not compile. Across the wire they are text, so
+// `TokenRegistry` keeps the only copy of what each id stands for and gives it out once.
+
+/// How long a view or capture stays usable.
+pub const VIEW_TTL_MS: u64 = 300_000
+
+/// The facts that make an element the same element. A token never moves to one that only looks similar.
+@derive(Eq, Show)
+pub struct ElementIdentity {
+    pub element_token: str
+    pub element_id: u64
+    pub role: str
+    pub parent_id: Option<u64> = .None
+    pub ax_identifier: Option<str> = .None
+}
+
+/// The live state a view was taken from.
+@derive(Eq, Show)
+pub struct ViewBinding {
+    pub view_id: str
+    pub session_id: str
+    pub window: WindowMeta
+    pub tree_revision: u64
+    pub display_generation: u64
+    pub expires_at_ms: u64
+    /// The walk limits the view was read with, so a later read sees the same part of the tree.
+    pub budget: SnapshotBudget
+    pub elements: Vec<ElementIdentity> = []
+}
+
+/// The image a capture id stands for.
+@derive(Eq, Show)
+pub struct CaptureBinding {
+    pub capture_id: str
+    pub session_id: str
+    pub window: WindowMeta
+    pub display_generation: u64
+    pub width: u64
+    pub height: u64
+    pub pixel_to_logical_x: f64
+    pub pixel_to_logical_y: f64
+    pub image_sha256: str
+    pub expires_at_ms: u64
+}
+
+/// The right to act once on one view. The compiler refuses a second use and a forgotten one.
+pub linear struct ViewToken { priv binding: ViewBinding }
+
+pub fn ViewToken.issue(move binding: ViewBinding) -> ViewToken { ViewToken { binding } }
+
+/// Spends the token and hands back what it was bound to.
+pub fn ViewToken.consume(move t: ViewToken) -> ViewBinding {
+    let ViewToken { binding } = t
+    binding
+}
+
+/// The right to use the coordinates of one image, once.
+pub linear struct CaptureToken { priv binding: CaptureBinding }
+
+pub fn CaptureToken.issue(move binding: CaptureBinding) -> CaptureToken { CaptureToken { binding } }
+
+/// Spends the token and hands back what it was bound to.
+pub fn CaptureToken.consume(move t: CaptureToken) -> CaptureBinding {
+    let CaptureToken { binding } = t
+    binding
+}
+
+@derive(Copy, Eq, Show)
+pub enum GrantKind { Foreground, Destructive }
+
+/// A person's approval for one action. Only the user's side of the daemon creates one.
+@derive(Eq, Show)
+pub struct OneShotGrant {
+    pub grant_id: str
+    pub session_id: str
+    pub kind: GrantKind
+    /// For a destructive action, exactly what was approved. See `destructive_scope`.
+    pub scope: str = ""
+    pub human_approved: bool
+    pub expires_at_ms: u64
+    pub consumed: bool = false
+}
+
+/// Every live view, capture, and grant. `now_ms` is always wall-clock milliseconds.
+pub struct TokenRegistry {
+    priv views: std.SecureMap<str, ViewBinding>
+    priv captures: std.SecureMap<str, CaptureBinding>
+    priv grants: std.SecureMap<str, OneShotGrant>
+    priv serial: u64
+}
+
+/// The core cannot ask for randomness, so the host passes in the hash key.
+pub fn TokenRegistry.new(hash_key: std.crypto.SipKey) -> TokenRegistry {
+    TokenRegistry {
+        views: std.SecureMap.with_key(hash_key)
+        captures: std.SecureMap.with_key(hash_key)
+        grants: std.SecureMap.with_key(hash_key)
+        serial: 0
+    }
+}
+
+pub fn TokenRegistry.live_views(r: TokenRegistry) -> u64 { r.views.len() }
+
+pub fn TokenRegistry.live_captures(r: TokenRegistry) -> u64 { r.captures.len() }
+
+priv fn next_serial(mut r: TokenRegistry) -> u64 {
+    r.serial += 1
+    r.serial
+}
+
+/// The element token for one element of a view.
+pub fn element_token_for(view_id: str, element_id: u64) -> str { "$view_id:$element_id" }
+
+/// The view an element token came from, or `.None` when the text is not an element token.
+pub fn view_id_of_element(element_token: str) -> Option<str> {
+    let parts = element_token.split(":")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    .Some(parts[0].clone())
+}
+
+/// The stable identity of an element inside a view.
+pub fn identify(view_id: str, e: UIElement) -> ElementIdentity {
+    ElementIdentity {
+        element_token: element_token_for(view_id, e.element_id)
+        element_id: e.element_id
+        role: e.role.clone()
+        parent_id: e.parent_id
+        ax_identifier: e.ax_identifier.clone()
+    }
+}
+
+/// Whether a live element is the very element a token names.
+pub fn same_element(known: ElementIdentity, live: UIElement) -> bool {
+    known.element_id == live.element_id && known.role == live.role && known.parent_id == live.parent_id
+        && known.ax_identifier == live.ax_identifier
+}
+
+/// Registers a view and returns its id. Any older view of the same window in the session is dropped.
+pub fn TokenRegistry.issue_view(
+    mut r: TokenRegistry,
+    session_id: str,
+    window: WindowMeta,
+    tree: TreeRead,
+    display_generation: u64,
+    now_ms: u64
+) -> ViewBinding {
+    r.purge_expired(now_ms)
+    r.views.retain { _, v => v.session_id != session_id || v.window.window_id != window.window_id }
+    let view_id = "v1.$session_id.${next_serial(mut r)}.${window.pid}"
+    let known: Vec<ElementIdentity> = []
+    for e in tree.elements { known.push(identify(view_id, e)) }
+    let binding = ViewBinding {
+        view_id: view_id.clone()
+        session_id: session_id.clone()
+        window: window.clone()
+        tree_revision: tree.revision
+        display_generation: display_generation
+        expires_at_ms: now_ms.saturating_add(VIEW_TTL_MS)
+        budget: tree.budget
+        elements: known
+    }
+    r.views.insert(view_id.clone(), binding.clone())
+    binding
+}
+
+/// Registers an image and returns its binding. A newer image of a window replaces the older one.
+pub fn TokenRegistry.issue_capture(
+    mut r: TokenRegistry,
+    session_id: str,
+    window: WindowMeta,
+    display_generation: u64,
+    frame: CaptureFrame,
+    now_ms: u64
+) -> CaptureBinding {
+    r.purge_expired(now_ms)
+    r.captures.retain { _, c => c.session_id != session_id || c.window.window_id != window.window_id }
+    let capture_id = "c1.$session_id.${next_serial(mut r)}.${window.window_id}"
+    let binding = CaptureBinding {
+        capture_id: capture_id.clone()
+        session_id: session_id.clone()
+        window: window.clone()
+        display_generation: display_generation
+        width: frame.width
+        height: frame.height
+        pixel_to_logical_x: window.window_bounds.width / frame.width.to_f64()
+        pixel_to_logical_y: window.window_bounds.height / frame.height.to_f64()
+        image_sha256: frame.image_sha256.clone()
+        expires_at_ms: now_ms.saturating_add(VIEW_TTL_MS)
+    }
+    r.captures.insert(capture_id.clone(), binding.clone())
+    binding
+}
+
+/// Reads a view without spending it, for the policy check that runs first.
+pub fn TokenRegistry.peek_view(
+    r: TokenRegistry,
+    view_id: str,
+    session_id: str,
+    now_ms: u64
+) -> Result<ViewBinding, RefusalCode> {
+    let .Some(found) = r.views.get_cloned_str(view_id) else { return .Err(.StaleViewId) }
+    if found.session_id != session_id { return .Err(.UnauthorizedCaller) }
+    if now_ms >= found.expires_at_ms { return .Err(.StaleViewId) }
+    .Ok(found)
+}
+
+/// Spends a view. The first call by its owner gets the token, and every later call is refused. Another
+/// session's attempt is refused without spending it.
+pub fn TokenRegistry.take_view(
+    mut r: TokenRegistry,
+    view_id: str,
+    session_id: str,
+    now_ms: u64
+) -> Result<ViewToken, RefusalCode> {
+    let found = r.peek_view(view_id, session_id, now_ms)?
+    let _ = r.views.remove(view_id)
+    .Ok(ViewToken.issue(move found))
+}
+
+/// Reads a capture without spending it.
+pub fn TokenRegistry.peek_capture(
+    r: TokenRegistry,
+    capture_id: str,
+    session_id: str,
+    now_ms: u64
+) -> Result<CaptureBinding, RefusalCode> {
+    let .Some(found) = r.captures.get_cloned_str(capture_id) else { return .Err(.StaleCaptureId) }
+    if found.session_id != session_id { return .Err(.UnauthorizedCaller) }
+    if now_ms >= found.expires_at_ms { return .Err(.StaleCaptureId) }
+    .Ok(found)
+}
+
+/// Spends a capture, under the same rules as `take_view`.
+pub fn TokenRegistry.take_capture(
+    mut r: TokenRegistry,
+    capture_id: str,
+    session_id: str,
+    now_ms: u64
+) -> Result<CaptureToken, RefusalCode> {
+    let found = r.peek_capture(capture_id, session_id, now_ms)?
+    let _ = r.captures.remove(capture_id)
+    .Ok(CaptureToken.issue(move found))
+}
+
+/// Records a person's approval and returns its id. Agents must never reach this call.
+pub fn TokenRegistry.issue_grant(
+    mut r: TokenRegistry,
+    session_id: str,
+    kind: GrantKind,
+    scope: str,
+    human_approved: bool,
+    expires_at_ms: u64
+) -> str {
+    let grant_id = "g1.$session_id.${next_serial(mut r)}"
+    r.grants.insert(grant_id.clone(), OneShotGrant {
+        grant_id: grant_id.clone()
+        session_id: session_id.clone()
+        kind: kind
+        scope: scope.clone()
+        human_approved: human_approved
+        expires_at_ms: expires_at_ms
+    })
+    grant_id
+}
+
+pub fn TokenRegistry.peek_grant(r: TokenRegistry, grant_id: str) -> Option<OneShotGrant> {
+    r.grants.get_cloned_str(grant_id)
+}
+
+/// Marks a grant as used. Returns false when it was missing or already used, so only one caller wins.
+pub fn TokenRegistry.spend_grant(mut r: TokenRegistry, grant_id: str) -> bool {
+    let .Some(found) = r.grants.get_cloned_str(grant_id) else { return false }
+    if found.consumed { return false }
+    r.grants.insert(grant_id.clone(), OneShotGrant { consumed: true, ..found })
+    true
+}
+
+/// Drops everything that expired. A used grant stays a while longer, so a repeat is told it was used.
+pub fn TokenRegistry.purge_expired(mut r: TokenRegistry, now_ms: u64) {
+    r.views.retain { _, v => now_ms < v.expires_at_ms }
+    r.captures.retain { _, c => now_ms < c.expires_at_ms }
+    r.grants.retain { _, g => now_ms < g.expires_at_ms.saturating_add(VIEW_TTL_MS) }
+}
+
+/// Revokes every token and grant a session holds, and says how many there were.
+pub fn TokenRegistry.revoke_session(mut r: TokenRegistry, session_id: str) -> u64 {
+    let before = r.views.len() + r.captures.len() + r.grants.len()
+    r.views.retain { _, v => v.session_id != session_id }
+    r.captures.retain { _, c => c.session_id != session_id }
+    r.grants.retain { _, g => g.session_id != session_id }
+    before - (r.views.len() + r.captures.len() + r.grants.len())
+}
+
+/// Revokes everything at once, for a panic stop.
+pub fn TokenRegistry.revoke_all(mut r: TokenRegistry) -> u64 {
+    let count = r.views.len() + r.captures.len() + r.grants.len()
+    r.views.clear()
+    r.captures.clear()
+    r.grants.clear()
+    count
+}
+
+/// Compares the window a token was bound to with the window that is there now. A window that only moved is
+/// `window_changed`, matching the contract's fixtures; one that changed size or has invalid bounds is
+/// `bounds_mismatch`.
+pub fn check_window(
+    bound: WindowMeta,
+    bound_generation: u64,
+    live: Option<WindowMeta>,
+    live_generation: u64
+) -> Result<(), RefusalCode> {
+    let .Some(now) = live else { return .Err(.WindowChanged) }
+    if now.window_id != bound.window_id || now.pid != bound.pid || now.app_bundle_id != bound.app_bundle_id {
+        return .Err(.WindowChanged)
+    }
+    if live_generation != bound_generation || now.display_id != bound.display_id {
+        return .Err(.DisplayLayoutChanged)
+    }
+    if !rect_is_sane(now.window_bounds) { return .Err(.BoundsMismatch) }
+    if !same_bounds(now.window_bounds, bound.window_bounds) {
+        let moved_back = NormalizedRect {
+            x: bound.window_bounds.x, y: bound.window_bounds.y, ..now.window_bounds.clone()
+        }
+        if same_bounds(bound.window_bounds, moved_back) { return .Err(.WindowChanged) }
+        return .Err(.BoundsMismatch)
+    }
+    .Ok(())
+}
+
+/// Finds the live element a token names. Any doubt is a refusal, never a guess at a similar element.
+pub fn resolve_element(
+    bound: ViewBinding,
+    element_token: str,
+    live_revision: u64,
+    live: Vec<UIElement>
+) -> Result<UIElement, RefusalCode> {
+    if live_revision != bound.tree_revision { return .Err(.StaleElementToken) }
+    for known in bound.elements {
+        if known.element_token == element_token {
+            for e in live {
+                if same_element(known, e) { return .Ok(e.clone()) }
+            }
+        }
+    }
+    .Err(.StaleElementToken)
+}

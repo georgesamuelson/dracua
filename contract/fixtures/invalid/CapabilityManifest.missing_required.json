@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/allow_apps",
+    "reason": "CapabilityManifest requires an explicit allow_apps array for deny-by-default enforcement."
+  },
+  "data": {
+    "label": "frontend-qa",
+    "mode": "background",
+    "background_only": true
+  }
+}

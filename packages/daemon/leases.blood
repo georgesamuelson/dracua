@@ -1,0 +1,99 @@
+namespace dracua.daemon
+
+// The live cursor lock. Background sessions run side by side, but a display has one real cursor, so only
+// one action at a time may hold it. Every time here is monotonic, so a clock change cannot stretch a lease.
+
+/// How long a lease lasts when its holder never gives it back.
+pub const DEFAULT_LEASE_MS: u64 = 30_000
+
+/// The right to use the real cursor on one display.
+@derive(Eq, Show)
+pub struct DesktopLease {
+    pub lease_id: u64
+    pub display_id: str
+    pub session_id: str
+    pub expires_mono_ms: u64
+}
+
+/// Why a lease was refused, with the hint that goes to the caller.
+@derive(Eq, Show)
+pub struct LeaseRefusal {
+    pub code: dracua.core.RefusalCode
+    pub escalation: dracua.core.EscalationHint
+}
+
+/// At most one live lease per display.
+pub struct DesktopLeaseManager {
+    priv leases: std.SecureMap<str, DesktopLease>
+    priv serial: u64
+}
+
+pub fn DesktopLeaseManager.new(hash_key: std.crypto.SipKey) -> DesktopLeaseManager {
+    DesktopLeaseManager { leases: std.SecureMap.with_key(hash_key), serial: 0 }
+}
+
+/// Milliseconds on the monotonic clock.
+pub fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The lease on a display, unless it has run out.
+pub fn DesktopLeaseManager.holder(
+    m: DesktopLeaseManager,
+    display_id: str
+) -> Option<DesktopLease> needs { std.sys.Clock } {
+    let .Some(found) = m.leases.get_cloned_str(display_id) else { return .None }
+    if mono_ms() >= found.expires_mono_ms { .None } else { .Some(found) }
+}
+
+/// Takes the cursor on a display. Any live lease refuses it, even one held by the same session, because
+/// two actions at once would fight over one cursor. A lease that ran out is replaced.
+pub fn DesktopLeaseManager.acquire_lease(
+    mut m: DesktopLeaseManager,
+    display_id: str,
+    session_id: str,
+    session_label: str,
+    lease_ms: u64
+) -> Result<DesktopLease, LeaseRefusal> needs { std.sys.Clock } {
+    if m.holder(display_id).is_some() {
+        return .Err(LeaseRefusal {
+            code: .LiveCursorLocked
+            escalation: dracua.core.refusal_hint(.LiveCursorLocked, session_label)
+        })
+    }
+    m.serial += 1
+    let lease = DesktopLease {
+        lease_id: m.serial
+        display_id: display_id.clone()
+        session_id: session_id.clone()
+        expires_mono_ms: mono_ms().saturating_add(lease_ms)
+    }
+    m.leases.insert(display_id.clone(), lease.clone())
+    .Ok(lease)
+}
+
+/// Gives a lease back. Returns false when it was not the current one, so a holder that ran out of time
+/// cannot release the lease of whoever came next.
+pub fn DesktopLeaseManager.release_lease(mut m: DesktopLeaseManager, lease: DesktopLease) -> bool {
+    let .Some(found) = m.leases.get_cloned_str(lease.display_id) else { return false }
+    if found.lease_id != lease.lease_id { return false }
+    m.leases.remove(lease.display_id).is_some()
+}
+
+/// Drops the lease on a display because a person took over. Returns the session that lost it.
+pub fn DesktopLeaseManager.revoke_on_user_interference(mut m: DesktopLeaseManager, display_id: str) -> Option<str> {
+    let .Some(found) = m.leases.remove(display_id) else { return .None }
+    .Some(found.session_id.clone())
+}
+
+/// Drops every lease a session holds, and says how many there were.
+pub fn DesktopLeaseManager.revoke_session(mut m: DesktopLeaseManager, session_id: str) -> u64 {
+    let before = m.leases.len()
+    m.leases.retain { _, l => l.session_id != session_id }
+    before - m.leases.len()
+}
+
+/// Drops every lease at once, for a panic stop.
+pub fn DesktopLeaseManager.revoke_all(mut m: DesktopLeaseManager) -> u64 {
+    let count = m.leases.len()
+    m.leases.clear()
+    count
+}

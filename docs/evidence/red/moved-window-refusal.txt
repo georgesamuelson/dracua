@@ -1,0 +1,9 @@
+# 2026-12-29: before the fix, a moved window was refused as bounds_mismatch, not window_changed.
+dracua.core.a moved window, a resized window, and a changed display layout each have their own refusal (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.a moved window, a resized window, and a changed display layout each have their own refusal (packages/core/ladder_tests.blood:239)
+
+  rerun: blood test 'dracua.core.a moved window, a resized window, and a changed display layout each have their own refusal' --engine native
+dracua.core.a window that moves in the middle of a batch stops it with a partial result (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.a window that moves in the middle of a batch stops it with a partial result (packages/core/ladder_tests.blood:221)
+
+  rerun: blood test 'dracua.core.a window that moves in the middle of a batch stops it with a partial result' --engine native

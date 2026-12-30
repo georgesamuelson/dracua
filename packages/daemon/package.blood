@@ -1,0 +1,5 @@
+Package {
+    name: "dracua.daemon"
+    caps: [.Clock]
+    deps: [Dep { name: "dracua.core", caps: [] }]
+}

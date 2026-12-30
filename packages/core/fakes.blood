@@ -1,0 +1,348 @@
+namespace dracua.core
+
+// A deterministic desktop for Tier 1 tests. One `FakeDesktop` holds the whole world, and the six platform
+// fakes are views of it, so a fake press can change what the fake tree says next. Nothing here can reach a
+// real screen.
+
+/// Something that happens to the fake world.
+@derive(Eq, Show)
+pub enum FakeEffect {
+    Nothing
+    SetValue { element_id: u64, value: str }
+    SetChecked { element_id: u64, state: CheckState }
+    AddElement { element: UIElement }
+    RemoveElement { element_id: u64 }
+    MoveWindow { dx: f64, dy: f64 }
+    CloseWindow
+    ReplaceApp { pid: u64 }
+    ChangeDisplays
+    /// A person clicks or types in the target window.
+    UserTouches
+    /// A person brings another app to the front.
+    UserSwitchesTo { pid: u64 }
+    /// The tree cannot be read from now on.
+    LoseTree { code: RefusalCode }
+    /// The fake clock advances by `ms` milliseconds.
+    AdvanceClock { ms: u64 }
+}
+
+/// What the next sent action reports, and what it does.
+@derive(Eq, Show)
+pub struct FakeStep {
+    pub effect: FakeEffect = .Nothing
+    pub delivered: DeliveryStatus = .Delivered
+    pub refusal: Option<RefusalCode> = .None
+}
+
+/// An effect that happens just as the tree is read for the `read`th time, counting from 1.
+@derive(Eq, Show)
+pub struct FakeTiming { pub read: u64, pub effect: FakeEffect }
+
+@derive(Eq, Show)
+pub struct FakeWorld {
+    pub window: Option<WindowMeta>
+    pub tree: TreeRead
+    pub traits_known: SurfaceTraits
+    pub displays: Vec<DisplayInfo>
+    pub display_generation: u64 = 1
+    pub frontmost_pid: Option<u64> = .Some(1)
+    pub human_events: u64 = 0
+    pub now: Now = Now { wall_ms: 1_798_560_000_000, mono_ms: 5_000 }
+    pub script: Vec<FakeStep> = []
+    pub timeline: Vec<FakeTiming> = []
+    pub page_timeline: Vec<FakeTiming> = []
+    pub tree_error: Option<RefusalCode> = .None
+    pub page_error: Option<RefusalCode> = .None
+    pub reads: u64 = 0
+    pub page_reads: u64 = 0
+    /// Everything that was sent, in order. A refusal must leave it empty.
+    pub sent: Vec<str> = []
+}
+
+pub fn FakeWorld.apply(mut w: FakeWorld, effect: FakeEffect) {
+    match effect {
+        .Nothing => {}
+        .SetValue { element_id, value } => {
+            for e in mut w.tree.elements { if e.element_id == element_id { e.value = .Some(value.clone()) } }
+            w.tree.revision += 1
+        }
+        .SetChecked { element_id, state } => {
+            for e in mut w.tree.elements { if e.element_id == element_id { e.checked = .Some(state) } }
+            w.tree.revision += 1
+        }
+        .AddElement { element } => {
+            w.tree.elements.push(element.clone())
+            w.tree.revision += 1
+        }
+        .RemoveElement { element_id } => {
+            w.tree.elements.retain { e => e.element_id != element_id }
+            w.tree.revision += 1
+        }
+        .MoveWindow { dx, dy } => {
+            if w.window is .Some(old) {
+                let b = old.window_bounds.clone()
+                w.window = .Some(WindowMeta {
+                    window_bounds: NormalizedRect { x: b.x + dx, y: b.y + dy, ..b }
+                    ..old.clone()
+                })
+            }
+        }
+        .CloseWindow => { w.window = .None }
+        .ReplaceApp { pid } => {
+            if w.window is .Some(old) { w.window = .Some(WindowMeta { pid: pid, ..old.clone() }) }
+        }
+        .ChangeDisplays => { w.display_generation += 1 }
+        .UserTouches => { w.human_events += 1 }
+        .UserSwitchesTo { pid } => { w.frontmost_pid = .Some(pid) }
+        .LoseTree { code } => { w.tree_error = .Some(code) }
+        .AdvanceClock { ms } => { w.now = Now { wall_ms: w.now.wall_ms + ms, mono_ms: w.now.mono_ms + ms } }
+    }
+}
+
+/// Logs a sent action, plays the next step of the script, and reports it. With no script left, the action
+/// arrives and the app ignores it.
+priv fn play(mut w: FakeWorld, route: Route, what: str) -> Dispatch {
+    w.sent.push(what.clone())
+    let next = FakeStep {}
+    if !w.script.is_empty() {
+        next = w.script[0].clone()
+        w.script = w.script.slice(1, w.script.len())
+    }
+    w.apply(next.effect)
+    Dispatch {
+        route: route
+        delivered: next.delivered
+        events_sent: if next.delivered == .NotDelivered { 0 } else { 1 }
+        refusal: next.refusal
+    }
+}
+
+/// The world behind the fakes. A test reads and edits it through this service.
+pub shareable service FakeDesktop {
+    fn load() -> FakeWorld;
+    fn store(world: FakeWorld);
+}
+
+pub layer FakeDesktop.Memory(move world: FakeWorld): FakeDesktop {
+    let cell: std.sync.Mutex<FakeWorld> = std.sync.Mutex.new(move world)
+    fn load() -> FakeWorld { cell.with { mut w => w.clone() } }
+    fn store(world: FakeWorld) { cell.with { mut w => w = world.clone() } }
+}
+
+pub layer Ticker.Fake: Ticker needs { FakeDesktop } {
+    fn now() -> Now { FakeDesktop.load().now }
+}
+
+pub layer Accessibility.Fake: Accessibility needs { FakeDesktop } {
+    fn permissions() -> PermissionReport {
+        PermissionReport { accessibility_scope: .AllApps, screen_recording: .Granted, direct_capture: .NotDetermined }
+    }
+    fn read_tree(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode> {
+        let w = FakeDesktop.load()
+        w.reads += 1
+        for t in w.timeline.clone() { if t.read == w.reads { w.apply(t.effect) } }
+        FakeDesktop.store(w)
+        if w.tree_error is .Some(code) { return .Err(code) }
+        let .Some(live) = w.window else { return .Err(.WindowChanged) }
+        if live.window_id != window_id { return .Err(.WindowChanged) }
+        .Ok(TreeRead { budget: SnapshotBudget { nodes_visited: w.tree.elements.len(), ..budget }, ..w.tree.clone() })
+    }
+    fn wait_settled(window_id: u64, timeout_ms: u64) {
+        let w = FakeDesktop.load()
+        if window_id > 0 && timeout_ms > 0 { w.now = Now { wall_ms: w.now.wall_ms + 1, mono_ms: w.now.mono_ms + 1 } }
+        FakeDesktop.store(w)
+    }
+    fn perform(window_id: u64, element_id: u64, action: str) -> Dispatch {
+        let w = FakeDesktop.load()
+        let d = play(mut w, .AxAction, "ax $window_id:$element_id $action")
+        FakeDesktop.store(w)
+        d
+    }
+    fn set_value(window_id: u64, element_id: u64, value: str) -> Dispatch {
+        let w = FakeDesktop.load()
+        let d = play(mut w, .AxValue, "value $window_id:$element_id $value")
+        FakeDesktop.store(w)
+        d
+    }
+}
+
+pub layer Windows.Fake: Windows needs { FakeDesktop } {
+    fn list_apps() -> Vec<AppInfo> {
+        let .Some(w) = FakeDesktop.load().window else { return [] }
+        [AppInfo { pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind }]
+    }
+    fn list_windows() -> Vec<WindowMeta> {
+        let .Some(w) = FakeDesktop.load().window else { return [] }
+        [w.clone()]
+    }
+    fn find(window_id: u64) -> Option<WindowMeta> {
+        let .Some(w) = FakeDesktop.load().window else { return .None }
+        if w.window_id == window_id { .Some(w.clone()) } else { .None }
+    }
+    fn traits_of(window_id: u64) -> SurfaceTraits {
+        let w = FakeDesktop.load()
+        assert window_id > 0
+        w.traits_known
+    }
+    fn frontmost_pid() -> Option<u64> { FakeDesktop.load().frontmost_pid }
+    fn set_frame(window_id: u64, frame: NormalizedRect) -> Dispatch {
+        let w = FakeDesktop.load()
+        let d = play(mut w, .AxValue, "frame $window_id ${frame.x},${frame.y}")
+        FakeDesktop.store(w)
+        d
+    }
+}
+
+priv fn describe(action: InputAction) -> str {
+    let line = action_op_name(action.op).clone()
+    if action.at is .Some(p) { line.push(" ${p.0},${p.1}") }
+    if !action.text.is_empty() { line.push(" ${action.text}") }
+    line
+}
+
+pub layer Input.Fake: Input needs { FakeDesktop } {
+    fn post_background(pid: u64, window_id: u64, action: InputAction) -> Dispatch {
+        let w = FakeDesktop.load()
+        let d = play(mut w, .MacosPidEvent, "background $pid:$window_id ${describe(action)}")
+        FakeDesktop.store(w)
+        d
+    }
+    fn post_foreground(pid: u64, window_id: u64, action: InputAction) -> Dispatch {
+        let w = FakeDesktop.load()
+        w.frontmost_pid = .Some(pid)
+        let d = play(mut w, .ForegroundHid, "foreground $pid:$window_id ${describe(action)}")
+        FakeDesktop.store(w)
+        Dispatch { activation_detected: true, pointer_moved: true, ..d }
+    }
+    fn human_events(window_id: u64) -> u64 {
+        if window_id == 0 { 0 } else { FakeDesktop.load().human_events }
+    }
+}
+
+pub layer Capture.Fake: Capture needs { FakeDesktop } {
+    fn capture_window(window_id: u64, max_edge: u64) -> Result<CaptureFrame, RefusalCode> {
+        let .Some(w) = FakeDesktop.load().window else { return .Err(.WindowChanged) }
+        if w.window_id != window_id { return .Err(.WindowChanged) }
+        // A 2x window, scaled down so its long edge fits.
+        let full_w = w.window_bounds.width.to_u64() * 2
+        let full_h = w.window_bounds.height.to_u64() * 2
+        let long = std.num.max(full_w, full_h)
+        let fit = std.num.min(long, max_edge)
+        .Ok(CaptureFrame {
+            mime_type: .ImageJpeg
+            width: full_w * fit / long
+            height: full_h * fit / long
+            original_width: full_w
+            original_height: full_h
+            image_sha256: std.text.repeat("a", 64)
+        })
+    }
+}
+
+pub layer Displays.Fake: Displays needs { FakeDesktop } {
+    fn list() -> Vec<DisplayInfo> { FakeDesktop.load().displays }
+    fn generation() -> u64 { FakeDesktop.load().display_generation }
+}
+
+pub layer Browser.Fake: Browser needs { FakeDesktop } {
+    fn send(window_id: u64, element_id: Option<u64>, action: InputAction) -> Dispatch {
+        let w = FakeDesktop.load()
+        let d = play(mut w, .CdpInput, "browser $window_id:${element_id ?? 0} ${describe(action)}")
+        FakeDesktop.store(w)
+        d
+    }
+    fn read_page(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode> {
+        let w = FakeDesktop.load()
+        w.page_reads += 1
+        for t in w.page_timeline.clone() { if t.read == w.page_reads { w.apply(t.effect) } }
+        FakeDesktop.store(w)
+        if w.page_error is .Some(code) { return .Err(code) }
+        if w.tree_error is .Some(code) { return .Err(code) }
+        let .Some(live) = w.window else { return .Err(.WindowChanged) }
+        if live.window_id != window_id { return .Err(.WindowChanged) }
+        .Ok(TreeRead { budget: budget, ..w.tree.clone() })
+    }
+}
+
+/// Every platform fake at once. Provide it beside `FakeDesktop.Memory(world)`.
+pub bundle FakePlatform = {
+    Ticker.Fake, Accessibility.Fake, Windows.Fake, Input.Fake, Capture.Fake, Displays.Fake, Browser.Fake
+}
+
+/// The process id of the app in `fake_textedit`.
+pub const FAKE_PID: u64 = 4821
+
+/// The window id in `fake_textedit`.
+pub const FAKE_WINDOW: u64 = 912
+
+/// One element for a fake tree, with bounds 20 points tall placed by its id.
+pub fn fake_element(element_id: u64, role: str, title: str, actions: Vec<str>) -> UIElement {
+    UIElement {
+        element_token: ""
+        element_id: element_id
+        parent_id: .Some(0)
+        depth: .Some(1)
+        role: role.clone()
+        title: .Some(title.clone())
+        enabled: .Some(true)
+        interactive: .Some(!actions.is_empty())
+        bounds_known: true
+        bounds: .Some(NormalizedRect {
+            x: -1000.0, y: 100.0 + element_id.to_f64() * 30.0, width: 100.0, height: 20.0
+            coord_space: .LogicalScreen, display_id: "left"
+        })
+        echo_risk: false
+        actions: actions.clone()
+    }
+}
+
+/// A text editor window on a display to the left of the main one: a button, a text area, a checkbox, a
+/// delete button, and a drawing area with no action.
+pub fn fake_textedit() -> FakeWorld {
+    let left = NormalizedRect {
+        x: -1920.0, y: 0.0, width: 1920.0, height: 1080.0, coord_space: .LogicalScreen, display_id: "left"
+    }
+    let main = NormalizedRect {
+        x: 0.0, y: 0.0, width: 1512.0, height: 982.0, coord_space: .LogicalScreen, display_id: "main"
+    }
+    FakeWorld {
+        window: .Some(WindowMeta {
+            pid: FAKE_PID
+            window_id: FAKE_WINDOW
+            app_bundle_id: "com.apple.TextEdit"
+            window_title: "Untitled.txt"
+            window_bounds: NormalizedRect { x: -1280.0, y: 40.0, width: 840.0, height: 620.0, ..left.clone() }
+            display_id: "left"
+            surface_kind: .NativeAppkit
+        })
+        tree: TreeRead {
+            revision: 4
+            elements: [
+                fake_element(1, "AXButton", "Save", ["AXPress"])
+                UIElement { value: .Some("Draft note"), ..fake_element(2, "AXTextArea", "Document", []) }
+                UIElement { checked: .Some(.Unchecked), ..fake_element(3, "AXCheckBox", "Wrap", ["AXPress"]) }
+                fake_element(4, "AXButton", "Delete note", ["AXPress"])
+                fake_element(5, "AXGroup", "Canvas", [])
+            ]
+            budget: SnapshotOptions {}.budget()
+        }
+        traits_known: SurfaceTraits { surface_kind: .NativeAppkit, accepts_background_events: true }
+        displays: [
+            DisplayInfo {
+                display_id: "main", bounds_points: main, pixel_width: 3024, pixel_height: 1964
+                scale_factor: 2.0, is_main: true
+            }
+            DisplayInfo {
+                display_id: "left", bounds_points: left, pixel_width: 1920, pixel_height: 1080
+                scale_factor: 1.0, is_main: false
+            }
+        ]
+    }
+}
+
+/// A background session that may use the fake text editor and nothing else.
+pub fn fake_manifest(label: str) -> CapabilityManifest {
+    CapabilityManifest {
+        label: label.clone(), mode: .Background, allow_apps: ["com.apple.TextEdit"], background_only: true
+    }
+}

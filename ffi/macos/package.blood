@@ -1,0 +1,33 @@
+Package {
+    name: "dracua.macos"
+    caps: []
+    deps: [Dep { name: "dracua.core", caps: [] }]
+    ffi: Ffi {
+        symbols: [
+            "dracua_macos_abi_version"
+            "dracua_macos_doctor_probe"
+            "dracua_macos_list_displays"
+            "dracua_macos_list_windows_json"
+            "dracua_macos_frontmost_pid"
+            "dracua_macos_ax_snapshot_json"
+            "dracua_macos_ax_perform"
+            "dracua_macos_bg_event"
+            "dracua_macos_capture_window_jpeg"
+        ]
+        macos: Link {
+            c_sources: ["dracua_macos_shim.m"]
+            include_dirs: ["."]
+            c_flags: ["-fobjc-arc"]
+            frameworks: [
+                "Foundation"
+                "ApplicationServices"
+                "CoreGraphics"
+                "ScreenCaptureKit"
+                "AppKit"
+                "ImageIO"
+                "UniformTypeIdentifiers"
+                "Security"
+            ]
+        }
+    }
+}

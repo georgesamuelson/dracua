@@ -1,0 +1,5 @@
+# 2026-12-29: a whole call refused by the rate limit said safe_to_retry: false, against its own hint.
+dracua.daemon.the rate limit holds across calls (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.the rate limit holds across calls (packages/daemon/daemon_tests.blood:275)
+
+  rerun: blood test 'dracua.daemon.the rate limit holds across calls' --engine native

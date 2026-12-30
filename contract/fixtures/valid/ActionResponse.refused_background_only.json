@@ -1,0 +1,25 @@
+{
+  "session_label": "frontend-qa",
+  "session_id": "sess_01j9dracua0001",
+  "outcome": "refused",
+  "rung_used": "rung4_foreground_hid",
+  "duration_ms": 2,
+  "evidence": {
+    "kind": "none",
+    "trustworthy": true,
+    "changed": false,
+    "surface_kind": "canvas_gpu"
+  },
+  "refusal_code": "background_only_violation",
+  "failure_stage": "policy",
+  "escalation": {
+    "recommended_action": "request_foreground_permission",
+    "reason": "This canvas window rejects background events, and the session enforces background_only: true.",
+    "reason_code": "background_only_violation",
+    "next_rung": "rung4_foreground_hid",
+    "requires_authorization": true,
+    "retryable": false
+  },
+  "safe_to_retry": false,
+  "redacted": false
+}

@@ -1,0 +1,94 @@
+namespace dracua.core
+
+priv fn base() -> ResponseBase {
+    ResponseBase { session_label: "frontend-qa", session_id: "sess_1", rung_used: .Accessibility, duration_ms: 3 }
+}
+
+priv fn proof() -> Evidence { Evidence { kind: .AxDiff, trustworthy: true, changed: true } }
+
+priv fn still(samples: u64) -> Evidence {
+    Evidence { kind: .AxDiff, trustworthy: true, changed: false, stable_samples: .Some(samples) }
+}
+
+priv fn receipt() -> DeliveryReceipt { DeliveryReceipt { route: .AxAction, delivered: .Delivered } }
+
+priv fn step(index: u64, ok: bool) -> StepResult {
+    StepResult { index: index, op: .AxPress, ok: ok, outcome: if ok { .Confirmed } else { .Unverifiable } }
+}
+
+test "exit codes match the playbook" {
+    assert outcome_exit_code(.Confirmed) == 0
+    assert outcome_exit_code(.Refused) == 2
+    assert outcome_exit_code(.Partial) == 3
+    assert outcome_exit_code(.Unverifiable) == 4
+    assert outcome_exit_code(.SuspectedNoop) == 5
+}
+
+test "confirmed needs trustworthy evidence of a change" {
+    let good = make_confirmed(base(), proof(), .Some(receipt()), .Some("v1.a.2.9"))?
+    assert good.outcome == .Confirmed
+    assert good.new_view_id == .Some("v1.a.2.9")
+    let echoed = Evidence { trustworthy: false, ..proof() }
+    let weak: Result<ActionResponse, OutcomeRule> = try make_confirmed(base(), echoed, .None, .None)
+    assert weak.is_err()
+    let same: Result<ActionResponse, OutcomeRule> = try make_confirmed(base(), still(2), .None, .None)
+    assert same.is_err()
+}
+
+test "refused always carries a code, a stage, and a hint" {
+    let r = make_refused(base(), .StaleViewId, .Token, refusal_hint(.StaleViewId, "frontend-qa"))
+    check_response(r)?
+    assert r.refusal_code == .Some(.StaleViewId)
+    assert r.failure_stage == .Some(.Token)
+    assert r.escalation.is_some()
+    assert !r.evidence.changed
+    assert r.delivery_receipt.is_none()
+}
+
+test "suspected_noop needs two stable reads and no change" {
+    let hint = noop_hint("Nothing changed.", "frontend-qa")
+    let good = make_suspected_noop(base(), still(2), receipt(), hint)?
+    assert good.outcome == .SuspectedNoop
+    let once: Result<ActionResponse, OutcomeRule> = try make_suspected_noop(base(), still(1), receipt(), hint)
+    assert once.is_err()
+    let moved: Result<ActionResponse, OutcomeRule> = try make_suspected_noop(base(), proof(), receipt(), hint)
+    assert moved.is_err()
+}
+
+test "partial needs a completed step and the step that failed" {
+    let hint = unverified_hint("Step 1 could not be read back.", "frontend-qa")
+    let steps: Vec<StepResult> = [step(0, true), step(1, false)]
+    let good = make_partial(base(), proof(), 1, 1, 3, steps, hint)?
+    assert good.completed_steps == .Some(1)
+    assert good.failed_step_index == .Some(1)
+    assert good.failed_step_outcome == .Some(.Unverifiable)
+    assert good.step_results.len() == 2
+    let none: Result<ActionResponse, OutcomeRule> = try make_partial(base(), proof(), 0, 0, 3, steps, hint)
+    assert none.is_err()
+    let missing: Result<ActionResponse, OutcomeRule> = try make_partial(base(), proof(), 1, 2, 3, steps, hint)
+    assert missing.is_err()
+    let wrong: Result<ActionResponse, OutcomeRule> = try make_partial(base(), proof(), 1, 0, 3, steps, hint)
+    assert wrong.is_err()
+}
+
+test "every refusal code has a reason and a hint the contract accepts" {
+    let codes: Vec<RefusalCode> = [
+        .StaleViewId, .WindowChanged, .AppNotAllowlisted, .BackgroundOnlyViolation, .ProfileGrantRequired
+        .RateLimitExceeded, .LiveCursorLocked, .PermissionMissing, .UserInterference, .ScriptLimitExceeded
+    ]
+    for code in codes {
+        let hint = refusal_hint(code, "a\"b")
+        assert !hint.reason.is_empty()
+        assert hint.reason_code == .Some(refusal_code_name(code))
+        let back: EscalationHint = std.json.decode(std.json.encode(hint))?
+        assert back == hint
+    }
+}
+
+test "a hint never proposes a foreground call" {
+    assert refusal_hint(.BackgroundOnlyViolation, "a").next_call.is_none()
+    assert refusal_hint(.BackgroundOnlyViolation, "a").requires_authorization
+    let .Some(call) = refusal_hint(.StaleViewId, "a").next_call else { fail std.NotFound {} }
+    assert call.tool == .Computer
+    assert call.args.contains("\"action\":\"snapshot\"")
+}

@@ -1,0 +1,181 @@
+namespace dracua.core
+
+// The only place an `ActionResponse` is built. `check_response` holds the contract's outcome rules, and
+// every fallible constructor runs it, so a response that breaks a rule cannot leave this file.
+
+/// A contract rule that a response would have broken.
+@derive(Eq, Show)
+pub struct OutcomeRule { pub rule: str }
+
+/// What every response carries, whatever its outcome.
+@derive(Eq, Show)
+pub struct ResponseBase {
+    pub session_label: str
+    pub session_id: str
+    pub rung_used: Rung
+    pub route: Option<Route> = .None
+    pub duration_ms: u64 = 0
+    pub surface_kind: Option<SurfaceKind> = .None
+    pub redacted: bool = false
+}
+
+/// The process exit status for an outcome. Status 1 is a command error and never an outcome.
+pub fn outcome_exit_code(o: OutcomeStatus) -> u8 {
+    match o {
+        .Confirmed => 0,
+        .Refused => 2,
+        .Partial => 3,
+        .Unverifiable => 4,
+        .SuspectedNoop => 5,
+    }
+}
+
+/// Checks a whole response against the outcome rules in `contract/schema.json`.
+pub fn check_response(r: ActionResponse) fails { OutcomeRule } {
+    if r.session_label.is_empty() || r.session_id.is_empty() {
+        fail OutcomeRule { rule: "a response names its session" }
+    }
+    if r.step_results.len() > 64 { fail OutcomeRule { rule: "a response lists at most 64 steps" } }
+    if r.escalation is .Some(hint) {
+        if hint.reason.is_empty() { fail OutcomeRule { rule: "an escalation hint has a reason" } }
+    } else if r.outcome != .Confirmed {
+        fail OutcomeRule { rule: "every outcome except confirmed needs an escalation hint" }
+    }
+    match r.outcome {
+        .Confirmed => {
+            if !r.evidence.trustworthy { fail OutcomeRule { rule: "confirmed needs trustworthy evidence" } }
+            if !r.evidence.changed { fail OutcomeRule { rule: "confirmed needs evidence of a change" } }
+        }
+        .Refused => {
+            if r.refusal_code.is_none() { fail OutcomeRule { rule: "refused needs a refusal code" } }
+            if r.failure_stage.is_none() { fail OutcomeRule { rule: "refused needs a failure stage" } }
+        }
+        .SuspectedNoop => {
+            if r.delivery_receipt.is_none() {
+                fail OutcomeRule { rule: "suspected_noop needs a delivery receipt" }
+            }
+            if r.evidence.changed { fail OutcomeRule { rule: "suspected_noop cannot show a change" } }
+            if (r.evidence.stable_samples ?? 0) < 2 {
+                fail OutcomeRule { rule: "suspected_noop needs two stable reads" }
+            }
+        }
+        .Partial => {
+            if (r.completed_steps ?? 0) < 1 { fail OutcomeRule { rule: "partial needs a completed step" } }
+            if r.failed_step_index.is_none() { fail OutcomeRule { rule: "partial names the failed step" } }
+            if r.step_results.is_empty() { fail OutcomeRule { rule: "partial lists its steps" } }
+        }
+        .Unverifiable => {}
+    }
+}
+
+/// Evidence for an answer that was given before anything was sent.
+pub fn no_evidence(surface: Option<SurfaceKind>) -> Evidence {
+    Evidence { kind: .None, trustworthy: true, changed: false, surface_kind: surface }
+}
+
+priv fn response(base: ResponseBase, outcome: OutcomeStatus, evidence: Evidence) -> ActionResponse {
+    ActionResponse {
+        session_label: base.session_label.clone()
+        session_id: base.session_id.clone()
+        outcome: outcome
+        rung_used: base.rung_used
+        route: base.route
+        duration_ms: base.duration_ms
+        evidence: evidence.clone()
+        redacted: base.redacted
+    }
+}
+
+/// A fresh, trustworthy read shows the change.
+pub fn make_confirmed(
+    base: ResponseBase,
+    evidence: Evidence,
+    receipt: Option<DeliveryReceipt>,
+    new_view_id: Option<str>
+) -> ActionResponse fails { OutcomeRule } {
+    let r = ActionResponse {
+        delivery_receipt: receipt
+        new_view_id: new_view_id.clone()
+        ..response(base, .Confirmed, evidence)
+    }
+    check_response(r)?
+    r
+}
+
+/// Nothing was sent. The arguments are the contract's required fields, so this cannot fail.
+pub fn make_refused(
+    base: ResponseBase,
+    code: RefusalCode,
+    stage: FailureStage,
+    escalation: EscalationHint
+) -> ActionResponse {
+    ActionResponse {
+        refusal_code: .Some(code)
+        failure_stage: .Some(stage)
+        escalation: .Some(escalation.clone())
+        ..response(base, .Refused, no_evidence(base.surface_kind))
+    }
+}
+
+/// Input went out, or may have, and nothing trustworthy can be read. Never safe to retry blindly.
+pub fn make_unverifiable(
+    base: ResponseBase,
+    evidence: Evidence,
+    receipt: Option<DeliveryReceipt>,
+    escalation: EscalationHint
+) -> ActionResponse {
+    ActionResponse {
+        delivery_receipt: receipt
+        escalation: .Some(escalation.clone())
+        ..response(base, .Unverifiable, evidence)
+    }
+}
+
+/// Input went out, and two stable reads show no change.
+pub fn make_suspected_noop(
+    base: ResponseBase,
+    evidence: Evidence,
+    receipt: DeliveryReceipt,
+    escalation: EscalationHint
+) -> ActionResponse fails { OutcomeRule } {
+    let r = ActionResponse {
+        delivery_receipt: .Some(receipt)
+        escalation: .Some(escalation.clone())
+        ..response(base, .SuspectedNoop, evidence)
+    }
+    check_response(r)?
+    r
+}
+
+/// A batch did at least one step, then stopped. `steps` holds every step that was tried, in order, and
+/// its last entry is the one that failed.
+pub fn make_partial(
+    base: ResponseBase,
+    evidence: Evidence,
+    completed_steps: u64,
+    failed_step_index: u64,
+    total_steps: u64,
+    steps: Vec<StepResult>,
+    escalation: EscalationHint
+) -> ActionResponse fails { OutcomeRule } {
+    if completed_steps < 1 { fail OutcomeRule { rule: "partial needs a completed step" } }
+    let .Some(failed) = steps.get_cloned(failed_step_index) else {
+        fail OutcomeRule { rule: "partial lists the step that failed" }
+    }
+    if failed.ok || failed.index != failed_step_index || failed_step_index >= total_steps {
+        fail OutcomeRule { rule: "partial names the step that failed" }
+    }
+    let r = ActionResponse {
+        completed_steps: .Some(completed_steps)
+        failed_step_index: .Some(failed_step_index)
+        total_steps: .Some(total_steps)
+        failed_step_outcome: .Some(failed.outcome)
+        refusal_code: failed.refusal_code
+        failure_stage: failed.failure_stage
+        step_results: steps.clone()
+        escalation: .Some(escalation.clone())
+        ..response(base, .Partial, evidence)
+    }
+    check_response(r)?
+    r
+}

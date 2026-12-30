@@ -1,0 +1,309 @@
+namespace dracua.macos
+
+/// ABI version this package was written against. Keep equal to
+/// `DRACUA_MACOS_ABI_VERSION` in `dracua_macos_abi.h`.
+pub const EXPECTED_ABI_VERSION: i32 = 2
+
+/// Status codes from `dracua_macos_abi.h`.
+pub const OK: i32 = 0
+pub const ERR_INVALID_ARG: i32 = -1
+pub const ERR_BUFFER_TOO_SMALL: i32 = -2
+pub const ERR_PERMISSION_MISSING: i32 = -3
+pub const ERR_AX_NOT_AUTHORIZED_TARGET: i32 = -4
+pub const ERR_AX_UNRESPONSIVE: i32 = -5
+pub const ERR_WINDOW_NOT_FOUND: i32 = -6
+pub const ERR_BACKGROUND_UNAVAILABLE: i32 = -7
+pub const ERR_CAPTURE_UNAVAILABLE: i32 = -8
+pub const ERR_CAPTURE_TIMEOUT: i32 = -9
+pub const ERR_DISPLAY_ASLEEP: i32 = -10
+pub const ERR_DIRECT_CAPTURE_CONSENT: i32 = -11
+pub const ERR_ACTION_FAILED: i32 = -12
+pub const ERR_INTERNAL: i32 = -99
+
+/// Kinds for `send_bg_event`.
+pub const EVENT_MOUSE_CLICK: u32 = 1
+pub const EVENT_TEXT_UNICODE: u32 = 2
+pub const EVENT_KEY_CODE: u32 = 3
+
+/// Flags for `windows_json`. Add them to combine them.
+pub const WINDOWS_OFFSCREEN: u32 = 1
+pub const WINDOWS_ALL_LAYERS: u32 = 2
+
+const FIRST_TEXT_BYTES: u64 = 65536
+const FIRST_JPEG_BYTES: u64 = 1048576
+const MAX_BUFFER_BYTES: u64 = 67108864
+
+/// A shim call that did not return `OK`.
+@derive(Copy)
+pub struct NativeError {
+    pub status: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct Doctor {
+    pub accessibility_scope: i32
+    pub screen_recording: i32
+    pub direct_capture: i32
+    pub codesign_kind: i32
+    pub skylight_event_post: i32
+    pub cg_event_post_fallback: i32
+    pub virtual_display_avail: i32
+    pub reserved: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct Display {
+    pub display_id: u32
+    pub is_main: u32
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub scale_factor: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct AxRequest {
+    pub pid: i32
+    pub node_budget: u32
+    pub depth_budget: u32
+    pub time_budget_ms: u32
+    pub window_id: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct AxStats {
+    pub nodes_visited: u32
+    pub nodes_pending: u32
+    pub truncated: u32
+    pub truncation_reason: u32
+    pub elapsed_ms: u32
+    pub bytes_written: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct CaptureMeta {
+    pub width: u32
+    pub height: u32
+    pub original_width: u32
+    pub original_height: u32
+    pub pixel_to_logical_x: f64
+    pub pixel_to_logical_y: f64
+    pub bytes_written: u32
+    pub reserved: u32
+}
+
+pub extern service Native {
+    fn abi_version() -> i32 = "dracua_macos_abi_version"
+    fn doctor_probe(mut out: Doctor, mut bundle: [u8], mut bundle_len: u64) -> i32 = "dracua_macos_doctor_probe"
+    fn list_displays(mut out: [Display], mut out_count: u64) -> i32 = "dracua_macos_list_displays"
+    fn list_windows_json(include_offscreen: u32, mut json: [u8], mut bytes_written: u64) -> i32 = "dracua_macos_list_windows_json"
+    fn frontmost_pid(mut out_pid: i32) -> i32 = "dracua_macos_frontmost_pid"
+    fn ax_snapshot_json(req: AxRequest, mut stats: AxStats, mut json: [u8]) -> i32 = "dracua_macos_ax_snapshot_json"
+    fn ax_perform(pid: i32, window_id: u64, action: [u8], value: [u8], target_index: u32, mut out_ax_error: i32) -> i32 = "dracua_macos_ax_perform"
+    fn bg_event(pid: i32, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, text: [u8]) -> i32 = "dracua_macos_bg_event"
+    fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_ms: u32, mut meta: CaptureMeta, mut jpeg: [u8]) -> i32 = "dracua_macos_capture_window_jpeg"
+}
+
+/// `Native.doctor_probe`, plus the bundle or signing identifier it reported.
+pub struct DoctorReport {
+    pub probe: Doctor
+    pub bundle_id: str
+}
+
+/// A snapshot as a JSON array, plus how much of the tree it covers.
+pub struct AxSnapshot {
+    pub stats: AxStats
+    pub json: str
+}
+
+/// `ax_error` is the raw accessibility error. Some apps report one after the action worked,
+/// so read the element again before a retry.
+@derive(Copy)
+pub struct AxOutcome {
+    pub status: i32
+    pub ax_error: i32
+}
+
+pub struct Capture {
+    pub meta: CaptureMeta
+    pub jpeg: Vec<u8>
+}
+
+fn require_ok(status: i32) fails { NativeError } {
+    if status != OK { fail NativeError { status: status } }
+}
+
+/// The first `len` bytes as text. The shim only writes UTF-8.
+fn text_of(buffer: [u8], len: u64) -> str fails { NativeError } {
+    if len > buffer.len() { fail NativeError { status: ERR_INTERNAL } }
+    try { std.text.from_utf8_slice(buffer[0..len])? } catch {
+        std.Malformed { .. } => fail NativeError { status: ERR_INTERNAL },
+    }
+}
+
+/// True when the linked shim matches the version this package expects.
+pub fn abi_matches() -> bool needs { Native } {
+    Native.abi_version() == EXPECTED_ABI_VERSION
+}
+
+/// Read-only status. It never raises a permission prompt.
+pub fn probe_doctor() -> DoctorReport needs { Native } fails { NativeError } {
+    let probe = Doctor {
+        accessibility_scope: 0, screen_recording: 0, direct_capture: 0, codesign_kind: 0,
+        skylight_event_post: 0, cg_event_post_fallback: 0, virtual_display_avail: 0, reserved: 0,
+    }
+    let buffer = Vec.filled<u8>(1024, 0)
+    let len: u64 = 0
+    require_ok(Native.doctor_probe(mut probe, mut buffer, mut len))?
+    DoctorReport { probe: probe, bundle_id: text_of(buffer, len)? }
+}
+
+/// Every online display, in `logical_screen` points.
+pub fn displays() -> Vec<Display> needs { Native } fails { NativeError } {
+    let blank = Display {
+        display_id: 0, is_main: 0, x: 0.0, y: 0.0, width: 0.0, height: 0.0,
+        pixel_width: 0, pixel_height: 0, scale_factor: 0.0,
+    }
+    let found = Vec.filled<Display>(64, blank)
+    let count: u64 = 0
+    require_ok(Native.list_displays(mut found, mut count))?
+    found.truncate(count)
+    found
+}
+
+/// Windows as a JSON array. `flags` is 0 or a sum of the `WINDOWS_*` constants.
+pub fn windows_json(flags: u32) -> str needs { Native } fails { NativeError } {
+    let size = FIRST_TEXT_BYTES
+    loop {
+        let buffer = Vec.filled<u8>(size, 0)
+        let len: u64 = 0
+        let status = Native.list_windows_json(flags, mut buffer, mut len)
+        if status == ERR_BUFFER_TOO_SMALL && len > size && len <= MAX_BUFFER_BYTES / 2 {
+            // Windows can open between two calls, so leave room.
+            size = len * 2
+            continue
+        }
+        require_ok(status)?
+        return text_of(buffer, len)?
+    }
+}
+
+/// Process ID of the frontmost app. See the header for the main-loop caveat.
+pub fn frontmost_pid() -> i32 needs { Native } fails { NativeError } {
+    let pid: i32 = 0
+    require_ok(Native.frontmost_pid(mut pid))?
+    pid
+}
+
+/// Walks one app or window. Its newest snapshot is the one `perform_ax` indexes into.
+pub fn snapshot_ax_json(req: AxRequest) -> AxSnapshot needs { Native } fails { NativeError } {
+    let size = FIRST_TEXT_BYTES * 4
+    loop {
+        let buffer = Vec.filled<u8>(size, 0)
+        let stats = AxStats {
+            nodes_visited: 0, nodes_pending: 0, truncated: 0, truncation_reason: 0, elapsed_ms: 0, bytes_written: 0,
+        }
+        let status = Native.ax_snapshot_json(req, mut stats, mut buffer)
+        let len = stats.bytes_written.to_u64()
+        if status == ERR_BUFFER_TOO_SMALL && len > size && len <= MAX_BUFFER_BYTES / 2 {
+            size = len * 2
+            continue
+        }
+        require_ok(status)?
+        return AxSnapshot { stats: stats, json: text_of(buffer, len)? }
+    }
+}
+
+/// Runs `action` on element `target_index` of the newest snapshot of the same pid and
+/// window. The action `set_value` writes `value`.
+pub fn perform_ax(pid: i32, window_id: u64, action: str, value: str, target_index: u32) -> AxOutcome needs { Native } {
+    let ax_error: i32 = 0
+    let status = Native.ax_perform(pid, window_id, std.bytes.of_str(action), std.bytes.of_str(value), target_index, mut ax_error)
+    AxOutcome { status: status, ax_error: ax_error }
+}
+
+/// Sends input to one process without bringing it forward. Success means sent, not received.
+pub fn send_bg_event(pid: i32, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, text: str) needs { Native } fails { NativeError } {
+    require_ok(Native.bg_event(pid, kind, local_x, local_y, button, click_count, std.bytes.of_str(text)))?
+}
+
+/// Captures one window as a JPEG. `max_edge` 0 means 1280, and `quality` 0 means 80.
+pub fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_ms: u32) -> Capture needs { Native } fails { NativeError } {
+    let size = FIRST_JPEG_BYTES
+    loop {
+        let buffer = Vec.filled<u8>(size, 0)
+        let meta = CaptureMeta {
+            width: 0, height: 0, original_width: 0, original_height: 0,
+            pixel_to_logical_x: 0.0, pixel_to_logical_y: 0.0, bytes_written: 0, reserved: 0,
+        }
+        let status = Native.capture_window_jpeg(window_id, max_edge, quality, timeout_ms, mut meta, mut buffer)
+        let len = meta.bytes_written.to_u64()
+        if status == ERR_BUFFER_TOO_SMALL && len > size && len <= MAX_BUFFER_BYTES / 2 {
+            size = len * 2
+            continue
+        }
+        require_ok(status)?
+        if len > size { fail NativeError { status: ERR_INTERNAL } }
+        buffer.truncate(len)
+        return Capture { meta: meta, jpeg: buffer }
+    }
+}
+
+// Tests here are read-only. They never capture, read another app, send input, or prompt.
+
+test "macos shim reports the expected ABI version" {
+    provide { Native } {
+        assert abi_matches()
+    }
+}
+
+test "macos doctor_probe stays in range and does not claim a capture result" {
+    provide { Native } {
+        let report = probe_doctor()?
+        let p = report.probe
+        assert p.accessibility_scope >= 0 && p.accessibility_scope <= 2
+        assert p.screen_recording == 0 || p.screen_recording == 1
+        assert p.direct_capture == 0
+        assert p.codesign_kind >= 0 && p.codesign_kind <= 4
+        assert p.skylight_event_post == 0 || p.skylight_event_post == 1
+        assert p.cg_event_post_fallback == 1
+        assert p.virtual_display_avail == 0 || p.virtual_display_avail == 1
+        assert p.reserved == 0
+        assert report.bundle_id.len() > 0
+    }
+}
+
+test "macos doctor_probe reports the length a short buffer needed" {
+    provide { Native } {
+        let full = probe_doctor()?
+        let probe = full.probe
+        let tiny = Vec.filled<u8>(1, 7)
+        let len: u64 = 0
+        assert Native.doctor_probe(mut probe, mut tiny, mut len) == ERR_BUFFER_TOO_SMALL
+        assert len == full.bundle_id.len()
+        assert tiny[0] == 7
+        assert probe.cg_event_post_fallback == 1
+    }
+}
+
+test "macos list_displays returns consistent geometry" {
+    provide { Native } {
+        let found = displays()?
+        let mains: u64 = 0
+        for d in found {
+            assert d.display_id != 0
+            assert d.width > 0.0 && d.height > 0.0
+            assert d.scale_factor >= 1.0
+            assert d.pixel_width.to_f64() >= d.width
+            assert d.pixel_height.to_f64() >= d.height
+            if d.is_main == 1 {
+                mains = mains + 1
+                assert d.x == 0.0 && d.y == 0.0
+            }
+        }
+        assert found.len() == 0 || mains == 1
+    }
+}

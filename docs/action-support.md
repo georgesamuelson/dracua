@@ -1,0 +1,135 @@
+# What each app and OS really does
+
+The record of how apps respond to each way of acting. Test once, write it down, and let the driver choose
+from facts.
+
+> **No app has been tested with dracua yet.** Every app row below is untested. The only measured facts are the
+> system probes under "Measured on this Mac". The seed rows come from research on December 29, 2026.
+> "Expected" means the research points that way. Replace it with a measured result, and never copy an
+> expected value into code as if it were proven.
+
+## Words used in the tables
+
+| Word | Meaning |
+|---|---|
+| Confirmed | Works, and a trustworthy read shows it |
+| Echo-risk | The app may repeat a value it never applied |
+| Unverifiable | Input is accepted, and nothing trustworthy can be read |
+| No-op | Input is accepted and ignored |
+| Foreground only | Needs real frontmost input; refused when `background_only` is true |
+| Refused | Dracua's policy blocks it |
+| Unresponsive | The app did not answer in time |
+| N/A | The method does not apply |
+| Untested | No evidence yet |
+
+## macOS
+
+| App or framework | Rung 1 accessibility | Rung 2 background event | Rung 3 browser | Rung 4 foreground | Surface kind | Best route | Notes | Verified |
+|---|---|---|---|---|---|---|---|---|
+| TextEdit, Finder, and Calculator | Expected: Confirmed | Expected: Confirmed | N/A | Expected: Confirmed | `native_appkit` | 1 | TextEdit is the Tier 2 test app | Untested |
+| System Settings | Expected: Confirmed | Untested | N/A | Untested | `native_appkit` | 1 | Check that set values stick | Untested |
+| Safari | Expected: Confirmed for its toolbar | Untested | N/A | Untested | `native_appkit` | 1 | Web content needs its own test | Untested |
+| Chromium browsers | Expected: sparse until asked twice | Expected: unreliable in web content | Expected: Confirmed | Expected: Confirmed | `chromium` | 3 | Keys may arrive when mouse events do not | Untested |
+| Electron apps | Expected: Echo-risk | Expected: unreliable | Only with a debug port | Expected: Confirmed | `electron` | 3, then 1 | The tree can pause while the window is covered | Untested |
+| Catalyst apps | Expected: Echo-risk | Untested | N/A | Untested | `catalyst` | 1 | A placeholder can look like a value | Untested |
+| Spreadsheet cells in office suites | Expected: No-op on direct value writes | Untested | N/A | Untested | `sparse` | 1, then keys | Only visible cells may be listed | Untested |
+| Games, 3D tools, and custom-drawn apps | Expected: sparse | Expected: No-op | N/A | Expected: Unverifiable | `canvas_gpu` | Virtual display | Events are filtered by their source | Untested |
+| Tk and other apps that read the real pointer | Untested | Refused (`pointer_reading_toolkit`) | N/A | Expected: Confirmed | `sparse` | 4, or a virtual display | A background click lands at the user's cursor | Untested |
+| Java desktop apps | Untested | Expected: Confirmed | N/A | Untested | `unknown` | 1 | | Untested |
+| Phone mirroring | Expected: No-op | Foreground only | N/A | Expected: works, and takes focus | `sparse` | Refuse | Use a simulator or an on-device test runner | Untested |
+| A terminal with secure keyboard entry on | Untested | Expected: No-op for keys | N/A | Untested | `native_appkit` | Refuse keys | `unsupported_surface` | Untested |
+| Locked screen or sleeping display | Refused | Refused | Refused for headed windows | Refused | | | `screen_locked` or `display_asleep` | Untested |
+
+### Measured on this Mac
+
+2026-12-29, macOS 27.2.1 (26B131), `arm64`, one Retina display, dracua 0.1.0-dev with macOS ABI 2.
+These are read-only system probes. No app was read, clicked, typed into, or captured. `dracua doctor`
+reported the sizes, the scale, and the signing. The `CGDisplayPixelsWide` value and the two missing symbols
+were also looked up directly, outside dracua.
+
+- **Points and pixels:** `CGDisplayPixelsWide` returned 1440 on a display with 2880 real pixels across, so
+  on a Retina display it reports logical points. The shim takes physical pixels from
+  `CGDisplayCopyDisplayMode`: 2880x1800 pixels, 1440x900 points, and a scale of 2.0.
+- **App-by-app accessibility:** `kAXTrustedCheckTargetAllApplications` and
+  `kAXTrustedCheckOptionTargetBundleIdentifier` are absent on this build. They are expected from macOS 27.3.
+  The shim looks them up at run time, so here it can report only `all_apps` or `none`.
+- **Password fields:** the shim recognizes `AXSecureTextField` by subrole (or role) and never asks for the
+  value. This is what the code does. No real password field has been read yet, so the app result is
+  untested.
+- **`doctor` on a local build:** signing is `cdhash`, so a permission given to one build is not expected
+  to carry over to the next (not tested). `direct_capture` is always `not_determined`, because only a real capture can tell.
+
+### macOS 27 behavior to test first
+
+- Accessibility permission can apply app by app on newer 27 releases (`ax_not_authorized_for_target`). A
+  helper inside an app can count as a separate app.
+- A plain executable may not appear in the Screen Recording list. Use a signed app bundle.
+- Direct screen capture can ask for its own consent (`direct_capture_consent_required`); it is separate
+  from Screen Recording and Remote Desktop.
+- Missing runtime-resolved private background symbols refuse cleanly with `background_unavailable`.
+- The system's "time since last input" value can lag by about half a second. Do not use it alone to decide
+  whether a person is active.
+- Window-local event points outside the window's edge can start a resize. Send only points you mean.
+- A virtual display can outlive its owner. Confirm removal against the list of online displays.
+- macOS 26 and 27 guests in a virtual machine may not draw app windows.
+
+## Windows (Phase 3)
+
+| App or framework | Rung 1 UI Automation | Rung 2 background event | Rung 3 browser | Rung 4 foreground | Surface kind | Notes | Verified |
+|---|---|---|---|---|---|---|---|
+| Classic Win32 | Expected: Confirmed | Expected: mixed | N/A | Expected: Confirmed | `uia_win32` | Window messages work only for classic controls | Untested |
+| WPF | Expected: Confirmed | Expected: No-op | N/A | Untested | `uia_wpf` | A pattern call may take the foreground | Untested |
+| WinUI and packaged apps | Expected: Confirmed | Expected: No-op | N/A | Untested | `uia_xaml` | Put a time limit on every call | Untested |
+| Chrome and Edge | Expected: sparse | Expected: unreliable | Expected: Confirmed | Expected: Confirmed | `chromium` | | Untested |
+| Elevated windows | Refused | Refused | N/A | Refused | | `integrity_level_mismatch` | Untested |
+| Minimized windows | Untested | Untested | N/A | Untested | | No capture: `capture_unavailable` | Untested |
+
+## Linux (Phase 3)
+
+| App or framework | Desktop | Rung 1 AT-SPI2 | Rung 2 background event | Rung 4 foreground | Surface kind | Notes | Verified |
+|---|---|---|---|---|---|---|---|
+| GTK 4 | X11 or Wayland | Expected: Confirmed | Untested | Untested | `atspi_gtk4` | Actions report success before they run, so read again | Untested |
+| GTK 3 | X11 | Expected: Confirmed | Untested | Untested | `atspi_gtk3` | No bulk tree read | Untested |
+| Qt | X11 or Wayland | Untested | Untested | Untested | `atspi_qt` | | Untested |
+| Chromium and Electron | Any | Off until enabled | Untested | Untested | `chromium` | Use Rung 3 | Untested |
+| Any app | Wayland | Expected: Confirmed | Portal only | Portal only | `portal` | A person must approve; no global coordinates | Untested |
+| Any app | Xvfb | Expected: Confirmed | N/A | Expected: Confirmed | | The headless test bed | Untested |
+
+## Pacing
+
+These are upper limits for a wait that ends early once the state is right. They are not sleeps.
+
+| Profile | Focus wait, at most | Extra wait between paired events, at most | Rule |
+|---|---|---|---|
+| Native AppKit | 50 ms | 0 ms | |
+| Java desktop | 50 ms | 0 ms | |
+| Chromium or Electron, not web content | 250 ms | 60 ms | Use Rung 3 for web content |
+| Tk, games, and pointer readers | | | Refuse Rung 2 |
+
+## Trust and permissions
+
+| System | Control | Capture | Report as | Watch for |
+|---|---|---|---|---|
+| macOS | Accessibility | Screen Recording, plus direct-capture consent | `all_apps`, `per_app`, or `none` | Permission follows the signed app, not the terminal |
+| Windows | No prompt | No prompt | `not_applicable` | Elevated windows and the secure desktop are off-limits |
+| Linux, X11 | Accessibility bus | None | `not_applicable` | Any client can see input |
+| Linux, Wayland | Portal grant | Portal grant | `portal_grant_required` until approved | Consent can end with the session |
+
+## Never confirm from these alone
+
+| Surface | False signal | Evidence needed instead |
+|---|---|---|
+| Electron text | The value equals what was sent | DOM read, or a visible change |
+| Catalyst text | A placeholder reads as the value | Selection or another element that changed |
+| Office cells | The write call succeeds | The cell read again after focus moves |
+| Custom-drawn apps | The event call succeeds | A file, a window change, or an image a person or model checked |
+| GTK actions | The action call returns true | A fresh tree read |
+
+## Adding a result
+
+Run it at least 5 times. Record the window's state (front, covered, on another Space, or minimized), the
+display scale and layout, the permission scope, and the dracua build.
+
+```markdown
+| <app and version> | <rung 1> | <rung 2> | <rung 3> | <rung 4> | <surface kind> | <best route> | <what happened, OS build, chip, window state, p50 and p95 ms, evidence> | <YYYY-MM-DD, dracua version> |
+```

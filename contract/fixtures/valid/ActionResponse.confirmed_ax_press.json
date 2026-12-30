@@ -1,0 +1,39 @@
+{
+  "session_label": "frontend-qa",
+  "session_id": "sess_01j9dracua0001",
+  "outcome": "confirmed",
+  "rung_used": "rung1_accessibility",
+  "route": "ax_action",
+  "duration_ms": 21,
+  "evidence": {
+    "kind": "ax_diff",
+    "trustworthy": true,
+    "changed": true,
+    "fresh_view_id": "v1.fqa001.2.4821",
+    "checked_at_ms": 1798560000240,
+    "stable_samples": 1,
+    "surface_kind": "native_appkit",
+    "diff": {
+      "updated_elements": 1
+    }
+  },
+  "delivery_receipt": {
+    "route": "ax_action",
+    "delivered": "delivered",
+    "events_sent": 1,
+    "activation_detected": false,
+    "pointer_moved": false,
+    "restored_frontmost": false,
+    "user_interference": false,
+    "dispatch_started_at_ms": 1798560000219,
+    "dispatch_completed_at_ms": 1798560000224
+  },
+  "new_view_id": "v1.fqa001.2.4821",
+  "new_tree_revision": 5,
+  "safe_to_retry": false,
+  "redacted": false,
+  "telemetry": {
+    "tree_chars": 84,
+    "image_bytes": 0
+  }
+}

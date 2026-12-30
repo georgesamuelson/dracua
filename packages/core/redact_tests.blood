@@ -1,0 +1,121 @@
+namespace dracua.core
+
+// Every credential-shaped sample is put together here from harmless pieces, so none is ever committed.
+
+priv fn long_tail() -> str { std.text.repeat("a1B2", 9) }
+
+test "a registered value is hidden everywhere, whatever it looks like" {
+    let kept: Vec<str> = ["plum tree"]
+    assert redact_text("say plum tree, then plum tree again", kept) == "say [redacted], then [redacted] again"
+    assert redact_registered("plum tree", kept) == REDACTED
+    assert redact_registered("plum  tree", kept) == "plum  tree"
+}
+
+test "the longest registered value wins, so no tail is left behind" {
+    let kept: Vec<str> = ["plum", "plum tree"]
+    assert redact_registered("a plum tree and a plum", kept) == "a [redacted] and a [redacted]"
+}
+
+test "an empty registered value hides nothing" {
+    let kept: Vec<str> = [""]
+    assert redact_text("Save the file", kept) == "Save the file"
+}
+
+test "a registered value is hidden in its JSON form too" {
+    let value = "line one\nsays \"hi\""
+    let kept: Vec<str> = [value.clone()]
+    let json = std.json.encode(value.clone())
+    let safe = redact_registered(json, kept)
+    assert safe == "\"[redacted]\""
+    assert !safe.contains("line one")
+}
+
+test "known credential shapes are hidden without being registered" {
+    let none: Vec<str> = []
+    for prefix in ["sk-", "ghp_", "github_pat_", "AKIA", "AIza", "xox"] {
+        let sample = "$prefix${long_tail()}"
+        assert redact_text("before $sample after", none) == "before [redacted] after"
+    }
+    // Shape matching is what a session turns off. Registered values are still hidden then.
+    let sample = "ghp_${long_tail()}"
+    assert redact_registered(sample, none) == sample
+}
+
+test "a signed web token is hidden whole" {
+    let none: Vec<str> = []
+    let sample = "eyJ${long_tail()}.${long_tail()}.${long_tail()}"
+    assert redact_text("got $sample now", none) == "got [redacted] now"
+}
+
+test "a named value is hidden and its name stays" {
+    let none: Vec<str> = []
+    let name = "pass${"word"}"
+    assert redact_text("$name=hunter22 next", none) == "$name=[redacted] next"
+    assert redact_text("$name: hunter22, next", none) == "$name: [redacted], next"
+    assert redact_text("{\"$name\":\"two words\",\"n\":1}", none) == "{\"$name\":\"[redacted]\",\"n\":1}"
+    assert redact_text("DB_${std.text.upper(name)}=hunter22", none) == "DB_${std.text.upper(name)}=[redacted]"
+}
+
+test "a bearer header loses its value" {
+    let none: Vec<str> = []
+    let out = redact_text("Bearer ${long_tail()}", none)
+    assert out == "Bearer [redacted]"
+    assert !redact_text("authorization: Bearer ${long_tail()}", none).contains("a1B2")
+}
+
+test "a key block is hidden to its end, even when the end is missing" {
+    let none: Vec<str> = []
+    let dashes = std.text.repeat("-", 5)
+    let head = "${dashes}BEGIN PRIVATE KEY$dashes"
+    let body = "\n${long_tail()}\n"
+    let whole = "x $head$body${dashes}END PRIVATE KEY$dashes y"
+    assert redact_text(whole, none) == "x [redacted] y"
+    assert redact_text("x $head$body", none) == "x [redacted]"
+}
+
+test "ordinary text passes through unchanged" {
+    let none: Vec<str> = []
+    let lines: Vec<str> = [
+        ""
+        "Save the file, then close it."
+        "[1] button \"Save\" enabled actions=[AXPress]"
+        "https://example.com/a?page=2"
+        "{\"redacted\":false,\"secret\":true}"
+        "Größe: 12 × 4"
+        "\"element_token\":\"v1.abc.3.912:7\""
+    ]
+    for line in lines { assert redact_text(line, none) == line }
+}
+
+test "a session hides its secrets before anything is written as JSON" {
+    let ctx = SessionContext {
+        session_label: "qa", session_id: "s1", manifest: fake_manifest("qa"), last_activity_mono_ms: 0
+    }
+    ctx.remember_secret("plum tree")
+    ctx.remember_secret("plum tree")
+    ctx.remember_secret("")
+    assert ctx.secrets.len() == 1
+    let field = UIElement { value: .Some("plum tree"), ..fake_element(2, "AXTextArea", "plum tree", []) }
+    let json = std.json.encode(project_element(ctx, "v1.abc.1.1", field, false))
+    assert !json.contains("plum")
+    assert json.contains("[redacted]")
+    // Turning off shape matching never turns off registered values.
+    let quiet = CapabilityManifest { redact_secrets: false, ..fake_manifest("qa") }
+    let loose = SessionContext { manifest: quiet, ..ctx }
+    assert loose.redact("a plum tree") == "a [redacted]"
+}
+
+test "wherever a registered value sits, it is gone, and a second pass changes nothing" (seed: u64, mut t: std.Tape) {
+    let words: Vec<str> = ["Save", " ", "=", "\"", "{", "}", ":", ",", "\n", "file", "é"]
+    let value = "Zq${t.pick(1_000_000)}Zq"
+    let text = ""
+    for _ in 0..t.pick(12) { text.push(words[t.pick(words.len())]) }
+    text.push(value)
+    for _ in 0..t.pick(12) { text.push(words[t.pick(words.len())]) }
+    let kept: Vec<str> = [value.clone()]
+    let once = redact_text(text, kept)
+    assert !once.contains(value)
+    assert once.contains(REDACTED)
+    assert redact_text(once, kept) == once
+    assert seed >= 0
+}

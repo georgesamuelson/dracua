@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "additionalProperties",
+    "path": "/foreground_fallback",
+    "reason": "Unknown extra properties such as foreground_fallback are forbidden on ComputerToolRequest."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "action": "snapshot",
+    "foreground_fallback": true
+  }
+}

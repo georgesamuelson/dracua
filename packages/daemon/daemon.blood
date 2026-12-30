@@ -1,0 +1,23 @@
+namespace dracua.daemon
+
+/// Default session idle limit. Mirrors `idle_timeout_seconds` in `contract/schema.json`.
+pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 900
+
+/// The contract protocol this daemon speaks.
+pub fn protocol() -> u32 {
+    dracua.core.PROTOCOL
+}
+
+/// True once a session has been quiet for at least its limit.
+pub fn idle_expired(idle_seconds: u64, limit_seconds: u64) -> bool {
+    idle_seconds >= limit_seconds
+}
+
+test "daemon speaks the core protocol" {
+    assert protocol() == dracua.core.PROTOCOL
+}
+
+test "idle limit expires exactly at the limit" {
+    assert !idle_expired(DEFAULT_IDLE_TIMEOUT_SECONDS - 1, DEFAULT_IDLE_TIMEOUT_SECONDS)
+    assert idle_expired(DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_IDLE_TIMEOUT_SECONDS)
+}

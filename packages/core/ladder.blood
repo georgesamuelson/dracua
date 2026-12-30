@@ -1,0 +1,847 @@
+namespace dracua.core
+
+// One action, start to finish: policy, token, live window check, rung, send, fresh read, and an honest
+// outcome. A batch runs the same pipeline once per step and stops at the first step it cannot confirm.
+
+/// How long a readback may wait for the app to settle. The wait ends early once it does.
+pub const SETTLE_TIMEOUT_MS: u64 = 250
+
+/// Why no rung could be used, and the rung that came closest.
+@derive(Copy, Eq, Show)
+pub struct RungRefusal { pub code: RefusalCode, pub rung: Rung }
+
+/// One request to act: a single step, or a batch.
+@derive(Eq, Show)
+pub struct ActionCall {
+    pub steps: Vec<ActionStep>
+    pub view_id: Option<str> = .None
+    pub capture_id: Option<str> = .None
+}
+
+/// The first of two optional texts that is there.
+priv fn either(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() { a.clone() } else { b.clone() } }
+
+priv fn is_web(s: SurfaceKind) -> bool { s == .Chromium || s == .Electron }
+
+/// The accessibility action that does what a step asks, if the element offers one.
+pub fn semantic_action(step: ActionStep, element: Option<UIElement>) -> Option<str> {
+    let .Some(e) = element else { return .None }
+    let plain = step.modifiers.is_empty() && (step.count ?? 1) == 1 && (step.button ?? .Left) == .Left
+    let wanted: Vec<str> = match step.op {
+        .AxPress => ["AXPress"],
+        .AxAction => [(step.action ?? "").clone()],
+        .Click => if plain && step.x.is_none() { ["AXPress"] } else { [] },
+        .RightClick => if step.modifiers.is_empty() && step.x.is_none() { ["AXShowMenu"] } else { [] },
+        .Select => ["AXPick", "AXPress"],
+        _ => [],
+    }
+    for name in wanted { if !name.is_empty() && e.actions.contains(name) { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn sets_value(op: ActionOp) -> bool { op == .SetValue || op == .AxSetValue }
+
+priv fn is_pointer(op: ActionOp) -> bool {
+    op is .Click | .DoubleClick | .RightClick | .Drag | .Hover | .Scroll
+}
+
+priv fn is_keyboard(op: ActionOp) -> bool { op is .Type | .Key | .KeyCombo }
+
+/// Picks the first rung that can do the step. It never picks the foreground unless the step itself carries
+/// a grant, and policy still has to accept that grant.
+pub fn select_rung(
+    step: ActionStep,
+    element: Option<UIElement>,
+    known: SurfaceTraits,
+    m: CapabilityManifest
+) -> Result<Rung, RungRefusal> {
+    let ceiling = rung_number(m.rung_ceiling)
+    let asks_foreground = step.foreground_grant_id.is_some()
+    let needs_foreground: RungRefusal = RungRefusal {
+        code: if m.background_only { .BackgroundOnlyViolation } else { .ForegroundGrantRequired }
+        rung: .ForegroundHid
+    }
+    if step.op == .SetWindowFrame {
+        if step.window_frame.is_none() { return .Err(RungRefusal { code: .InvalidCoordinates, rung: .Accessibility }) }
+        return .Ok(.Accessibility)
+    }
+    if step.op == .FocusWindow { return if asks_foreground { .Ok(.ForegroundHid) } else { .Err(needs_foreground) } }
+
+    let semantic = semantic_action(step, element).is_some() || (sets_value(step.op) && element.is_some())
+    let sendable = is_pointer(step.op) || is_keyboard(step.op)
+    if is_web(known.surface_kind) {
+        let page_op = sendable || sets_value(step.op) || step.op == .AxPress || step.op == .Select
+        if page_op && known.browser_channel && ceiling >= 3 { return .Ok(.BrowserCdp) }
+        if semantic { return .Ok(.Accessibility) }
+        if !page_op { return .Err(RungRefusal { code: .UnsupportedAction, rung: .Accessibility }) }
+        // Background events are not reliable in web content, so Rung 2 is skipped.
+        if sendable && asks_foreground { return .Ok(.ForegroundHid) }
+        return .Err(RungRefusal { code: .BrowserCdpUnavailable, rung: .BrowserCdp })
+    }
+    if semantic { return .Ok(.Accessibility) }
+    if !sendable { return .Err(RungRefusal { code: .UnsupportedAction, rung: .Accessibility }) }
+
+    let blocked: Option<RungRefusal> = if known.pointer_reading {
+        .Some(RungRefusal { code: .PointerReadingToolkit, rung: .BackgroundPixel })
+    } else if known.surface_kind == .CanvasGpu {
+        .Some(needs_foreground)
+    } else if !known.accepts_background_events {
+        .Some(RungRefusal { code: .BackgroundUnavailable, rung: .BackgroundPixel })
+    } else if ceiling < 2 {
+        .Some(RungRefusal { code: .UnsupportedAction, rung: .BackgroundPixel })
+    } else {
+        .None
+    }
+    let .Some(why) = blocked else { return .Ok(.BackgroundPixel) }
+    if asks_foreground { .Ok(.ForegroundHid) } else { .Err(why) }
+}
+
+/// What two reads of a tree say about an action.
+@derive(Copy, Eq, Show)
+priv struct Observation {
+    changed: bool
+    trustworthy: bool
+    updated: u64 = 0
+    added: u64 = 0
+    removed: u64 = 0
+}
+
+/// Roles that change by themselves, so a change in one proves nothing about an action.
+priv fn is_ambient(role: str) -> bool { role == "AXProgressIndicator" || role == "AXBusyIndicator" }
+
+/// Whether two reads of an element differ in nothing but the value.
+priv fn only_value_differs(a: UIElement, b: UIElement) -> bool {
+    a.value != b.value && UIElement { value: .None, value_truncated: .None, ..a.clone() }
+        == UIElement { value: .None, value_truncated: .None, ..b.clone() }
+}
+
+/// Compares a read from before an action with one from after it.
+///
+/// `sent` is the text or value that went out. When `echo` is true, a value that only repeats what was sent
+/// is not proof. When `value_target` is true the action set the target's value, so only that value reading
+/// back exactly as sent is proof.
+priv fn observe(
+    before: TreeRead,
+    after: TreeRead,
+    target: Option<u64>,
+    sent: Option<str>,
+    echo: bool,
+    value_target: bool
+) -> Observation {
+    let seen = Observation { changed: false, trustworthy: true }
+    let proof = false
+    let landed = false
+    for b in after.elements {
+        let old: Option<UIElement> = .None
+        for a in before.elements { if a.element_id == b.element_id { old = .Some(a.clone()) } }
+        if is_ambient(b.role) {
+            // Skipped on purpose.
+        } else if old is .Some(a) {
+            if a != b {
+                seen.updated += 1
+                let is_target = target == .Some(b.element_id)
+                let repeats = if sent is .Some(s) { (b.value ?? "").contains(s) } else { false }
+                if only_value_differs(a, b) && (is_target || repeats) {
+                    if is_target && b.value == sent { landed = true }
+                    if !echo { proof = true }
+                } else {
+                    proof = true
+                }
+            }
+        } else {
+            seen.added += 1
+            proof = true
+        }
+    }
+    for a in before.elements {
+        let kept = false
+        for b in after.elements { if a.element_id == b.element_id { kept = true } }
+        if !kept && !is_ambient(a.role) {
+            seen.removed += 1
+            proof = true
+        }
+    }
+    if before.focus_element_id != after.focus_element_id {
+        seen.updated += 1
+        proof = true
+    }
+    seen.changed = seen.updated + seen.added + seen.removed > 0
+    seen.trustworthy = !seen.changed || (proof && (!value_target || landed))
+    seen
+}
+
+/// Everything one step produced.
+priv struct StepRun {
+    outcome: OutcomeStatus
+    rung: Rung
+    evidence: Evidence
+    route: Option<Route> = .None
+    receipt: Option<DeliveryReceipt> = .None
+    code: Option<RefusalCode> = .None
+    stage: Option<FailureStage> = .None
+    hint: Option<EscalationHint> = .None
+    /// The last good read, which becomes the caller's next view.
+    after: Option<TreeRead> = .None
+    warnings: Vec<str> = []
+}
+
+priv fn refuse(code: RefusalCode, stage: FailureStage, rung: Rung, surface: SurfaceKind, label: str) -> StepRun {
+    StepRun {
+        outcome: .Refused
+        rung: rung
+        evidence: no_evidence(.Some(surface))
+        code: .Some(code)
+        stage: .Some(stage)
+        hint: .Some(refusal_hint(code, label))
+    }
+}
+
+/// The screen point a pointer step means, already checked and moved inside the window.
+priv fn resolve_point(
+    x: Option<f64>,
+    y: Option<f64>,
+    space: Option<CoordSpace>,
+    window: WindowMeta,
+    capture: Option<CaptureBinding>,
+    displays: Vec<DisplayInfo>
+) -> Result<(f64, f64), RefusalCode> {
+    let .Some(px) = x else { return .Err(.InvalidCoordinates) }
+    let .Some(py) = y else { return .Err(.InvalidCoordinates) }
+    let .Some(from) = space else { return .Err(.InvalidCoordinates) }
+    let at: (f64, f64) = (px, py)
+    match from {
+        .LogicalScreen => {}
+        .WindowLogical => { at = window_local_to_logical_screen(px, py, window.window_bounds) }
+        .CapturePixels => {
+            // Pixels mean nothing without the image they were measured on.
+            let .Some(c) = capture else { return .Err(.StaleCaptureId) }
+            at = capture_px_to_logical_screen(
+                px, py, window.window_bounds, c.pixel_to_logical_x, c.pixel_to_logical_y
+            )
+        }
+        // The contract does not say how to read the other spaces here, so guessing is refused.
+        _ => { return .Err(.InvalidCoordinates) }
+    }
+    validate_point(at.0, at.1, window.window_bounds, displays)?
+    .Ok(clamp_to_rect(at.0, at.1, window.window_bounds))
+}
+
+priv fn build_input(
+    step: ActionStep,
+    element: Option<UIElement>,
+    window: WindowMeta,
+    capture: Option<CaptureBinding>,
+    displays: Vec<DisplayInfo>,
+    rung: Rung
+) -> Result<InputAction, RefusalCode> {
+    let action = InputAction {
+        op: step.op
+        button: if step.op == .RightClick { .Right } else { step.button ?? .Left }
+        count: if step.op == .DoubleClick { 2 } else { step.count ?? 1 }
+        modifiers: step.modifiers.clone()
+        delta_x: step.delta_x ?? 0.0
+        delta_y: step.delta_y ?? 0.0
+    }
+    if step.op == .Type || sets_value(step.op) {
+        let .Some(text) = either(step.text, step.value) else { return .Err(.UnsupportedAction) }
+        action.text = text.clone()
+    } else if is_keyboard(step.op) {
+        let .Some(key) = step.key else { return .Err(.UnsupportedAction) }
+        action.text = key.clone()
+    }
+    if is_pointer(step.op) {
+        if step.x.is_some() || step.y.is_some() {
+            action.at = .Some(resolve_point(step.x, step.y, step.coord_space, window, capture, displays)?)
+        } else if rung != .BrowserCdp {
+            let .Some(e) = element else { return .Err(.InvalidCoordinates) }
+            let .Some(b) = e.bounds else { return .Err(.InvalidCoordinates) }
+            action.at = .Some(resolve_point(
+                .Some(b.x + b.width / 2.0), .Some(b.y + b.height / 2.0), .Some(b.coord_space), window, capture, displays
+            )?)
+        } else if element.is_none() {
+            return .Err(.InvalidCoordinates)
+        }
+        if step.op == .Drag {
+            action.to = .Some(resolve_point(step.to_x, step.to_y, step.coord_space, window, capture, displays)?)
+        }
+        let finite = action.delta_x.is_finite() && action.delta_y.is_finite()
+        if !finite { return .Err(.InvalidCoordinates) }
+    }
+    .Ok(action)
+}
+
+/// Whether a step would press something that looks hard to undo, by its own label or by what is under the
+/// point it names.
+priv fn step_is_destructive(
+    step: ActionStep,
+    element: Option<UIElement>,
+    tree: TreeRead,
+    at: Option<(f64, f64)>
+) -> Option<u64> {
+    let pressing = !sets_value(step.op) && !(step.op is .Type | .Scroll | .Hover | .SetWindowFrame | .FocusWindow)
+    if !pressing { return .None }
+    if element is .Some(e) {
+        let name = "${e.title ?? ""} ${e.description ?? ""}"
+        if label_is_destructive(name) { return .Some(e.element_id) }
+    }
+    if at is .Some(p) {
+        for e in tree.elements {
+            if e.bounds is .Some(b) {
+                let named = label_is_destructive("${e.title ?? ""} ${e.description ?? ""}")
+                if named && !e.actions.is_empty() && rect_contains(b, p.0, p.1, 0.0) { return .Some(e.element_id) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn evidence_from(
+    seen: Observation,
+    kind: EvidenceKind,
+    surface: SurfaceKind,
+    samples: u64,
+    now: Now
+) -> Evidence {
+    Evidence {
+        kind: kind
+        trustworthy: seen.trustworthy
+        changed: seen.changed
+        checked_at_ms: .Some(now.wall_ms)
+        stable_samples: .Some(samples)
+        surface_kind: .Some(surface)
+        diff: "{\"updated_elements\":${seen.updated},\"added_elements\":${seen.added},\"removed_elements\":${seen.removed}}"
+    }
+}
+
+/// What a step works against. `bound` moves forward only when the driver's own confirmed step was read back.
+priv struct StepScope {
+    bound: ViewBinding
+    /// False for a call that brought only an image, which says nothing about the tree.
+    revision_bound: bool
+    capture: Option<CaptureBinding>
+    step_count: u64
+}
+
+/// Runs one step. The order matters: nothing before the send touches the app, and nothing after it is
+/// called a refusal unless the transport says nothing went out.
+priv fn run_step(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    scope: StepScope,
+    step: ActionStep
+) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    let bound = scope.bound.clone()
+    let label = ctx.session_label.clone()
+    let window_id = bound.window.window_id
+    let surface = bound.window.surface_kind
+    let start = Ticker.now()
+    let touched = Input.human_events(window_id)
+    let request = PolicyRequest {
+        app_bundle_id: bound.window.app_bundle_id.clone(), op: step.op, step_count: scope.step_count
+    }
+    if evaluate_policy(ctx.manifest, request, ctx.usage(start.mono_ms), start.wall_ms) is .Err(code) {
+        return refuse(code, .Policy, .Accessibility, surface, label)
+    }
+    // A secret kept elsewhere has to be filled in before it gets here. Typing nothing would be worse.
+    if step.secret_ref.is_some() { return refuse(.UnsupportedAction, .Policy, .Accessibility, surface, label) }
+    // Expectations are not checked yet, and ignoring one would make `confirmed` say more than was proven.
+    if !step.expect.is_empty() { return refuse(.UnsupportedAction, .Policy, .Accessibility, surface, label) }
+    // One view feeds one call, so a step cannot bring another.
+    if step.view_id is .Some(id) {
+        if id != bound.view_id { return refuse(.StaleViewId, .Token, .Accessibility, surface, label) }
+    }
+
+    let before = match Accessibility.read_tree(window_id, bound.budget) {
+        .Ok(t) => t.clone(),
+        .Err(code) => { return refuse(code, .WindowWatch, .Accessibility, surface, label) }
+    }
+    let live = Windows.find(window_id)
+    if watch_window(bound.window, bound.display_generation, live, Displays.generation()) is .Err(code) {
+        return refuse(code, .WindowWatch, .Accessibility, surface, label)
+    }
+    let .Some(window) = live else { return refuse(.WindowChanged, .WindowWatch, .Accessibility, surface, label) }
+
+    let element: Option<UIElement> = .None
+    let named: Option<str> = step.element_token.clone()
+    if named.is_none() { if step.element_id is .Some(id) { named = .Some(element_token_for(bound.view_id, id)) } }
+    if named is .Some(token) {
+        match resolve_element(bound, token, before.revision, before.elements) {
+            .Ok(e) => { element = .Some(e.clone()) }
+            .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+        }
+    } else if scope.revision_bound && before.revision != bound.tree_revision {
+        return refuse(.StaleRevision, .WindowWatch, .Accessibility, surface, label)
+    }
+
+    let known = Windows.traits_of(window_id)
+    let rung = match select_rung(step, element, known, ctx.manifest) {
+        .Ok(found) => found,
+        .Err(why) => { return refuse(why.code, .Policy, why.rung, surface, label) }
+    }
+    let input = InputAction { op: step.op }
+    let semantic = semantic_action(step, element)
+    if rung != .Accessibility || sets_value(step.op) {
+        match build_input(step, element, window, scope.capture, Displays.list(), rung) {
+            .Ok(built) => { input = built.clone() }
+            .Err(code) => { return refuse(code, .WindowWatch, rung, surface, label) }
+        }
+    }
+
+    let risky = step_is_destructive(step, element, before, input.at)
+    let full = PolicyRequest {
+        rung: .Some(rung)
+        destructive: risky.is_some()
+        destructive_scope: destructive_scope(step.op, window_id, risky)
+        confirm_grant: if step.confirm_token is .Some(id) { r.peek_grant(id) } else { .None }
+        foreground_grant: if step.foreground_grant_id is .Some(id) { r.peek_grant(id) } else { .None }
+        ..request
+    }
+    let check_now = Ticker.now()
+    if evaluate_policy(ctx.manifest, full, ctx.usage(check_now.mono_ms), check_now.wall_ms) is .Err(code) {
+        return refuse(code, .Policy, rung, surface, label)
+    }
+
+    let target: Option<u64> = if element is .Some(e) { .Some(e.element_id) } else { .None }
+    let page_before: Option<TreeRead> = .None
+    if rung == .BrowserCdp {
+        match Browser.read_page(window_id, bound.budget) {
+            .Ok(t) => { page_before = .Some(t.clone()) }
+            .Err(code) => { return refuse(code, .Dispatch, rung, surface, label) }
+        }
+        // Re-check policy with a fresh clock so a grant that expired during the page read is never spent.
+        check_now = Ticker.now()
+        if evaluate_policy(ctx.manifest, full, ctx.usage(check_now.mono_ms), check_now.wall_ms) is .Err(code) {
+            return refuse(code, .Policy, rung, surface, label)
+        }
+    }
+
+    // The last look before sending: a person who touched the window since the step began comes first.
+    if Input.human_events(window_id) != touched {
+        return refuse(.UserInterference, .WindowWatch, rung, surface, label)
+    }
+    // Grants are spent now, so a crash after this point can never leave one usable.
+    if rung == .ForegroundHid {
+        if !r.spend_grant(step.foreground_grant_id ?? "") {
+            return refuse(.ForegroundGrantConsumed, .Policy, rung, surface, label)
+        }
+    }
+    if risky.is_some() {
+        if !r.spend_grant(step.confirm_token ?? "") {
+            return refuse(.DestructiveConfirmationRequired, .Policy, rung, surface, label)
+        }
+    }
+
+    let base_read = page_before ?? before
+    let front = Windows.frontmost_pid()
+    let sent_at = Ticker.now()
+    ctx.record_action(sent_at.mono_ms)
+    let sent = match rung {
+        .Accessibility => {
+            if step.op == .SetWindowFrame {
+                Windows.set_frame(window_id, step.window_frame ?? window.window_bounds)
+            } else if semantic is .Some(name) {
+                Accessibility.perform(window_id, target ?? 0, name)
+            } else {
+                Accessibility.set_value(window_id, target ?? 0, input.text)
+            }
+        }
+        .BackgroundPixel => Input.post_background(window.pid, window_id, input),
+        .BrowserCdp => Browser.send(window_id, target, input),
+        .ForegroundHid => Input.post_foreground(window.pid, window_id, input),
+    }
+    let done_at = Ticker.now()
+    let front_now = Windows.frontmost_pid()
+    let to_target = front_now != front && front_now == .Some(window.pid)
+    let switched = front_now != front && !to_target
+    let interfered = sent.user_interference || switched || Input.human_events(window_id) != touched
+    let run = StepRun {
+        outcome: .Unverifiable
+        rung: rung
+        route: .Some(sent.route)
+        evidence: Evidence { kind: .DispatchOnly, trustworthy: false, changed: false, surface_kind: .Some(surface) }
+        receipt: .Some(DeliveryReceipt {
+            route: sent.route
+            delivered: sent.delivered
+            events_sent: .Some(sent.events_sent)
+            activation_detected: .Some(sent.activation_detected || to_target)
+            pointer_moved: .Some(sent.pointer_moved)
+            restored_frontmost: .Some(false)
+            user_interference: .Some(interfered)
+            dispatch_started_at_ms: .Some(sent_at.wall_ms)
+            dispatch_completed_at_ms: .Some(done_at.wall_ms)
+        })
+    }
+    if to_target && rung != .ForegroundHid { run.warnings.push("The app brought itself to the front.") }
+    let nothing_sent = sent.delivered == .NotDelivered && sent.events_sent == 0
+    if interfered {
+        // The person keeps the screen as they left it. Nothing is read, retried, or switched back.
+        run.code = .Some(.UserInterference)
+        run.stage = .Some(.Dispatch)
+        run.hint = .Some(refusal_hint(.UserInterference, label))
+        if nothing_sent {
+            run.outcome = .Refused
+            run.evidence = no_evidence(.Some(surface))
+        }
+        return run
+    }
+
+    if step.op == .SetWindowFrame { return judge_frame(run, step, window, nothing_sent, sent, bound.budget, label) }
+
+    let kind: EvidenceKind = if rung == .BrowserCdp {
+        .DomDiff
+    } else if sets_value(step.op) {
+        .ValueReadback
+    } else {
+        .AxDiff
+    }
+    let echo = rung != .BrowserCdp && (surface_may_echo(known) || (element is .Some(e) && e.echo_risk))
+    let payload: Option<str> = if step.op == .Type || sets_value(step.op) { .Some(input.text.clone()) } else { .None }
+    let samples: u64 = 0
+    let last: Option<TreeRead> = .None
+    let seen = Observation { changed: false, trustworthy: false }
+    while samples < 2 && !(seen.changed && seen.trustworthy) {
+        if samples > 0 { Accessibility.wait_settled(window_id, SETTLE_TIMEOUT_MS) }
+        let read = if rung == .BrowserCdp {
+            Browser.read_page(window_id, bound.budget)
+        } else {
+            Accessibility.read_tree(window_id, bound.budget)
+        }
+        match read {
+            .Ok(t) => {
+                // Two reads count as stable only when they agree with each other.
+                let agrees = if last is .Some(earlier) { earlier == t } else { true }
+                seen = observe(base_read, t, target, payload, echo, sets_value(step.op))
+                last = .Some(t.clone())
+                samples += 1
+                if !agrees && !seen.changed { seen.trustworthy = false }
+            }
+            .Err(_) => { return judge_unread(run, window_id, sets_value(step.op), nothing_sent, sent, label) }
+        }
+    }
+    // A view is always bound to the accessibility tree, so a page read cannot stand in for one.
+    run.after = if rung == .BrowserCdp {
+        (Accessibility.read_tree(window_id, bound.budget)).ok()
+    } else {
+        last.clone()
+    }
+    run.evidence = evidence_from(seen, kind, surface, samples, Ticker.now())
+
+    if sent.delivered == .Unknown {
+        run.evidence.trustworthy = false
+        run.hint = .Some(unverified_hint("The connection dropped while the action was being sent.", label))
+        return run
+    }
+    if seen.changed && seen.trustworthy {
+        if nothing_sent { run.warnings.push("The app reported an error, but the change was read back.") }
+        run.outcome = .Confirmed
+        return run
+    }
+    if nothing_sent {
+        let code = sent.refusal ?? .UnsupportedAction
+        return refuse(code, .Dispatch, rung, surface, label)
+    }
+    if seen.changed {
+        let why = if echo {
+            "The app repeated the value back, which does not prove it was applied."
+        } else {
+            "The field does not show the value that was sent."
+        }
+        run.hint = .Some(unverified_hint(why, label))
+        return run
+    }
+    let after = last ?? base_read
+    let blind = surface == .CanvasGpu || surface == .Sparse || after.truncated || after.elements.is_empty()
+    if blind || !seen.trustworthy {
+        run.evidence.trustworthy = false
+        run.hint = .Some(unverified_hint("The window shows too little to tell whether anything happened.", label))
+        return run
+    }
+    run.outcome = .SuspectedNoop
+    run.hint = .Some(noop_hint("The action was sent, and two matching reads show no change.", label))
+    run
+}
+
+/// Judges a step whose result could not be read. A window that is gone is proof by itself, except for a
+/// value that was supposed to land in it.
+priv fn judge_unread(
+    run: StepRun,
+    window_id: u64,
+    set_value: bool,
+    nothing_sent: bool,
+    sent: Dispatch,
+    label: str
+) -> StepRun needs { Windows, Ticker } {
+    let out = run.clone()
+    if nothing_sent {
+        let surface = run.evidence.surface_kind ?? .Unknown
+        return refuse(sent.refusal ?? .UnsupportedAction, .Dispatch, run.rung, surface, label)
+    }
+    if Windows.find(window_id).is_none() && !set_value && sent.delivered == .Delivered {
+        out.outcome = .Confirmed
+        out.evidence = Evidence {
+            kind: .WindowGeometry
+            trustworthy: true
+            changed: true
+            checked_at_ms: .Some(Ticker.now().wall_ms)
+            surface_kind: run.evidence.surface_kind
+        }
+        out.warnings.push("The window closed.")
+        return out
+    }
+    out.stage = .Some(.Readback)
+    out.hint = .Some(unverified_hint("The action was sent, and the window could not be read afterward.", label))
+    out
+}
+
+/// Judges a move or resize by the window list, not by the call's return value.
+priv fn judge_frame(
+    run: StepRun,
+    step: ActionStep,
+    old: WindowMeta,
+    nothing_sent: bool,
+    sent: Dispatch,
+    budget: SnapshotBudget,
+    label: str
+) -> StepRun needs { Windows, Accessibility, Ticker } {
+    let out = run.clone()
+    let wanted = step.window_frame ?? old.window_bounds
+    let found: Option<WindowMeta> = Windows.find(old.window_id)
+    if found is .Some(w) {
+        if !same_bounds(w.window_bounds, wanted) {
+            Accessibility.wait_settled(old.window_id, SETTLE_TIMEOUT_MS)
+            found = Windows.find(old.window_id)
+        }
+    }
+    let now = found ?? old
+    let moved = found.is_some() && !same_bounds(now.window_bounds, old.window_bounds)
+    let landed = found.is_some() && same_bounds(now.window_bounds, wanted)
+    if nothing_sent && !moved {
+        return refuse(sent.refusal ?? .UnsupportedAction, .Dispatch, run.rung, old.surface_kind, label)
+    }
+    out.evidence = Evidence {
+        kind: .WindowGeometry
+        trustworthy: found.is_some() && (landed || !moved)
+        changed: moved
+        checked_at_ms: .Some(Ticker.now().wall_ms)
+        stable_samples: .Some(2)
+        surface_kind: .Some(old.surface_kind)
+    }
+    if found.is_some() { out.after = (Accessibility.read_tree(old.window_id, budget)).ok() }
+    if moved && landed && sent.delivered != .Unknown {
+        out.outcome = .Confirmed
+    } else if found.is_some() && !moved && sent.delivered == .Delivered {
+        out.outcome = .SuspectedNoop
+        out.hint = .Some(noop_hint("The window did not move.", label))
+    } else {
+        out.hint = .Some(unverified_hint("The window did not end up where it was asked to go.", label))
+    }
+    out
+}
+
+priv fn base_for(ctx: SessionContext, rung: Rung, route: Option<Route>, start: Now, end: Now, call: ActionCall) -> ResponseBase {
+    let hidden = false
+    for s in call.steps { if s.secret { hidden = true } }
+    ResponseBase {
+        session_label: ctx.session_label.clone()
+        session_id: ctx.session_id.clone()
+        rung_used: rung
+        route: route
+        duration_ms: end.mono_ms.saturating_sub(start.mono_ms)
+        redacted: hidden
+    }
+}
+
+/// Whether waiting alone can clear a refusal. Only one that sent nothing may then be tried again as it is.
+priv fn waiting_helps(code: Option<RefusalCode>) -> bool {
+    code == .Some(.RateLimitExceeded) || code == .Some(.UserInterference)
+}
+
+priv fn refuse_call(ctx: SessionContext, call: ActionCall, code: RefusalCode, stage: FailureStage, start: Now) -> ActionResponse {
+    let base = base_for(ctx, .Accessibility, .None, start, start, call)
+    let refused = make_refused(base, code, stage, refusal_hint(code, ctx.session_label))
+    refused.safe_to_retry = waiting_helps(.Some(code))
+    refused
+}
+
+/// Turns the last step's run into the response for a call where nothing was completed before it.
+priv fn single_response(base: ResponseBase, run: StepRun, view: Option<str>) -> ActionResponse {
+    let hint = run.hint ?? unverified_hint("The result could not be proven.", base.session_label)
+    let evidence = Evidence { fresh_view_id: view.clone(), ..run.evidence.clone() }
+    let fallback = make_unverifiable(base, Evidence { trustworthy: false, ..evidence.clone() }, run.receipt, hint)
+    match run.outcome {
+        .Confirmed => (try make_confirmed(base, evidence, run.receipt, view)).unwrap_or(fallback),
+        .Refused => {
+            let surface = ResponseBase { surface_kind: run.evidence.surface_kind, ..base.clone() }
+            make_refused(surface, run.code ?? .UnsupportedAction, run.stage ?? .Dispatch, hint)
+        }
+        .SuspectedNoop => {
+            let .Some(receipt) = run.receipt else { return fallback }
+            (try make_suspected_noop(base, evidence, receipt, hint)).unwrap_or(fallback)
+        }
+        _ => make_unverifiable(base, evidence, run.receipt, hint),
+    }
+}
+
+/// Runs a call of one or more steps.
+///
+/// The view, or the image when that is all the call has, is spent before the first step, whatever happens
+/// next. Every step checks policy, the window, and the tree again. The first step that is not confirmed
+/// ends the call.
+pub fn execute_batch(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    call: ActionCall
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    let start = Ticker.now()
+    for s in call.steps { if s.secret { ctx.remember_secret(s.text ?? s.value ?? "") } }
+    let .Some(first) = call.steps.get_cloned(0) else {
+        return refuse_call(ctx, call, .BatchLimitExceeded, .Budget, start)
+    }
+
+    // Find what the call is bound to, without spending it yet.
+    let view_id: Option<str> = either(call.view_id, first.view_id)
+    if view_id.is_none() { if first.element_token is .Some(t) { view_id = view_id_of_element(t) } }
+    let capture_id: Option<str> = either(call.capture_id, first.capture_id)
+    let app = ""
+    if view_id is .Some(id) {
+        match r.peek_view(id, ctx.session_id, start.wall_ms) {
+            .Ok(v) => { app = v.window.app_bundle_id.clone() }
+            .Err(code) => { return refuse_call(ctx, call, code, .Token, start) }
+        }
+    } else if capture_id is .Some(id) {
+        match r.peek_capture(id, ctx.session_id, start.wall_ms) {
+            .Ok(c) => { app = c.window.app_bundle_id.clone() }
+            .Err(code) => { return refuse_call(ctx, call, code, .Token, start) }
+        }
+    } else {
+        return refuse_call(ctx, call, .StaleViewId, .Token, start)
+    }
+    let request = PolicyRequest { app_bundle_id: app, op: first.op, step_count: call.steps.len() }
+    if evaluate_policy(ctx.manifest, request, ctx.usage(start.mono_ms), start.wall_ms) is .Err(code) {
+        return refuse_call(ctx, call, code, .Policy, start)
+    }
+
+    // Spend them. From here on, neither id works again.
+    let capture: Option<CaptureBinding> = .None
+    if capture_id is .Some(id) {
+        match move r.take_capture(id, ctx.session_id, start.wall_ms) {
+            .Ok(token) => { capture = .Some(CaptureToken.consume(move token)) }
+            .Err(code) => { return refuse_call(ctx, call, code, .Token, start) }
+        }
+    }
+    let bound: Option<ViewBinding> = .None
+    if view_id is .Some(id) {
+        match move r.take_view(id, ctx.session_id, start.wall_ms) {
+            .Ok(token) => { bound = .Some(ViewToken.consume(move token)) }
+            .Err(code) => { return refuse_call(ctx, call, code, .Token, start) }
+        }
+    } else if capture is .Some(c) {
+        bound = .Some(ViewBinding {
+            view_id: ""
+            session_id: c.session_id.clone()
+            window: c.window.clone()
+            tree_revision: 0
+            display_generation: c.display_generation
+            expires_at_ms: c.expires_at_ms
+            budget: SnapshotOptions {}.budget()
+        })
+    }
+    let .Some(view) = bound else { return refuse_call(ctx, call, .StaleViewId, .Token, start) }
+    if capture is .Some(c) {
+        // An image of another window, or of this one somewhere else, cannot place a click.
+        if watch_window(view.window, view.display_generation, .Some(c.window.clone()), c.display_generation) is .Err(_) {
+            return refuse_call(ctx, call, .StaleCaptureId, .Token, start)
+        }
+    }
+
+    let scope = StepScope {
+        bound: view, revision_bound: view_id.is_some(), capture: capture, step_count: call.steps.len()
+    }
+    let results: Vec<StepResult> = []
+    let completed: u64 = 0
+    let proven: Option<Evidence> = .None
+    let last: Option<StepRun> = .None
+    let tree: Option<TreeRead> = .None
+    let warnings: Vec<str> = []
+    for i in 0..call.steps.len() {
+        let step = call.steps[i].clone()
+        let began = Ticker.now()
+        // Only the first step may use an image. A later one names an image that is already spent.
+        let reuses = i > 0 && step.capture_id.is_some() && step.capture_id != capture_id
+        let run = if reuses {
+            refuse(.StaleCaptureId, .Token, .Accessibility, scope.bound.window.surface_kind, ctx.session_label)
+        } else {
+            run_step(mut r, mut ctx, scope, step)
+        }
+        let ok = run.outcome == .Confirmed
+        results.push(StepResult {
+            index: i
+            op: step.op
+            ok: ok
+            outcome: run.outcome
+            refusal_code: run.code
+            failure_stage: run.stage
+            duration_ms: .Some(Ticker.now().mono_ms.saturating_sub(began.mono_ms))
+            escalation: if ok { .None } else { run.hint.clone() }
+        })
+        for w in run.warnings { warnings.push(w.clone()) }
+        if run.after is .Some(t) { tree = .Some(t.clone()) } else if run.outcome != .Refused { tree = .None }
+        last = .Some(run.clone())
+        if !ok { break }
+        completed += 1
+        proven = .Some(run.evidence.clone())
+        // The change was ours and it was read back, so the view moves forward with it. Elements keep their
+        // tokens, and `resolve_element` still demands the very same element.
+        if run.after is .Some(t) { scope.bound.tree_revision = t.revision }
+        if step.op == .SetWindowFrame {
+            if Windows.find(scope.bound.window.window_id) is .Some(w) { scope.bound.window = w.clone() }
+        }
+    }
+    let .Some(run) = last else { return refuse_call(ctx, call, .BatchLimitExceeded, .Budget, start) }
+
+    // Something was sent, so hand back a fresh view when the window could still be read.
+    let fresh: Option<ViewBinding> = .None
+    if tree is .Some(t) {
+        if Windows.find(scope.bound.window.window_id) is .Some(w) {
+            fresh = .Some(r.issue_view(ctx.session_id, w, t, Displays.generation(), Ticker.now().wall_ms))
+        }
+    }
+    let new_view: Option<str> = if fresh is .Some(v) { .Some(v.view_id.clone()) } else { .None }
+    let base = base_for(ctx, run.rung, run.route, start, Ticker.now(), call)
+    let response = single_response(base, run, new_view)
+    if run.outcome != .Confirmed && completed > 0 {
+        let hint = run.hint ?? unverified_hint("The last step could not be proven.", ctx.session_label)
+        let evidence = Evidence { fresh_view_id: new_view.clone(), ..(proven ?? run.evidence) }
+        let failed_at = completed
+        response = (try make_partial(base, evidence, completed, failed_at, call.steps.len(), results, hint))
+            .unwrap_or(response.clone())
+        response.delivery_receipt = run.receipt
+    } else if call.steps.len() > 1 {
+        response.completed_steps = .Some(completed)
+        response.total_steps = .Some(call.steps.len())
+        response.step_results = results
+        if completed < call.steps.len() {
+            response.failed_step_index = .Some(completed)
+            response.failed_step_outcome = .Some(run.outcome)
+        }
+    }
+    if run.outcome != .Confirmed {
+        response.refusal_code = run.code
+        response.failure_stage = run.stage
+    }
+    response.new_view_id = new_view
+    response.new_tree_revision = if fresh is .Some(v) { .Some(v.tree_revision) } else { .None }
+    response.warnings = warnings
+    response.safe_to_retry = response.outcome == .Refused && waiting_helps(run.code)
+    response
+}
+
+/// Runs one step.
+pub fn execute_step(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    view_id: Option<str>,
+    step: ActionStep
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    execute_batch(mut r, mut ctx, ActionCall { steps: [step.clone()], view_id: view_id.clone() })
+}

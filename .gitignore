@@ -1,0 +1,57 @@
+# Blood local definition store and caches (never commit)
+.blood/
+
+# Build outputs and native binaries
+target/
+build/
+dist/
+out/
+node_modules/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.dSYM/
+# The built binary at the repo root only; .agents/skills/dracua/ stays tracked.
+/dracua
+/Dracua.app/
+
+# Gate and test output
+test-output/
+scratch/
+
+# Local recordings, trajectories, screenshots, and audio (may show private desktops)
+recordings/
+trajectories/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.mp4
+*.mov
+*.webm
+*.wav
+!site/assets/**/*.png
+!site/assets/**/*.jpg
+!site/assets/**/*.jpeg
+!site/assets/**/*.webp
+
+# Local environment and secret files (never commit)
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*.pem
+*.p12
+*.key
+
+# Session, OS, and editor clutter
+.session-resume/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

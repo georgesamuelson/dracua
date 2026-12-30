@@ -1,0 +1,133 @@
+namespace dracua.core
+
+// What the core needs from a platform, as plain services. No type here belongs to an operating system. The
+// macOS layers live in `ffi/macos/platform.blood`, and the deterministic ones live in `fakes.blood`.
+
+/// The time, in two forms that must never be mixed. Contract fields use `wall_ms`. Anything that measures
+/// how long something took uses `mono_ms`.
+@derive(Copy, Eq, Show)
+pub struct Now { pub wall_ms: u64, pub mono_ms: u64 }
+
+/// One read of a window's accessibility tree.
+///
+/// `element_id` must stay with one real element for as long as the app runs, and must never be given to
+/// another. `revision` must change whenever an element is added, removed, or changed.
+@derive(Eq, Show)
+pub struct TreeRead {
+    pub revision: u64
+    pub elements: Vec<UIElement>
+    pub budget: SnapshotBudget
+    pub ax_coverage: f64 = 1.0
+    pub truncated: bool = false
+    pub truncation_reason: Option<TruncationReason> = .None
+    pub focus_element_id: Option<u64> = .None
+}
+
+/// What is known about a window's toolkit before anything is sent to it.
+@derive(Copy, Eq, Show)
+pub struct SurfaceTraits {
+    pub surface_kind: SurfaceKind
+    /// The app may repeat a value it never applied.
+    pub echo_risk: bool = false
+    /// The app reads the real pointer, so a background click would land somewhere else.
+    pub pointer_reading: bool = false
+    /// Background events can be sent, and this app is known to accept them.
+    pub accepts_background_events: bool = false
+    pub browser_channel: bool = false
+}
+
+/// What a transport says about one attempt.
+@derive(Copy, Eq, Show)
+pub struct Dispatch {
+    pub route: Route
+    pub delivered: DeliveryStatus
+    pub events_sent: u64 = 0
+    pub activation_detected: bool = false
+    pub pointer_moved: bool = false
+    /// The transport itself saw a person take over.
+    pub user_interference: bool = false
+    /// Why nothing was sent. Only meaningful with `.NotDelivered`.
+    pub refusal: Option<RefusalCode> = .None
+}
+
+/// One pointer or keyboard action, already in screen points and already checked against the window.
+@derive(Eq, Show)
+pub struct InputAction {
+    pub op: ActionOp
+    pub at: Option<(f64, f64)> = .None
+    pub to: Option<(f64, f64)> = .None
+    pub button: MouseButton = .Left
+    pub count: u64 = 1
+    pub modifiers: Vec<Modifier> = []
+    pub delta_x: f64 = 0.0
+    pub delta_y: f64 = 0.0
+    pub text: str = ""
+}
+
+/// One delivered image. The bytes stay with the caller.
+@derive(Eq, Show)
+pub struct CaptureFrame {
+    pub mime_type: ImageMimeType
+    pub width: u64
+    pub height: u64
+    pub original_width: u64
+    pub original_height: u64
+    pub image_sha256: str
+    pub data_base64: Option<str> = .None
+    pub file_path: Option<str> = .None
+}
+
+pub shareable service Ticker {
+    fn now() -> Now;
+}
+
+/// Reading and pressing through the accessibility interface.
+pub service Accessibility {
+    fn permissions() -> PermissionReport;
+    fn read_tree(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode>;
+    /// Waits until the tree stops changing or the deadline passes. It is a state wait, never a fixed one.
+    fn wait_settled(window_id: u64, timeout_ms: u64);
+    fn perform(window_id: u64, element_id: u64, action: str) -> Dispatch;
+    fn set_value(window_id: u64, element_id: u64, value: str) -> Dispatch;
+}
+
+/// Reading and arranging windows. It has no call that brings another app back to the front, on purpose.
+pub service Windows {
+    fn list_apps() -> Vec<AppInfo>;
+    /// On-screen windows from front to back.
+    fn list_windows() -> Vec<WindowMeta>;
+    fn find(window_id: u64) -> Option<WindowMeta>;
+    fn traits_of(window_id: u64) -> SurfaceTraits;
+    fn frontmost_pid() -> Option<u64>;
+    fn set_frame(window_id: u64, frame: NormalizedRect) -> Dispatch;
+}
+
+/// Synthetic pointer and keyboard input.
+pub service Input {
+    fn post_background(pid: u64, window_id: u64, action: InputAction) -> Dispatch;
+    fn post_foreground(pid: u64, window_id: u64, action: InputAction) -> Dispatch;
+    /// Counts real input from a person that landed in this window. It only ever goes up.
+    fn human_events(window_id: u64) -> u64;
+}
+
+pub service Capture {
+    fn capture_window(window_id: u64, max_edge: u64) -> Result<CaptureFrame, RefusalCode>;
+}
+
+pub service Displays {
+    fn list() -> Vec<DisplayInfo>;
+    /// Changes whenever a display is added, removed, moved, or rescaled.
+    fn generation() -> u64;
+}
+
+/// The browser's own DevTools channel.
+pub service Browser {
+    fn send(window_id: u64, element_id: Option<u64>, action: InputAction) -> Dispatch;
+    /// Reads the page itself, which is stronger evidence than the accessibility tree.
+    fn read_page(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode>;
+}
+
+/// Whether a surface can repeat a value it never applied.
+pub fn surface_may_echo(t: SurfaceTraits) -> bool {
+    t.echo_risk || t.surface_kind == .Electron || t.surface_kind == .Catalyst
+}

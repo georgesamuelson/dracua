@@ -1,0 +1,255 @@
+namespace dracua.core
+
+// Deny by default, one rule at a time. Each case starts from a request that passes and changes one thing.
+
+priv const APP: str = "com.apple.TextEdit"
+
+priv const NOW_MS: u64 = 1_798_560_000_000
+
+priv fn request() -> PolicyRequest { PolicyRequest { app_bundle_id: APP, op: .AxPress, rung: .Some(.Accessibility) } }
+
+priv fn usage() -> SessionUsage { SessionUsage { session_id: "s1" } }
+
+priv fn judge(m: CapabilityManifest, req: PolicyRequest) -> Result<(), RefusalCode> {
+    evaluate_policy(m, req, usage(), NOW_MS)
+}
+
+/// A session a person has opened up as far as a manifest can.
+priv fn wide_open() -> CapabilityManifest {
+    CapabilityManifest {
+        background_only: false
+        rung_ceiling: .ForegroundHid
+        foreground_grant: .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: true })
+        allow_destructive: true
+        ..fake_manifest("qa")
+    }
+}
+
+test "the starting request is allowed" {
+    assert judge(fake_manifest("qa"), request()).is_ok()
+    assert judge(wide_open(), request()).is_ok()
+}
+
+test "an empty allowlist allows nothing" {
+    let m = CapabilityManifest { allow_apps: [], ..fake_manifest("qa") }
+    assert judge(m, request()) == .Err(.AppNotAllowlisted)
+    assert check_app(m, "") == .Err(.AppNotAllowlisted)
+    assert check_app(fake_manifest("qa"), "com.apple.finder") == .Err(.AppNotAllowlisted)
+    // The allowlist is exact, so a different case is a different app.
+    assert check_app(fake_manifest("qa"), "com.apple.textedit") == .Err(.AppNotAllowlisted)
+}
+
+test "the denylist wins over the allowlist, in any case" {
+    for name in [APP, "COM.APPLE.TEXTEDIT"] {
+        let m = CapabilityManifest { deny_apps: [name.clone()], ..fake_manifest("qa") }
+        assert judge(m, request()) == .Err(.AppDenylisted)
+    }
+}
+
+test "background_only is a wall, even in a manifest that also asks for a foreground grant" {
+    let m = CapabilityManifest { background_only: true, ..wide_open() }
+    assert judge(m, PolicyRequest { rung: .Some(.ForegroundHid), ..request() }) == .Err(.BackgroundOnlyViolation)
+    for rung in [Rung.Accessibility, Rung.BackgroundPixel, Rung.BrowserCdp] {
+        assert judge(m, PolicyRequest { rung: .Some(rung), ..request() }).is_ok()
+    }
+    assert manifest_problem(m) == .Some("rung_ceiling")
+}
+
+test "the rung ceiling refuses every rung above it" {
+    let rungs: Vec<Rung> = [.Accessibility, .BackgroundPixel, .BrowserCdp]
+    for top in rungs {
+        let m = CapabilityManifest { rung_ceiling: top, ..fake_manifest("qa") }
+        for rung in rungs {
+            let answer = judge(m, PolicyRequest { rung: .Some(rung), ..request() })
+            if rung_number(rung) <= rung_number(top) {
+                assert answer.is_ok()
+            } else {
+                // The contract has no code of its own for the ceiling.
+                assert answer == .Err(.UnsupportedAction)
+            }
+        }
+    }
+}
+
+test "a foreground action with no grant is refused, whatever the manifest offers" {
+    let ask = PolicyRequest { rung: .Some(.ForegroundHid), ..request() }
+    let offers: Vec<Option<ForegroundGrantPolicy>> = [
+        .None
+        .Some(ForegroundGrantPolicy { enabled: false, max_actions: 1, require_human_approval: true })
+        .Some(ForegroundGrantPolicy { enabled: true, max_actions: 0, require_human_approval: true })
+        .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: true })
+        .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: false })
+    ]
+    for offer in offers {
+        assert judge(CapabilityManifest { foreground_grant: offer, ..wide_open() }, ask) == .Err(.ForegroundGrantRequired)
+    }
+}
+
+test "a signed-in browser profile needs its own live grant" {
+    let ask = PolicyRequest { existing_profile: true, ..request() }
+    let base = fake_manifest("qa")
+    assert judge(base, ask) == .Err(.ProfileGrantRequired)
+    let granted = CapabilityManifest { grant_existing_browser_profile: true, ..base.clone() }
+    // A grant with no end time is not a grant.
+    assert judge(granted, ask) == .Err(.ProfileGrantRequired)
+    let live = CapabilityManifest { profile_grant_expires_at_ms: .Some(NOW_MS + 1), ..granted.clone() }
+    assert judge(live, ask).is_ok()
+    let over = CapabilityManifest { profile_grant_expires_at_ms: .Some(NOW_MS), ..granted.clone() }
+    assert judge(over, ask) == .Err(.ProfileGrantRequired)
+}
+
+test "the rate limit counts the last minute" {
+    let m = CapabilityManifest { max_actions_per_minute: 2, ..fake_manifest("qa") }
+    let ctx = SessionContext { session_label: "qa", session_id: "s1", manifest: m.clone(), last_activity_mono_ms: 0 }
+    ctx.record_action(1_000)
+    assert evaluate_policy(m, request(), ctx.usage(1_000), NOW_MS).is_ok()
+    ctx.record_action(2_000)
+    assert evaluate_policy(m, request(), ctx.usage(2_000), NOW_MS) == .Err(.RateLimitExceeded)
+    assert evaluate_policy(m, request(), ctx.usage(60_999), NOW_MS) == .Err(.RateLimitExceeded)
+    // The first action is a minute old now.
+    assert evaluate_policy(m, request(), ctx.usage(61_000), NOW_MS).is_ok()
+}
+
+test "a batch has at least one step and at most its limit" {
+    let m = CapabilityManifest { max_steps_per_batch: 3, ..fake_manifest("qa") }
+    assert judge(m, PolicyRequest { step_count: 0, ..request() }) == .Err(.BatchLimitExceeded)
+    assert judge(m, PolicyRequest { step_count: 3, ..request() }).is_ok()
+    assert judge(m, PolicyRequest { step_count: 4, ..request() }) == .Err(.BatchLimitExceeded)
+}
+
+test "a session that was idle for its whole limit has expired" {
+    let m = CapabilityManifest { idle_timeout_seconds: 60, ..fake_manifest("qa") }
+    assert evaluate_policy(m, request(), SessionUsage { idle_ms: 59_999, ..usage() }, NOW_MS).is_ok()
+    assert evaluate_policy(m, request(), SessionUsage { idle_ms: 60_000, ..usage() }, NOW_MS) == .Err(.SessionIdleExpired)
+}
+
+test "a destructive action needs a confirmation, even where the manifest allows them" {
+    let ask = PolicyRequest { destructive: true, destructive_scope: "ax_press:912:4", ..request() }
+    assert judge(fake_manifest("qa"), ask) == .Err(.DestructiveConfirmationRequired)
+    assert judge(wide_open(), ask) == .Err(.DestructiveConfirmationRequired)
+}
+
+test "a valid foreground grant is accepted once, and expired or consumed grants are refused" {
+    let live = OneShotGrant {
+        grant_id: "g1.s1.1"
+        session_id: "s1"
+        kind: .Foreground
+        human_approved: true
+        expires_at_ms: NOW_MS + 10_000
+    }
+    let ask = PolicyRequest { rung: .Some(.ForegroundHid), foreground_grant: .Some(live.clone()), ..request() }
+    assert judge(wide_open(), ask).is_ok()
+
+    // Consumed grant -> foreground_grant_consumed.
+    let consumed = OneShotGrant { consumed: true, ..live.clone() }
+    assert judge(wide_open(), PolicyRequest { foreground_grant: .Some(consumed), ..ask.clone() })
+        == .Err(.ForegroundGrantConsumed)
+
+    // Expired grant -> foreground_grant_expired.
+    let expired = OneShotGrant { expires_at_ms: NOW_MS, ..live.clone() }
+    assert judge(wide_open(), PolicyRequest { foreground_grant: .Some(expired), ..ask.clone() })
+        == .Err(.ForegroundGrantExpired)
+
+    // Manifest foreground_grant policy expiry also returns foreground_grant_expired.
+    let expired_terms = CapabilityManifest {
+        foreground_grant: .Some(ForegroundGrantPolicy {
+            enabled: true, max_actions: 1, require_human_approval: true, expires_at_ms: .Some(NOW_MS)
+        })
+        ..wide_open()
+    }
+    assert judge(expired_terms, ask) == .Err(.ForegroundGrantExpired)
+
+    // Wrong session, unapproved, or wrong grant kind -> foreground_grant_required.
+    let other_session = OneShotGrant { session_id: "s2", ..live.clone() }
+    assert judge(wide_open(), PolicyRequest { foreground_grant: .Some(other_session), ..ask.clone() })
+        == .Err(.ForegroundGrantRequired)
+    let unapproved = OneShotGrant { human_approved: false, ..live.clone() }
+    assert judge(wide_open(), PolicyRequest { foreground_grant: .Some(unapproved), ..ask.clone() })
+        == .Err(.ForegroundGrantRequired)
+    let wrong_kind = OneShotGrant { kind: .Destructive, ..live }
+    assert judge(wide_open(), PolicyRequest { foreground_grant: .Some(wrong_kind), ..ask })
+        == .Err(.ForegroundGrantRequired)
+}
+
+test "a valid destructive confirmation grant unlocks only its matching scope while live" {
+    let scope = "ax_press:912:4"
+    let live = OneShotGrant {
+        grant_id: "g1.s1.2"
+        session_id: "s1"
+        kind: .Destructive
+        scope: scope.clone()
+        human_approved: true
+        expires_at_ms: NOW_MS + 10_000
+    }
+    let ask = PolicyRequest {
+        destructive: true, destructive_scope: scope, confirm_grant: .Some(live.clone()), ..request()
+    }
+    assert judge(wide_open(), ask).is_ok()
+    assert judge(fake_manifest("qa"), ask) == .Err(.DestructiveConfirmationRequired)
+
+    let wrong_scope = OneShotGrant { scope: "ax_press:912:5", ..live.clone() }
+    assert judge(wide_open(), PolicyRequest { confirm_grant: .Some(wrong_scope), ..ask.clone() })
+        == .Err(.DestructiveConfirmationRequired)
+    let consumed = OneShotGrant { consumed: true, ..live.clone() }
+    assert judge(wide_open(), PolicyRequest { confirm_grant: .Some(consumed), ..ask.clone() })
+        == .Err(.DestructiveConfirmationRequired)
+    let expired = OneShotGrant { expires_at_ms: NOW_MS, ..live.clone() }
+    assert judge(wide_open(), PolicyRequest { confirm_grant: .Some(expired), ..ask.clone() })
+        == .Err(.DestructiveConfirmationRequired)
+    let wrong_session = OneShotGrant { session_id: "s2", ..live }
+    assert judge(wide_open(), PolicyRequest { confirm_grant: .Some(wrong_session), ..ask })
+        == .Err(.DestructiveConfirmationRequired)
+}
+
+test "the clipboard is closed unless the manifest opens it" {
+    for op in [ActionOp.ClipboardRead, ActionOp.ClipboardWrite] {
+        assert judge(fake_manifest("qa"), PolicyRequest { op: op, ..request() }) == .Err(.UnsupportedAction)
+        let open = CapabilityManifest { allow_clipboard: true, ..fake_manifest("qa") }
+        assert judge(open, PolicyRequest { op: op, ..request() }).is_ok()
+    }
+}
+
+test "a destructive label is found by whole words only" {
+    for label in ["Delete note", "SEND", "Yes, erase it", "pay"] { assert label_is_destructive(label) }
+    for label in ["", "Save", "Sender", "Payload", "Undeleted", "Information"] { assert !label_is_destructive(label) }
+    assert destructive_scope(.AxPress, 912, .Some(4)) == "ax_press:912:4"
+    assert destructive_scope(.Click, 912, .None) == "click:912:none"
+}
+
+test "a manifest outside the contract's ranges names the field" {
+    let base = fake_manifest("qa")
+    assert manifest_problem(base).is_none()
+    let many = ForegroundGrantPolicy { enabled: true, max_actions: 2, require_human_approval: true }
+    let cases: Vec<(CapabilityManifest, str)> = [
+        (CapabilityManifest { label: "", ..base.clone() }, "label")
+        (CapabilityManifest { label: "-qa", ..base.clone() }, "label")
+        (CapabilityManifest { label: std.text.repeat("a", 65), ..base.clone() }, "label")
+        (CapabilityManifest { allow_apps: [""], ..base.clone() }, "allow_apps")
+        (CapabilityManifest { deny_apps: [""], ..base.clone() }, "deny_apps")
+        (CapabilityManifest { rung_ceiling: .ForegroundHid, ..base.clone() }, "rung_ceiling")
+        (CapabilityManifest { foreground_grant: .Some(many), ..base.clone() }, "foreground_grant.max_actions")
+        (CapabilityManifest { max_actions_per_minute: 601, ..base.clone() }, "max_actions_per_minute")
+        (CapabilityManifest { max_steps_per_batch: 0, ..base.clone() }, "max_steps_per_batch")
+        (CapabilityManifest { max_snapshot_chars: 1999, ..base.clone() }, "max_snapshot_chars")
+        (CapabilityManifest { idle_timeout_seconds: 59, ..base.clone() }, "idle_timeout_seconds")
+    ]
+    for c in cases { assert manifest_problem(c.0) == .Some(c.1.clone()) }
+}
+
+test "no background-only session ever reaches the foreground" (seed: u64, mut t: std.Tape) {
+    let m = CapabilityManifest {
+        background_only: true
+        allow_destructive: t.pick(2) == 1
+        max_steps_per_batch: 1 + t.pick(64)
+        ..wide_open()
+    }
+    let ask = PolicyRequest {
+        app_bundle_id: if t.pick(2) == 1 { APP } else { "com.example.other" }
+        op: .Click
+        rung: .Some(.ForegroundHid)
+        step_count: t.pick(70)
+        destructive: t.pick(2) == 1
+    }
+    let used = SessionUsage { idle_ms: t.pick(2_000_000), actions_last_minute: t.pick(120), ..usage() }
+    assert evaluate_policy(m, ask, used, NOW_MS + seed % 1000).is_err()
+}

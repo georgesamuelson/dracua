@@ -1,0 +1,96 @@
+namespace dracua.mcp
+
+test "the catalog lists the three tools in order" {
+    let tools = describe_tools()
+    let names = tool_names()
+    assert tools.len() == 3
+    for i in 0..names.len() { assert tools[i].name == names[i] }
+}
+
+test "the serialized tool list stays inside its budget" {
+    let text = tool_list_json()
+    assert text.len() < TOOL_LIST_BUDGET_BYTES
+    for t in describe_tools() {
+        assert !t.description.is_empty()
+        assert t.description.len() < DESCRIPTION_BUDGET_CHARS
+        assert !t.description.contains("\n")
+    }
+}
+
+test "every tool schema is a closed object without references" {
+    for t in describe_tools() {
+        let schema: std.json.Value = std.json.decode(t.input_schema)?
+        let kind: str = std.json.decode(std.json.encode(schema.get("type")?))?
+        assert kind == "object"
+        let open: bool = std.json.decode(std.json.encode(schema.get("additionalProperties")?))?
+        assert !open
+        let required: Vec<str> = std.json.decode(std.json.encode(schema.get("required")?))?
+        assert required == ["session_label", "action"]
+        assert !t.input_schema.contains("$$ref")
+    }
+}
+
+test "no tool offers a way around background_only" {
+    for t in describe_tools() {
+        assert !t.input_schema.contains("background_only")
+        assert !t.input_schema.contains("allow_foreground")
+    }
+}
+
+test "the skill documents are the two the contract names" {
+    assert skill_uris() == ["skill://dracua/SKILL.md", "skill://dracua/action-support.md"]
+}
+
+test "a call may repeat its session label or leave it out" {
+    assert validate_session_binding("frontend-qa", .None) == .Ok("frontend-qa")
+    assert validate_session_binding("frontend-qa", .Some("frontend-qa")) == .Ok("frontend-qa")
+}
+
+test "a call that names another session is refused" {
+    assert validate_session_binding("frontend-qa", .Some("backend-qa")) == .Err(.SessionLabelMismatch)
+    assert validate_session_binding("frontend-qa", .Some("Frontend-QA")) == .Err(.SessionLabelMismatch)
+    assert validate_session_binding("frontend-qa", .Some("")) == .Err(.SessionLabelMismatch)
+    assert validate_session_binding("", .Some("frontend-qa")) == .Err(.UnknownSession)
+}
+
+test "a request and a notification are told apart" {
+    let .Ok(call) = parse_request("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{\"a\":[1]}}") else {
+        fail std.NotFound {}
+    }
+    assert call.id == "7"
+    assert call.params == "{\"a\":[1]}"
+    assert !call.is_notification()
+    let .Ok(note) = parse_request("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") else {
+        fail std.NotFound {}
+    }
+    assert note.is_notification()
+}
+
+priv fn fault_code(line: str) -> i64 {
+    match parse_request(line) {
+        .Ok(_) => 0,
+        .Err(f) => f.code,
+    }
+}
+
+test "a bad message gets the right fault" {
+    assert fault_code("not json") == PARSE_ERROR
+    assert fault_code("") == PARSE_ERROR
+    assert fault_code("[]") == INVALID_REQUEST
+    assert fault_code("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"x\"}") == INVALID_REQUEST
+    assert fault_code("{\"jsonrpc\":\"2.0\",\"id\":1}") == INVALID_REQUEST
+    assert fault_code("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x\"}") == INVALID_REQUEST
+    assert fault_code("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"x\"}") == INVALID_REQUEST
+    assert fault_code("{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"x\"}") == INVALID_REQUEST
+    assert fault_code("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"x\"}") == 0
+    assert fault_code(std.text.repeat(" ", MAX_FRAME_BYTES + 1)) == INVALID_REQUEST
+}
+
+test "a reply is one line that keeps its id" {
+    assert frame_result("7", "{\"ok\":true}") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n"
+    let spread = frame_result("\"a\"", "{\n  \"text\": \"one\\ntwo\"\n}")
+    assert spread.lines().len() == 1
+    assert spread.contains("one\\ntwo")
+    let lost = frame_error("", RpcFault { code: PARSE_ERROR, message: "the message is not JSON" })
+    assert lost == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"the message is not JSON\"}}\n"
+}

@@ -1,0 +1,440 @@
+namespace dracua.cli
+
+// Every test runs on captured output, a clock it controls, and a desktop that exists only in memory. The one
+// real call is the shim's version number, which reads nothing from the system.
+
+priv const MINE: str = "caller-one"
+
+priv const APP: str = "com.apple.TextEdit"
+
+priv fn test_store() -> dracua.daemon.SessionStore {
+    let fixed: [u8; 16] = b"command-line-key"
+    dracua.daemon.SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+}
+
+/// Opens the session "qa", which may use the fake text editor and nothing else.
+priv fn open_qa(mut st: dracua.daemon.SessionStore, caller: str) needs { std.sys.Clock } {
+    assert st.create_session(dracua.core.fake_manifest("qa"), caller).is_ok()
+}
+
+priv fn printed() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.stdout_text() ?? "not text"
+}
+
+priv fn complained() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.stderr_text() ?? "not text"
+}
+
+priv fn sample_facts() -> dracua.macos.DoctorFacts {
+    let main = dracua.core.NormalizedRect {
+        x: 0.0, y: 0.0, width: 1440.0, height: 900.0, coord_space: .LogicalScreen, display_id: "7"
+    }
+    dracua.macos.DoctorFacts {
+        abi_version: 2
+        protocol: dracua.core.PROTOCOL
+        accessibility_scope: .PerApp
+        screen_recording: .NotDetermined
+        direct_capture: .NotDetermined
+        codesign_kind: .Cdhash
+        bundle_id: "dracua"
+        skylight_event_post: true
+        cg_event_post_fallback: true
+        virtual_display_avail: false
+        displays: [
+            dracua.core.DisplayInfo {
+                display_id: "7", bounds_points: main, pixel_width: 2880, pixel_height: 1800
+                scale_factor: 2.0, is_main: true
+            }
+        ]
+    }
+}
+
+priv bundle TestDesk = {
+    std.sys.Stdio.Capture, std.sys.Clock.Test, dracua.core.FakePlatform, dracua.macos.Native
+}
+
+// ---------------------------------------------------------------- version and help
+
+test "the linked shim matches the version this package was built for" {
+    provide { dracua.macos.Native } { assert dracua.macos.abi_matches() }
+}
+
+test "version has two spellings and one answer" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        for verb in ["version", "--version"] {
+            assert run([verb.clone()], mut st, MINE)? == 0
+            assert printed() == "dracua 0.1.0-dev protocol=1 macos_abi=2\n"
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+        assert complained().is_empty()
+    }
+}
+
+test "help names every command, and no command at all means help" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        assert run([], mut st, MINE)? == 0
+        let bare = printed()
+        for verb in ["doctor", "ps", "inspect", "capture", "act", "version", "help"] { assert bare.contains(verb) }
+        for verb in ["help", "--help"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run([verb.clone()], mut st, MINE)? == 0
+            assert printed() == bare
+        }
+    }
+}
+
+test "an unknown command is a command error that prints nothing to standard output" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        assert run(["dance"], mut st, MINE)? == 1
+        assert printed().is_empty()
+    }
+}
+
+// ---------------------------------------------------------------- act
+
+/// Opens "qa", inspects the editor, and returns the address of one element in that view.
+priv fn address_of(mut st: dracua.daemon.SessionStore, element_id: u64) -> str needs {
+    std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, dracua.macos.Native
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError, std.json.Bad } {
+    open_qa(mut st, MINE)
+    let _ = run(["inspect", "--session", "qa", "--app", APP, "--json"], mut st, MINE)?
+    let view: dracua.core.ViewSnapshot = std.json.decode(printed())?
+    std.sys.Stdio.Capture.clear_stdout()
+    for e in view.elements { if e.element_id == element_id { return e.element_token.clone() } }
+    ""
+}
+
+priv fn step_json(op: str, address: str, more: str) -> str {
+    "{\"op\":\"$op\",\"element_token\":\"$address\"$more}"
+}
+
+priv fn desk_with(steps: Vec<dracua.core.FakeStep>) -> dracua.core.FakeWorld {
+    dracua.core.FakeWorld { script: steps.clone(), ..dracua.core.fake_textedit() }
+}
+
+test "act exits 0 when a fresh read confirms the step, and 2 when its view is spent" {
+    let check = dracua.core.FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(desk_with([check])) } {
+        let st = test_store()
+        let step = step_json("ax_press", address_of(mut st, 3)?, "")
+        assert run(["act", "--session", "qa", step.clone(), "--json"], mut st, MINE)? == 0
+        let a: dracua.core.ActionResponse = std.json.decode(printed())?
+        assert a.outcome == .Confirmed
+        assert a.session_label == "qa"
+        assert dracua.core.FakeDesktop.load().sent == ["ax 912:3 AXPress"]
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["act", "--session", "qa", step], mut st, MINE)? == 2
+        assert printed().starts_with("refused (rung1_accessibility)\nreason stale_view_id\n")
+        assert dracua.core.FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "act has its own exit status for a no-op and for an unproven result" {
+    let cases: Vec<(dracua.core.FakeStep, u8)> = [
+        (dracua.core.FakeStep {}, 5)
+        (dracua.core.FakeStep { delivered: .Unknown }, 4)
+        (dracua.core.FakeStep { delivered: .NotDelivered, refusal: .Some(.WindowUnresponsive) }, 2)
+    ]
+    for c in cases {
+        provide { TestDesk, dracua.core.FakeDesktop.Memory(desk_with([c.0.clone()])) } {
+            let st = test_store()
+            let step = step_json("ax_press", address_of(mut st, 1)?, "")
+            assert run(["act", "--session", "qa", step], mut st, MINE)? == c.1
+        }
+    }
+}
+
+test "a secret comes from standard input and never appears in the output" {
+    let typed = dracua.core.FakeStep { effect: .SetValue { element_id: 2, value: "plum tree" } }
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(desk_with([typed])) } {
+        let st = test_store()
+        let step = step_json("set_value", address_of(mut st, 2)?, "")
+        std.sys.Stdio.Capture.feed_text("plum tree\n")
+        assert run(["act", "--session", "qa", step.clone(), "--secret-stdin", "--json"], mut st, MINE)? == 0
+        // The line break at the end was not part of it.
+        assert dracua.core.FakeDesktop.load().sent == ["value 912:2 plum tree"]
+        let a: dracua.core.ActionResponse = std.json.decode(printed())?
+        assert a.redacted
+        assert run(["inspect", "--session", "qa", "--app", APP], mut st, MINE)? == 0
+        assert printed().contains("[redacted]")
+        assert !printed().contains("plum")
+        assert !complained().contains("plum")
+    }
+}
+
+test "a secret in the arguments, or one with nowhere to go, is a command error" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        let at = address_of(mut st, 2)?
+        let inline = step_json("set_value", at, ",\"value\":\"private-value\",\"secret\":true")
+        assert run(["act", "--session", "qa", inline.clone()], mut st, MINE)? == 1
+        std.sys.Stdio.Capture.feed_text("private-value")
+        assert run(["act", "--session", "qa", inline, "--secret-stdin"], mut st, MINE)? == 1
+        assert run(["act", "--session", "qa", step_json("ax_press", at, ""), "--secret-stdin"], mut st, MINE)? == 1
+        // Neither mistake read standard input.
+        assert std.sys.Stdio.Capture.stdin_left() == 13
+        assert !complained().contains("private-value")
+        assert dracua.core.FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "standard input that is empty, too long, or not text is a command error" {
+    let inputs: Vec<Vec<u8>> = [[], [10], [255, 254], Vec.filled<u8>(MAX_SECRET_BYTES + 1, 97)]
+    for bytes in inputs {
+        provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+            let st = test_store()
+            let step = step_json("type", address_of(mut st, 2)?, "")
+            std.sys.Stdio.Capture.feed(bytes)
+            assert run(["act", "--session", "qa", step.clone(), "--secret-stdin"], mut st, MINE)? == 1
+            assert dracua.core.FakeDesktop.load().sent.is_empty()
+        }
+    }
+}
+
+test "act refuses a step that names another session, and one with no session at all" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        let at = address_of(mut st, 1)?
+        let other = step_json("ax_press", at, ",\"session_label\":\"other\"")
+        assert run(["act", "--session", "qa", other, "--json"], mut st, MINE)? == 2
+        let e: dracua.core.ErrorEnvelope = std.json.decode(printed())?
+        assert e.code == .SessionLabelMismatch
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["act", "--session", "nope", step_json("ax_press", at, ""), "--json"], mut st, MINE)? == 2
+        let gone: dracua.core.ErrorEnvelope = std.json.decode(printed())?
+        assert gone.code == .UnknownSession
+        assert dracua.core.FakeDesktop.load().sent.is_empty()
+        // The same label twice is fine, and the view is still unspent.
+        let same = step_json("ax_press", at, ",\"session_label\":\"qa\"")
+        assert run(["act", "--session", "qa", same], mut st, MINE)? == 5
+    }
+}
+
+test "a badly formed act does nothing and never repeats the JSON" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        let bad: Vec<Vec<str>> = [
+            ["act", "--session", "qa"]
+            ["act", "{\"op\":\"ax_press\"}"]
+            ["act", "--session", "qa", "{private-value"]
+            ["act", "--session", "qa", "[\"private-value\"]"]
+            ["act", "--session", "qa", "{}"]
+            ["act", "--session", "qa", "{\"op\":\"private-value\"}"]
+            ["act", "--session", "qa", "{\"op\":\"ax_press\",\"private-value\":1}"]
+            ["act", "--session", "qa", "{\"op\":\"ax_press\",\"session_label\":7}"]
+            ["act", "--session", "qa", "{\"op\":\"ax_press\"}", "private-value"]
+            ["act", "--session", "qa", "{\"op\":\"ax_press\"}", "--app", APP]
+        ]
+        for args in bad { assert run(args, mut st, MINE)? == 1 }
+        assert printed().is_empty()
+        assert !complained().contains("private-value")
+        assert dracua.core.FakeDesktop.load().sent.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------- doctor
+
+test "doctor text shows points and pixels apart" {
+    provide { std.sys.Stdio.Capture } {
+        assert print_doctor(.Ok(sample_facts()), false)? == 0
+        let text = printed()
+        assert text.contains("accessibility:        per_app\n")
+        assert text.contains("screen recording:     not_determined\n")
+        assert text.contains("code signing:         cdhash\n")
+        assert text.contains("virtual display:      not available\n")
+        assert text.contains("  7 (main): 1440x900 points at 0,0, 2880x1800 pixels, scale 2\n")
+    }
+}
+
+test "doctor JSON has the documented keys and reads back the same" {
+    provide { std.sys.Stdio.Capture } {
+        assert print_doctor(.Ok(sample_facts()), true)? == 0
+        let text = printed()
+        let keys = [
+            "abi_version", "protocol", "accessibility_scope", "screen_recording", "direct_capture", "codesign_kind"
+            "bundle_id", "skylight_event_post", "cg_event_post_fallback", "virtual_display_avail", "displays"
+        ]
+        for key in keys { assert text.contains("\"$key\":") }
+        assert text.contains("\"accessibility_scope\":\"per_app\"")
+        let back: dracua.macos.DoctorFacts = std.json.decode(text)?
+        assert back == sample_facts()
+        assert back.displays[0].bounds_points.width == 1440.0
+        assert back.displays[0].pixel_width == 2880
+        assert back.displays[0].scale_factor == 2.0
+    }
+}
+
+test "a failed probe is a command error, never an empty report" {
+    provide { std.sys.Stdio.Capture } {
+        assert print_doctor(.Err(-99), true)? == 1
+        assert printed().is_empty()
+        assert complained().contains("status -99")
+    }
+}
+
+// ---------------------------------------------------------------- ps
+
+test "ps lists sessions and never their caller token" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        assert run(["ps", "--json"], mut st, MINE)? == 0
+        assert printed() == "[]\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["ps"], mut st, MINE)? == 0
+        assert printed() == "no sessions\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        open_qa(mut st, MINE)
+        assert run(["ps", "--json"], mut st, MINE)? == 0
+        let lines: Vec<dracua.daemon.SessionSummary> = std.json.decode(printed())?
+        assert lines.len() == 1
+        assert lines[0].session_label == "qa"
+        assert lines[0].background_only
+        assert !printed().contains(MINE)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["ps"], mut st, MINE)? == 0
+        assert printed().contains("qa  active  background  yes  sess_")
+    }
+}
+
+// ---------------------------------------------------------------- inspect
+
+test "inspect prints the view of a session's own app" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        let ask: Vec<str> = ["inspect", "--session", "qa", "--app", APP, "--window-id", "912", "--json"]
+        assert run(ask, mut st, MINE)? == 0
+        let view: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert view.session_label == "qa"
+        assert view.window_id == dracua.core.FAKE_WINDOW
+        assert view.elements.len() == 5
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["inspect", "--session", "qa", "--app", APP], mut st, MINE)? == 0
+        assert printed().contains("[1] button \"Save\"")
+        assert complained().is_empty()
+    }
+}
+
+test "inspect says when it cannot attach the image that was asked for" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        let ask: Vec<str> = ["inspect", "--session", "qa", "--app", APP, "--screenshot", "always", "--json"]
+        assert run(ask, mut st, MINE)? == 0
+        assert complained().contains("text only")
+        let view: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert view.screenshot_policy_applied == .Some(.Never)
+        assert view.screenshot.is_none()
+    }
+}
+
+test "a refusal exits 2 and names the contract's code" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        // No session is open yet, and asking for one does not open it.
+        assert run(["inspect", "--session", "qa", "--app", APP, "--json"], mut st, MINE)? == 2
+        let e: dracua.core.ErrorEnvelope = std.json.decode(printed())?
+        assert e.code == .UnknownSession
+        assert dracua.daemon.handle_ps(mut st).is_empty()
+
+        open_qa(mut st, MINE)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["inspect", "--session", "qa", "--app", "com.apple.finder", "--json"], mut st, MINE)? == 2
+        let other: dracua.core.ErrorEnvelope = std.json.decode(printed())?
+        assert other.code == .AppNotAllowlisted
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["inspect", "--session", "qa", "--app", APP], mut st, "caller-two")? == 2
+        assert printed().is_empty()
+        assert complained().starts_with("refused: unauthorized_caller\n")
+        assert dracua.core.FakeDesktop.load().reads == 0
+    }
+}
+
+test "a missing permission reaches the caller as a refusal" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let world = dracua.core.fake_textedit()
+        world.tree_error = .Some(.PermissionMissing)
+        dracua.core.FakeDesktop.store(world)
+        let st = test_store()
+        open_qa(mut st, MINE)
+        assert run(["inspect", "--session", "qa", "--app", APP, "--json"], mut st, MINE)? == 2
+        let e: dracua.core.ErrorEnvelope = std.json.decode(printed())?
+        assert e.code == .PermissionMissing
+        assert e.hint.recommended_action == .RequestPermissionGrant
+    }
+}
+
+test "a request that names another session is refused" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        assert bind_session(st, "qa", .None).is_ok()
+        assert bind_session(st, "qa", .Some("qa")).is_ok()
+        let .Err(e) = bind_session(st, "qa", .Some("other")) else { fail std.NotFound {} }
+        assert e.code == .SessionLabelMismatch
+        assert print_refusal(e, false)? == 2
+        let .Err(blank) = bind_session(st, "", .None) else { fail std.NotFound {} }
+        assert blank.code == .UnknownSession
+    }
+}
+
+// ---------------------------------------------------------------- capture
+
+test "capture passes the size limit on and prints the image's facts" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        let ask: Vec<str> = ["capture", "--session", "qa", "--app", APP, "--max-edge", "840", "--json"]
+        assert run(ask, mut st, MINE)? == 0
+        let image: dracua.core.CaptureInfo = std.json.decode(printed())?
+        assert image.width == 840
+        assert image.pixel_to_logical_x == 1.0
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["capture", "--session", "qa", "--app", APP], mut st, MINE)? == 0
+        assert printed().contains("1280x")
+        assert run(["capture", "--session", "nope", "--app", APP], mut st, MINE)? == 2
+    }
+}
+
+// ---------------------------------------------------------------- arguments and exit statuses
+
+test "a badly formed command exits 1, does nothing, and never repeats a value" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        let bad: Vec<Vec<str>> = [
+            ["inspect", "--app", APP]
+            ["inspect", "--session", "qa"]
+            ["inspect", "--session"]
+            ["inspect", "--session", "--app", APP]
+            ["inspect", "--session", "qa", "--session", "private-value", "--app", APP]
+            ["inspect", "--session", "qa", "--app", APP, "--window-id", "private-value"]
+            ["inspect", "--session", "qa", "--app", APP, "--screenshot", "private-value"]
+            ["inspect", "--session", "qa", "--app", APP, "--max-edge", "900"]
+            ["capture", "--session", "qa", "--app", APP, "--window-id", "912"]
+            ["capture", "--app", APP]
+            ["doctor", "private-value"]
+            ["version", "--json"]
+        ]
+        for args in bad { assert run(args, mut st, MINE)? == 1 }
+        assert printed().is_empty()
+        assert !complained().contains("private-value")
+        assert dracua.core.FakeDesktop.load().reads == 0
+    }
+}
+
+test "each outcome has its own exit status, apart from the command error" {
+    assert dracua.core.outcome_exit_code(.Confirmed) == EXIT_OK
+    assert dracua.core.outcome_exit_code(.Refused) == 2
+    assert dracua.core.outcome_exit_code(.Partial) == 3
+    assert dracua.core.outcome_exit_code(.Unverifiable) == 4
+    assert dracua.core.outcome_exit_code(.SuspectedNoop) == 5
+    assert EXIT_ERROR == 1
+}

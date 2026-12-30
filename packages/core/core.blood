@@ -1,0 +1,62 @@
+namespace dracua.core
+
+/// Contract protocol number. Mirrors `x-dracua-protocol` in `contract/schema.json`.
+pub const PROTOCOL: u32 = 1
+
+/// The four rungs of the action ladder, in the order the driver tries them.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Rung {
+    @std.Json(rename: "rung1_accessibility") Accessibility
+    @std.Json(rename: "rung2_background_pixel") BackgroundPixel
+    @std.Json(rename: "rung3_browser_cdp") BrowserCdp
+    @std.Json(rename: "rung4_foreground_hid") ForegroundHid
+}
+
+/// The contract name for a rung (`ActionRung` in `contract/schema.json`).
+pub fn rung_name(r: Rung) -> str {
+    match r {
+        .Accessibility => "rung1_accessibility",
+        .BackgroundPixel => "rung2_background_pixel",
+        .BrowserCdp => "rung3_browser_cdp",
+        .ForegroundHid => "rung4_foreground_hid",
+    }
+}
+
+/// The rung's place on the ladder, 1 to 4. A manifest's `rung_ceiling` compares these.
+pub fn rung_number(r: Rung) -> u64 {
+    match r {
+        .Accessibility => 1,
+        .BackgroundPixel => 2,
+        .BrowserCdp => 3,
+        .ForegroundHid => 4,
+    }
+}
+
+/// Whether policy lets a session use a rung at all. A background-only session never
+/// reaches the foreground rung, and there is no flag that changes that.
+pub fn rung_allowed(r: Rung, background_only: bool) -> bool {
+    match r {
+        .ForegroundHid => !background_only,
+        _ => true,
+    }
+}
+
+test "rung names match the contract" {
+    assert rung_name(.Accessibility) == "rung1_accessibility"
+    assert rung_name(.BackgroundPixel) == "rung2_background_pixel"
+    assert rung_name(.BrowserCdp) == "rung3_browser_cdp"
+    assert rung_name(.ForegroundHid) == "rung4_foreground_hid"
+    let all: Vec<Rung> = [.Accessibility, .BackgroundPixel, .BrowserCdp, .ForegroundHid]
+    for i in 0..all.len() {
+        assert std.json.encode(all[i]) == "\"${rung_name(all[i])}\""
+        assert rung_number(all[i]) == i + 1
+    }
+}
+
+test "background_only blocks only the foreground rung" {
+    assert !rung_allowed(.ForegroundHid, true)
+    assert rung_allowed(.ForegroundHid, false)
+    assert rung_allowed(.Accessibility, true)
+    assert rung_allowed(.BackgroundPixel, true)
+    assert rung_allowed(.BrowserCdp, true)
+}

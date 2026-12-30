@@ -1,0 +1,40 @@
+{
+  "expect_fail": {
+    "keyword": "minItems",
+    "path": "/step_results",
+    "reason": "Outcome partial requires at least one entry in step_results."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "session_id": "sess_01j9dracua0001",
+    "outcome": "partial",
+    "rung_used": "rung1_accessibility",
+    "route": "ax_action",
+    "duration_ms": 48,
+    "evidence": {
+      "kind": "ax_diff",
+      "trustworthy": true,
+      "changed": true,
+      "fresh_view_id": "v1.fqa001.3.4821",
+      "checked_at_ms": 1798560000900,
+      "surface_kind": "native_appkit"
+    },
+    "completed_steps": 1,
+    "total_steps": 2,
+    "failed_step_index": 1,
+    "failed_step_outcome": "refused",
+    "refusal_code": "window_changed",
+    "failure_stage": "window_watch",
+    "step_results": [],
+    "escalation": {
+      "recommended_action": "re_snapshot",
+      "reason": "Step 0 completed, then the window moved before step 1.",
+      "reason_code": "window_changed",
+      "requires_authorization": false,
+      "retryable": false
+    },
+    "new_view_id": "v1.fqa001.3.4821",
+    "safe_to_retry": false,
+    "redacted": false
+  }
+}

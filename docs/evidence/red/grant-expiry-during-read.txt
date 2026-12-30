@@ -1,0 +1,5 @@
+# 2026-12-29: before the fix, run_step passed stale start.wall_ms to evaluate_policy after Accessibility.read_tree, so a grant expiring during the read was still accepted and spent.
+dracua.core.a grant that expires during the pre-action tree read is refused and stays unspent (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.a grant that expires during the pre-action tree read is refused and stays unspent (packages/core/ladder_tests.blood:455)
+
+  rerun: blood test 'dracua.core.a grant that expires during the pre-action tree read is refused and stays unspent' --engine native

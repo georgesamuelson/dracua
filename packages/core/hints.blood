@@ -1,0 +1,118 @@
+namespace dracua.core
+
+/// Why a refusal happened, in one plain sentence. It never quotes caller input.
+pub fn refusal_reason(code: RefusalCode) -> str {
+    match code {
+        .StaleViewId => "This view was already used, has expired, or is unknown. Take a fresh snapshot.",
+        .StaleElementToken => "The element is not in the current tree as it was. Take a fresh snapshot.",
+        .StaleRevision => "The window's content changed after the snapshot. Take a fresh snapshot.",
+        .StaleCaptureId => "This image was already used, has expired, or was replaced. Capture again.",
+        .WindowChanged => "The window moved or closed, or another window took its place. Take a fresh snapshot.",
+        .BoundsMismatch => "The window changed size, or the point is outside it. Take a fresh snapshot.",
+        .DisplayLayoutChanged => "The display layout changed after the snapshot. Take a fresh snapshot.",
+        .InvalidCoordinates => "The coordinates are missing, not finite, or in a space this step cannot use.",
+        .CoordinatesOutOfDisplay => "The point is not on any display.",
+        .AppNotAllowlisted => "This app is not on the session's allowlist.",
+        .AppDenylisted => "This app is on the session's denylist, which always wins.",
+        .BackgroundOnlyViolation => "Only a foreground action would work, and this session is background only.",
+        .ForegroundGrantRequired => "A foreground action needs a one-shot grant from the user.",
+        .ForegroundGrantExpired => "The foreground grant has expired.",
+        .ForegroundGrantConsumed => "The foreground grant was already used for one action.",
+        .ProfileGrantRequired => "A signed-in browser profile needs its own live grant.",
+        .RateLimitExceeded => "The session reached its actions-per-minute limit.",
+        .BatchLimitExceeded => "The batch is empty or has more steps than the session allows.",
+        .LiveCursorLocked => "Another action holds the live cursor on this display.",
+        .UnauthorizedCaller => "The caller does not own this session.",
+        .UnknownSession => "No session has this name or id.",
+        .SessionEnded => "The session has ended.",
+        .SessionIdleExpired => "The session was idle for too long and has expired.",
+        .SessionLabelMismatch => "The request names a different session than the connection does.",
+        .BackgroundUnavailable => "This system cannot send background events right now.",
+        .UnsupportedSurface => "This kind of surface does not accept the action.",
+        .UnsupportedAction => "The target does not offer this action, or the session does not allow it.",
+        .PointerReadingToolkit => "This app reads the real pointer, so a background event would miss.",
+        .BrowserCdpUnavailable => "The browser channel is not available for this window.",
+        .UserInterference => "A person is using this window. Dracua stopped and left them where they are.",
+        .DestructiveConfirmationRequired => "This looks destructive and needs the user's confirmation.",
+        .RedactionFailed => "The result could not be redacted safely, so it was withheld.",
+        _ => "The action was refused: ${refusal_code_name(code)}.",
+    }
+}
+
+/// The safest useful next step for a refusal.
+pub fn refusal_action(code: RefusalCode) -> EscalationAction {
+    match code {
+        .StaleViewId | .StaleElementToken | .StaleRevision | .StaleCaptureId => .ReSnapshot,
+        .WindowChanged | .BoundsMismatch | .DisplayLayoutChanged => .ReSnapshot,
+        .InvalidCoordinates | .CoordinatesOutOfDisplay | .AxTreeUnavailable => .ReSnapshot,
+        .BackgroundOnlyViolation | .ForegroundGrantRequired => .RequestForegroundPermission,
+        .ForegroundGrantExpired | .ForegroundGrantConsumed => .RequestForegroundPermission,
+        .ProfileGrantRequired => .RequestProfileGrant,
+        .PointerReadingToolkit | .UnsupportedSurface | .BackgroundUnavailable => .UseVirtualDisplay,
+        .BrowserCdpUnavailable => .SwitchToBrowserCdp,
+        .PermissionMissing | .AxNotAuthorizedForTarget | .ScreenRecordingMissing => .RequestPermissionGrant,
+        .DirectCaptureConsentRequired | .PortalGrantRequired => .RequestPermissionGrant,
+        .AutomationConsentRequired | .BrowserCdpConsentRequired => .RequestPermissionGrant,
+        .UserInterference | .LiveCursorLocked | .RateLimitExceeded => .WaitForUser,
+        .ScreenLocked | .DisplayAsleep | .WindowUnresponsive => .WaitForUser,
+        .DestructiveConfirmationRequired => .RequestHumanTakeover,
+        _ => .Abort,
+    }
+}
+
+/// A policy-safe read the caller can make next. It never brings a window forward.
+pub fn snapshot_call(session_label: str) -> NextCall {
+    let label = std.json.encode(session_label.clone())
+    NextCall {
+        tool: .Computer
+        args: "{\"session_label\":$label,\"action\":\"snapshot\",\"screenshot_policy\":\"never\"}"
+    }
+}
+
+/// The hint attached to a refusal.
+pub fn refusal_hint(code: RefusalCode, session_label: str) -> EscalationHint {
+    let action = refusal_action(code)
+    let needs_user = match action {
+        .RequestForegroundPermission | .RequestProfileGrant => true,
+        .RequestPermissionGrant | .RequestHumanTakeover => true,
+        _ => false,
+    }
+    EscalationHint {
+        recommended_action: action
+        reason: refusal_reason(code)
+        reason_code: .Some(refusal_code_name(code))
+        next_rung: if action == .RequestForegroundPermission { .Some(.ForegroundHid) } else { .None }
+        requires_authorization: needs_user
+        retryable: code == .LiveCursorLocked || code == .RateLimitExceeded || code == .UserInterference
+        next_call: if action == .ReSnapshot { .Some(snapshot_call(session_label)) } else { .None }
+    }
+}
+
+/// The hint for an action that went out and could not be proven.
+pub fn unverified_hint(reason: str, session_label: str) -> EscalationHint {
+    EscalationHint {
+        recommended_action: .VerifyPostcondition
+        reason: reason.clone()
+        next_call: .Some(snapshot_call(session_label))
+    }
+}
+
+/// The hint for an action the app appears to have ignored.
+pub fn noop_hint(reason: str, session_label: str) -> EscalationHint {
+    EscalationHint {
+        recommended_action: .ReSnapshot
+        reason: reason.clone()
+        next_call: .Some(snapshot_call(session_label))
+    }
+}
+
+/// A refusal that answers a whole request, such as a snapshot, instead of an action.
+pub fn refusal_envelope(code: RefusalCode, stage: FailureStage, session_label: str) -> ErrorEnvelope {
+    ErrorEnvelope {
+        code: code
+        message: refusal_reason(code)
+        hint: refusal_hint(code, session_label)
+        failure_stage: stage
+        session_label: if session_label.is_empty() { .None } else { .Some(session_label.clone()) }
+    }
+}

@@ -1,0 +1,25 @@
+{
+  "expect_fail": {
+    "keyword": "enum",
+    "path": "/refusal_code",
+    "reason": "RefusalCode must come from the contract registry; ad-hoc codes are rejected."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "session_id": "sess_01j9dracua0001",
+    "outcome": "refused",
+    "rung_used": "rung1_accessibility",
+    "duration_ms": 2,
+    "evidence": {
+      "kind": "none",
+      "trustworthy": true,
+      "changed": false
+    },
+    "refusal_code": "made_up_refusal_code",
+    "failure_stage": "policy",
+    "escalation": {
+      "recommended_action": "abort",
+      "reason": "Testing rejection of an unlisted refusal code."
+    }
+  }
+}

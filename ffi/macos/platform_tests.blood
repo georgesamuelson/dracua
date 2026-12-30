@@ -1,0 +1,202 @@
+namespace dracua.macos
+
+// The plain half of each macOS layer, on canned shim answers. No test here lists a window, reads an app,
+// captures, or sends anything.
+
+priv const WINDOWS_JSON: str = r#"[{"window_id":912,"pid":4821,"layer":0,"display_id":3,"is_on_screen":true,"x":-1280,"y":40.5,"width":840,"height":620,"bundle_id":"com.apple.TextEdit","title":"Untitled \"1\""},{"window_id":913,"pid":4821,"layer":0,"display_id":0,"is_on_screen":true,"x":0,"y":0,"width":10,"height":10,"bundle_id":"com.apple.TextEdit","title":""},{"window_id":7,"pid":90,"layer":0,"display_id":1,"is_on_screen":true,"x":0,"y":0,"width":10,"height":10,"bundle_id":"","title":""}]"#
+
+priv const TREE_JSON: str = r#"[{"index":0,"parent":null,"depth":0,"role":"AXWindow","title":"Untitled","focused":true,"x":-1280,"y":40,"width":840,"height":620,"actions":["AXRaise"]},{"index":1,"parent":0,"depth":1,"role":"AXCheckBox","title":"Wrap","enabled":true,"value":"1","actions":["AXPress"]},{"index":2,"parent":0,"depth":1,"role":"AXTextField","subrole":"AXSecureTextField","focused":true,"value":"[redacted]","value_redacted":true},{"index":3,"parent":0,"depth":1,"role":"AXStaticText","identifier":"note","value":"1","value_truncated":true}]"#
+
+priv fn walk_stats(pending: u32, reason: u32) -> AxStats {
+    AxStats {
+        nodes_visited: 4, nodes_pending: pending, truncated: if reason == 0 { 0 } else { 1 }
+        truncation_reason: reason, elapsed_ms: 12, bytes_written: 0
+    }
+}
+
+priv fn tree_of(json: str, stats: AxStats) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+    decode_tree(json, stats, dracua.core.SnapshotOptions {}.budget(), "3")
+}
+
+test "the window list keeps order, negative origins, and quoted titles" {
+    let found = decode_windows(WINDOWS_JSON)
+    assert found.len() == 3
+    assert found[0].window_id == 912
+    assert found[0].pid == 4821
+    assert found[0].window_title == "Untitled \"1\""
+    assert found[0].window_bounds.x == -1280.0
+    assert found[0].window_bounds.y == 40.5
+    assert found[0].window_bounds.coord_space == .LogicalScreen
+    assert found[0].display_id == "3"
+    assert found[1].display_id == "0"
+    assert found[0].surface_kind == .Unknown
+}
+
+test "an unreadable window list is empty" {
+    assert decode_windows("").is_empty()
+    assert decode_windows("{}").is_empty()
+    assert decode_windows("[]").is_empty()
+}
+
+test "an app is listed once, and never without a bundle id" {
+    let apps = apps_of(decode_windows(WINDOWS_JSON))
+    assert apps.len() == 1
+    assert apps[0].app_bundle_id == "com.apple.TextEdit"
+}
+
+test "a display reports points and pixels apart, under the same id windows use" {
+    let raw = Display {
+        display_id: 7, is_main: 1, x: 0.0, y: 0.0, width: 1440.0, height: 900.0
+        pixel_width: 2880, pixel_height: 1800, scale_factor: 2.0
+    }
+    let d = display_info(raw)
+    assert d.display_id == "7"
+    assert d.native_id == .Some(7)
+    assert d.bounds_points.width == 1440.0
+    assert d.bounds_points.display_id == d.display_id
+    assert d.pixel_width == 2880
+    assert d.is_main
+}
+
+test "a tree keeps its shape, states, and redaction" {
+    let .Ok(t) = tree_of(TREE_JSON, walk_stats(0, 0)) else { fail std.NotFound {} }
+    assert t.elements.len() == 4
+    assert t.elements[0].parent_id.is_none()
+    assert t.elements[1].parent_id == .Some(0)
+    assert t.elements[1].checked == .Some(.Checked)
+    assert t.elements[1].interactive == .Some(true)
+    assert !t.elements[1].bounds_known
+    assert t.elements[2].value_redacted == .Some(true)
+    assert dracua.core.is_secure_field(t.elements[2])
+    // Only a checkbox or a radio button turns "1" into a state.
+    assert t.elements[3].checked.is_none()
+    assert t.elements[3].value_truncated == .Some(true)
+    assert t.elements[3].ax_identifier == .Some("note")
+    for e in t.elements { assert e.echo_risk }
+    assert t.focus_element_id == .Some(2)
+    assert t.ax_coverage == 1.0
+    assert !t.truncated
+}
+
+test "a partial tree says why and how much is missing" {
+    let reasons: Vec<dracua.core.TruncationReason> = [.NodeBudget, .DepthBudget, .TimeBudget, .AppUnresponsive]
+    for i in 0..reasons.len() {
+        let .Ok(t) = tree_of(TREE_JSON, walk_stats(12, i.to_u32() + 1)) else { fail std.NotFound {} }
+        assert t.truncated
+        assert t.truncation_reason == .Some(reasons[i])
+        assert t.ax_coverage == 0.25
+        assert t.budget.nodes_pending == .Some(12)
+        assert t.budget.node_budget == 150
+    }
+}
+
+test "the revision follows the content" {
+    let .Ok(a) = tree_of(TREE_JSON, walk_stats(0, 0)) else { fail std.NotFound {} }
+    let .Ok(same) = tree_of(TREE_JSON, walk_stats(0, 0)) else { fail std.NotFound {} }
+    let .Ok(moved) = tree_of(TREE_JSON.replace("Wrap", "Warp"), walk_stats(0, 0)) else { fail std.NotFound {} }
+    assert a.revision == same.revision
+    assert a.revision != moved.revision
+    assert a.revision <= JSON_SAFE_MASK
+}
+
+test "a tree that cannot be read is refused, not empty" {
+    assert tree_of("[{", walk_stats(0, 0)) == .Err(.AxTreeUnavailable)
+}
+
+test "each shim status becomes the contract's own reason" {
+    assert refusal_for(-3, .AxTreeUnavailable) == .PermissionMissing
+    assert refusal_for(-4, .AxTreeUnavailable) == .AxNotAuthorizedForTarget
+    assert refusal_for(-5, .AxTreeUnavailable) == .WindowUnresponsive
+    assert refusal_for(-6, .AxTreeUnavailable) == .WindowChanged
+    assert refusal_for(-7, .AxTreeUnavailable) == .BackgroundUnavailable
+    assert refusal_for(-99, .AxTreeUnavailable) == .AxTreeUnavailable
+    assert capture_refusal(-3) == .ScreenRecordingMissing
+    assert capture_refusal(-8) == .CaptureUnavailable
+    assert capture_refusal(-9) == .CaptureTimeout
+    assert capture_refusal(-10) == .DisplayAsleep
+    assert capture_refusal(-11) == .DirectCaptureConsentRequired
+}
+
+test "an accessibility error that may have worked is unknown, never undelivered" {
+    assert ax_dispatch(.AxAction, 0, false).delivered == .Delivered
+    assert ax_dispatch(.AxAction, 0, true).activation_detected
+    for status in [-12i32, -5i32, -99i32] {
+        let d = ax_dispatch(.AxAction, status, false)
+        assert d.delivered == .Unknown
+        assert d.refusal.is_none()
+    }
+    let gone = ax_dispatch(.AxValue, -1, false)
+    assert gone.delivered == .NotDelivered
+    assert gone.refusal == .Some(.StaleElementToken)
+    assert gone.events_sent == 0
+}
+
+test "an app counts as brought forward only if it was not in front already" {
+    assert came_forward(.Some(1), .Some(9), 9)
+    assert !came_forward(.Some(9), .Some(9), 9)
+    assert !came_forward(.Some(1), .Some(1), 9)
+}
+
+test "a click is measured from the window's corner" {
+    let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
+    let click = dracua.core.InputAction { op: .Click, at: .Some((-1270.0, 60.5)) }
+    let .Ok(e) = plan_event(click, w) else { fail std.NotFound {} }
+    assert e == ShimEvent { kind: EVENT_MOUSE_CLICK, x: 10.0, y: 20.0 }
+    let .Ok(twice) = plan_event(dracua.core.InputAction { op: .DoubleClick, ..click.clone() }, w) else {
+        fail std.NotFound {}
+    }
+    assert twice.count == 2
+    let .Ok(right) = plan_event(dracua.core.InputAction { op: .RightClick, ..click.clone() }, w) else {
+        fail std.NotFound {}
+    }
+    assert right.button == 1
+}
+
+test "the shim is never asked for input it cannot send" {
+    let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
+    let at: Option<(f64, f64)> = .Some((-1270.0, 60.0))
+    assert plan_event(dracua.core.InputAction { op: .Click }, w) == .Err(.InvalidCoordinates)
+    assert plan_event(dracua.core.InputAction { op: .Click, at: at, modifiers: [.Cmd] }, w) == .Err(.UnsupportedAction)
+    assert plan_event(dracua.core.InputAction { op: .Drag, at: at }, w) == .Err(.UnsupportedAction)
+    assert plan_event(dracua.core.InputAction { op: .Scroll, at: at }, w) == .Err(.UnsupportedAction)
+    assert plan_event(dracua.core.InputAction { op: .Key, text: "no such key" }, w) == .Err(.UnsupportedAction)
+    let .Ok(key) = plan_event(dracua.core.InputAction { op: .Key, text: "Return" }, w) else { fail std.NotFound {} }
+    assert key == ShimEvent { kind: EVENT_KEY_CODE, button: 36 }
+}
+
+test "a captured image carries its bytes and their hash" {
+    let meta = CaptureMeta {
+        width: 1280, height: 945, original_width: 1680, original_height: 1240
+        pixel_to_logical_x: 0.65625, pixel_to_logical_y: 0.656, bytes_written: 3, reserved: 0
+    }
+    let frame = capture_frame(Capture { meta: meta, jpeg: std.bytes.of_str("abc") })
+    assert frame.mime_type == .ImageJpeg
+    assert frame.width == 1280
+    assert frame.original_height == 1240
+    assert frame.data_base64 == .Some("YWJj")
+    assert frame.image_sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "the browser channel refuses until it exists" {
+    provide { MacBrowser } {
+        let sent = dracua.core.Browser.send(1, .None, dracua.core.InputAction { op: .Click })
+        assert sent.delivered == .NotDelivered
+        assert sent.refusal == .Some(.BrowserCdpUnavailable)
+        let budget = dracua.core.SnapshotOptions {}.budget()
+        assert dracua.core.Browser.read_page(1, budget) == .Err(.BrowserCdpUnavailable)
+    }
+}
+
+test "the doctor's facts carry the probe's meaning, not its numbers" {
+    let probe = Doctor {
+        accessibility_scope: 1, screen_recording: 0, direct_capture: 0, codesign_kind: 2
+        skylight_event_post: 1, cg_event_post_fallback: 1, virtual_display_avail: 0, reserved: 0
+    }
+    let facts = doctor_facts(2, DoctorReport { probe: probe, bundle_id: "dracua" }, [])
+    assert facts.abi_version == 2
+    assert facts.accessibility_scope == .PerApp
+    assert facts.screen_recording == .NotDetermined
+    assert facts.codesign_kind == .Cdhash
+    assert facts.skylight_event_post
+    assert !facts.virtual_display_avail
+}

@@ -1,0 +1,65 @@
+{
+  "session_label": "frontend-qa",
+  "session_id": "sess_01j9dracua0001",
+  "outcome": "partial",
+  "rung_used": "rung1_accessibility",
+  "route": "ax_action",
+  "duration_ms": 48,
+  "evidence": {
+    "kind": "ax_diff",
+    "trustworthy": true,
+    "changed": true,
+    "fresh_view_id": "v1.fqa001.3.4821",
+    "checked_at_ms": 1798560000900,
+    "surface_kind": "native_appkit"
+  },
+  "completed_steps": 1,
+  "total_steps": 2,
+  "failed_step_index": 1,
+  "failed_step_outcome": "refused",
+  "refusal_code": "window_changed",
+  "failure_stage": "window_watch",
+  "step_results": [
+    {
+      "index": 0,
+      "op": "ax_press",
+      "ok": true,
+      "outcome": "confirmed",
+      "duration_ms": 19
+    },
+    {
+      "index": 1,
+      "op": "type",
+      "ok": false,
+      "outcome": "refused",
+      "refusal_code": "window_changed",
+      "failure_stage": "window_watch",
+      "duration_ms": 3,
+      "escalation": {
+        "recommended_action": "re_snapshot",
+        "reason": "The window bounds changed before step 1.",
+        "reason_code": "window_changed",
+        "requires_authorization": false,
+        "retryable": false
+      }
+    }
+  ],
+  "escalation": {
+    "recommended_action": "re_snapshot",
+    "reason": "Step 0 completed, then the window moved before step 1. Take a fresh snapshot before continuing.",
+    "reason_code": "window_changed",
+    "requires_authorization": false,
+    "retryable": false,
+    "next_call": {
+      "tool": "computer",
+      "args": {
+        "session_label": "frontend-qa",
+        "action": "snapshot",
+        "screenshot_policy": "never"
+      }
+    }
+  },
+  "new_view_id": "v1.fqa001.3.4821",
+  "safe_to_retry": false,
+  "redacted": false
+}

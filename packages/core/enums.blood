@@ -1,0 +1,727 @@
+namespace dracua.core
+
+// The string enums of `contract/schema.json`. Each `*_name` function returns the exact wire name,
+// and `types_tests.blood` checks it against the JSON encoding of every value.
+
+/// Session operating mode declared in the session manifest.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SessionMode {
+    Background
+    LiveDesktop
+    AttachedWindow
+    Headless
+}
+
+/// The contract name for this value.
+pub fn session_mode_name(v: SessionMode) -> str {
+    match v {
+        .Background => "background",
+        .LiveDesktop => "live_desktop",
+        .AttachedWindow => "attached_window",
+        .Headless => "headless",
+    }
+}
+
+/// Display and isolation substrate where the session executes.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ExecutionSubstrate {
+    HostDesktop
+    VirtualDisplay
+    SecondAquaSession
+    HeadlessVm
+}
+
+/// The contract name for this value.
+pub fn substrate_name(v: ExecutionSubstrate) -> str {
+    match v {
+        .HostDesktop => "host_desktop",
+        .VirtualDisplay => "virtual_display",
+        .SecondAquaSession => "second_aqua_session",
+        .HeadlessVm => "headless_vm",
+    }
+}
+
+/// Honest action outcome reported by dracua.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum OutcomeStatus {
+    Confirmed
+    Unverifiable
+    SuspectedNoop
+    Partial
+    Refused
+}
+
+/// The contract name for this value.
+pub fn outcome_name(v: OutcomeStatus) -> str {
+    match v {
+        .Confirmed => "confirmed",
+        .Unverifiable => "unverifiable",
+        .SuspectedNoop => "suspected_noop",
+        .Partial => "partial",
+        .Refused => "refused",
+    }
+}
+
+/// Detected UI toolkit or rendering surface for a target window.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SurfaceKind {
+    NativeAppkit
+    Electron
+    Chromium
+    Catalyst
+    CanvasGpu
+    UiaWin32
+    UiaXaml
+    UiaWpf
+    AtspiGtk3
+    AtspiGtk4
+    AtspiQt
+    Portal
+    Sparse
+    Unknown
+}
+
+/// The contract name for this value.
+pub fn surface_kind_name(v: SurfaceKind) -> str {
+    match v {
+        .NativeAppkit => "native_appkit",
+        .Electron => "electron",
+        .Chromium => "chromium",
+        .Catalyst => "catalyst",
+        .CanvasGpu => "canvas_gpu",
+        .UiaWin32 => "uia_win32",
+        .UiaXaml => "uia_xaml",
+        .UiaWpf => "uia_wpf",
+        .AtspiGtk3 => "atspi_gtk3",
+        .AtspiGtk4 => "atspi_gtk4",
+        .AtspiQt => "atspi_qt",
+        .Portal => "portal",
+        .Sparse => "sparse",
+        .Unknown => "unknown",
+    }
+}
+
+/// Accessibility authorization scope reported by the OS backend.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TrustScope {
+    AllApps
+    PerApp
+    None
+    NotApplicable
+}
+
+/// The contract name for this value.
+pub fn trust_scope_name(v: TrustScope) -> str {
+    match v {
+        .AllApps => "all_apps",
+        .PerApp => "per_app",
+        .None => "none",
+        .NotApplicable => "not_applicable",
+    }
+}
+
+/// Pipeline stage where a refusal or failure occurred.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FailureStage {
+    Policy
+    Token
+    WindowWatch
+    Dispatch
+    Readback
+    Budget
+}
+
+/// The contract name for this value.
+pub fn failure_stage_name(v: FailureStage) -> str {
+    match v {
+        .Policy => "policy",
+        .Token => "token",
+        .WindowWatch => "window_watch",
+        .Dispatch => "dispatch",
+        .Readback => "readback",
+        .Budget => "budget",
+    }
+}
+
+/// Concrete OS or protocol transport used to deliver an action.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Route {
+    AxAction
+    AxValue
+    MacosPidEvent
+    CdpInput
+    VirtualDisplay
+    ForegroundHid
+    UiaPattern
+    Win32Message
+    X11Xtest
+    PortalEis
+    PortalDbus
+}
+
+/// The contract name for this value.
+pub fn route_name(v: Route) -> str {
+    match v {
+        .AxAction => "ax_action",
+        .AxValue => "ax_value",
+        .MacosPidEvent => "macos_pid_event",
+        .CdpInput => "cdp_input",
+        .VirtualDisplay => "virtual_display",
+        .ForegroundHid => "foreground_hid",
+        .UiaPattern => "uia_pattern",
+        .Win32Message => "win32_message",
+        .X11Xtest => "x11_xtest",
+        .PortalEis => "portal_eis",
+        .PortalDbus => "portal_dbus",
+    }
+}
+
+/// Whether synthetic input was handed off to the OS or browser transport.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DeliveryStatus {
+    Delivered
+    NotDelivered
+    Unknown
+}
+
+/// The contract name for this value.
+pub fn delivery_name(v: DeliveryStatus) -> str {
+    match v {
+        .Delivered => "delivered",
+        .NotDelivered => "not_delivered",
+        .Unknown => "unknown",
+    }
+}
+
+/// Coordinate space for geometry rectangles and pointer inputs.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CoordSpace {
+    LogicalScreen
+    WindowLogical
+    WindowRelative
+    CapturePixels
+    PhysicalPixels
+    ViewportCss
+}
+
+/// The contract name for this value.
+pub fn coord_space_name(v: CoordSpace) -> str {
+    match v {
+        .LogicalScreen => "logical_screen",
+        .WindowLogical => "window_logical",
+        .WindowRelative => "window_relative",
+        .CapturePixels => "capture_pixels",
+        .PhysicalPixels => "physical_pixels",
+        .ViewportCss => "viewport_css",
+    }
+}
+
+/// When a snapshot includes a cropped window screenshot.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ScreenshotPolicy {
+    Never
+    Auto
+    Always
+}
+
+/// The contract name for this value.
+pub fn screenshot_policy_name(v: ScreenshotPolicy) -> str {
+    match v {
+        .Never => "never",
+        .Auto => "auto",
+        .Always => "always",
+    }
+}
+
+/// How trajectory recording handles screenshots.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TrajectoryImagePolicy {
+    None
+    RedactedOnly
+    Full
+}
+
+/// The contract name for this value.
+pub fn trajectory_image_policy_name(v: TrajectoryImagePolicy) -> str {
+    match v {
+        .None => "none",
+        .RedactedOnly => "redacted_only",
+        .Full => "full",
+    }
+}
+
+/// Checkbox or toggle state.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CheckState {
+    Unchecked
+    Checked
+    Mixed
+}
+
+/// The contract name for this value.
+pub fn check_state_name(v: CheckState) -> str {
+    match v {
+        .Unchecked => "unchecked",
+        .Checked => "checked",
+        .Mixed => "mixed",
+    }
+}
+
+/// Atomic action or state-driven wait operation inside a step or batch.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ActionOp {
+    AxPress
+    AxAction
+    AxSetValue
+    SetValue
+    Click
+    DoubleClick
+    RightClick
+    Drag
+    Hover
+    Select
+    Type
+    Key
+    KeyCombo
+    Scroll
+    FocusWindow
+    SetWindowFrame
+    WaitForElement
+    WaitForSettle
+    WaitForWindow
+    ReadElement
+    Verify
+    ClipboardRead
+    ClipboardWrite
+}
+
+/// The contract name for this value.
+pub fn action_op_name(v: ActionOp) -> str {
+    match v {
+        .AxPress => "ax_press",
+        .AxAction => "ax_action",
+        .AxSetValue => "ax_set_value",
+        .SetValue => "set_value",
+        .Click => "click",
+        .DoubleClick => "double_click",
+        .RightClick => "right_click",
+        .Drag => "drag",
+        .Hover => "hover",
+        .Select => "select",
+        .Type => "type",
+        .Key => "key",
+        .KeyCombo => "key_combo",
+        .Scroll => "scroll",
+        .FocusWindow => "focus_window",
+        .SetWindowFrame => "set_window_frame",
+        .WaitForElement => "wait_for_element",
+        .WaitForSettle => "wait_for_settle",
+        .WaitForWindow => "wait_for_window",
+        .ReadElement => "read_element",
+        .Verify => "verify",
+        .ClipboardRead => "clipboard_read",
+        .ClipboardWrite => "clipboard_write",
+    }
+}
+
+/// Machine-readable code explaining why dracua refused an action before dispatch.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RefusalCode {
+    StaleViewId
+    StaleElementToken
+    StaleRevision
+    StaleCaptureId
+    WindowChanged
+    BoundsMismatch
+    DisplayLayoutChanged
+    InvalidCoordinates
+    CoordinatesOutOfDisplay
+    AppNotAllowlisted
+    AppDenylisted
+    BackgroundOnlyViolation
+    ForegroundGrantRequired
+    ForegroundGrantExpired
+    ForegroundGrantConsumed
+    ProfileGrantRequired
+    RateLimitExceeded
+    BatchLimitExceeded
+    ScriptLimitExceeded
+    LiveCursorLocked
+    UnauthorizedCaller
+    UnknownSession
+    SessionEnded
+    SessionIdleExpired
+    SessionLabelMismatch
+    PermissionMissing
+    AxNotAuthorizedForTarget
+    ScreenRecordingMissing
+    DirectCaptureConsentRequired
+    PortalGrantRequired
+    AutomationConsentRequired
+    BackgroundUnavailable
+    UnsupportedSurface
+    UnsupportedAction
+    PointerReadingToolkit
+    WindowNotKey
+    FocusNotConfirmed
+    WindowUnresponsive
+    AxTreeUnavailable
+    ScreenLocked
+    DisplayAsleep
+    CaptureUnavailable
+    CaptureTimeout
+    BrowserCdpUnavailable
+    BrowserCdpConsentRequired
+    BrowserEndpointMismatch
+    UserInterference
+    IntegrityLevelMismatch
+    DestructiveConfirmationRequired
+    RedactionFailed
+}
+
+/// The contract name for this value.
+pub fn refusal_code_name(v: RefusalCode) -> str {
+    match v {
+        .StaleViewId => "stale_view_id",
+        .StaleElementToken => "stale_element_token",
+        .StaleRevision => "stale_revision",
+        .StaleCaptureId => "stale_capture_id",
+        .WindowChanged => "window_changed",
+        .BoundsMismatch => "bounds_mismatch",
+        .DisplayLayoutChanged => "display_layout_changed",
+        .InvalidCoordinates => "invalid_coordinates",
+        .CoordinatesOutOfDisplay => "coordinates_out_of_display",
+        .AppNotAllowlisted => "app_not_allowlisted",
+        .AppDenylisted => "app_denylisted",
+        .BackgroundOnlyViolation => "background_only_violation",
+        .ForegroundGrantRequired => "foreground_grant_required",
+        .ForegroundGrantExpired => "foreground_grant_expired",
+        .ForegroundGrantConsumed => "foreground_grant_consumed",
+        .ProfileGrantRequired => "profile_grant_required",
+        .RateLimitExceeded => "rate_limit_exceeded",
+        .BatchLimitExceeded => "batch_limit_exceeded",
+        .ScriptLimitExceeded => "script_limit_exceeded",
+        .LiveCursorLocked => "live_cursor_locked",
+        .UnauthorizedCaller => "unauthorized_caller",
+        .UnknownSession => "unknown_session",
+        .SessionEnded => "session_ended",
+        .SessionIdleExpired => "session_idle_expired",
+        .SessionLabelMismatch => "session_label_mismatch",
+        .PermissionMissing => "permission_missing",
+        .AxNotAuthorizedForTarget => "ax_not_authorized_for_target",
+        .ScreenRecordingMissing => "screen_recording_missing",
+        .DirectCaptureConsentRequired => "direct_capture_consent_required",
+        .PortalGrantRequired => "portal_grant_required",
+        .AutomationConsentRequired => "automation_consent_required",
+        .BackgroundUnavailable => "background_unavailable",
+        .UnsupportedSurface => "unsupported_surface",
+        .UnsupportedAction => "unsupported_action",
+        .PointerReadingToolkit => "pointer_reading_toolkit",
+        .WindowNotKey => "window_not_key",
+        .FocusNotConfirmed => "focus_not_confirmed",
+        .WindowUnresponsive => "window_unresponsive",
+        .AxTreeUnavailable => "ax_tree_unavailable",
+        .ScreenLocked => "screen_locked",
+        .DisplayAsleep => "display_asleep",
+        .CaptureUnavailable => "capture_unavailable",
+        .CaptureTimeout => "capture_timeout",
+        .BrowserCdpUnavailable => "browser_cdp_unavailable",
+        .BrowserCdpConsentRequired => "browser_cdp_consent_required",
+        .BrowserEndpointMismatch => "browser_endpoint_mismatch",
+        .UserInterference => "user_interference",
+        .IntegrityLevelMismatch => "integrity_level_mismatch",
+        .DestructiveConfirmationRequired => "destructive_confirmation_required",
+        .RedactionFailed => "redaction_failed",
+    }
+}
+
+/// `recommended_action` in `EscalationHint`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EscalationAction {
+    ReSnapshot
+    EscalateRung
+    SwitchToBrowserCdp
+    UseVirtualDisplay
+    RequestForegroundPermission
+    RequestProfileGrant
+    RequestPermissionGrant
+    RequestHumanTakeover
+    WaitForUser
+    VerifyPostcondition
+    Abort
+}
+
+/// The contract name for this value.
+pub fn escalation_action_name(v: EscalationAction) -> str {
+    match v {
+        .ReSnapshot => "re_snapshot",
+        .EscalateRung => "escalate_rung",
+        .SwitchToBrowserCdp => "switch_to_browser_cdp",
+        .UseVirtualDisplay => "use_virtual_display",
+        .RequestForegroundPermission => "request_foreground_permission",
+        .RequestProfileGrant => "request_profile_grant",
+        .RequestPermissionGrant => "request_permission_grant",
+        .RequestHumanTakeover => "request_human_takeover",
+        .WaitForUser => "wait_for_user",
+        .VerifyPostcondition => "verify_postcondition",
+        .Abort => "abort",
+    }
+}
+
+/// The three MCP tools, as `next_call.tool` names them.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ToolName {
+    Apps
+    Browser
+    Computer
+}
+
+/// The contract name for this value.
+pub fn tool_name_name(v: ToolName) -> str {
+    match v {
+        .Apps => "apps",
+        .Browser => "browser",
+        .Computer => "computer",
+    }
+}
+
+/// `kind` in `Evidence`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EvidenceKind {
+    AxDiff
+    DomDiff
+    ValueReadback
+    SelectionReadback
+    WindowGeometry
+    FileSystem
+    Clipboard
+    DispatchOnly
+    None
+}
+
+/// The contract name for this value.
+pub fn evidence_kind_name(v: EvidenceKind) -> str {
+    match v {
+        .AxDiff => "ax_diff",
+        .DomDiff => "dom_diff",
+        .ValueReadback => "value_readback",
+        .SelectionReadback => "selection_readback",
+        .WindowGeometry => "window_geometry",
+        .FileSystem => "file_system",
+        .Clipboard => "clipboard",
+        .DispatchOnly => "dispatch_only",
+        .None => "none",
+    }
+}
+
+/// `screen_recording` and `remote_desktop` in `PermissionReport`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PermissionState {
+    Granted
+    Denied
+    NotDetermined
+    NotApplicable
+}
+
+/// The contract name for this value.
+pub fn permission_state_name(v: PermissionState) -> str {
+    match v {
+        .Granted => "granted",
+        .Denied => "denied",
+        .NotDetermined => "not_determined",
+        .NotApplicable => "not_applicable",
+    }
+}
+
+/// `direct_capture` in `PermissionReport`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DirectCaptureState {
+    Granted
+    Required
+    Denied
+    NotDetermined
+    NotApplicable
+}
+
+/// The contract name for this value.
+pub fn direct_capture_state_name(v: DirectCaptureState) -> str {
+    match v {
+        .Granted => "granted",
+        .Required => "required",
+        .Denied => "denied",
+        .NotDetermined => "not_determined",
+        .NotApplicable => "not_applicable",
+    }
+}
+
+/// `portal_grant` in `PermissionReport`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PortalGrantState {
+    Granted
+    Required
+    Denied
+    NotApplicable
+}
+
+/// The contract name for this value.
+pub fn portal_grant_state_name(v: PortalGrantState) -> str {
+    match v {
+        .Granted => "granted",
+        .Required => "required",
+        .Denied => "denied",
+        .NotApplicable => "not_applicable",
+    }
+}
+
+/// `codesign_requirement_kind` in `PermissionReport`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CodesignKind {
+    DeveloperId
+    CertificateLeaf
+    Cdhash
+    Unsigned
+    Unknown
+}
+
+/// The contract name for this value.
+pub fn codesign_kind_name(v: CodesignKind) -> str {
+    match v {
+        .DeveloperId => "developer_id",
+        .CertificateLeaf => "certificate_leaf",
+        .Cdhash => "cdhash",
+        .Unsigned => "unsigned",
+        .Unknown => "unknown",
+    }
+}
+
+/// `mime_type` in `CaptureInfo`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ImageMimeType {
+    @std.Json(rename: "image/jpeg") ImageJpeg
+    @std.Json(rename: "image/webp") ImageWebp
+    @std.Json(rename: "image/png") ImagePng
+}
+
+/// The contract name for this value.
+pub fn image_mime_type_name(v: ImageMimeType) -> str {
+    match v {
+        .ImageJpeg => "image/jpeg",
+        .ImageWebp => "image/webp",
+        .ImagePng => "image/png",
+    }
+}
+
+/// `tree_format` in `ViewSnapshot`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TreeFormat {
+    Compact
+    Json
+}
+
+/// The contract name for this value.
+pub fn tree_format_name(v: TreeFormat) -> str {
+    match v {
+        .Compact => "compact",
+        .Json => "json",
+    }
+}
+
+/// `truncation_reason` in `ViewSnapshot`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TruncationReason {
+    NodeBudget
+    DepthBudget
+    TimeBudget
+    AppUnresponsive
+    AxUnresolved
+    ScreenLocked
+}
+
+/// The contract name for this value.
+pub fn truncation_reason_name(v: TruncationReason) -> str {
+    match v {
+        .NodeBudget => "node_budget",
+        .DepthBudget => "depth_budget",
+        .TimeBudget => "time_budget",
+        .AppUnresponsive => "app_unresponsive",
+        .AxUnresolved => "ax_unresolved",
+        .ScreenLocked => "screen_locked",
+    }
+}
+
+/// `button` in `ActionStep`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MouseButton {
+    Left
+    Right
+    Middle
+}
+
+/// The contract name for this value.
+pub fn mouse_button_name(v: MouseButton) -> str {
+    match v {
+        .Left => "left",
+        .Right => "right",
+        .Middle => "middle",
+    }
+}
+
+/// One entry of `modifiers` in `ActionStep`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Modifier {
+    Cmd
+    Shift
+    Option
+    Ctrl
+}
+
+/// The contract name for this value.
+pub fn modifier_name(v: Modifier) -> str {
+    match v {
+        .Cmd => "cmd",
+        .Shift => "shift",
+        .Option => "option",
+        .Ctrl => "ctrl",
+    }
+}
+
+/// `kind` in `TargetSelector`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TargetKind {
+    Window
+    Desktop
+}
+
+/// The contract name for this value.
+pub fn target_kind_name(v: TargetKind) -> str {
+    match v {
+        .Window => "window",
+        .Desktop => "desktop",
+    }
+}

@@ -1,0 +1,21 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/escalation",
+    "reason": "Every non-confirmed outcome must include an EscalationHint."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "session_id": "sess_01j9dracua0001",
+    "outcome": "refused",
+    "rung_used": "rung4_foreground_hid",
+    "duration_ms": 1,
+    "evidence": {
+      "kind": "none",
+      "trustworthy": true,
+      "changed": false
+    },
+    "refusal_code": "background_only_violation",
+    "failure_stage": "policy"
+  }
+}

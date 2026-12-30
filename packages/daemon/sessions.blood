@@ -1,0 +1,410 @@
+namespace dracua.daemon
+
+// Labeled sessions. The label is a name and grants nothing. The caller token does, and only its hash is
+// kept. Idle time is measured on the monotonic clock, and the times a caller sees are wall-clock.
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SessionState { Active, IdleExpired, Ended, PanicStopped }
+
+/// Why a session could not be opened. This is a command error, not a refused action.
+@derive(Eq, Show)
+pub enum OpenError {
+    /// The first manifest field that breaks the contract.
+    BadManifest { field: str }
+    MissingCallerToken
+    LabelInUse
+}
+
+/// One line of `dracua ps`. It carries no token and no app content. The contract has no definition for it
+/// yet, so it stays out of MCP and RPC replies.
+@derive(Eq, Show, std.Json)
+pub struct SessionSummary {
+    pub session_label: str
+    pub session_id: str
+    pub mode: dracua.core.SessionMode
+    pub state: SessionState
+    pub background_only: bool
+    pub created_at_ms: u64
+    pub last_activity_ms: u64
+}
+
+/// What a panic stop shut down.
+@derive(Copy, Eq, Show)
+pub struct PanicReport { pub sessions: u64, pub tokens: u64, pub leases: u64 }
+
+priv struct Session {
+    context: dracua.core.SessionContext
+    caller_hash: [u8; 32]
+    state: SessionState
+    created_at_ms: u64
+    last_activity_ms: u64
+}
+
+pub struct SessionStore {
+    priv sessions: std.SecureMap<str, Session>
+    priv serial: u64
+    pub tokens: dracua.core.TokenRegistry
+    pub leases: DesktopLeaseManager
+}
+
+/// The core's clock, read from the host's.
+pub layer HostTicker: dracua.core.Ticker needs { std.sys.Clock } {
+    fn now() -> dracua.core.Now { dracua.core.Now { wall_ms: wall_ms(), mono_ms: mono_ms() } }
+}
+
+/// Milliseconds since 1970, as contract fields count them.
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+}
+
+/// The host makes the key from real randomness, because this package may not ask for any.
+pub fn SessionStore.new(hash_key: std.crypto.SipKey) -> SessionStore {
+    SessionStore {
+        sessions: std.SecureMap.with_key(hash_key)
+        serial: 0
+        tokens: dracua.core.TokenRegistry.new(hash_key)
+        leases: DesktopLeaseManager.new(hash_key)
+    }
+}
+
+priv fn summary(s: Session) -> SessionSummary {
+    SessionSummary {
+        session_label: s.context.session_label.clone()
+        session_id: s.context.session_id.clone()
+        mode: s.context.manifest.mode
+        state: s.state
+        background_only: s.context.manifest.background_only
+        created_at_ms: s.created_at_ms
+        last_activity_ms: s.last_activity_ms
+    }
+}
+
+/// Marks sessions that went quiet for too long, and takes back what they held.
+priv fn expire_idle(mut st: SessionStore) needs { std.sys.Clock } {
+    let now = mono_ms()
+    let quiet: Vec<str> = []
+    for s in st.sessions.values_view() {
+        let idle_seconds = now.saturating_sub(s.context.last_activity_mono_ms) / 1000
+        if s.state == .Active && idle_expired(idle_seconds, s.context.manifest.idle_timeout_seconds) {
+            quiet.push(s.context.session_id.clone())
+        }
+    }
+    for id in quiet { let _ = close(mut st, id, .IdleExpired) }
+}
+
+/// Moves a session out of service and revokes its tokens, grants, secrets, and leases.
+priv fn close(mut st: SessionStore, session_id: str, state: SessionState) -> bool {
+    let .Some(i) = st.sessions.index_of_str_opt(session_id) else { return false }
+    st.sessions.with_value_mut(i) { mut s =>
+        s.state = state
+        s.context.secrets = []
+    }
+    let _ = st.tokens.revoke_session(session_id)
+    let _ = st.leases.revoke_session(session_id)
+    true
+}
+
+/// Opens a labeled session for one caller.
+pub fn SessionStore.create_session(
+    mut st: SessionStore,
+    manifest: dracua.core.CapabilityManifest,
+    caller_token: str
+) -> Result<SessionSummary, OpenError> needs { std.sys.Clock } {
+    if dracua.core.manifest_problem(manifest) is .Some(field) { return .Err(.BadManifest { field: field.clone() }) }
+    if caller_token.is_empty() { return .Err(.MissingCallerToken) }
+    expire_idle(mut st)
+    for s in st.sessions.values_view() {
+        if s.state == .Active && s.context.session_label == manifest.label { return .Err(.LabelInUse) }
+    }
+    st.serial += 1
+    let created = wall_ms()
+    let session_id = "sess_${created}_${st.serial}"
+    let session = Session {
+        context: dracua.core.SessionContext {
+            session_label: manifest.label.clone()
+            session_id: session_id.clone()
+            manifest: manifest.clone()
+            last_activity_mono_ms: mono_ms()
+        }
+        caller_hash: std.crypto.sha256(caller_token)
+        state: .Active
+        created_at_ms: created
+        last_activity_ms: created
+    }
+    let line = summary(session)
+    st.sessions.insert(session_id, session)
+    .Ok(line)
+}
+
+/// Checks that a caller owns a live session. The token is checked before the state, so a stranger cannot
+/// learn whether a session has ended.
+pub fn SessionStore.authorize(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str
+) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    let offered = std.crypto.sha256(caller_token)
+    if !std.crypto.ct_eq(offered, s.caller_hash) { return .Err(.UnauthorizedCaller) }
+    match s.state {
+        .Active => .Ok(()),
+        .IdleExpired => .Err(.SessionIdleExpired),
+        .Ended | .PanicStopped => .Err(.SessionEnded),
+    }
+}
+
+/// The live session with this label, for a command line that only knows the name.
+pub fn SessionStore.find_by_label(st: SessionStore, session_label: str) -> Option<str> {
+    for s in st.sessions.values_view() {
+        if s.state == .Active && s.context.session_label == session_label { return .Some(s.context.session_id.clone()) }
+    }
+    .None
+}
+
+/// Marks a session as active now.
+priv fn touch(mut st: SessionStore, session_id: str) needs { std.sys.Clock } {
+    let .Some(i) = st.sessions.index_of_str_opt(session_id) else { return }
+    let mono = mono_ms()
+    let wall = wall_ms()
+    st.sessions.with_value_mut(i) { mut s =>
+        s.context.last_activity_mono_ms = mono
+        s.last_activity_ms = wall
+    }
+}
+
+/// Default lifetime for a one-shot foreground or destructive confirmation grant.
+pub const DEFAULT_GRANT_TTL_MS: u64 = 30_000
+
+/// Mints a single-use, expiring foreground grant for an active session. Only the human-facing side of the
+/// daemon calls this; agents never reach it.
+pub fn SessionStore.grant_foreground_once(
+    mut st: SessionStore,
+    session_id: str,
+    ttl_ms: u64
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    match s.state {
+        .Active => {}
+        .IdleExpired => { return .Err(.SessionIdleExpired) }
+        .Ended | .PanicStopped => { return .Err(.SessionEnded) }
+    }
+    let m = s.context.manifest.clone()
+    if m.background_only { return .Err(.BackgroundOnlyViolation) }
+    let .Some(terms) = m.foreground_grant else { return .Err(.ForegroundGrantRequired) }
+    if !terms.enabled || terms.max_actions == 0 { return .Err(.ForegroundGrantRequired) }
+    let now = wall_ms()
+    let expires = now.saturating_add(ttl_ms)
+    if terms.expires_at_ms is .Some(until) {
+        if now >= until { return .Err(.ForegroundGrantExpired) }
+        expires = std.num.min(expires, until)
+    }
+    .Ok(st.tokens.issue_grant(session_id, .Foreground, "", true, expires))
+}
+
+/// Mints a single-use, expiring confirmation grant for one destructive action scope.
+pub fn SessionStore.grant_destructive_once(
+    mut st: SessionStore,
+    session_id: str,
+    scope: str,
+    ttl_ms: u64
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    match s.state {
+        .Active => {}
+        .IdleExpired => { return .Err(.SessionIdleExpired) }
+        .Ended | .PanicStopped => { return .Err(.SessionEnded) }
+    }
+    if !s.context.manifest.allow_destructive || scope.is_empty() {
+        return .Err(.DestructiveConfirmationRequired)
+    }
+    let expires = wall_ms().saturating_add(ttl_ms)
+    .Ok(st.tokens.issue_grant(session_id, .Destructive, scope, true, expires))
+}
+
+/// Ends a session on its owner's word.
+pub fn SessionStore.end_session(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str
+) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Clock } {
+    st.authorize(session_id, caller_token)?
+    let _ = close(mut st, session_id, .Ended)
+    .Ok(())
+}
+
+/// Stops everything now: every session, token, grant, and lease. It asks for no token, because the person
+/// at the keyboard must always be able to do this.
+pub fn SessionStore.panic_stop(mut st: SessionStore) -> PanicReport {
+    let stopped: u64 = 0
+    for i in 0..st.sessions.len() {
+        st.sessions.with_value_mut(i) { mut s =>
+            if s.state == .Active {
+                s.state = .PanicStopped
+                stopped += 1
+            }
+            s.context.secrets = []
+        }
+    }
+    PanicReport { sessions: stopped, tokens: st.tokens.revoke_all(), leases: st.leases.revoke_all() }
+}
+
+/// Every session this daemon knows, oldest first.
+pub fn SessionStore.list_sessions(mut st: SessionStore) -> Vec<SessionSummary> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let lines: Vec<SessionSummary> = []
+    for s in st.sessions.values_view() { lines.push(summary(s)) }
+    lines.sort_by { a, b => a.session_id.cmp(b.session_id) }
+    lines
+}
+
+/// The answer to `dracua ps`.
+pub fn handle_ps(mut st: SessionStore) -> Vec<SessionSummary> needs { std.sys.Clock } { st.list_sessions() }
+
+priv fn refused(
+    code: dracua.core.RefusalCode,
+    stage: dracua.core.FailureStage,
+    label: str,
+    session_id: str
+) -> dracua.core.ErrorEnvelope {
+    dracua.core.ErrorEnvelope { session_id: .Some(session_id.clone()), ..dracua.core.refusal_envelope(code, stage, label) }
+}
+
+/// The stage a snapshot or capture refusal belongs to.
+priv fn read_stage(code: dracua.core.RefusalCode) -> dracua.core.FailureStage {
+    match code {
+        .AppNotAllowlisted | .AppDenylisted | .UnsupportedSurface => .Policy,
+        .WindowChanged | .BoundsMismatch | .DisplayLayoutChanged => .WindowWatch,
+        _ => .Readback,
+    }
+}
+
+/// The answer to `dracua inspect`: one text snapshot with a fresh view token.
+pub fn handle_inspect(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    target: dracua.core.TargetSelector,
+    options: dracua.core.SnapshotOptions
+) -> Result<dracua.core.ViewSnapshot, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Displays
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused(code, .Policy, "", session_id)) }
+    touch(mut st, session_id)
+    let .Some(s) = st.sessions.get_view_str(session_id) else {
+        return .Err(refused(.UnknownSession, .Policy, "", session_id))
+    }
+    let label = s.context.session_label.clone()
+    provide { HostTicker } {
+        match dracua.core.take_snapshot(mut st.tokens, s.context, target, options) {
+            .Ok(view) => .Ok(view.clone()),
+            .Err(code) => .Err(refused(code, read_stage(code), label, session_id)),
+        }
+    }
+}
+
+/// The answer to `dracua capture`: one image of one window with a fresh capture token.
+pub fn handle_capture(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    target: dracua.core.TargetSelector,
+    max_image_edge: u64
+) -> Result<dracua.core.CaptureInfo, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Capture, dracua.core.Displays
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused(code, .Policy, "", session_id)) }
+    touch(mut st, session_id)
+    let .Some(s) = st.sessions.get_view_str(session_id) else {
+        return .Err(refused(.UnknownSession, .Policy, "", session_id))
+    }
+    let label = s.context.session_label.clone()
+    provide { HostTicker } {
+        match dracua.core.take_window_capture(mut st.tokens, s.context, target, max_image_edge) {
+            .Ok(image) => .Ok(image.clone()),
+            .Err(code) => .Err(refused(code, read_stage(code), label, session_id)),
+        }
+    }
+}
+
+/// The display of the window a call is bound to. It looks without spending anything, and finds the view or
+/// the image the same way the core will. `.None` means the core is about to refuse the call.
+priv fn call_display(
+    st: SessionStore,
+    session_id: str,
+    call: dracua.core.ActionCall
+) -> Option<str> needs { std.sys.Clock } {
+    let .Some(first) = call.steps.get_cloned(0) else { return .None }
+    let view_id = if call.view_id.is_some() { call.view_id.clone() } else { first.view_id.clone() }
+    if view_id.is_none() { if first.element_token is .Some(t) { view_id = dracua.core.view_id_of_element(t) } }
+    if view_id is .Some(id) {
+        return match st.tokens.peek_view(id, session_id, wall_ms()) {
+            .Ok(v) => .Some(v.window.display_id.clone()),
+            .Err(_) => .None,
+        }
+    }
+    let capture_id = if call.capture_id.is_some() { call.capture_id.clone() } else { first.capture_id.clone() }
+    let .Some(id) = capture_id else { return .None }
+    match st.tokens.peek_capture(id, session_id, wall_ms()) {
+        .Ok(c) => .Some(c.window.display_id.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// The answer to `dracua act`: one step or a batch, for the session's owner.
+///
+/// The core decides everything about the action. This adds what only the daemon knows: who is calling, what
+/// the session did before, and who holds the real cursor. A caller that is not the owner, or a cursor that
+/// is taken, gets an envelope. Every other answer is an `ActionResponse`.
+pub fn handle_act(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    call: dracua.core.ActionCall
+) -> Result<dracua.core.ActionResponse, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
+    dracua.core.Browser
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused(code, .Policy, "", session_id)) }
+    touch(mut st, session_id)
+    let .Some(found) = st.sessions.get_view_str(session_id) else {
+        return .Err(refused(.UnknownSession, .Policy, "", session_id))
+    }
+    let ctx = found.context.clone()
+    let display = call_display(st, session_id, call)
+
+    // Only a foreground step moves the real cursor. A background-only session is refused by policy instead,
+    // so a busy cursor never hides that answer.
+    let lease: Option<DesktopLease> = .None
+    let asks_foreground = false
+    for step in call.steps { if step.foreground_grant_id.is_some() { asks_foreground = true } }
+    if asks_foreground && !ctx.manifest.background_only {
+        if display is .Some(d) {
+            match st.leases.acquire_lease(d, session_id, ctx.session_label, DEFAULT_LEASE_MS) {
+                .Ok(got) => { lease = .Some(got.clone()) }
+                .Err(no) => { return .Err(refused(no.code, .Policy, ctx.session_label, session_id)) }
+            }
+        }
+    }
+
+    let answer = provide { HostTicker } { dracua.core.execute_batch(mut st.tokens, mut ctx, call) }
+
+    // What the call used up, and the secrets it brought, count from now on.
+    let wall = wall_ms()
+    if st.sessions.index_of_str_opt(session_id) is .Some(i) {
+        st.sessions.with_value_mut(i) { mut s =>
+            s.context = ctx.clone()
+            s.last_activity_ms = wall
+        }
+    }
+    if answer.refusal_code == .Some(.UserInterference) {
+        // The person has the display now, so nobody keeps its cursor, whichever session held it.
+        if display is .Some(d) { let _ = st.leases.revoke_on_user_interference(d) }
+    } else if lease is .Some(held) {
+        let _ = st.leases.release_lease(held)
+    }
+    .Ok(answer)
+}

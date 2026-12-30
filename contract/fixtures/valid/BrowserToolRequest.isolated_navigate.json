@@ -1,0 +1,11 @@
+{
+  "session_label": "frontend-qa",
+  "action": "navigate",
+  "url": "http://127.0.0.1:4173/index.html",
+  "profile_strategy": "isolated_new",
+  "headless": true,
+  "mute_audio": true,
+  "include_snapshot": true,
+  "include_screenshot": false,
+  "snapshot_format": "aria_yaml"
+}

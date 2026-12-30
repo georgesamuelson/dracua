@@ -1,0 +1,13 @@
+{
+  "expect_fail": {
+    "keyword": "dependentRequired",
+    "path": "/coord_space",
+    "reason": "Coordinate inputs on ActionStep require an explicit coord_space."
+  },
+  "data": {
+    "op": "click",
+    "x": 120,
+    "y": 48,
+    "capture_id": "cap_01j9dracua0001"
+  }
+}

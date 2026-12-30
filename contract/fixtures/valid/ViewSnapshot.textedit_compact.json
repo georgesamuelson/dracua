@@ -1,0 +1,98 @@
+{
+  "session_label": "frontend-qa",
+  "session_id": "sess_01j9dracua0001",
+  "view_id": "v1.fqa001.1.4821",
+  "view_generation": 1,
+  "ui_tree_revision": 4,
+  "display_generation": 1,
+  "captured_at_ms": 1798560000100,
+  "expires_at_ms": 1798560300100,
+  "pid": 4821,
+  "window_id": 912,
+  "app_bundle_id": "com.apple.TextEdit",
+  "window_title": "Untitled.txt",
+  "window_bounds": {
+    "x": -1280,
+    "y": 40,
+    "width": 840,
+    "height": 620,
+    "coord_space": "logical_screen",
+    "display_id": "display-left-1",
+    "scale_factor": 2,
+    "scale_x": 2,
+    "scale_y": 2
+  },
+  "display_id": "display-left-1",
+  "substrate": "host_desktop",
+  "surface_kind": "native_appkit",
+  "ax_coverage": 0.94,
+  "echo_risk": false,
+  "focus_element_id": 2,
+  "tree_format": "compact",
+  "tree_text": "[1] button \"Save\" enabled actions=[AXPress]\n[2] text_area \"Document\" focused",
+  "tree_chars": 76,
+  "truncated": false,
+  "budget": {
+    "node_budget": 150,
+    "depth_budget": 20,
+    "time_budget_ms": 100,
+    "nodes_visited": 24,
+    "nodes_pending": 0,
+    "elapsed_ms": 19
+  },
+  "screenshot_policy_applied": "auto",
+  "screenshot_reason": "ax_coverage_sufficient",
+  "elements": [
+    {
+      "element_token": "v1.fqa001.1.4821:1",
+      "element_id": 1,
+      "parent_id": 0,
+      "depth": 2,
+      "role": "AXButton",
+      "title": "Save",
+      "enabled": true,
+      "focused": false,
+      "interactive": true,
+      "bounds_known": true,
+      "bounds": {
+        "x": -520,
+        "y": 82,
+        "width": 64,
+        "height": 28,
+        "coord_space": "logical_screen",
+        "display_id": "display-left-1",
+        "scale_factor": 2
+      },
+      "echo_risk": false,
+      "actions": [
+        "AXPress"
+      ]
+    },
+    {
+      "element_token": "v1.fqa001.1.4821:2",
+      "element_id": 2,
+      "parent_id": 0,
+      "depth": 2,
+      "role": "AXTextArea",
+      "description": "Document",
+      "value": "Draft note",
+      "value_truncated": false,
+      "value_redacted": false,
+      "enabled": true,
+      "focused": true,
+      "interactive": true,
+      "bounds_known": true,
+      "bounds": {
+        "x": -1260,
+        "y": 120,
+        "width": 800,
+        "height": 520,
+        "coord_space": "logical_screen",
+        "display_id": "display-left-1",
+        "scale_factor": 2
+      },
+      "echo_risk": false,
+      "actions": []
+    }
+  ]
+}

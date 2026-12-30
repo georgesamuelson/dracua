@@ -1,0 +1,456 @@
+namespace dracua.cli
+
+// The command line. It reads arguments, calls the daemon's handlers, and prints what they answer. It holds
+// no policy: it never opens a session or builds an allowlist from its own flags, because then a flag would
+// grant itself permission.
+
+pub const VERSION: str = "0.1.0-dev"
+
+/// The command itself failed. Every other status is `dracua.core.outcome_exit_code` or 0.
+const EXIT_ERROR: u8 = 1
+
+const EXIT_OK: u8 = 0
+
+/// The most `--secret-stdin` reads.
+priv const MAX_SECRET_BYTES: u64 = 65_536
+
+/// Stands for the one JSON argument in a command's list of options.
+priv const BODY: str = "<json>"
+
+priv const USAGE: str = """
+    usage: dracua <command> [options]
+
+    commands:
+      doctor  [--json]
+              Report permissions, signing, and displays. It never raises a prompt.
+      ps      [--json]
+              List this process's sessions.
+      inspect --session <label> --app <bundle_id> [--window-id <id>]
+              [--screenshot never|auto|always] [--json]
+              Read one window as a short list of elements.
+      capture --session <label> --app <bundle_id> [--max-edge 1280] [--json]
+              Take a picture of one window. The image itself is in the JSON.
+      act     --session <label> '<step JSON>' [--secret-stdin] [--json]
+              Do one step, such as {"op":"ax_press","element_token":"..."}, and
+              report what a fresh read shows. --secret-stdin reads the text to
+              type from standard input, so it never appears in the arguments.
+              Nothing can open a session yet, so inspect, capture, and act are
+              refused.
+      version Print the version, the protocol, and the macOS ABI. Also --version.
+      help    Print this text. Also --help.
+
+    exit status: 0 ok or confirmed, 1 command error, 2 refused, 3 partial,
+                 4 unverifiable, 5 suspected no-op
+
+    """
+
+priv fn version_line(abi: i32) -> str {
+    "dracua $VERSION protocol=${dracua.core.PROTOCOL} macos_abi=$abi\n"
+}
+
+// ---------------------------------------------------------------- arguments
+
+/// The options a command was given. A missing one is `.None`.
+@derive(Eq, Show)
+priv struct Options {
+    session: Option<str> = .None
+    app: Option<str> = .None
+    window_id: Option<u64> = .None
+    screenshot: dracua.core.ScreenshotPolicy = .Never
+    max_edge: u64 = 1280
+    json: bool = false
+    secret_stdin: bool = false
+    body: Option<str> = .None
+}
+
+priv fn whole_number(flag: str, text: str) -> Result<u64, str> {
+    try { .Ok(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .Err("$flag needs a whole number"),
+    }
+}
+
+/// Reads the options after the command name. `allowed` lists the ones this command takes. The error text
+/// never quotes a value, because it may hold something private.
+priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
+    let o = Options {}
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        if !flag.starts_with("--") {
+            if !allowed.contains(BODY) || o.body.is_some() { return .Err("unexpected argument") }
+            o.body = .Some(flag)
+            i += 1
+            continue
+        }
+        if !allowed.contains(flag) { return .Err("an option this command does not take") }
+        if seen.contains(flag) { return .Err("$flag was given twice") }
+        seen.push(flag.clone())
+        i += 1
+        if flag == "--json" {
+            o.json = true
+            continue
+        }
+        if flag == "--secret-stdin" {
+            o.secret_stdin = true
+            continue
+        }
+        if i >= args.len() || args[i].starts_with("--") { return .Err("$flag needs a value") }
+        let value = args[i].clone()
+        i += 1
+        if flag == "--session" {
+            o.session = .Some(value)
+        } else if flag == "--app" {
+            o.app = .Some(value)
+        } else if flag == "--window-id" {
+            o.window_id = .Some(whole_number(flag, value)?)
+        } else if flag == "--max-edge" {
+            o.max_edge = whole_number(flag, value)?
+        } else {
+            let .Ok(policy) = try std.json.decode<dracua.core.ScreenshotPolicy>(std.json.encode(value)) else {
+                return .Err("--screenshot is never, auto, or always")
+            }
+            o.screenshot = policy
+        }
+    }
+    .Ok(o)
+}
+
+// ---------------------------------------------------------------- output
+
+priv fn command_error(verb: str, what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("dracua $verb: $what")
+    std.sys.Stdio.eprintln("Run 'dracua help' for usage.")
+    EXIT_ERROR
+}
+
+/// One JSON document and its line break.
+priv fn print_json(json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$json\n")?
+}
+
+/// Prints a refusal and returns its exit status. With `--json` the contract's error object goes to standard
+/// output, where a caller already reads its results.
+priv fn print_refusal(
+    e: dracua.core.ErrorEnvelope,
+    json: bool
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        print_json(std.json.encode(e.clone()))?
+    } else {
+        std.sys.Stdio.eprintln("refused: ${dracua.core.refusal_code_name(e.code)}")
+        std.sys.Stdio.eprintln(e.message)
+    }
+    dracua.core.outcome_exit_code(.Refused)
+}
+
+/// A number of points or a ratio without a needless ".0".
+priv fn short(n: f64) -> str {
+    let text = "$n"
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+priv fn yes_no(b: bool) -> str { if b { "available" } else { "not available" } }
+
+/// An enum's contract name, for a line a person reads.
+priv fn plain<T: std.Json>(value: T) -> str { std.json.encode(value).replace("\"", "") }
+
+priv fn display_line(d: dracua.core.DisplayInfo) -> str {
+    let b = d.bounds_points
+    let main = if d.is_main { " (main)" } else { "" }
+    let place = "${short(b.width)}x${short(b.height)} points at ${short(b.x)},${short(b.y)}"
+    "  ${d.display_id}$main: $place, ${d.pixel_width}x${d.pixel_height} pixels, scale ${short(d.scale_factor)}\n"
+}
+
+priv fn doctor_text(f: dracua.macos.DoctorFacts) -> str {
+    let out = version_line(f.abi_version)
+    out.push("accessibility:        ${plain(f.accessibility_scope)}\n")
+    out.push("screen recording:     ${plain(f.screen_recording)}\n")
+    out.push("direct capture:       ${plain(f.direct_capture)}\n")
+    out.push("code signing:         ${plain(f.codesign_kind)}\n")
+    out.push("bundle or signing id: ${std.json.encode(f.bundle_id.clone())}\n")
+    out.push("private event call:   ${yes_no(f.skylight_event_post)}\n")
+    out.push("public event call:    ${yes_no(f.cg_event_post_fallback)}\n")
+    out.push("virtual display:      ${yes_no(f.virtual_display_avail)}\n")
+    out.push("displays:             ${f.displays.len()}\n")
+    for d in f.displays { out.push(display_line(d)) }
+    out
+}
+
+priv fn sessions_text(lines: Vec<dracua.daemon.SessionSummary>) -> str {
+    if lines.is_empty() { return "no sessions\n" }
+    let out = "SESSION  STATE  MODE  BACKGROUND ONLY  ID\n"
+    for s in lines {
+        let limits = "${plain(s.state)}  ${plain(s.mode)}  ${if s.background_only { "yes" } else { "no" }}"
+        out.push("${s.session_label}  $limits  ${s.session_id}\n")
+    }
+    out
+}
+
+/// Text from an app is quoted as JSON, so it cannot send control codes to the terminal.
+priv fn view_text(v: dracua.core.ViewSnapshot) -> str {
+    let out = "window ${v.window_id} ${std.json.encode(v.window_title ?? "")}\nview_id ${v.view_id}\n"
+    if v.tree_text is .Some(tree) { if !tree.is_empty() { out.push("$tree\n") } }
+    if v.truncated { out.push("(partial: the window has more than this)\n") }
+    out
+}
+
+priv fn capture_text(c: dracua.core.CaptureInfo) -> str {
+    let ratio = "${c.pixel_to_logical_x} x ${c.pixel_to_logical_y} points per pixel"
+    "capture_id ${c.capture_id}\n${c.width}x${c.height} pixels, $ratio\nsha256 ${c.image_sha256}\nThe image is in the --json output.\n"
+}
+
+priv fn action_text(a: dracua.core.ActionResponse) -> str {
+    let out = "${plain(a.outcome)} (${dracua.core.rung_name(a.rung_used)})\n"
+    if a.refusal_code is .Some(code) { out.push("reason ${dracua.core.refusal_code_name(code)}\n") }
+    if a.escalation is .Some(hint) { out.push("${hint.reason}\n") }
+    for w in a.warnings { out.push("warning: $w\n") }
+    if a.new_view_id is .Some(id) { out.push("view_id $id\n") }
+    out
+}
+
+// ---------------------------------------------------------------- commands
+
+/// Prints what the probe found. The error is the shim's raw status.
+priv fn print_doctor(
+    found: Result<dracua.macos.DoctorFacts, i32>,
+    json: bool
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match found {
+        .Ok(facts) => {
+            if json { print_json(std.json.encode(facts))? } else { std.sys.Stdio.write_out(doctor_text(facts))? }
+            EXIT_OK
+        }
+        .Err(status) => command_error("doctor", "the macOS probe failed with status $status"),
+    }
+}
+
+priv fn ps(
+    o: Options,
+    mut store: dracua.daemon.SessionStore
+) -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let lines = dracua.daemon.handle_ps(mut store)
+    if o.json { print_json(std.json.encode(lines))? } else { std.sys.Stdio.write_out(sessions_text(lines))? }
+    EXIT_OK
+}
+
+/// Finds the live session a call belongs to. `body_label` is the label inside a JSON request, for the
+/// commands that take one. A different label there is refused.
+priv fn bind_session(
+    store: dracua.daemon.SessionStore,
+    flag_label: str,
+    body_label: Option<str>
+) -> Result<str, dracua.core.ErrorEnvelope> {
+    match dracua.mcp.validate_session_binding(flag_label, body_label) {
+        .Err(code) => .Err(dracua.core.refusal_envelope(code, .Policy, flag_label)),
+        .Ok(label) => {
+            let .Some(id) = store.find_by_label(label) else {
+                return .Err(dracua.core.refusal_envelope(.UnknownSession, .Policy, label))
+            }
+            .Ok(id)
+        }
+    }
+}
+
+priv fn window_target(app: str, window_id: Option<u64>) -> dracua.core.TargetSelector {
+    dracua.core.TargetSelector { kind: .Window, window_id: window_id, app_bundle_id: .Some(app.clone()) }
+}
+
+priv fn inspect(
+    o: Options,
+    mut store: dracua.daemon.SessionStore,
+    caller: str
+) -> u8 needs {
+    std.sys.Stdio, std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Displays
+} fails { std.sys.IoError } {
+    let .Some(label) = o.session else { return command_error("inspect", "--session is required") }
+    let .Some(app) = o.app else { return command_error("inspect", "--app is required") }
+    if o.screenshot != .Never {
+        std.sys.Stdio.eprintln("dracua inspect: text only for now, so no image is attached; use 'dracua capture'")
+    }
+    match bind_session(store, label, .None) {
+        .Err(e) => print_refusal(e, o.json)?,
+        .Ok(id) => {
+            let options = dracua.core.SnapshotOptions {}
+            match dracua.daemon.handle_inspect(mut store, id, caller, window_target(app, o.window_id), options) {
+                .Err(e) => print_refusal(e, o.json)?,
+                .Ok(view) => {
+                    if o.json { print_json(std.json.encode(view))? } else { std.sys.Stdio.write_out(view_text(view))? }
+                    EXIT_OK
+                }
+            }
+        }
+    }
+}
+
+priv fn capture(
+    o: Options,
+    mut store: dracua.daemon.SessionStore,
+    caller: str
+) -> u8 needs {
+    std.sys.Stdio, std.sys.Clock, dracua.core.Windows, dracua.core.Capture, dracua.core.Displays
+} fails { std.sys.IoError } {
+    let .Some(label) = o.session else { return command_error("capture", "--session is required") }
+    let .Some(app) = o.app else { return command_error("capture", "--app is required") }
+    match bind_session(store, label, .None) {
+        .Err(e) => print_refusal(e, o.json)?,
+        .Ok(id) => match dracua.daemon.handle_capture(mut store, id, caller, window_target(app, .None), o.max_edge) {
+            .Err(e) => print_refusal(e, o.json)?,
+            .Ok(image) => {
+                if o.json { print_json(std.json.encode(image))? } else { std.sys.Stdio.write_out(capture_text(image))? }
+                EXIT_OK
+            }
+        }
+    }
+}
+
+/// One step from the command line, and the session label it named, if any.
+priv struct StepBody {
+    step: dracua.core.ActionStep
+    session_label: Option<str>
+}
+
+/// Reads the step. It may carry a `session_label` beside the contract's own fields. The errors never quote
+/// the JSON, because it may hold something private.
+priv fn parse_step(json: str) -> Result<StepBody, str> {
+    let .Ok(whole) = try std.json.Value.parse(json) else { return .Err("the step is not JSON") }
+    let .Object { keys, values } = whole else { return .Err("the step is not a JSON object") }
+    let label: Option<str> = .None
+    let fields: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] == "session_label" {
+            let .Some(named) = values[i].as_str() else { return .Err("session_label is not text") }
+            if label.is_some() { return .Err("session_label was given twice") }
+            label = .Some(named)
+        } else {
+            fields.push("${std.json.encode(keys[i].clone())}:${values[i].encode()}")
+        }
+    }
+    let .Ok(step) = try std.json.decode<dracua.core.ActionStep>("{${std.text.join(fields, ",")}}") else {
+        return .Err("the step does not match the contract's ActionStep")
+    }
+    .Ok(StepBody { step: step, session_label: label })
+}
+
+/// Puts the text from standard input into a step that types or sets a value.
+priv fn fill_secret(
+    step: dracua.core.ActionStep
+) -> Result<dracua.core.ActionStep, str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if step.text.is_some() || step.value.is_some() || step.secret_ref.is_some() {
+        return .Err("--secret-stdin needs a step without text, value, or secret_ref")
+    }
+    let sets = step.op == .SetValue || step.op == .AxSetValue
+    if !sets && step.op != .Type { return .Err("--secret-stdin needs a step that types or sets a value") }
+    // One byte more than the limit, so a longer input is noticed and never cut short.
+    let raw = std.sys.Stdio.read_all_bytes(MAX_SECRET_BYTES + 1)?
+    if raw.len() > MAX_SECRET_BYTES { return .Err("the text on standard input is too long") }
+    let .Ok(text) = try raw.to_str() else { return .Err("the text on standard input is not UTF-8") }
+    // The line break that `echo` and a terminal add is not part of the text.
+    let kept: view str = if text.ends_with("\r\n") {
+        text[0..text.len() - 2]
+    } else if text.ends_with("\n") {
+        text[0..text.len() - 1]
+    } else {
+        text[0..text.len()]
+    }
+    if kept.is_empty() { return .Err("standard input held no text") }
+    let filled = dracua.core.ActionStep { secret: true, ..step.clone() }
+    if sets { filled.value = .Some(kept.to_owned()) } else { filled.text = .Some(kept.to_owned()) }
+    .Ok(filled)
+}
+
+priv fn act(
+    o: Options,
+    mut store: dracua.daemon.SessionStore,
+    caller: str
+) -> u8 needs {
+    std.sys.Stdio, std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input
+    dracua.core.Displays, dracua.core.Browser
+} fails { std.sys.IoError } {
+    let .Some(label) = o.session else { return command_error("act", "--session is required") }
+    let .Some(json) = o.body else { return command_error("act", "a step in JSON is required") }
+    let body = match parse_step(json) {
+        .Ok(b) => b.clone(),
+        .Err(what) => { return command_error("act", what) }
+    }
+    if body.step.secret && !o.secret_stdin {
+        return command_error("act", "a secret must come from standard input, with --secret-stdin")
+    }
+    let step = body.step.clone()
+    if o.secret_stdin {
+        match fill_secret(step)? {
+            .Ok(filled) => { step = filled.clone() }
+            .Err(what) => { return command_error("act", what) }
+        }
+    }
+    match bind_session(store, label, body.session_label) {
+        .Err(e) => print_refusal(e, o.json)?,
+        .Ok(id) => match dracua.daemon.handle_act(mut store, id, caller, dracua.core.ActionCall { steps: [step] }) {
+            .Err(e) => print_refusal(e, o.json)?,
+            .Ok(answer) => {
+                if o.json { print_json(std.json.encode(answer))? } else { std.sys.Stdio.write_out(action_text(answer))? }
+                dracua.core.outcome_exit_code(answer.outcome)
+            }
+        }
+    }
+}
+
+/// Runs one command and returns the process's exit status. `caller` proves who opened the sessions in
+/// `store`.
+priv fn run(
+    args: [str],
+    mut store: dracua.daemon.SessionStore,
+    caller: str
+) -> u8 needs {
+    std.sys.Stdio, std.sys.Clock, dracua.macos.Native
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    let verb = if args.len() == 0 { "help" } else { args[0].clone() }
+    let allowed: Vec<str> = if verb == "help" || verb == "--help" || verb == "version" || verb == "--version" {
+        []
+    } else if verb == "doctor" || verb == "ps" {
+        ["--json"]
+    } else if verb == "inspect" {
+        ["--session", "--app", "--window-id", "--screenshot", "--json"]
+    } else if verb == "capture" {
+        ["--session", "--app", "--max-edge", "--json"]
+    } else if verb == "act" {
+        ["--session", BODY, "--secret-stdin", "--json"]
+    } else {
+        std.sys.Stdio.eprintln("dracua: unknown command")
+        std.sys.Stdio.eprintln(USAGE)
+        return EXIT_ERROR
+    }
+    let from: u64 = if args.len() == 0 { 0 } else { 1 }
+    match parse_options(args[from..args.len()], allowed) {
+        .Err(what) => command_error(verb, what),
+        .Ok(o) => {
+            if verb == "doctor" { return print_doctor(dracua.macos.read_doctor(), o.json)? }
+            if verb == "ps" { return ps(o, mut store)? }
+            if verb == "inspect" { return inspect(o, mut store, caller)? }
+            if verb == "capture" { return capture(o, mut store, caller)? }
+            if verb == "act" { return act(o, mut store, caller)? }
+            let text = if verb.ends_with("version") { version_line(dracua.macos.Native.abi_version()) } else { USAGE.clone() }
+            std.sys.Stdio.write_out(text)?
+            EXIT_OK
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    try {
+        // Sessions live only as long as this process until the Phase 3 daemon keeps them.
+        let store = dracua.daemon.SessionStore.new(std.crypto.SipKey.random()?)
+        let caller = std.enc.hex_str(std.sys.Random.bytes(32)?)
+        provide { dracua.macos.Native } {
+            provide { dracua.macos.MacPlatform } { run(std.os.args(), mut store, caller)? }
+        }
+    } catch {
+        std.sys.IoError { .. } => EXIT_ERROR,
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("dracua: the system gave no random bytes")
+            EXIT_ERROR
+        }
+    }
+}

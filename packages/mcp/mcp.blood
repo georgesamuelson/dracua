@@ -1,0 +1,23 @@
+namespace dracua.mcp
+
+/// The whole MCP tool surface. Management commands stay in the CLI.
+pub fn tool_names() -> Vec<str> {
+    ["apps", "browser", "computer"]
+}
+
+/// The contract protocol this server forwards to the daemon.
+pub fn protocol() -> u32 {
+    dracua.daemon.protocol()
+}
+
+test "the server exposes exactly three tools" {
+    let names = tool_names()
+    assert names.len() == 3
+    assert names[0] == "apps"
+    assert names[1] == "browser"
+    assert names[2] == "computer"
+}
+
+test "the server and the core agree on the protocol" {
+    assert protocol() == dracua.core.PROTOCOL
+}

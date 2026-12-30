@@ -1,0 +1,256 @@
+namespace dracua.core
+
+// Turns one tree read into a compact, redacted `ViewSnapshot`, and one image into a `CaptureInfo`. Both
+// come with a single-use token.
+
+pub const MAX_VALUE_CHARS: u64 = 512
+
+/// How much of a window to read. The defaults are the ones in `ComputerToolRequest`.
+@derive(Copy, Eq, Show)
+pub struct SnapshotOptions {
+    pub node_budget: u64 = 150
+    pub depth_budget: u64 = 20
+    pub time_budget_ms: u64 = 100
+    pub max_chars: u64 = 8000
+    pub include_bounds: bool = false
+}
+
+/// The walk limits for a read, held inside the contract's ranges.
+pub fn SnapshotOptions.budget(o: SnapshotOptions) -> SnapshotBudget {
+    SnapshotBudget {
+        node_budget: std.num.clamp(o.node_budget, 1, 600)
+        depth_budget: std.num.clamp(o.depth_budget, 1, 64)
+        time_budget_ms: std.num.clamp(o.time_budget_ms, 1, 2000)
+        nodes_visited: 0
+        elapsed_ms: 0
+    }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// The first `limit` characters of a text, never half of one.
+priv fn clip(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let end: u64 = 0
+    let kept: u64 = 0
+    while end < s.len() && kept < limit {
+        end += 1
+        while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+        kept += 1
+    }
+    let head: view str = s[0..end]
+    head.to_owned()
+}
+
+/// `AXTextArea` becomes `text_area`.
+pub fn short_role(role: str) -> str {
+    let from: u64 = if role.starts_with("AX") { 2 } else { 0 }
+    let out = std.bytes.Bytes.new()
+    for i in from..role.len() {
+        let c = role.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            if i > from { out.push_byte('_') }
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? role.clone()
+}
+
+/// Whether an element holds a password. Its value is never read out.
+pub fn is_secure_field(e: UIElement) -> bool {
+    e.role == "AXSecureTextField" || e.subrole == .Some("AXSecureTextField")
+}
+
+priv fn hide(ctx: SessionContext, text: Option<str>) -> Option<str> {
+    if text is .Some(t) { .Some(ctx.redact(t)) } else { .None }
+}
+
+/// The form of an element that may leave the process.
+pub fn project_element(ctx: SessionContext, view_id: str, e: UIElement, include_bounds: bool) -> UIElement {
+    let value: Option<str> = .None
+    let clipped = e.value_truncated ?? false
+    let hidden = e.value_redacted ?? false
+    if is_secure_field(e) {
+        if e.value.is_some() { value = .Some(REDACTED.clone()) }
+        hidden = true
+    } else if e.value is .Some(raw) {
+        // Redact first, so clipping can never cut a secret into a piece that no longer matches.
+        let safe = ctx.redact(raw)
+        if safe != raw { hidden = true }
+        let short = clip(safe, MAX_VALUE_CHARS)
+        if short.len() < safe.len() { clipped = true }
+        value = .Some(short)
+    }
+    UIElement {
+        element_token: element_token_for(view_id, e.element_id)
+        title: hide(ctx, e.title)
+        description: hide(ctx, e.description)
+        help: hide(ctx, e.help)
+        placeholder: hide(ctx, e.placeholder)
+        value: value
+        value_truncated: if e.value.is_some() { .Some(clipped) } else { .None }
+        value_redacted: if e.value.is_some() || hidden { .Some(hidden) } else { .None }
+        bounds: if include_bounds { e.bounds.clone() } else { .None }
+        ..e.clone()
+    }
+}
+
+/// One line of the compact tree. Names and values are quoted as JSON, so text from an app cannot add a
+/// line of its own.
+pub fn element_line(e: UIElement) -> str {
+    let line = "[${e.element_id}] ${short_role(e.role)}"
+    let name = e.title ?? e.description ?? e.placeholder ?? ""
+    if !name.is_empty() { line.push(" ${std.json.encode(name)}") }
+    if e.value is .Some(v) { if !v.is_empty() { line.push(" value=${std.json.encode(v.clone())}") } }
+    if e.enabled is .Some(on) { line.push(if on { " enabled" } else { " disabled" }) }
+    if e.focused ?? false { line.push(" focused") }
+    if e.selected ?? false { line.push(" selected") }
+    if e.checked is .Some(state) { line.push(" ${check_state_name(state)}") }
+    if e.expanded is .Some(open) { line.push(if open { " expanded" } else { " collapsed" }) }
+    if !e.actions.is_empty() { line.push(" actions=[${std.text.join(e.actions, ",")}]") }
+    line
+}
+
+/// Checks that a window is still the one that was seen. A window that only moved is `window_changed`, as the
+/// contract's fixtures say. One that changed size is `bounds_mismatch`.
+pub fn watch_window(
+    seen: WindowMeta,
+    seen_generation: u64,
+    live: Option<WindowMeta>,
+    generation: u64
+) -> Result<(), RefusalCode> {
+    check_window(seen, seen_generation, live, generation)
+}
+
+/// Finds the window a request means. The allowlist is checked before anything else, so a refusal never
+/// says whether an app that is not allowed is running.
+pub fn resolve_target(
+    m: CapabilityManifest,
+    target: TargetSelector
+) -> Result<WindowMeta, RefusalCode> needs { Windows } {
+    if target.kind != .Window { return .Err(.UnsupportedSurface) }
+    if target.app_bundle_id is .Some(app) { check_app(m, app)? }
+    let found: Option<WindowMeta> = .None
+    if target.window_id is .Some(id) {
+        found = Windows.find(id)
+    } else {
+        for w in Windows.list_windows() {
+            let app_ok = target.app_bundle_id.is_none() || (target.app_bundle_id ?? "") == w.app_bundle_id
+            let pid_ok = target.pid.is_none() || target.pid == .Some(w.pid)
+            let named = target.app_bundle_id.is_some() || target.pid.is_some()
+            if found.is_none() && named && app_ok && pid_ok { found = .Some(w.clone()) }
+        }
+    }
+    let .Some(w) = found else { return .Err(.WindowChanged) }
+    check_app(m, w.app_bundle_id)?
+    if target.app_bundle_id is .Some(app) { if app != w.app_bundle_id { return .Err(.WindowChanged) } }
+    if target.pid is .Some(pid) { if pid != w.pid { return .Err(.WindowChanged) } }
+    .Ok(w)
+}
+
+/// Reads a window and returns it as text with a fresh `view_id`.
+pub fn take_snapshot(
+    mut r: TokenRegistry,
+    ctx: SessionContext,
+    target: TargetSelector,
+    options: SnapshotOptions
+) -> Result<ViewSnapshot, RefusalCode> needs { Ticker, Windows, Accessibility, Displays } {
+    let w = resolve_target(ctx.manifest, target)?
+    let generation = Displays.generation()
+    let tree = Accessibility.read_tree(w.window_id, options.budget())?
+    // The window must still be where it was, or the elements and the bounds would not belong together.
+    watch_window(w, generation, Windows.find(w.window_id), Displays.generation())?
+    let known = Windows.traits_of(w.window_id)
+    let now = Ticker.now()
+    let bound = r.issue_view(ctx.session_id, w, tree, generation, now.wall_ms)
+    let limit = std.num.min(std.num.clamp(options.max_chars, 500, 32000), ctx.manifest.max_snapshot_chars)
+    let text = ""
+    let used: u64 = 0
+    let shown: Vec<UIElement> = []
+    let cut = false
+    for e in tree.elements {
+        let safe = project_element(ctx, bound.view_id, e, options.include_bounds)
+        let line = element_line(safe)
+        let cost = char_count(line) + (if used == 0 { 0 } else { 1 })
+        if cut || used + cost > limit {
+            cut = true
+        } else {
+            if used > 0 { text.push("\n") }
+            text.push(line)
+            used += cost
+            shown.push(safe)
+        }
+    }
+    let serial = bound.view_id.split(".")
+    .Ok(ViewSnapshot {
+        session_label: ctx.session_label.clone()
+        session_id: ctx.session_id.clone()
+        view_id: bound.view_id.clone()
+        view_generation: std.num.parse_u64(serial[2]) ?? 1
+        ui_tree_revision: tree.revision
+        display_generation: .Some(generation)
+        captured_at_ms: now.wall_ms
+        expires_at_ms: .Some(bound.expires_at_ms)
+        pid: w.pid
+        window_id: w.window_id
+        app_bundle_id: .Some(w.app_bundle_id.clone())
+        window_title: .Some(ctx.redact(w.window_title))
+        window_bounds: .Some(w.window_bounds.clone())
+        display_id: .Some(w.display_id.clone())
+        substrate: .Some(ctx.manifest.execution_substrate)
+        surface_kind: known.surface_kind
+        ax_coverage: .Some(tree.ax_coverage)
+        echo_risk: .Some(surface_may_echo(known))
+        focus_element_id: tree.focus_element_id
+        tree_format: .Some(.Compact)
+        tree_text: .Some(text)
+        tree_chars: .Some(used)
+        truncated: tree.truncated || cut
+        truncation_reason: tree.truncation_reason
+        degraded_reason: if cut { .Some("max_chars") } else { .None }
+        budget: tree.budget
+        screenshot_policy_applied: .Some(.Never)
+        elements: shown
+    })
+}
+
+/// Captures one window and returns the image's facts with a fresh `capture_id`.
+pub fn take_window_capture(
+    mut r: TokenRegistry,
+    ctx: SessionContext,
+    target: TargetSelector,
+    max_edge: u64
+) -> Result<CaptureInfo, RefusalCode> needs { Ticker, Windows, Capture, Displays } {
+    let w = resolve_target(ctx.manifest, target)?
+    let generation = Displays.generation()
+    let edge = std.num.min(std.num.clamp(max_edge, 256, 2576), ctx.manifest.max_image_edge)
+    let frame = Capture.capture_window(w.window_id, edge)?
+    // A window that moved during the capture would make every pixel ratio wrong.
+    watch_window(w, generation, Windows.find(w.window_id), Displays.generation())?
+    if frame.width == 0 || frame.height == 0 { return .Err(.CaptureUnavailable) }
+    if w.window_bounds.width <= 0.0 || w.window_bounds.height <= 0.0 { return .Err(.CaptureUnavailable) }
+    let now = Ticker.now()
+    let bound = r.issue_capture(ctx.session_id, w, generation, frame, now.wall_ms)
+    .Ok(CaptureInfo {
+        capture_id: bound.capture_id.clone()
+        mime_type: frame.mime_type
+        width: frame.width
+        height: frame.height
+        original_width: if frame.original_width > 0 { .Some(frame.original_width) } else { .None }
+        original_height: if frame.original_height > 0 { .Some(frame.original_height) } else { .None }
+        captured_at_ms: now.wall_ms
+        window_geometry_at_capture: w.window_bounds.clone()
+        pixel_to_logical_x: bound.pixel_to_logical_x
+        pixel_to_logical_y: bound.pixel_to_logical_y
+        coord_space: .CapturePixels
+        image_sha256: frame.image_sha256.clone()
+        data_base64: frame.data_base64.clone()
+        file_path: frame.file_path.clone()
+    })
+}

@@ -1,0 +1,11 @@
+# Names that must not appear anywhere else in this repository (gate row X6-STALE-REFS).
+# One term per line. Matching ignores case and treats spaces, hyphens, and underscores alike.
+# Never add the bare three-letter field acronym: it is a generic term and part of our own name.
+cua-driver
+cua.ai
+cua ai, inc
+trycua
+com.trycua.driver
+hybrid-computer-use
+spaceo
+winpin

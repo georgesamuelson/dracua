@@ -1,0 +1,446 @@
+namespace dracua.core
+
+// Every enum value must encode to the same wire name its `*_name` function returns.
+
+test "SessionMode names match the wire" {
+    let all: Vec<SessionMode> = [
+        .Background
+        .LiveDesktop
+        .AttachedWindow
+        .Headless
+    ]
+    assert all.len() == 4
+    for v in all {
+        assert std.json.encode(v) == "\"${session_mode_name(v)}\""
+    }
+}
+
+test "ExecutionSubstrate names match the wire" {
+    let all: Vec<ExecutionSubstrate> = [
+        .HostDesktop
+        .VirtualDisplay
+        .SecondAquaSession
+        .HeadlessVm
+    ]
+    assert all.len() == 4
+    for v in all {
+        assert std.json.encode(v) == "\"${substrate_name(v)}\""
+    }
+}
+
+test "OutcomeStatus names match the wire" {
+    let all: Vec<OutcomeStatus> = [
+        .Confirmed
+        .Unverifiable
+        .SuspectedNoop
+        .Partial
+        .Refused
+    ]
+    assert all.len() == 5
+    for v in all {
+        assert std.json.encode(v) == "\"${outcome_name(v)}\""
+    }
+}
+
+test "SurfaceKind names match the wire" {
+    let all: Vec<SurfaceKind> = [
+        .NativeAppkit
+        .Electron
+        .Chromium
+        .Catalyst
+        .CanvasGpu
+        .UiaWin32
+        .UiaXaml
+        .UiaWpf
+        .AtspiGtk3
+        .AtspiGtk4
+        .AtspiQt
+        .Portal
+        .Sparse
+        .Unknown
+    ]
+    assert all.len() == 14
+    for v in all {
+        assert std.json.encode(v) == "\"${surface_kind_name(v)}\""
+    }
+}
+
+test "TrustScope names match the wire" {
+    let all: Vec<TrustScope> = [
+        .AllApps
+        .PerApp
+        .None
+        .NotApplicable
+    ]
+    assert all.len() == 4
+    for v in all {
+        assert std.json.encode(v) == "\"${trust_scope_name(v)}\""
+    }
+}
+
+test "FailureStage names match the wire" {
+    let all: Vec<FailureStage> = [
+        .Policy
+        .Token
+        .WindowWatch
+        .Dispatch
+        .Readback
+        .Budget
+    ]
+    assert all.len() == 6
+    for v in all {
+        assert std.json.encode(v) == "\"${failure_stage_name(v)}\""
+    }
+}
+
+test "Route names match the wire" {
+    let all: Vec<Route> = [
+        .AxAction
+        .AxValue
+        .MacosPidEvent
+        .CdpInput
+        .VirtualDisplay
+        .ForegroundHid
+        .UiaPattern
+        .Win32Message
+        .X11Xtest
+        .PortalEis
+        .PortalDbus
+    ]
+    assert all.len() == 11
+    for v in all {
+        assert std.json.encode(v) == "\"${route_name(v)}\""
+    }
+}
+
+test "DeliveryStatus names match the wire" {
+    let all: Vec<DeliveryStatus> = [
+        .Delivered
+        .NotDelivered
+        .Unknown
+    ]
+    assert all.len() == 3
+    for v in all {
+        assert std.json.encode(v) == "\"${delivery_name(v)}\""
+    }
+}
+
+test "CoordSpace names match the wire" {
+    let all: Vec<CoordSpace> = [
+        .LogicalScreen
+        .WindowLogical
+        .WindowRelative
+        .CapturePixels
+        .PhysicalPixels
+        .ViewportCss
+    ]
+    assert all.len() == 6
+    for v in all {
+        assert std.json.encode(v) == "\"${coord_space_name(v)}\""
+    }
+}
+
+test "ScreenshotPolicy names match the wire" {
+    let all: Vec<ScreenshotPolicy> = [
+        .Never
+        .Auto
+        .Always
+    ]
+    assert all.len() == 3
+    for v in all {
+        assert std.json.encode(v) == "\"${screenshot_policy_name(v)}\""
+    }
+}
+
+test "TrajectoryImagePolicy names match the wire" {
+    let all: Vec<TrajectoryImagePolicy> = [
+        .None
+        .RedactedOnly
+        .Full
+    ]
+    assert all.len() == 3
+    for v in all {
+        assert std.json.encode(v) == "\"${trajectory_image_policy_name(v)}\""
+    }
+}
+
+test "CheckState names match the wire" {
+    let all: Vec<CheckState> = [
+        .Unchecked
+        .Checked
+        .Mixed
+    ]
+    assert all.len() == 3
+    for v in all {
+        assert std.json.encode(v) == "\"${check_state_name(v)}\""
+    }
+}
+
+test "ActionOp names match the wire" {
+    let all: Vec<ActionOp> = [
+        .AxPress
+        .AxAction
+        .AxSetValue
+        .SetValue
+        .Click
+        .DoubleClick
+        .RightClick
+        .Drag
+        .Hover
+        .Select
+        .Type
+        .Key
+        .KeyCombo
+        .Scroll
+        .FocusWindow
+        .SetWindowFrame
+        .WaitForElement
+        .WaitForSettle
+        .WaitForWindow
+        .ReadElement
+        .Verify
+        .ClipboardRead
+        .ClipboardWrite
+    ]
+    assert all.len() == 23
+    for v in all {
+        assert std.json.encode(v) == "\"${action_op_name(v)}\""
+    }
+}
+
+test "RefusalCode names match the wire" {
+    let all: Vec<RefusalCode> = [
+        .StaleViewId
+        .StaleElementToken
+        .StaleRevision
+        .StaleCaptureId
+        .WindowChanged
+        .BoundsMismatch
+        .DisplayLayoutChanged
+        .InvalidCoordinates
+        .CoordinatesOutOfDisplay
+        .AppNotAllowlisted
+        .AppDenylisted
+        .BackgroundOnlyViolation
+        .ForegroundGrantRequired
+        .ForegroundGrantExpired
+        .ForegroundGrantConsumed
+        .ProfileGrantRequired
+        .RateLimitExceeded
+        .BatchLimitExceeded
+        .ScriptLimitExceeded
+        .LiveCursorLocked
+        .UnauthorizedCaller
+        .UnknownSession
+        .SessionEnded
+        .SessionIdleExpired
+        .SessionLabelMismatch
+        .PermissionMissing
+        .AxNotAuthorizedForTarget
+        .ScreenRecordingMissing
+        .DirectCaptureConsentRequired
+        .PortalGrantRequired
+        .AutomationConsentRequired
+        .BackgroundUnavailable
+        .UnsupportedSurface
+        .UnsupportedAction
+        .PointerReadingToolkit
+        .WindowNotKey
+        .FocusNotConfirmed
+        .WindowUnresponsive
+        .AxTreeUnavailable
+        .ScreenLocked
+        .DisplayAsleep
+        .CaptureUnavailable
+        .CaptureTimeout
+        .BrowserCdpUnavailable
+        .BrowserCdpConsentRequired
+        .BrowserEndpointMismatch
+        .UserInterference
+        .IntegrityLevelMismatch
+        .DestructiveConfirmationRequired
+        .RedactionFailed
+    ]
+    assert all.len() == 50
+    for v in all {
+        assert std.json.encode(v) == "\"${refusal_code_name(v)}\""
+    }
+}
+
+test "EscalationAction names match the wire" {
+    let all: Vec<EscalationAction> = [
+        .ReSnapshot
+        .EscalateRung
+        .SwitchToBrowserCdp
+        .UseVirtualDisplay
+        .RequestForegroundPermission
+        .RequestProfileGrant
+        .RequestPermissionGrant
+        .RequestHumanTakeover
+        .WaitForUser
+        .VerifyPostcondition
+        .Abort
+    ]
+    assert all.len() == 11
+    for v in all {
+        assert std.json.encode(v) == "\"${escalation_action_name(v)}\""
+    }
+}
+
+test "ToolName names match the wire" {
+    let all: Vec<ToolName> = [
+        .Apps
+        .Browser
+        .Computer
+    ]
+    assert all.len() == 3
+    for v in all {
+        assert std.json.encode(v) == "\"${tool_name_name(v)}\""
+    }
+}
+
+test "EvidenceKind names match the wire" {
+    let all: Vec<EvidenceKind> = [
+        .AxDiff
+        .DomDiff
+        .ValueReadback
+        .SelectionReadback
+        .WindowGeometry
+        .FileSystem
+        .Clipboard
+        .DispatchOnly
+        .None
+    ]
+    assert all.len() == 9
+    for v in all {
+        assert std.json.encode(v) == "\"${evidence_kind_name(v)}\""
+    }
+}
+
+test "PermissionState names match the wire" {
+    let all: Vec<PermissionState> = [
+        .Granted
+        .Denied
+        .NotDetermined
+        .NotApplicable
+    ]
+    assert all.len() == 4
+    for v in all {
+        assert std.json.encode(v) == "\"${permission_state_name(v)}\""
+    }
+}
+
+test "DirectCaptureState names match the wire" {
+    let all: Vec<DirectCaptureState> = [
+        .Granted
+        .Required
+        .Denied
+        .NotDetermined
+        .NotApplicable
+    ]
+    assert all.len() == 5
+    for v in all {
+        assert std.json.encode(v) == "\"${direct_capture_state_name(v)}\""
+    }
+}
+
+test "PortalGrantState names match the wire" {
+    let all: Vec<PortalGrantState> = [
+        .Granted
+        .Required
+        .Denied
+        .NotApplicable
+    ]
+    assert all.len() == 4
+    for v in all {
+        assert std.json.encode(v) == "\"${portal_grant_state_name(v)}\""
+    }
+}
+
+test "CodesignKind names match the wire" {
+    let all: Vec<CodesignKind> = [
+        .DeveloperId
+        .CertificateLeaf
+        .Cdhash
+        .Unsigned
+        .Unknown
+    ]
+    assert all.len() == 5
+    for v in all {
+        assert std.json.encode(v) == "\"${codesign_kind_name(v)}\""
+    }
+}
+
+test "ImageMimeType names match the wire" {
+    let all: Vec<ImageMimeType> = [
+        .ImageJpeg
+        .ImageWebp
+        .ImagePng
+    ]
+    assert all.len() == 3
+    for v in all {
+        assert std.json.encode(v) == "\"${image_mime_type_name(v)}\""
+    }
+}
+
+test "TreeFormat names match the wire" {
+    let all: Vec<TreeFormat> = [
+        .Compact
+        .Json
+    ]
+    assert all.len() == 2
+    for v in all {
+        assert std.json.encode(v) == "\"${tree_format_name(v)}\""
+    }
+}
+
+test "TruncationReason names match the wire" {
+    let all: Vec<TruncationReason> = [
+        .NodeBudget
+        .DepthBudget
+        .TimeBudget
+        .AppUnresponsive
+        .AxUnresolved
+        .ScreenLocked
+    ]
+    assert all.len() == 6
+    for v in all {
+        assert std.json.encode(v) == "\"${truncation_reason_name(v)}\""
+    }
+}
+
+test "MouseButton names match the wire" {
+    let all: Vec<MouseButton> = [
+        .Left
+        .Right
+        .Middle
+    ]
+    assert all.len() == 3
+    for v in all {
+        assert std.json.encode(v) == "\"${mouse_button_name(v)}\""
+    }
+}
+
+test "Modifier names match the wire" {
+    let all: Vec<Modifier> = [
+        .Cmd
+        .Shift
+        .Option
+        .Ctrl
+    ]
+    assert all.len() == 4
+    for v in all {
+        assert std.json.encode(v) == "\"${modifier_name(v)}\""
+    }
+}
+
+test "TargetKind names match the wire" {
+    let all: Vec<TargetKind> = [
+        .Window
+        .Desktop
+    ]
+    assert all.len() == 2
+    for v in all {
+        assert std.json.encode(v) == "\"${target_kind_name(v)}\""
+    }
+}

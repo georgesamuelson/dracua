@@ -1,0 +1,44 @@
+namespace dracua.core
+
+/// The part of a session the core needs to act: its manifest, its recent activity, and the secrets it was
+/// given. The daemon owns the rest.
+pub struct SessionContext {
+    pub session_label: str
+    pub session_id: str
+    pub manifest: CapabilityManifest
+    pub last_activity_mono_ms: u64
+    /// When each recent action was sent, oldest first, on the monotonic clock.
+    pub action_times: Vec<u64> = []
+    /// Values to hide everywhere. They live in memory only.
+    pub secrets: Vec<str> = []
+}
+
+priv const MINUTE_MS: u64 = 60_000
+
+/// The usage policy checks, as of `mono_ms`.
+pub fn SessionContext.usage(c: SessionContext, mono_ms: u64) -> SessionUsage {
+    let recent: u64 = 0
+    for t in c.action_times { if mono_ms.saturating_sub(t) < MINUTE_MS { recent += 1 } }
+    SessionUsage {
+        session_id: c.session_id.clone()
+        idle_ms: mono_ms.saturating_sub(c.last_activity_mono_ms)
+        actions_last_minute: recent
+    }
+}
+
+/// Counts one action against the rate limit and marks the session as active.
+pub fn SessionContext.record_action(mut c: SessionContext, mono_ms: u64) {
+    c.action_times.retain { t => mono_ms.saturating_sub(t) < MINUTE_MS }
+    c.action_times.push(mono_ms)
+    c.last_activity_mono_ms = mono_ms
+}
+
+/// Remembers a value to hide from now on.
+pub fn SessionContext.remember_secret(mut c: SessionContext, value: str) {
+    if !value.is_empty() && !c.secrets.contains(value) { c.secrets.push(value.clone()) }
+}
+
+/// Hides what this session must not show. Registered secrets are hidden even when `redact_secrets` is off.
+pub fn SessionContext.redact(c: SessionContext, text: str) -> str {
+    if c.manifest.redact_secrets { redact_text(text, c.secrets) } else { redact_registered(text, c.secrets) }
+}

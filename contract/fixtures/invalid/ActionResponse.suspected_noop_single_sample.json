@@ -1,0 +1,35 @@
+{
+  "expect_fail": {
+    "keyword": "minimum",
+    "path": "/evidence/stable_samples",
+    "reason": "Outcome suspected_noop requires at least two stable samples in evidence."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "session_id": "sess_01j9dracua0001",
+    "outcome": "suspected_noop",
+    "rung_used": "rung1_accessibility",
+    "route": "ax_action",
+    "duration_ms": 34,
+    "evidence": {
+      "kind": "ax_diff",
+      "trustworthy": false,
+      "changed": false,
+      "stable_samples": 1,
+      "surface_kind": "native_appkit"
+    },
+    "delivery_receipt": {
+      "route": "ax_action",
+      "delivered": "delivered",
+      "events_sent": 1
+    },
+    "escalation": {
+      "recommended_action": "escalate_rung",
+      "reason": "The element did not change after delivery.",
+      "requires_authorization": false,
+      "retryable": false
+    },
+    "safe_to_retry": false,
+    "redacted": false
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "session_label": "frontend-qa",
+  "action": "windows",
+  "bundle_id": "com.apple.TextEdit",
+  "include_offscreen": false
+}

@@ -1,0 +1,771 @@
+namespace dracua.core
+
+// The whole pipeline on a desktop that exists only in memory. `FakeWorld.sent` lists everything that went
+// out, so a refusal is only believed when that list is empty.
+
+priv fn ladder_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"ladder-test-seed"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+priv fn registry() -> TokenRegistry { TokenRegistry.new(ladder_key()) }
+
+priv fn context_for(manifest: CapabilityManifest) -> SessionContext {
+    SessionContext {
+        session_label: "qa", session_id: "s1", manifest: manifest.clone(), last_activity_mono_ms: 5_000
+    }
+}
+
+priv fn context() -> SessionContext { context_for(fake_manifest("qa")) }
+
+priv fn the_window() -> TargetSelector { TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) } }
+
+/// Takes a snapshot and returns its view id.
+priv fn look(
+    mut r: TokenRegistry,
+    ctx: SessionContext
+) -> Option<str> needs { Ticker, Windows, Accessibility, Displays } {
+    match take_snapshot(mut r, ctx, the_window(), SnapshotOptions {}) {
+        .Ok(view) => .Some(view.view_id.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn on(op: ActionOp, element_id: u64) -> ActionStep { ActionStep { op: op, element_id: .Some(element_id) } }
+
+priv fn put(element_id: u64, value: str) -> ActionStep {
+    ActionStep { value: .Some(value.clone()), ..on(.SetValue, element_id) }
+}
+
+priv fn check_wrap() -> FakeStep { FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } } }
+
+priv fn world_with(script: Vec<FakeStep>) -> FakeWorld { FakeWorld { script: script.clone(), ..fake_textedit() } }
+
+priv fn world_on(known: SurfaceTraits, script: Vec<FakeStep>) -> FakeWorld {
+    let w = world_with(script)
+    w.traits_known = known
+    if w.window is .Some(old) { w.window = .Some(WindowMeta { surface_kind: known.surface_kind, ..old.clone() }) }
+    w
+}
+
+/// Rules that hold for every response, whatever happened.
+priv fn assert_honest(a: ActionResponse) {
+    assert (try check_response(a)).is_ok()
+    if a.outcome == .Confirmed { assert a.evidence.trustworthy && a.evidence.changed }
+    if a.outcome != .Confirmed { assert a.escalation.is_some() }
+    if a.safe_to_retry { assert a.outcome == .Refused }
+}
+
+// ---------------------------------------------------------------- choosing a rung
+
+test "a native element with an action uses accessibility" {
+    let known = SurfaceTraits { surface_kind: .NativeAppkit, accepts_background_events: true }
+    let button = fake_element(1, "AXButton", "Save", ["AXPress"])
+    assert select_rung(on(.Click, 1), .Some(button.clone()), known, fake_manifest("qa")) == .Ok(.Accessibility)
+    assert select_rung(on(.AxPress, 1), .Some(button.clone()), known, fake_manifest("qa")) == .Ok(.Accessibility)
+    // With no action to press, a background event is next.
+    let canvas = fake_element(5, "AXGroup", "Canvas", [])
+    assert select_rung(on(.Click, 5), .Some(canvas.clone()), known, fake_manifest("qa")) == .Ok(.BackgroundPixel)
+}
+
+test "web content uses the browser channel when there is one, and never background events" {
+    let button = fake_element(1, "AXButton", "Save", ["AXPress"])
+    let plain = fake_element(5, "AXGroup", "Canvas", [])
+    for kind in [SurfaceKind.Chromium, SurfaceKind.Electron] {
+        let open = SurfaceTraits { surface_kind: kind, browser_channel: true, accepts_background_events: true }
+        assert select_rung(on(.Click, 1), .Some(button.clone()), open, fake_manifest("qa")) == .Ok(.BrowserCdp)
+        let closed = SurfaceTraits { browser_channel: false, ..open }
+        assert select_rung(on(.Click, 1), .Some(button.clone()), closed, fake_manifest("qa")) == .Ok(.Accessibility)
+        assert select_rung(on(.Click, 5), .Some(plain.clone()), closed, fake_manifest("qa"))
+            == .Err(RungRefusal { code: .BrowserCdpUnavailable, rung: .BrowserCdp })
+    }
+}
+
+test "a toolkit that reads the pointer, or draws its own canvas, never slides into the foreground" {
+    let canvas = fake_element(5, "AXGroup", "Canvas", [])
+    let pointer = SurfaceTraits { surface_kind: .NativeAppkit, pointer_reading: true, accepts_background_events: true }
+    assert select_rung(on(.Click, 5), .Some(canvas.clone()), pointer, fake_manifest("qa"))
+        == .Err(RungRefusal { code: .PointerReadingToolkit, rung: .BackgroundPixel })
+    let gpu = SurfaceTraits { surface_kind: .CanvasGpu, accepts_background_events: true }
+    assert select_rung(on(.Click, 5), .Some(canvas.clone()), gpu, fake_manifest("qa"))
+        == .Err(RungRefusal { code: .BackgroundOnlyViolation, rung: .ForegroundHid })
+    let open = CapabilityManifest { background_only: false, rung_ceiling: .ForegroundHid, ..fake_manifest("qa") }
+    assert select_rung(on(.Click, 5), .Some(canvas.clone()), gpu, open)
+        == .Err(RungRefusal { code: .ForegroundGrantRequired, rung: .ForegroundHid })
+    // Accessibility still works on either one.
+    let button = fake_element(1, "AXButton", "Save", ["AXPress"])
+    assert select_rung(on(.Click, 1), .Some(button.clone()), pointer, fake_manifest("qa")) == .Ok(.Accessibility)
+}
+
+// ---------------------------------------------------------------- the five outcomes
+
+test "a press that shows in a fresh read is confirmed, and its view works once" {
+    provide { FakeDesktop.Memory(world_with([check_wrap()])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.rung_used == .Accessibility
+        assert a.evidence.kind == .AxDiff
+        assert a.new_view_id.is_some()
+        assert a.new_view_id != view
+        assert a.evidence.fresh_view_id == a.new_view_id
+        assert FakeDesktop.load().sent == ["ax 912:3 AXPress"]
+
+        let again = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert again.outcome == .Refused
+        assert again.refusal_code == .Some(.StaleViewId)
+        assert FakeDesktop.load().sent.len() == 1
+        // The fresh view carries on from there.
+        assert execute_step(mut r, mut ctx, a.new_view_id, on(.AxPress, 3)).outcome == .SuspectedNoop
+    }
+}
+
+test "an ignored press is a suspected no-op only after two matching reads" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert a.evidence.stable_samples == .Some(2)
+        assert !a.evidence.changed
+        // One read for the view, one before the press, and two after it.
+        assert FakeDesktop.load().reads == 4
+        assert !a.safe_to_retry
+    }
+}
+
+test "two reads that disagree prove nothing" {
+    let w = fake_textedit()
+    w.tree.elements.push(fake_element(6, "AXProgressIndicator", "Busy", []))
+    w.timeline = [FakeTiming { read: 4, effect: .SetValue { element_id: 6, value: "50" } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "a value that reads back is proof on a native field and never on one that may echo" {
+    let echo: FakeStep = FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }
+    let native = SurfaceTraits { surface_kind: .NativeAppkit, accepts_background_events: true }
+    let cases: Vec<(SurfaceTraits, OutcomeStatus)> = [
+        (native, .Confirmed)
+        (SurfaceTraits { echo_risk: true, ..native }, .Unverifiable)
+        (SurfaceTraits { surface_kind: .Catalyst }, .Unverifiable)
+        (SurfaceTraits { surface_kind: .Electron }, .Unverifiable)
+    ]
+    for c in cases {
+        provide { FakeDesktop.Memory(world_on(c.0, [echo.clone()])), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, put(2, "hello"))
+            assert_honest(a)
+            assert a.outcome == c.1
+            assert a.evidence.changed
+            assert a.evidence.kind == .ValueReadback
+            assert FakeDesktop.load().sent == ["value 912:2 hello"]
+        }
+    }
+}
+
+test "an element's own echo risk counts too, and so does a value that landed wrong" {
+    let w = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }])
+    for e in mut w.tree.elements { if e.element_id == 2 { e.echo_risk = true } }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        assert execute_step(mut r, mut ctx, view, put(2, "hello")).outcome == .Unverifiable
+    }
+    let wrong = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hel" } }])
+    provide { FakeDesktop.Memory(wrong), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        assert execute_step(mut r, mut ctx, view, put(2, "hello")).outcome == .Unverifiable
+    }
+}
+
+test "a window that moves in the middle of a batch stops it with a partial result" {
+    let w = world_with([check_wrap()])
+    // Read 1 is the view, 2 and 3 surround the first step, and 4 opens the second.
+    w.timeline = [FakeTiming { read: 4, effect: .MoveWindow { dx: 40.0, dy: 0.0 } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_batch(mut r, mut ctx, ActionCall {
+            steps: [on(.AxPress, 3), put(2, "never sent"), on(.AxPress, 1)], view_id: view
+        })
+        assert_honest(a)
+        assert a.outcome == .Partial
+        assert a.completed_steps == .Some(1)
+        assert a.failed_step_index == .Some(1)
+        assert a.total_steps == .Some(3)
+        assert a.failed_step_outcome == .Some(.Refused)
+        assert a.step_results.len() == 2
+        assert a.step_results[0].ok
+        assert a.step_results[0].outcome == .Confirmed
+        assert !a.step_results[1].ok
+        // The same answer as contract/fixtures/valid/ActionResponse.partial_batch.json.
+        assert a.refusal_code == .Some(.WindowChanged)
+        assert a.step_results[1].refusal_code == .Some(.WindowChanged)
+        assert a.failure_stage == .Some(.WindowWatch)
+        assert a.new_view_id.is_some()
+        assert FakeDesktop.load().sent == ["ax 912:3 AXPress"]
+    }
+}
+
+test "a moved window, a resized window, and a changed display layout each have their own refusal" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let w = FakeDesktop.load()
+        w.apply(.MoveWindow { dx: 0.0, dy: 25.0 })
+        FakeDesktop.store(w)
+        let moved = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert moved.outcome == .Refused
+        assert moved.refusal_code == .Some(.WindowChanged)
+        assert moved.failure_stage == .Some(.WindowWatch)
+
+        view = look(mut r, ctx)
+        w = FakeDesktop.load()
+        if w.window is .Some(old) {
+            w.window = .Some(WindowMeta {
+                window_bounds: NormalizedRect { width: 500.0, ..old.window_bounds.clone() }, ..old.clone()
+            })
+        }
+        FakeDesktop.store(w)
+        assert execute_step(mut r, mut ctx, view, on(.AxPress, 1)).refusal_code == .Some(.BoundsMismatch)
+
+        view = look(mut r, ctx)
+        w = FakeDesktop.load()
+        w.apply(.ChangeDisplays)
+        FakeDesktop.store(w)
+        assert execute_step(mut r, mut ctx, view, on(.AxPress, 1)).refusal_code == .Some(.DisplayLayoutChanged)
+
+        view = look(mut r, ctx)
+        w = FakeDesktop.load()
+        w.apply(.ReplaceApp { pid: 77 })
+        FakeDesktop.store(w)
+        assert execute_step(mut r, mut ctx, view, on(.AxPress, 1)).refusal_code == .Some(.WindowChanged)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "a point outside the window is a bounds mismatch" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let far = ActionStep { op: .Click, x: .Some(900.0), y: .Some(10.0), coord_space: .Some(.WindowLogical) }
+        let a = execute_step(mut r, mut ctx, view, far)
+        assert a.refusal_code == .Some(.BoundsMismatch)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "what the transport says decides between refused, unverifiable, and confirmed" {
+    let cases: Vec<(FakeStep, OutcomeStatus)> = [
+        (FakeStep { delivered: .NotDelivered, refusal: .Some(.WindowUnresponsive) }, .Refused)
+        (FakeStep { delivered: .Unknown }, .Unverifiable)
+        // A dropped connection leaves even a visible change unproven.
+        (FakeStep { delivered: .Unknown, ..check_wrap() }, .Unverifiable)
+        (FakeStep { effect: .CloseWindow }, .Confirmed)
+        (FakeStep { effect: .LoseTree { code: .AxTreeUnavailable } }, .Unverifiable)
+    ]
+    for c in cases {
+        provide { FakeDesktop.Memory(world_with([c.0.clone()])), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+            assert_honest(a)
+            assert a.outcome == c.1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- a person takes over
+
+test "a person who touches the window before the send stops it" {
+    let w = fake_textedit()
+    w.timeline = [FakeTiming { read: 2, effect: .UserTouches }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.UserInterference)
+        assert a.safe_to_retry
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "a person who takes over during the send keeps the app they chose" {
+    for effect in [FakeEffect.UserSwitchesTo { pid: 77 }, FakeEffect.UserTouches] {
+        let w = world_with([FakeStep { effect: effect.clone() }])
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_batch(mut r, mut ctx, ActionCall { steps: [on(.AxPress, 3), on(.AxPress, 1)], view_id: view.clone() })
+            assert_honest(a)
+            assert a.outcome == .Unverifiable
+            assert a.refusal_code == .Some(.UserInterference)
+            assert !a.safe_to_retry
+            let .Some(receipt) = a.delivery_receipt else { fail std.NotFound {} }
+            assert receipt.user_interference == .Some(true)
+            assert receipt.restored_frontmost == .Some(false)
+            let after = FakeDesktop.load()
+            assert after.sent.len() == 1
+            // Nothing was read after the takeover, and nobody was switched back.
+            assert after.reads == 2
+            assert after.frontmost_pid == (if effect == .UserTouches { .Some(1) } else { .Some(77) })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- policy, in the pipeline
+
+test "each policy refusal sends nothing" {
+    let base = fake_manifest("qa")
+    let cases: Vec<(CapabilityManifest, ActionStep, RefusalCode)> = [
+        (base.clone(), on(.AxPress, 4), .DestructiveConfirmationRequired)
+        (base.clone(), ActionStep { secret_ref: .Some("vault-item"), ..on(.SetValue, 2) }, .UnsupportedAction)
+        (base.clone(), ActionStep { expect: [VerifyPredicate { exists: .Some(true) }], ..on(.AxPress, 3) }, .UnsupportedAction)
+        (base.clone(), ActionStep { view_id: .Some("v1.other.1.1"), ..on(.AxPress, 3) }, .StaleViewId)
+        (base.clone(), on(.FocusWindow, 1), .BackgroundOnlyViolation)
+    ]
+    for c in cases {
+        provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+            let r = registry()
+            let ctx = context_for(c.0)
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, c.1)
+            assert_honest(a)
+            assert a.outcome == .Refused
+            assert a.refusal_code == .Some(c.2)
+            assert FakeDesktop.load().sent.is_empty()
+        }
+    }
+}
+
+test "a made-up grant never opens the foreground" {
+    let gpu = SurfaceTraits { surface_kind: .CanvasGpu }
+    let open = CapabilityManifest {
+        background_only: false
+        rung_ceiling: .ForegroundHid
+        foreground_grant: .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: true })
+        ..fake_manifest("qa")
+    }
+    provide { FakeDesktop.Memory(world_on(gpu, [])), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(open)
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { foreground_grant_id: .Some("made-up"), ..on(.Click, 5) })
+        assert a.refusal_code == .Some(.ForegroundGrantRequired)
+        assert a.rung_used == .ForegroundHid
+        assert FakeDesktop.load().sent.is_empty()
+        assert FakeDesktop.load().frontmost_pid == .Some(1)
+    }
+}
+
+test "a one-shot foreground grant succeeds once, then refuses reuse and expiry" {
+    let gpu = SurfaceTraits { surface_kind: .CanvasGpu }
+    let open = CapabilityManifest {
+        background_only: false
+        rung_ceiling: .ForegroundHid
+        foreground_grant: .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: true })
+        ..fake_manifest("qa")
+    }
+    let mark = FakeStep { effect: .AddElement { element: fake_element(9, "AXStaticText", "Mark", []) } }
+    provide { FakeDesktop.Memory(world_on(gpu, [mark])), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(open)
+        let now = FakeDesktop.load().now.wall_ms
+        let grant_id = r.issue_grant("s1", .Foreground, "", true, now + 10_000)
+
+        let view = look(mut r, ctx)
+        let step = ActionStep { foreground_grant_id: .Some(grant_id.clone()), ..on(.Click, 5) }
+        let first = execute_step(mut r, mut ctx, view, step.clone())
+        assert_honest(first)
+        assert first.outcome == .Confirmed
+        assert first.rung_used == .ForegroundHid
+        assert FakeDesktop.load().sent.len() == 1
+        assert FakeDesktop.load().sent[0].starts_with("foreground 4821:912 ")
+
+        // Reusing the consumed grant on a fresh view is refused with foreground_grant_consumed.
+        let second = execute_step(mut r, mut ctx, first.new_view_id, step)
+        assert_honest(second)
+        assert second.outcome == .Refused
+        assert second.refusal_code == .Some(.ForegroundGrantConsumed)
+        assert FakeDesktop.load().sent.len() == 1
+
+        // An expired foreground grant is refused with foreground_grant_expired.
+        let expired_id = r.issue_grant("s1", .Foreground, "", true, now + 5_000)
+        let w = FakeDesktop.load()
+        w.now = Now { wall_ms: now + 5_000, mono_ms: w.now.mono_ms + 5_000 }
+        FakeDesktop.store(w)
+        let fresh = look(mut r, ctx)
+        let expired = execute_step(
+            mut r, mut ctx, fresh, ActionStep { foreground_grant_id: .Some(expired_id), ..on(.Click, 5) }
+        )
+        assert_honest(expired)
+        assert expired.outcome == .Refused
+        assert expired.refusal_code == .Some(.ForegroundGrantExpired)
+        assert FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "a grant that expires during the pre-action tree read is refused and stays unspent" {
+    let gpu = SurfaceTraits { surface_kind: .CanvasGpu }
+    let open = CapabilityManifest {
+        background_only: false
+        rung_ceiling: .ForegroundHid
+        foreground_grant: .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: true })
+        ..fake_manifest("qa")
+    }
+    let w = world_on(gpu, [])
+    // Read 1 is take_snapshot; read 2 is Accessibility.read_tree inside run_step.
+    w.timeline = [FakeTiming { read: 2, effect: .AdvanceClock { ms: 10_000 } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(open)
+        let now = FakeDesktop.load().now.wall_ms
+        let grant_id = r.issue_grant("s1", .Foreground, "", true, now + 5_000)
+        let view = look(mut r, ctx)
+        let a = execute_step(
+            mut r, mut ctx, view, ActionStep { foreground_grant_id: .Some(grant_id.clone()), ..on(.Click, 5) }
+        )
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.ForegroundGrantExpired)
+        let .Some(g) = r.peek_grant(grant_id) else { fail std.NotFound {} }
+        assert !g.consumed
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "a destructive press is refused without confirmation, confirmed once with a grant, and refused on reuse" {
+    let allow_del = CapabilityManifest { allow_destructive: true, ..fake_manifest("qa") }
+    let remove_doc = FakeStep { effect: .RemoveElement { element_id: 2 } }
+    provide { FakeDesktop.Memory(world_with([remove_doc])), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(allow_del)
+        let view = look(mut r, ctx)
+
+        let refused = execute_step(mut r, mut ctx, view, on(.AxPress, 4))
+        assert_honest(refused)
+        assert refused.outcome == .Refused
+        assert refused.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert FakeDesktop.load().sent.is_empty()
+
+        let now = FakeDesktop.load().now.wall_ms
+        let scope = destructive_scope(.AxPress, FAKE_WINDOW, .Some(4))
+        let confirm = r.issue_grant("s1", .Destructive, scope, true, now + 10_000)
+        let fresh = look(mut r, ctx)
+        let confirmed = execute_step(
+            mut r, mut ctx, fresh, ActionStep { confirm_token: .Some(confirm.clone()), ..on(.AxPress, 4) }
+        )
+        assert_honest(confirmed)
+        assert confirmed.outcome == .Confirmed
+        assert FakeDesktop.load().sent == ["ax 912:4 AXPress"]
+
+        // Reusing the spent confirmation token is refused.
+        let reuse = execute_step(
+            mut r, mut ctx, confirmed.new_view_id, ActionStep { confirm_token: .Some(confirm), ..on(.AxPress, 4) }
+        )
+        assert_honest(reuse)
+        assert reuse.outcome == .Refused
+        assert reuse.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "a batch counts every step against the limits, and a refused one keeps its view" {
+    provide { FakeDesktop.Memory(world_with([check_wrap()])), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(CapabilityManifest { max_steps_per_batch: 2, max_actions_per_minute: 1, ..fake_manifest("qa") })
+        let view = look(mut r, ctx)
+        let press = on(.AxPress, 3)
+        let long = execute_batch(mut r, mut ctx, ActionCall { steps: [press.clone(), press.clone(), press.clone()], view_id: view.clone() })
+        assert long.refusal_code == .Some(.BatchLimitExceeded)
+        assert execute_batch(mut r, mut ctx, ActionCall { steps: [], view_id: view.clone() }).refusal_code
+            == .Some(.BatchLimitExceeded)
+        // The view was not spent, and the second step meets the rate limit.
+        let a = execute_batch(mut r, mut ctx, ActionCall { steps: [press.clone(), press.clone()], view_id: view.clone() })
+        assert a.outcome == .Partial
+        assert a.refusal_code == .Some(.RateLimitExceeded)
+        assert FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "another session cannot spend a view, and an old view has expired" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let other = SessionContext { session_id: "s2", ..context() }
+        let .Ok(view) = take_snapshot(mut r, ctx, the_window(), SnapshotOptions {}) else { fail std.NotFound {} }
+        let id: Option<str> = .Some(view.view_id.clone())
+        assert execute_step(mut r, mut other, id, on(.AxPress, 3)).refusal_code == .Some(.UnauthorizedCaller)
+        let w = FakeDesktop.load()
+        w.now = Now { wall_ms: view.expires_at_ms ?? 0, ..w.now }
+        FakeDesktop.store(w)
+        assert execute_step(mut r, mut ctx, id, on(.AxPress, 3)).refusal_code == .Some(.StaleViewId)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------- the other rungs
+
+test "a background click lands on the element's center" {
+    let w = world_with([FakeStep { effect: .AddElement { element: fake_element(9, "AXStaticText", "Mark", []) } }])
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.Click, 5))
+        assert a.outcome == .Confirmed
+        assert a.rung_used == .BackgroundPixel
+        let sent = FakeDesktop.load().sent
+        assert sent.len() == 1
+        assert sent[0].starts_with("background 4821:912 ")
+        assert sent[0].contains(" -950.0,260.0")
+    }
+}
+
+test "a pixel click needs the image it was measured on, once" {
+    let w = world_with([FakeStep { effect: .AddElement { element: fake_element(9, "AXStaticText", "Mark", []) } }])
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let .Ok(image) = take_window_capture(mut r, ctx, the_window(), 840) else { fail std.NotFound {} }
+        let at = ActionStep { op: .Click, x: .Some(330.0), y: .Some(220.0), coord_space: .Some(.CapturePixels) }
+        let view = look(mut r, ctx)
+        assert execute_step(mut r, mut ctx, view, at).refusal_code == .Some(.StaleCaptureId)
+        let call = ActionCall { steps: [at.clone()], capture_id: .Some(image.capture_id.clone()) }
+        assert execute_batch(mut r, mut ctx, call).outcome == .Confirmed
+        assert FakeDesktop.load().sent[0].contains(" -950.0,260.0")
+        assert execute_batch(mut r, mut ctx, call).refusal_code == .Some(.StaleCaptureId)
+        assert FakeDesktop.load().sent.len() == 1
+    }
+}
+
+test "the browser channel is judged by the page and still returns a view" {
+    let page = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+    provide { FakeDesktop.Memory(world_on(page, [check_wrap()])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.Click, 3))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.rung_used == .BrowserCdp
+        assert a.evidence.kind == .DomDiff
+        assert a.new_view_id.is_some()
+        assert FakeDesktop.load().sent[0].starts_with("browser 912:3 ")
+    }
+}
+
+test "a destructive browser grant that expires during the page read is refused and stays unspent" {
+    let page = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+    let allow_del = CapabilityManifest { allow_destructive: true, ..fake_manifest("qa") }
+    let w = world_on(page, [FakeStep { effect: .RemoveElement { element_id: 2 } }])
+    w.page_timeline = [FakeTiming { read: 1, effect: .AdvanceClock { ms: 10_000 } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(allow_del)
+        let now = FakeDesktop.load().now.wall_ms
+        let scope = destructive_scope(.Click, FAKE_WINDOW, .Some(4))
+        let confirm = r.issue_grant("s1", .Destructive, scope, true, now + 5_000)
+        let view = look(mut r, ctx)
+        let a = execute_step(
+            mut r, mut ctx, view, ActionStep { confirm_token: .Some(confirm.clone()), ..on(.Click, 4) }
+        )
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.DestructiveConfirmationRequired)
+        let .Some(g) = r.peek_grant(confirm) else { fail std.NotFound {} }
+        assert !g.consumed
+        assert FakeDesktop.load().page_reads == 1
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "a person who touches the window during a browser page read stops it and leaves the grant unspent" {
+    let page = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+    let allow_del = CapabilityManifest { allow_destructive: true, ..fake_manifest("qa") }
+    let w = world_on(page, [FakeStep { effect: .RemoveElement { element_id: 2 } }])
+    w.page_timeline = [FakeTiming { read: 1, effect: .UserTouches }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(allow_del)
+        let now = FakeDesktop.load().now.wall_ms
+        let scope = destructive_scope(.Click, FAKE_WINDOW, .Some(4))
+        let confirm = r.issue_grant("s1", .Destructive, scope, true, now + 10_000)
+        let view = look(mut r, ctx)
+        let a = execute_step(
+            mut r, mut ctx, view, ActionStep { confirm_token: .Some(confirm.clone()), ..on(.Click, 4) }
+        )
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.UserInterference)
+        assert a.safe_to_retry
+        let .Some(g) = r.peek_grant(confirm) else { fail std.NotFound {} }
+        assert !g.consumed
+        assert FakeDesktop.load().page_reads == 1
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "a destructive browser step whose page read fails leaves the confirmation grant unspent" {
+    let page = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+    let allow_del = CapabilityManifest { allow_destructive: true, ..fake_manifest("qa") }
+    let w = world_on(page, [FakeStep { effect: .RemoveElement { element_id: 2 } }])
+    w.page_error = .Some(.BrowserCdpUnavailable)
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(allow_del)
+        let view = look(mut r, ctx)
+        let ungranted = execute_step(mut r, mut ctx, view, on(.Click, 4))
+        assert_honest(ungranted)
+        assert ungranted.outcome == .Refused
+        assert ungranted.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert FakeDesktop.load().page_reads == 0
+
+        let now = FakeDesktop.load().now.wall_ms
+        let scope = destructive_scope(.Click, FAKE_WINDOW, .Some(4))
+        let confirm = r.issue_grant("s1", .Destructive, scope, true, now + 10_000)
+        let fresh = look(mut r, ctx)
+        let a = execute_step(
+            mut r, mut ctx, fresh, ActionStep { confirm_token: .Some(confirm.clone()), ..on(.Click, 4) }
+        )
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.BrowserCdpUnavailable)
+        let .Some(g) = r.peek_grant(confirm) else { fail std.NotFound {} }
+        assert !g.consumed
+        assert FakeDesktop.load().page_reads == 1
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "a window move is judged by where the window ends up" {
+    let start = fake_textedit()
+    let .Some(old) = start.window else { fail std.NotFound {} }
+    let there = NormalizedRect { x: old.window_bounds.x + 10.0, ..old.window_bounds.clone() }
+    let step = ActionStep { op: .SetWindowFrame, window_frame: .Some(there) }
+    let cases: Vec<(FakeEffect, OutcomeStatus)> = [
+        (.MoveWindow { dx: 10.0, dy: 0.0 }, .Confirmed)
+        (.MoveWindow { dx: 60.0, dy: 0.0 }, .Unverifiable)
+        (.Nothing, .SuspectedNoop)
+    ]
+    for c in cases {
+        provide { FakeDesktop.Memory(world_with([FakeStep { effect: c.0.clone() }])), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, step)
+            assert_honest(a)
+            assert a.outcome == c.1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- properties
+
+priv fn random_effect(mut t: std.Tape) -> FakeEffect {
+    match t.pick(9) {
+        0 => .SetValue { element_id: 2, value: "typed" },
+        1 => .SetChecked { element_id: 3, state: .Checked },
+        2 => .AddElement { element: fake_element(9, "AXStaticText", "New", []) },
+        3 => .RemoveElement { element_id: 5 },
+        4 => .MoveWindow { dx: 30.0, dy: 0.0 },
+        5 => .CloseWindow,
+        6 => .UserTouches,
+        7 => .UserSwitchesTo { pid: 77 },
+        _ => .Nothing,
+    }
+}
+
+priv fn random_step(mut t: std.Tape) -> ActionStep {
+    match t.pick(6) {
+        0 => on(.AxPress, 3),
+        1 => on(.Click, 5),
+        2 => put(2, "typed"),
+        3 => on(.AxPress, 4),
+        4 => ActionStep { text: .Some("typed"), ..on(.Type, 2) },
+        _ => ActionStep { foreground_grant_id: .Some("made-up"), ..on(.Click, 5) },
+    }
+}
+
+priv fn random_traits(mut t: std.Tape) -> SurfaceTraits {
+    let kinds: Vec<SurfaceKind> = [.NativeAppkit, .Chromium, .Electron, .Catalyst, .CanvasGpu, .Sparse, .Unknown]
+    SurfaceTraits {
+        surface_kind: kinds[t.pick(kinds.len())]
+        echo_risk: t.pick(2) == 1
+        pointer_reading: t.pick(2) == 1
+        accepts_background_events: t.pick(2) == 1
+        browser_channel: t.pick(2) == 1
+    }
+}
+
+test "whatever the desktop does, a batch stays honest and in the background" (seed: u64, mut t: std.Tape) {
+    let script: Vec<FakeStep> = []
+    let steps: Vec<ActionStep> = []
+    for _ in 0..(1 + t.pick(4)) {
+        let how: DeliveryStatus = match t.pick(4) { 0 => .NotDelivered, 1 => .Unknown, _ => .Delivered }
+        script.push(FakeStep { effect: random_effect(mut t), delivered: how })
+        steps.push(random_step(mut t))
+    }
+    let w = world_on(random_traits(mut t), script)
+    w.timeline = [FakeTiming { read: 2 + t.pick(8), effect: random_effect(mut t) }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_batch(mut r, mut ctx, ActionCall { steps: steps.clone(), view_id: view.clone() })
+        assert_honest(a)
+        let after = FakeDesktop.load()
+        for line in after.sent { assert !line.starts_with("foreground") }
+        assert after.sent.len() <= steps.len()
+        assert a.rung_used != .ForegroundHid || a.outcome == .Refused || a.outcome == .Partial
+        if steps.len() > 1 && a.outcome == .Partial {
+            assert a.completed_steps == a.failed_step_index
+            assert a.step_results.len() == (a.completed_steps ?? 0) + 1
+        }
+        // Whatever happened, the first view is spent or was refused before use, so it never confirms twice.
+        if a.outcome == .Confirmed || a.outcome == .Partial {
+            assert execute_batch(mut r, mut ctx, ActionCall { steps: steps.clone(), view_id: view.clone() }).outcome == .Refused
+        }
+    }
+}
+
+test "a value read back from an echoing app is never confirmed" (seed: u64, mut t: std.Tape) {
+    let value = "v${t.pick(1000)}"
+    let kinds: Vec<SurfaceKind> = [.NativeAppkit, .Catalyst, .Electron, .Unknown]
+    let known = SurfaceTraits { surface_kind: kinds[t.pick(kinds.len())], echo_risk: true }
+    let w = world_on(known, [FakeStep { effect: .SetValue { element_id: 2, value: value.clone() } }])
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, put(2, value))
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}

@@ -1,0 +1,13 @@
+# 2026-12-29: before the fix, run_step called Browser.read_page after grant expiry checks, human-event checks, and grant spending, so a grant expiring during Browser.read_page, user interference during Browser.read_page, or a failed Browser.read_page could still dispatch or spend the grant.
+dracua.core.a destructive browser grant that expires during the page read is refused and stays unspent (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.a destructive browser grant that expires during the page read is refused and stays unspent (packages/core/ladder_tests.blood:600)
+
+  rerun: blood test 'dracua.core.a destructive browser grant that expires during the page read is refused and stays unspent' --engine native
+dracua.core.a destructive browser step whose page read fails leaves the confirmation grant unspent (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.a destructive browser step whose page read fails leaves the confirmation grant unspent (packages/core/ladder_tests.blood:661)
+
+  rerun: blood test 'dracua.core.a destructive browser step whose page read fails leaves the confirmation grant unspent' --engine native
+dracua.core.a person who touches the window during a browser page read stops it and leaves the grant unspent (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.a person who touches the window during a browser page read stops it and leaves the grant unspent (packages/core/ladder_tests.blood:625)
+
+  rerun: blood test 'dracua.core.a person who touches the window during a browser page read stops it and leaves the grant unspent' --engine native
