@@ -2,7 +2,7 @@ import Foundation
 
 /// Shows what macOS allows. It reads only: it never asks macOS for a permission.
 @MainActor public final class PermissionsController {
-    public enum Level: Equatable, Sendable { case good, attention }
+    public enum Level: Equatable, Sendable { case good, attention, info }
     public struct Row: Equatable, Sendable {
         public let title: String
         public let detail: String
@@ -26,8 +26,7 @@ import Foundation
             consent("Screen Recording", report.screenRecording),
             consent("Direct capture", report.directCapture),
             signing(report.codesignKind),
-            // macOS checks the program that started the helper, so this is the app's own answer.
-            Row(title: "Checked from", detail: "this app. A daemon started somewhere else can have different permissions.", level: .good),
+            Row(title: "Checked as", detail: "\(report.bundleId.isEmpty ? "an unreported program" : displaySafe(report.bundleId)). A daemon started somewhere else can have different permissions.", level: .info),
         ]
     }
 
