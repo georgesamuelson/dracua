@@ -234,16 +234,27 @@ pub fn redact_step_for_trajectory(step: ActionStep, secrets: [str]) -> (ActionSt
     (cleaned, changed)
 }
 
-/// Checks whether any non-empty secret (raw or JSON-escaped) appears in `haystack`.
+/// Extracts the JSON-escaped interior of `s` without its outer quotes.
+priv fn json_escape_inner(s: str) -> str {
+    let quoted = std.json.encode(s.clone())
+    if quoted.len() >= 2 {
+        let inner: view str = quoted[1..quoted.len() - 1]
+        inner.to_owned()
+    } else {
+        ""
+    }
+}
+
+/// Checks whether any non-empty secret (raw, once-JSON-encoded, or twice-JSON-encoded) appears in
+/// `haystack`.
 priv fn contains_any_secret(haystack: str, secrets: [str]) -> bool {
     for s in secrets {
         if s.is_empty() { continue }
         if haystack.contains(s) { return true }
-        let quoted = std.json.encode(s.clone())
-        if quoted.len() > 2 {
-            let escaped: view str = quoted[1..quoted.len() - 1]
-            if haystack.contains(escaped.to_owned()) { return true }
-        }
+        let once = json_escape_inner(s)
+        if !once.is_empty() && once != s && haystack.contains(once) { return true }
+        let twice = json_escape_inner(once)
+        if !twice.is_empty() && twice != once && twice != s && haystack.contains(twice) { return true }
     }
     false
 }
@@ -519,9 +530,33 @@ pub fn TrajectoryRecorder.record_refusal(
     r.push_event(ev)
 }
 
+/// Redacts every string field on `ev` in memory before JSON serialization so late-registered
+/// secrets (including once-JSON-escaped forms inside `step_summary`) are removed without mutating
+/// the outer JSONL syntax.
+priv fn redact_event_for_jsonl(ev: TrajectoryEvent, secrets: [str]) -> TrajectoryEvent {
+    let safe_label = redact_text(ev.session_label, secrets)
+    let safe_session_id = redact_text(ev.session_id, secrets)
+    let safe_summary = redact_text(ev.step_summary, secrets)
+    let (safe_image_sha, sha_changed) = redact_opt_str(ev.image_sha256, secrets)
+    let changed = safe_label != ev.session_label
+        || safe_session_id != ev.session_id
+        || safe_summary != ev.step_summary
+        || sha_changed
+    TrajectoryEvent {
+        session_label: safe_label
+        session_id: safe_session_id
+        step_summary: safe_summary
+        image_sha256: safe_image_sha
+        redacted: ev.redacted || changed
+        ..ev.clone()
+    }
+}
+
 /// Encodes all recorded events as newline-delimited JSON wrapped in `RedactedJsonl`.
-/// Runs a final verification sweep over every serialized line and fails closed with
-/// `RefusalCode.RedactionFailed` if any registered secret substring could survive.
+/// Redacts every string field on each event before JSON encoding, then runs a detection-only
+/// verification sweep over every serialized line (checking raw, once-JSON-encoded, and
+/// twice-JSON-encoded forms) and fails closed with `RefusalCode.RedactionFailed` if any
+/// registered secret substring survives.
 pub fn TrajectoryRecorder.encode_jsonl(
     r: TrajectoryRecorder,
     secrets: [str]
@@ -532,10 +567,10 @@ pub fn TrajectoryRecorder.encode_jsonl(
     let all = r.all_secrets(secrets)
     let out = std.bytes.Bytes.new()
     for ev in r.events {
-        let encoded = std.json.encode(ev.clone())
-        let scrubbed = redact_text(encoded, all)
-        if contains_any_secret(scrubbed, all) { return .Err(.RedactionFailed) }
-        out.push_str(scrubbed)
+        let ev_redacted = redact_event_for_jsonl(ev, all)
+        let encoded = std.json.encode(ev_redacted)
+        if contains_any_secret(encoded, all) { return .Err(.RedactionFailed) }
+        out.push_str(encoded)
         out.push_byte('\n')
     }
     let text = match try out.to_str() {

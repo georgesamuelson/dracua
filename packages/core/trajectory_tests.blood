@@ -177,9 +177,14 @@ test "capture sha256 is recorded only when record_images is true and max_events 
 
 test "property: no registered secret substring ever survives in serialized trajectory bytes" (seed: u64, mut t: std.Tape) {
     let words: Vec<str> = ["click", " ", "\"", "{", "}", ":", ",", "\\", "\n", "Save", "field"]
-    let secret_a = "SecA${t.pick(1_000_000)}EndA"
-    let secret_b = "SecB${t.pick(1_000_000)}EndB"
+    let specials: Vec<str> = ["\"", "\\", "\n", "\"\\", "\\\n", ""]
+    let sep_a = specials[t.pick(specials.len())]
+    let sep_b = specials[t.pick(specials.len())]
+    let secret_a = "SecA${t.pick(1_000_000)}${sep_a}EndA"
+    let secret_b = "SecB${t.pick(1_000_000)}${sep_b}EndB"
     let secrets: Vec<str> = [secret_a.clone(), secret_b.clone()]
+    let late_registration = t.pick(2) == 1
+    let record_secrets: Vec<str> = if late_registration { [] } else { secrets.clone() }
 
     let noisy = ""
     for _ in 0..t.pick(8) { noisy.push(words[t.pick(words.len())]) }
@@ -194,6 +199,26 @@ test "property: no registered secret substring ever survives in serialized traje
         "sess_prop"
         5_000
     )
+    let snap = ViewSnapshot {
+        session_label: "qa"
+        session_id: "sess_prop"
+        view_id: "v1.sess_prop.1.4821"
+        view_generation: 1
+        ui_tree_revision: 1
+        captured_at_ms: 1_798_560_000_005
+        pid: FAKE_PID
+        window_id: FAKE_WINDOW
+        window_title: .Some(noisy.clone())
+        surface_kind: .NativeAppkit
+        truncated: false
+        budget: SnapshotOptions {}.budget()
+        elements: [
+            UIElement {
+                value: .Some(noisy.clone())
+                ..fake_element(10, "AXTextField", noisy, [])
+            }
+        ]
+    }
     let step = ActionStep {
         op: .Type
         element_id: .Some(2)
@@ -206,14 +231,24 @@ test "property: no registered secret substring ever survives in serialized traje
         .Policy
         refusal_hint(.UnsupportedAction, "qa")
     )
-    assert rec.record_action(traj_now(15), step, resp, secrets).is_some()
-    assert rec.record_refusal(traj_now(30), .Some(.Type), .Some(.Accessibility), .UnsupportedAction, noisy, secrets).is_some()
+    assert rec.record_snapshot(traj_now(5), snap, record_secrets).is_some()
+    assert rec.record_action(traj_now(15), step, resp, record_secrets).is_some()
+    assert rec.record_refusal(traj_now(30), .Some(.Type), .Some(.Accessibility), .UnsupportedAction, noisy, record_secrets).is_some()
 
     let .Ok(jsonl) = rec.encode_jsonl(secrets) else { fail std.NotFound {} }
     let encoded = jsonl.as_str()
-    assert !encoded.contains(secret_a)
-    assert !encoded.contains(secret_b)
+    assert_secret_absent_all_forms(encoded, secret_a)
+    assert_secret_absent_all_forms(encoded, secret_b)
     assert encoded.contains(REDACTED)
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 3
+    for ev in decoded {
+        assert ev.redacted
+        assert_secret_absent_all_forms(ev.step_summary, secret_a)
+        assert_secret_absent_all_forms(ev.step_summary, secret_b)
+        assert_secret_absent_all_forms(ev.session_label, secret_a)
+        assert_secret_absent_all_forms(ev.session_label, secret_b)
+    }
     assert seed >= 0
 }
 
@@ -426,4 +461,160 @@ test "decode_trajectory_jsonl rejects malformed JSON lines" {
     assert decode_trajectory_jsonl("").is_ok()
     assert decode_trajectory_jsonl("{\"not_valid_event\":true}\n").is_err()
     assert decode_trajectory_jsonl("{broken json\n").is_err()
+}
+
+priv fn json_inner(s: str) -> str {
+    let quoted = std.json.encode(s.clone())
+    if quoted.len() >= 2 {
+        let inner: view str = quoted[1..quoted.len() - 1]
+        inner.to_owned()
+    } else {
+        ""
+    }
+}
+
+priv fn assert_secret_absent_all_forms(haystack: str, secret: str) {
+    let once = json_inner(secret)
+    let twice = json_inner(once)
+    assert !haystack.contains(secret)
+    if !once.is_empty() { assert !haystack.contains(once) }
+    if !twice.is_empty() { assert !haystack.contains(twice) }
+}
+
+test "trajectory late-registered secrets with quotes, backslashes, and newlines do not leak into jsonl" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_late_act", 5_000)
+
+    let quote_secret = "pa\"ss\\word9"
+    let newline_secret = "line1\nline2"
+
+    let step1 = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some(quote_secret.clone())
+        secret: false
+    }
+    let resp1 = make_confirmed(
+        ResponseBase { session_label: "qa", session_id: "sess_late_act", rung_used: .Accessibility }
+        Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+        .None
+        .Some("v1.sess_late_act.2.4821")
+    )?
+    // Recorded before secrets are registered.
+    let .Some(ev1) = rec.record_action(traj_now(10), step1, resp1, []) else { fail std.NotFound {} }
+    assert !ev1.redacted
+
+    let step2 = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some(newline_secret.clone())
+        secret: false
+    }
+    let resp2 = make_confirmed(
+        ResponseBase { session_label: "qa", session_id: "sess_late_act", rung_used: .Accessibility }
+        Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+        .None
+        .Some("v1.sess_late_act.3.4821")
+    )?
+    let .Some(ev2) = rec.record_action(traj_now(20), step2, resp2, []) else { fail std.NotFound {} }
+    assert !ev2.redacted
+
+    let extra: Vec<str> = [quote_secret.clone(), newline_secret.clone()]
+    let .Ok(jsonl) = rec.encode_jsonl(extra) else { fail std.NotFound {} }
+    let raw = jsonl.as_str()
+    assert_secret_absent_all_forms(raw, quote_secret)
+    assert_secret_absent_all_forms(raw, newline_secret)
+    assert raw.contains(REDACTED)
+
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 2
+    for ev in decoded {
+        assert ev.redacted
+        assert_secret_absent_all_forms(ev.step_summary, quote_secret)
+        assert_secret_absent_all_forms(ev.step_summary, newline_secret)
+        assert_secret_absent_all_forms(ev.session_label, quote_secret)
+        assert_secret_absent_all_forms(ev.session_label, newline_secret)
+        assert_secret_absent_all_forms(ev.session_id, quote_secret)
+        assert_secret_absent_all_forms(ev.session_id, newline_secret)
+    }
+}
+
+test "trajectory late-registered secret in snapshot element label and value does not leak" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_late_snap", 5_000)
+
+    let late_secret = "pa\"ss\\word9"
+    let snap = ViewSnapshot {
+        session_label: "qa"
+        session_id: "sess_late_snap"
+        view_id: "v1.sess_late_snap.1.4821"
+        view_generation: 1
+        ui_tree_revision: 5
+        captured_at_ms: 1_798_560_000_010
+        pid: FAKE_PID
+        window_id: FAKE_WINDOW
+        window_title: .Some("Draft note")
+        surface_kind: .NativeAppkit
+        truncated: false
+        budget: SnapshotOptions {}.budget()
+        elements: [
+            UIElement {
+                value: .Some("entry ${late_secret}")
+                ..fake_element(10, "AXTextField", "label ${late_secret}", [])
+            }
+        ]
+    }
+    // Recorded before the secret is registered.
+    let .Some(ev) = rec.record_snapshot(traj_now(10), snap, []) else { fail std.NotFound {} }
+    assert !ev.redacted
+
+    let .Ok(jsonl) = rec.encode_jsonl([late_secret.clone()]) else { fail std.NotFound {} }
+    let raw = jsonl.as_str()
+    assert_secret_absent_all_forms(raw, late_secret)
+    assert raw.contains(REDACTED)
+
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 1
+    assert decoded[0].redacted
+    assert_secret_absent_all_forms(decoded[0].step_summary, late_secret)
+    assert_secret_absent_all_forms(decoded[0].session_label, late_secret)
+    assert_secret_absent_all_forms(decoded[0].session_id, late_secret)
+}
+
+test "trajectory refusal ending in password colon encodes as valid jsonl" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_refusal_json", 5_000)
+
+    let .Some(_) = rec.record_refusal(
+        traj_now(15)
+        .Some(.FocusWindow)
+        .Some(.ForegroundHid)
+        .BackgroundOnlyViolation
+        "refused near password:"
+        []
+    ) else { fail std.NotFound {} }
+
+    let .Ok(jsonl) = rec.encode_jsonl([]) else { fail std.NotFound {} }
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 1
+    assert decoded[0].kind == .Refusal
+    assert decoded[0].refusal_code == .Some(.BackgroundOnlyViolation)
+    assert decoded[0].step_summary.contains("refused near password:")
+}
+
+test "contains_any_secret detects raw, once-escaped, and twice-escaped forms" {
+    let quote_secret = "pa\"ss\\word9"
+    let newline_secret = "line1\nline2"
+    let once_q = json_inner(quote_secret)
+    let twice_q = json_inner(once_q)
+    let once_n = json_inner(newline_secret)
+    let twice_n = json_inner(once_n)
+
+    assert contains_any_secret("prefix ${quote_secret} suffix", [quote_secret.clone()])
+    assert contains_any_secret("prefix ${once_q} suffix", [quote_secret.clone()])
+    assert contains_any_secret("prefix ${twice_q} suffix", [quote_secret.clone()])
+    assert contains_any_secret("prefix ${newline_secret} suffix", [newline_secret.clone()])
+    assert contains_any_secret("prefix ${once_n} suffix", [newline_secret.clone()])
+    assert contains_any_secret("prefix ${twice_n} suffix", [newline_secret.clone()])
+    assert !contains_any_secret("prefix [redacted] suffix", [quote_secret, newline_secret])
 }
