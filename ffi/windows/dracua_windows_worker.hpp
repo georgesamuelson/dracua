@@ -223,6 +223,8 @@ public:
                     init_ok = false;
                 }
             }
+            /* Close a slot that never set up, so the next call for this window gets a fresh one. */
+            if (!init_ok) request_shutdown();
 
             for (;;) {
                 std::shared_ptr<QueuedJob> current;
@@ -239,7 +241,7 @@ public:
                 }
 
                 int32_t res = config_.unresponsive_status;
-                if (init_ok && current && current->run) {
+                if (current && current->run) {
                     try {
                         res = current->run(ctx);
                     } catch (...) {

@@ -86,6 +86,8 @@ fresh; sed -i '' 's/if (!separated) return 0;/if (!separated) return 1;/' ffi/wi
 catches "Windows multi-monitor overlap guard broken" "shim unit tests failed" $FFI_WIN
 fresh; sed -i '' 's|#include <algorithm>|#include <algorithm>\n#include <windows.h>|' ffi/windows/dracua_windows_worker.hpp
 catches "windows.h leak in dracua_windows_worker.hpp" "must contain zero Win32 or COM headers" $FFI_WIN
+fresh; sed -i '' 's/if (!init_ok) request_shutdown();/if (0 \&\& !init_ok) request_shutdown();/' ffi/windows/dracua_windows_worker.hpp
+catches "Windows worker slot stuck after failed COM setup" "worker unit tests failed" $FFI_WIN
 
 # G2-FFI-LINUX
 fresh; echo 'int32_t dracua_linux_extra(void);' >> ffi/linux/dracua_linux_abi.h

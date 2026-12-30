@@ -764,7 +764,24 @@ priv fn send_input(
     }
 }
 
+/// Room for one run of real event counts between two monitor failures.
+priv const MONITOR_FAILURE_STRIDE: u64 = 4_294_967_296
+
+/// Folds monitor failures into the event count. `ladder.blood` compares two reads and takes a difference
+/// as a person taking over, so a failed read must differ from every read before and after it. Each
+/// failure moves the count into a new band, which also keeps it from ever going down.
+priv fn guarded_event_count(probe: Result<u64, i32>, mut failures: u64) -> u64 {
+    match probe {
+        .Ok(count) => failures * MONITOR_FAILURE_STRIDE + std.num.min(count, MONITOR_FAILURE_STRIDE - 2),
+        .Err(_) => {
+            failures += 1
+            failures * MONITOR_FAILURE_STRIDE - 1
+        }
+    }
+}
+
 pub layer LinuxInput: dracua.core.Input needs { Native } {
+    let failures: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
     fn post_background(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
         send_input(.X11Xtest, false, pid, window_id, action)
     }
@@ -778,7 +795,12 @@ pub layer LinuxInput: dracua.core.Input needs { Native } {
         send_input(route, true, pid, window_id, action)
     }
     fn human_events(window_id: u64) -> u64 {
-        try { count_human_events(window_id)? } catch { NativeError { .. } => 0 }
+        let probe: Result<u64, i32> = try {
+            .Ok(count_human_events(window_id)?)
+        } catch {
+            NativeError { status } => .Err(status),
+        }
+        failures.with { mut n => guarded_event_count(probe, mut n) }
     }
 }
 

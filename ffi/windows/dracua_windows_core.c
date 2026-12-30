@@ -265,9 +265,50 @@ int32_t dracua_win_classify_ax_action(const uint8_t *action_utf8, size_t action_
     if (utf8_eq_literal(action_utf8, action_len, "press")) return DRACUA_WIN_ACTION_PRESS;
     if (utf8_eq_literal(action_utf8, action_len, "invoke")) return DRACUA_WIN_ACTION_INVOKE;
     if (utf8_eq_literal(action_utf8, action_len, "toggle")) return DRACUA_WIN_ACTION_TOGGLE;
+    if (utf8_eq_literal(action_utf8, action_len, "select")) return DRACUA_WIN_ACTION_SELECT;
     if (utf8_eq_literal(action_utf8, action_len, "set_value")) return DRACUA_WIN_ACTION_SET_VALUE;
     if (utf8_eq_literal(action_utf8, action_len, "focus")) return DRACUA_WIN_ACTION_FOCUS;
     return DRACUA_WIN_ACTION_UNKNOWN;
+}
+
+int32_t dracua_win_check_ax_action(int32_t action_kind) {
+    if (action_kind == DRACUA_WIN_ACTION_FOCUS) return DRACUA_WINDOWS_ERR_BACKGROUND_UNAVAILABLE;
+    if (action_kind == DRACUA_WIN_ACTION_PRESS || action_kind == DRACUA_WIN_ACTION_INVOKE ||
+        action_kind == DRACUA_WIN_ACTION_TOGGLE || action_kind == DRACUA_WIN_ACTION_SELECT ||
+        action_kind == DRACUA_WIN_ACTION_SET_VALUE) {
+        return DRACUA_WINDOWS_OK;
+    }
+    return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+}
+
+size_t dracua_win_actions_json(uint32_t pattern_mask, char *out, size_t cap) {
+    static const struct {
+        uint32_t any_of;
+        const char *name;
+    } ACTIONS[] = {
+        {DRACUA_WIN_PATTERN_INVOKE | DRACUA_WIN_PATTERN_TOGGLE, "press"},
+        {DRACUA_WIN_PATTERN_INVOKE, "invoke"},
+        {DRACUA_WIN_PATTERN_TOGGLE, "toggle"},
+        {DRACUA_WIN_PATTERN_SELECT, "select"},
+        {DRACUA_WIN_PATTERN_SET_VALUE, "set_value"},
+    };
+    if (!out || cap < 3) return 0;
+    size_t n = 0;
+    out[n++] = '[';
+    for (size_t i = 0; i < sizeof(ACTIONS) / sizeof(ACTIONS[0]); i++) {
+        if ((pattern_mask & ACTIONS[i].any_of) == 0u) continue;
+        size_t len = strlen(ACTIONS[i].name);
+        /* Comma, two quotes, the name, and then the closing bracket and NUL. */
+        if (n + len + 5 > cap) return 0;
+        if (n > 1) out[n++] = ',';
+        out[n++] = '"';
+        memcpy(out + n, ACTIONS[i].name, len);
+        n += len;
+        out[n++] = '"';
+    }
+    out[n++] = ']';
+    out[n] = '\0';
+    return n;
 }
 
 int32_t dracua_win_should_redact_uia_element(int32_t is_password, int32_t control_type_id,

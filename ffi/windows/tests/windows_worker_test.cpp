@@ -8,9 +8,10 @@
  *   (b) job timing out while worker writes its result after caller's stack frame returns
  *       (0 stack-use-after-return),
  *   (c) snapshot walk budget < outer watchdog so normal slow walks truncate cleanly
- *       instead of tripping the worker timeout, and
+ *       instead of tripping the worker timeout,
  *   (d) quarantine slot recovery after a late job exits so transient slow trees never
- *       permanently exhaust quarantine slots.
+ *       permanently exhaust quarantine slots, and
+ *   (e) recovery from a failed per-slot setup without waiting for LRU eviction.
  */
 #include "dracua_windows_abi.h"
 #include "dracua_windows_worker.hpp"
@@ -351,6 +352,49 @@ void test_quarantine_slot_recovery() {
     CHECK(pool.wait_for_live_workers_at_most(0, 5000));
 }
 
+/* (e) A slot whose COM setup failed is replaced on the next call for the same window. */
+void test_failed_setup_recovers_without_eviction() {
+    std::atomic<uint32_t> attempts{0};
+    WorkerPoolConfig cfg{};
+    cfg.max_window_slots = 4;
+    UiaWorkerPool<FakeComContext> pool(cfg, [&attempts](FakeComContext &ctx) {
+        uint32_t n = attempts.fetch_add(1, std::memory_order_acq_rel);
+        if (n == 1) throw 7; /* setup can fail by exception as well as by result */
+        ctx.initialized = n >= 2;
+        return ctx.initialized;
+    });
+
+    struct PingState {
+        int value = 0;
+    };
+    int32_t rcs[3] = {0, 0, 0};
+    int values[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        auto slot = pool.acquire_slot(6001, 55);
+        CHECK(slot != nullptr);
+        if (!slot) return;
+        auto ping = std::make_shared<PingState>();
+        rcs[i] = slot->run_job(
+            ping,
+            [](FakeComContext &ctx, PingState &st) -> int32_t {
+                if (!ctx.initialized) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
+                st.value = 7;
+                return DRACUA_WINDOWS_OK;
+            },
+            2000);
+        values[i] = ping->value;
+    }
+    CHECK(rcs[0] == DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE && values[0] == 0);
+    CHECK(rcs[1] == DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE && values[1] == 0);
+    CHECK(rcs[2] == DRACUA_WINDOWS_OK && values[2] == 7);
+    CHECK(attempts.load() == 3u);
+    CHECK(pool.active_slot_count() == 1u);
+    CHECK(pool.quarantined_count() == 0u);
+
+    pool.shutdown_all();
+    CHECK(pool.wait_for_live_workers_at_most(0, 5000));
+}
+
 }  // namespace
 
 int main() {
@@ -358,6 +402,7 @@ int main() {
     test_timeout_heap_state_no_stack_uar();
     test_snapshot_walk_budget_truncates_before_watchdog();
     test_quarantine_slot_recovery();
+    test_failed_setup_recovers_without_eviction();
     std::printf("%d worker checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

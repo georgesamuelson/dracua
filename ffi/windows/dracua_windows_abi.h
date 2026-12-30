@@ -15,6 +15,10 @@
  *   reports the size it needed, and leaves the buffer untouched. A null buffer with a zero
  *   capacity is a size query.
  * - No call here raises a permission or consent dialog on purpose.
+ *
+ * Untested on real Windows: every live behavior described in this file is a design intent. Only the
+ * portable C11 core and the C++17 worker pool have been compiled and tested, on macOS. The native
+ * backend that implements these calls on Windows has not been compiled or run there yet.
  */
 #ifndef DRACUA_WINDOWS_ABI_H
 #define DRACUA_WINDOWS_ABI_H
@@ -190,7 +194,7 @@ int32_t dracua_windows_list_displays(dracua_windows_display_t *out, size_t cap,
 /*
  * Lists windows front-to-back as a JSON array. include_offscreen is a bitmask of
  * DRACUA_WINDOWS_WINDOWS_* flags. Keys match ShimWindow: window_id, pid, layer, display_id,
- * is_on_screen, x, y, width, height, bundle_id, and title.
+ * is_on_screen, x, y, width, height, bundle_id, title, and class_name.
  */
 int32_t dracua_windows_list_windows_json(uint32_t include_offscreen, uint8_t *json_buf,
                                          size_t json_cap, uint64_t *bytes_written);
@@ -209,7 +213,9 @@ int32_t dracua_windows_ax_snapshot_json(const dracua_windows_ax_req_t *req,
 
 /*
  * Revalidates element_id in the latest snapshot for (pid, window_id) and executes one UIA3
- * semantic pattern action or "set_value" without auto-focusing the control.
+ * semantic pattern action ("press", "invoke", "toggle", or "select") or "set_value" without
+ * auto-focusing the control. "focus" is always refused with
+ * DRACUA_WINDOWS_ERR_BACKGROUND_UNAVAILABLE, because it could bring the window forward.
  */
 int32_t dracua_windows_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *action_utf8,
                                   size_t action_len, const uint8_t *value_utf8, size_t value_len,
@@ -219,6 +225,8 @@ int32_t dracua_windows_ax_perform(int32_t pid, uint64_t window_id, const uint8_t
  * Posts a background window message strictly to a verified classic Win32 surface
  * (DRACUA_WINDOWS_SURFACE_UIA_WIN32) with client coordinates inside [-32768, 32767].
  * Refuses XAML, WPF, Chromium, pointer-reading, elevated, or locked-desktop targets.
+ * DRACUA_WINDOWS_ERR_ACTION_FAILED means some messages may have been posted, so never retry on it.
+ * DRACUA_WINDOWS_ERR_BACKGROUND_UNAVAILABLE means none were.
  */
 int32_t dracua_windows_bg_event(int32_t pid, uint64_t window_id, uint32_t surface_kind,
                                 const dracua_windows_event_t *event, const uint8_t *text_utf8,
@@ -227,6 +235,8 @@ int32_t dracua_windows_bg_event(int32_t pid, uint64_t window_id, uint32_t surfac
 /*
  * Brings one window to the foreground and dispatches atomic hardware input via virtual-desktop
  * coordinates. Only callers holding a spent one-shot foreground grant may invoke this.
+ * DRACUA_WINDOWS_ERR_ACTION_FAILED and DRACUA_WINDOWS_ERR_USER_INTERFERENCE mean input may already
+ * have been sent, so never retry on them.
  */
 int32_t dracua_windows_foreground_input(int32_t pid, uint64_t window_id,
                                         const dracua_windows_event_t *event,

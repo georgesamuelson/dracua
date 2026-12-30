@@ -1,0 +1,98 @@
+# 2026-12-30: Red-first evidence for Windows and Linux FFI hardening (issues #74 and #76)
+
+Tests were added on top of 65e65b5 with no production change, then run on macOS (arm64), Blood 0.0.26.
+Every red test calls only code that existed before the fix, so each failure is an assertion, not a
+missing symbol. No real Windows or Linux desktop was involved; those remain Untested.
+
+## 1. Windows Blood layer (`blood test -k '#74'`)
+
+```
+query-v2 test scope=workspace
+dracua.windows.#74 Rung 1 refuses focus before it looks for the window (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.windows:dracua.windows.#74 Rung 1 refuses focus before it looks for the window (ffi/windows/platform_tests.blood:311)
+
+  rerun: blood test 'dracua.windows.#74 Rung 1 refuses focus before it looks for the window' --engine native
+dracua.windows.#74 core finds a press on an element that offers a UI Automation pattern action (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.windows:dracua.windows.#74 core finds a press on an element that offers a UI Automation pattern action (ffi/windows/platform_tests.blood:301)
+
+  rerun: blood test 'dracua.windows.#74 core finds a press on an element that offers a UI Automation pattern action' --engine native
+dracua.windows.#74 partial SendInput or PostMessageW delivery maps to Unknown so a retry cannot double-type (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.windows:dracua.windows.#74 partial SendInput or PostMessageW delivery maps to Unknown so a retry cannot double-type (ffi/windows/platform_tests.blood:284)
+
+  rerun: blood test 'dracua.windows.#74 partial SendInput or PostMessageW delivery maps to Unknown so a retry cannot double-type' --engine native
+dracua.windows.#74 window class and app decide the surface kind (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.windows:dracua.windows.#74 window class and app decide the surface kind (ffi/windows/platform_tests.blood:317)
+
+  rerun: blood test 'dracua.windows.#74 window class and app decide the surface kind' --engine native
+listed=0 picked=4 executed=4 passed=0 failed=4 skipped=0 refused=0
+BLOOD_EXIT=1
+```
+
+## 2. Linux Blood layer (`blood test -k '#76'`)
+
+```
+query-v2 test scope=workspace
+dracua.linux.#76 a broken human-event monitor never looks like no user interference (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.linux:dracua.linux.#76 a broken human-event monitor never looks like no user interference (ffi/linux/platform_tests.blood:336)
+0 >= 0
+
+  rerun: blood test 'dracua.linux.#76 a broken human-event monitor never looks like no user interference' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+BLOOD_EXIT=1
+```
+
+## 3. Windows C++17 worker pool (`bash scripts/gate/ffi-windows.sh`)
+
+A slot whose COM setup failed kept answering unresponsive until eviction.
+
+```
+FAIL ffi/windows/tests/windows_worker_test.cpp:389 test_failed_setup_recovers_without_eviction: rcs[2] == DRACUA_WINDOWS_OK && values[2] == 7
+FAIL ffi/windows/tests/windows_worker_test.cpp:390 test_failed_setup_recovers_without_eviction: attempts.load() == 3u
+123 worker checks, 2 failed
+worker unit tests failed
+```
+
+## 4. Linux POSIX mock (`bash scripts/gate/ffi-linux.sh`)
+
+```
+FAIL ffi/linux/posix_mock_test.c:992 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_set_auto_start_calls == 3
+FAIL ffi/linux/posix_mock_test.c:993 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_portal_auto_start_sends == 0
+FAIL ffi/linux/posix_mock_test.c:1426 test_set_window_frame_owner_monitor_and_readback: dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:1427 test_set_window_frame_owner_monitor_and_readback: g_mock.move_resize_calls == 0
+FAIL ffi/linux/posix_mock_test.c:1433 test_set_window_frame_owner_monitor_and_readback: dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND
+FAIL ffi/linux/posix_mock_test.c:1434 test_set_window_frame_owner_monitor_and_readback: g_mock.move_resize_calls == 0
+FAIL ffi/linux/posix_mock_test.c:1440 test_set_window_frame_owner_monitor_and_readback: dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND
+FAIL ffi/linux/posix_mock_test.c:1441 test_set_window_frame_owner_monitor_and_readback: g_mock.move_resize_calls == 0
+FAIL ffi/linux/posix_mock_test.c:1447 test_set_window_frame_owner_monitor_and_readback: dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_ACTION_FAILED
+FAIL ffi/linux/posix_mock_test.c:1454 test_set_window_frame_owner_monitor_and_readback: dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_ACTION_FAILED
+FAIL ffi/linux/posix_mock_test.c:1463 test_set_window_frame_owner_monitor_and_readback: g_mock.move_resize_pending == 0
+FAIL ffi/linux/posix_mock_test.c:1464 test_set_window_frame_owner_monitor_and_readback: g_mock.root_x == 120 && g_mock.root_y == 80
+171 posix mock checks, 12 failed
+posix mock tests failed
+```
+
+## 5. Two test gaps where the code was already right
+
+`dracua_linux_frontmost_pid` already checked the `_NET_WM_PID` format, and `dracua_linux_ax_snapshot_json`
+already closed the session bus. Their new tests passed at once, so they were never red. To prove they
+can fail, each guard was removed in a temporary copy (excerpts; the 12 failures from section 4 are left out).
+
+Format check removed from the PID read:
+
+```
+==50897==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000bb0 at pc 0x0001004ceec4 bp 0x00016f935d90 sp 0x00016f935d88
+READ of size 8 at 0x602000000bb0 thread T0
+    #0 0x0001004ceec0 in dracua_linux_frontmost_pid dracua_linux_posix.c:808
+    #2 0x0001004ced98 in dracua_linux_frontmost_pid dracua_linux_posix.c:799
+SUMMARY: AddressSanitizer: heap-buffer-overflow dracua_linux_posix.c:808 in dracua_linux_frontmost_pid
+EXIT=134
+```
+
+`connection_close(session_conn)` removed:
+
+```
+FAIL ffi/linux/posix_mock_test.c:1086 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_conn_close_calls == 2
+FAIL ffi/linux/posix_mock_test.c:1095 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_conn_close_calls == 1
+171 posix mock checks, 14 failed
+EXIT=1
+```

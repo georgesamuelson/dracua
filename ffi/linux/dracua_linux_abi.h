@@ -286,6 +286,11 @@ int32_t dracua_linux_foreground_event(const dracua_linux_event_t *event, const u
  * 10. Non-activating window frame move/resize on X11 and Xvfb via XMoveResizeWindow
  * (mock-verified on macOS; Untested on real Linux). Wayland compositors do not
  * permit client-driven global placement and fail closed with DRACUA_LINUX_ERR_UNSUPPORTED.
+ * Refuses with DRACUA_LINUX_ERR_UNSUPPORTED while no live human-event monitor runs (none ships in
+ * ABI 1), and with DRACUA_LINUX_ERR_WINDOW_NOT_FOUND unless a 32-bit _NET_WM_PID matches frame->pid.
+ * DRACUA_LINUX_OK means the client area was read back at the requested root position and size.
+ * DRACUA_LINUX_ERR_ACTION_FAILED means the request was sent but never read back as asked, which can
+ * include a window manager that offsets the client area by its own title bar and borders.
  */
 int32_t dracua_linux_set_window_frame(const dracua_linux_frame_t *frame);
 
