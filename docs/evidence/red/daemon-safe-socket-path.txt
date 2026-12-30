@@ -1,0 +1,6 @@
+query-v2 test scope=reaching
+dracua.daemon.bind_unix_socket refuses regular files, directories, symlinks, and live sockets, and cleans stale sockets (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.bind_unix_socket refuses regular files, directories, symlinks, and live sockets, and cleans stale sockets (packages/daemon/ipc_tests.blood:248)
+
+  rerun: blood test 'dracua.daemon.bind_unix_socket refuses regular files, directories, symlinks, and live sockets, and cleans stale sockets' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

@@ -9,8 +9,8 @@ pub struct SessionContext {
     pub last_activity_mono_ms: u64
     /// When each recent action was sent, oldest first, on the monotonic clock.
     pub action_times: Vec<u64> = []
-    /// Values to hide everywhere. They live in memory only.
-    pub secrets: Vec<str> = []
+    /// Values to hide everywhere. They live in memory only, wrapped in `std.Redacted`.
+    pub secrets: Vec<std.Redacted<str>> = []
 }
 
 priv const MINUTE_MS: u64 = 60_000
@@ -35,10 +35,14 @@ pub fn SessionContext.record_action(mut c: SessionContext, mono_ms: u64) {
 
 /// Remembers a value to hide from now on.
 pub fn SessionContext.remember_secret(mut c: SessionContext, value: str) {
-    if !value.is_empty() && !c.secrets.contains(value) { c.secrets.push(value.clone()) }
+    if value.is_empty() { return }
+    for existing in c.secrets { if existing.eq_str(value) { return } }
+    c.secrets.push(std.Redacted.new(move value.clone()))
 }
 
 /// Hides what this session must not show. Registered secrets are hidden even when `redact_secrets` is off.
 pub fn SessionContext.redact(c: SessionContext, text: str) -> str {
-    if c.manifest.redact_secrets { redact_text(text, c.secrets) } else { redact_registered(text, c.secrets) }
+    let raw: Vec<str> = []
+    for s in c.secrets { raw.push(s.expose().to_owned()) }
+    if c.manifest.redact_secrets { redact_text(text, raw) } else { redact_registered(text, raw) }
 }

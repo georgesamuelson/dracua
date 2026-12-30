@@ -21,21 +21,28 @@ priv const USAGE: str = """
     usage: dracua <command> [options]
 
     commands:
+      daemon  [--socket <path>]
+              Run the local Unix-socket daemon (mode 0600, local-only).
+      start   --label <label> --allow <bundle_id> [--mode background|observed|interactive]
+              [--socket <path>] [--json]
+              Open a labeled session in the running daemon and print its caller token once.
+      stop    --session <label> [--token <token>] [--panic] [--socket <path>] [--json]
+              End a session in the running daemon, or panic-stop every session.
       doctor  [--json]
               Report permissions, signing, and displays. It never raises a prompt.
-      ps      [--json]
-              List this process's sessions.
+      ps      [--socket <path>] [--json]
+              List live sessions from the daemon or this process.
       inspect --session <label> --app <bundle_id> [--window-id <id>]
-              [--screenshot never|auto|always] [--json]
+              [--screenshot never|auto|always] [--token <token>] [--socket <path>] [--json]
               Read one window as a short list of elements.
-      capture --session <label> --app <bundle_id> [--max-edge 1280] [--json]
+      capture --session <label> --app <bundle_id> [--max-edge 1280]
+              [--token <token>] [--socket <path>] [--json]
               Take a picture of one window. The image itself is in the JSON.
-      act     --session <label> '<step JSON>' [--secret-stdin] [--json]
+      act     --session <label> '<step JSON>' [--secret-stdin]
+              [--token <token>] [--socket <path>] [--json]
               Do one step, such as {"op":"ax_press","element_token":"..."}, and
               report what a fresh read shows. --secret-stdin reads the text to
               type from standard input, so it never appears in the arguments.
-              Nothing can open a session yet, so inspect, capture, and act are
-              refused.
       version Print the version, the protocol, and the macOS ABI. Also --version.
       help    Print this text. Also --help.
 
@@ -54,6 +61,12 @@ priv fn version_line(abi: i32) -> str {
 @derive(Eq, Show)
 priv struct Options {
     session: Option<str> = .None
+    label: Option<str> = .None
+    allow: Vec<str> = []
+    mode: dracua.core.SessionMode = .Background
+    socket: Option<str> = .None
+    token: Option<str> = .None
+    panic: bool = false
     app: Option<str> = .None
     window_id: Option<u64> = .None
     screenshot: dracua.core.ScreenshotPolicy = .Never
@@ -84,7 +97,7 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
             continue
         }
         if !allowed.contains(flag) { return .Err("an option this command does not take") }
-        if seen.contains(flag) { return .Err("$flag was given twice") }
+        if flag != "--allow" && seen.contains(flag) { return .Err("$flag was given twice") }
         seen.push(flag.clone())
         i += 1
         if flag == "--json" {
@@ -95,11 +108,28 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
             o.secret_stdin = true
             continue
         }
+        if flag == "--panic" {
+            o.panic = true
+            continue
+        }
         if i >= args.len() || args[i].starts_with("--") { return .Err("$flag needs a value") }
         let value = args[i].clone()
         i += 1
         if flag == "--session" {
             o.session = .Some(value)
+        } else if flag == "--label" {
+            o.label = .Some(value)
+        } else if flag == "--allow" {
+            o.allow.push(value)
+        } else if flag == "--mode" {
+            let .Ok(parsed_mode) = try std.json.decode<dracua.core.SessionMode>(std.json.encode(value)) else {
+                return .Err("--mode must be a valid session mode")
+            }
+            o.mode = parsed_mode
+        } else if flag == "--socket" {
+            o.socket = .Some(value)
+        } else if flag == "--token" {
+            o.token = .Some(value)
         } else if flag == "--app" {
             o.app = .Some(value)
         } else if flag == "--window-id" {
@@ -225,10 +255,155 @@ priv fn print_doctor(
     }
 }
 
-priv fn ps(
+priv struct SocketTarget {
+    path: str
+    explicit: bool
+}
+
+/// Resolves the daemon Unix socket uniformly across all daemon and session commands:
+/// `--socket` -> `DRACUA_SOCKET` -> `dracua.daemon.default_socket_path()`.
+priv fn resolve_socket(o: Options) -> SocketTarget needs { std.sys.Env } {
+    if o.socket is .Some(path) {
+        return SocketTarget { path: path.clone(), explicit: true }
+    }
+    if std.sys.Env.var("DRACUA_SOCKET") is .Some(env_path) {
+        if !env_path.is_empty() {
+            return SocketTarget { path: env_path, explicit: true }
+        }
+    }
+    SocketTarget { path: dracua.daemon.default_socket_path(), explicit: false }
+}
+
+priv fn resolve_token(o: Options, fallback: str) -> str needs { std.sys.Env } {
+    if o.token is .Some(t) { return t.clone() }
+    if std.sys.Env.var("DRACUA_TOKEN") is .Some(env_t) {
+        if !env_t.is_empty() { return env_t }
+    }
+    fallback.clone()
+}
+
+priv fn remote_error(
+    verb: str,
+    resp: dracua.daemon.IpcResponse,
+    json: bool
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if resp.error is .Some(env) { return print_refusal(env, json)? }
+    command_error(verb, resp.message ?? "daemon request failed")
+}
+
+priv fn start_text(r: dracua.daemon.StartResult) -> str {
+    "session_label ${r.session.session_label}\nsession_id ${r.session.session_id}\ncaller_token ${r.caller_token}\n"
+}
+
+priv fn stop_text(r: dracua.daemon.StopResult) -> str {
+    "stopped ${r.sessions} session(s)\n"
+}
+
+priv fn daemon_cmd(
     o: Options,
     mut store: dracua.daemon.SessionStore
-) -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    let path = resolve_socket(o).path
+    try {
+        dracua.daemon.serve_unix_socket(mut store, path)?
+        EXIT_OK
+    } catch {
+        std.sys.IoError { .. } => command_error("daemon", "could not bind local Unix socket at $path"),
+    }
+}
+
+priv fn start_cmd(
+    o: Options
+) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(label) = o.label else { return command_error("start", "--label is required") }
+    if o.allow.is_empty() { return command_error("start", "at least one --allow <bundle_id> is required") }
+    let manifest = dracua.core.CapabilityManifest {
+        label: label.clone()
+        mode: o.mode
+        allow_apps: o.allow.clone()
+        background_only: true
+    }
+    let path = resolve_socket(o).path
+    let req = dracua.daemon.IpcRequest {
+        id: 1
+        method: "start"
+        params: std.json.encode(dracua.daemon.StartParams { manifest: manifest })
+    }
+    match dracua.daemon.ipc_call(path, req) {
+        .Err(msg) => command_error("start", msg),
+        .Ok(resp) => {
+            if !resp.ok { return remote_error("start", resp, o.json)? }
+            let .Ok(started) = try std.json.decode<dracua.daemon.StartResult>(resp.result) else {
+                return command_error("start", "daemon returned invalid start response")
+            }
+            if o.json { print_json(std.json.encode(started))? } else { std.sys.Stdio.write_out(start_text(started))? }
+            EXIT_OK
+        }
+    }
+}
+
+priv fn stop_cmd(
+    o: Options,
+    caller: str
+) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    if !o.panic && o.session.is_none() { return command_error("stop", "--session or --panic is required") }
+    let path = resolve_socket(o).path
+    let req = dracua.daemon.IpcRequest {
+        id: 1
+        method: "stop"
+        session_label: o.session.clone()
+        caller_token: if o.panic { .None } else { .Some(resolve_token(o, caller)) }
+        params: std.json.encode(dracua.daemon.StopParams { panic: o.panic })
+    }
+    match dracua.daemon.ipc_call(path, req) {
+        .Err(msg) => command_error("stop", msg),
+        .Ok(resp) => {
+            if !resp.ok { return remote_error("stop", resp, o.json)? }
+            let .Ok(stopped) = try std.json.decode<dracua.daemon.StopResult>(resp.result) else {
+                return command_error("stop", "daemon returned invalid stop response")
+            }
+            if o.json { print_json(std.json.encode(stopped))? } else { std.sys.Stdio.write_out(stop_text(stopped))? }
+            EXIT_OK
+        }
+    }
+}
+
+priv fn ps(
+    o: Options,
+    mut store: dracua.daemon.SessionStore,
+    prefer_local: bool
+) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    let target = resolve_socket(o)
+    if !prefer_local || target.explicit {
+        let req = dracua.daemon.IpcRequest { id: 1, method: "ps" }
+        return match dracua.daemon.ipc_call(target.path, req) {
+            .Err(msg) => {
+                if !target.explicit && msg.starts_with("daemon is not running") {
+                    let empty: Vec<dracua.daemon.SessionSummary> = []
+                    if o.json {
+                        print_json(std.json.encode(empty))?
+                    } else {
+                        std.sys.Stdio.write_out(sessions_text(empty))?
+                    }
+                    EXIT_OK
+                } else {
+                    command_error("ps", msg)
+                }
+            }
+            .Ok(resp) => {
+                if !resp.ok { return remote_error("ps", resp, o.json)? }
+                let .Ok(lines) = try std.json.decode<Vec<dracua.daemon.SessionSummary>>(resp.result) else {
+                    return command_error("ps", "daemon returned invalid session list")
+                }
+                if o.json { print_json(std.json.encode(lines))? } else { std.sys.Stdio.write_out(sessions_text(lines))? }
+                EXIT_OK
+            }
+        }
+    }
     let lines = dracua.daemon.handle_ps(mut store)
     if o.json { print_json(std.json.encode(lines))? } else { std.sys.Stdio.write_out(sessions_text(lines))? }
     EXIT_OK
@@ -259,14 +434,37 @@ priv fn window_target(app: str, window_id: Option<u64>) -> dracua.core.TargetSel
 priv fn inspect(
     o: Options,
     mut store: dracua.daemon.SessionStore,
-    caller: str
+    caller: str,
+    prefer_local: bool
 ) -> u8 needs {
-    std.sys.Stdio, std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Displays
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Displays
 } fails { std.sys.IoError } {
     let .Some(label) = o.session else { return command_error("inspect", "--session is required") }
     let .Some(app) = o.app else { return command_error("inspect", "--app is required") }
     if o.screenshot != .Never {
         std.sys.Stdio.eprintln("dracua inspect: text only for now, so no image is attached; use 'dracua capture'")
+    }
+    let target = resolve_socket(o)
+    if !prefer_local || target.explicit {
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "inspect"
+            session_label: .Some(label.clone())
+            caller_token: .Some(resolve_token(o, caller))
+            params: std.json.encode(dracua.daemon.InspectParams { target: window_target(app, o.window_id) })
+        }
+        return match dracua.daemon.ipc_call(target.path, req) {
+            .Err(msg) => command_error("inspect", msg),
+            .Ok(resp) => {
+                if !resp.ok { return remote_error("inspect", resp, o.json)? }
+                let .Ok(view) = try std.json.decode<dracua.core.ViewSnapshot>(resp.result) else {
+                    return command_error("inspect", "daemon returned invalid view snapshot")
+                }
+                if o.json { print_json(std.json.encode(view))? } else { std.sys.Stdio.write_out(view_text(view))? }
+                EXIT_OK
+            }
+        }
     }
     match bind_session(store, label, .None) {
         .Err(e) => print_refusal(e, o.json)?,
@@ -286,12 +484,37 @@ priv fn inspect(
 priv fn capture(
     o: Options,
     mut store: dracua.daemon.SessionStore,
-    caller: str
+    caller: str,
+    prefer_local: bool
 ) -> u8 needs {
-    std.sys.Stdio, std.sys.Clock, dracua.core.Windows, dracua.core.Capture, dracua.core.Displays
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs
+    dracua.core.Windows, dracua.core.Capture, dracua.core.Displays
 } fails { std.sys.IoError } {
     let .Some(label) = o.session else { return command_error("capture", "--session is required") }
     let .Some(app) = o.app else { return command_error("capture", "--app is required") }
+    let target = resolve_socket(o)
+    if !prefer_local || target.explicit {
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "capture"
+            session_label: .Some(label.clone())
+            caller_token: .Some(resolve_token(o, caller))
+            params: std.json.encode(dracua.daemon.CaptureParams {
+                target: window_target(app, .None), max_image_edge: o.max_edge
+            })
+        }
+        return match dracua.daemon.ipc_call(target.path, req) {
+            .Err(msg) => command_error("capture", msg),
+            .Ok(resp) => {
+                if !resp.ok { return remote_error("capture", resp, o.json)? }
+                let .Ok(image) = try std.json.decode<dracua.core.CaptureInfo>(resp.result) else {
+                    return command_error("capture", "daemon returned invalid capture response")
+                }
+                if o.json { print_json(std.json.encode(image))? } else { std.sys.Stdio.write_out(capture_text(image))? }
+                EXIT_OK
+            }
+        }
+    }
     match bind_session(store, label, .None) {
         .Err(e) => print_refusal(e, o.json)?,
         .Ok(id) => match dracua.daemon.handle_capture(mut store, id, caller, window_target(app, .None), o.max_edge) {
@@ -362,9 +585,11 @@ priv fn fill_secret(
 priv fn act(
     o: Options,
     mut store: dracua.daemon.SessionStore,
-    caller: str
+    caller: str,
+    prefer_local: bool
 ) -> u8 needs {
-    std.sys.Stdio, std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input
     dracua.core.Displays, dracua.core.Browser
 } fails { std.sys.IoError } {
     let .Some(label) = o.session else { return command_error("act", "--session is required") }
@@ -383,6 +608,30 @@ priv fn act(
             .Err(what) => { return command_error("act", what) }
         }
     }
+    let target = resolve_socket(o)
+    if !prefer_local || target.explicit {
+        if dracua.mcp.validate_session_binding(label, body.session_label) is .Err(code) {
+            return print_refusal(dracua.core.refusal_envelope(code, .Policy, label), o.json)?
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "act"
+            session_label: .Some(label.clone())
+            caller_token: .Some(resolve_token(o, caller))
+            params: std.json.encode(dracua.daemon.ActParams { steps: [step] })
+        }
+        return match dracua.daemon.ipc_call(target.path, req) {
+            .Err(msg) => command_error("act", msg),
+            .Ok(resp) => {
+                if !resp.ok { return remote_error("act", resp, o.json)? }
+                let .Ok(answer) = try std.json.decode<dracua.core.ActionResponse>(resp.result) else {
+                    return command_error("act", "daemon returned invalid action response")
+                }
+                if o.json { print_json(std.json.encode(answer))? } else { std.sys.Stdio.write_out(action_text(answer))? }
+                dracua.core.outcome_exit_code(answer.outcome)
+            }
+        }
+    }
     match bind_session(store, label, body.session_label) {
         .Err(e) => print_refusal(e, o.json)?,
         .Ok(id) => match dracua.daemon.handle_act(mut store, id, caller, dracua.core.ActionCall { steps: [step] }) {
@@ -395,28 +644,39 @@ priv fn act(
     }
 }
 
-/// Runs one command and returns the process's exit status. `caller` proves who opened the sessions in
-/// `store`.
-priv fn run(
+/// Runs one command and returns the process's exit status. When `prefer_local` is `false`
+/// (production CLI), all daemon and session commands resolve the socket uniformly. When
+/// `prefer_local` is `true` (in-memory unit tests), commands without `--socket` or `DRACUA_SOCKET`
+/// run against the provided `store`.
+priv fn run_with_mode(
     args: [str],
     mut store: dracua.daemon.SessionStore,
-    caller: str
+    caller: str,
+    prefer_local: bool
 ) -> u8 needs {
-    std.sys.Stdio, std.sys.Clock, dracua.macos.Native
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
     let verb = if args.len() == 0 { "help" } else { args[0].clone() }
     let allowed: Vec<str> = if verb == "help" || verb == "--help" || verb == "version" || verb == "--version" {
         []
-    } else if verb == "doctor" || verb == "ps" {
+    } else if verb == "daemon" {
+        ["--socket"]
+    } else if verb == "start" {
+        ["--label", "--allow", "--mode", "--socket", "--json"]
+    } else if verb == "stop" {
+        ["--session", "--token", "--panic", "--socket", "--json"]
+    } else if verb == "doctor" {
         ["--json"]
+    } else if verb == "ps" {
+        ["--socket", "--json"]
     } else if verb == "inspect" {
-        ["--session", "--app", "--window-id", "--screenshot", "--json"]
+        ["--session", "--app", "--window-id", "--screenshot", "--token", "--socket", "--json"]
     } else if verb == "capture" {
-        ["--session", "--app", "--max-edge", "--json"]
+        ["--session", "--app", "--max-edge", "--token", "--socket", "--json"]
     } else if verb == "act" {
-        ["--session", BODY, "--secret-stdin", "--json"]
+        ["--session", BODY, "--secret-stdin", "--token", "--socket", "--json"]
     } else {
         std.sys.Stdio.eprintln("dracua: unknown command")
         std.sys.Stdio.eprintln(USAGE)
@@ -426,11 +686,14 @@ priv fn run(
     match parse_options(args[from..args.len()], allowed) {
         .Err(what) => command_error(verb, what),
         .Ok(o) => {
+            if verb == "daemon" { return daemon_cmd(o, mut store) }
+            if verb == "start" { return start_cmd(o)? }
+            if verb == "stop" { return stop_cmd(o, caller)? }
             if verb == "doctor" { return print_doctor(dracua.macos.read_doctor(), o.json)? }
-            if verb == "ps" { return ps(o, mut store)? }
-            if verb == "inspect" { return inspect(o, mut store, caller)? }
-            if verb == "capture" { return capture(o, mut store, caller)? }
-            if verb == "act" { return act(o, mut store, caller)? }
+            if verb == "ps" { return ps(o, mut store, prefer_local)? }
+            if verb == "inspect" { return inspect(o, mut store, caller, prefer_local)? }
+            if verb == "capture" { return capture(o, mut store, caller, prefer_local)? }
+            if verb == "act" { return act(o, mut store, caller, prefer_local)? }
             let text = if verb.ends_with("version") { version_line(dracua.macos.Native.abi_version()) } else { USAGE.clone() }
             std.sys.Stdio.write_out(text)?
             EXIT_OK
@@ -438,13 +701,38 @@ priv fn run(
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+/// Production CLI entry point: always resolves the daemon socket uniformly.
+priv fn run_cli(
+    args: [str],
+    mut store: dracua.daemon.SessionStore,
+    caller: str
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    run_with_mode(args, mut store, caller, false)?
+}
+
+/// Test-local CLI entry point used by in-memory `FakeDesktop` unit tests.
+priv fn run(
+    args: [str],
+    mut store: dracua.daemon.SessionStore,
+    caller: str
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    run_with_mode(args, mut store, caller, true)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Unix } {
     try {
-        // Sessions live only as long as this process until the Phase 3 daemon keeps them.
         let store = dracua.daemon.SessionStore.new(std.crypto.SipKey.random()?)
         let caller = std.enc.hex_str(std.sys.Random.bytes(32)?)
         provide { dracua.macos.Native } {
-            provide { dracua.macos.MacPlatform } { run(std.os.args(), mut store, caller)? }
+            provide { dracua.macos.MacPlatform } { run_cli(std.os.args(), mut store, caller)? }
         }
     } catch {
         std.sys.IoError { .. } => EXIT_ERROR,

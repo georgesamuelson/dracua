@@ -336,18 +336,43 @@ test "a foreground step waits for the cursor, and gives it back when it is refus
     }
 }
 
+priv fn human_ok() -> HumanApproval needs { std.sys.Clock } fails { std.NotFound } {
+    HumanApproval.record(.LocalTty, "george", wall_ms()).get()?
+}
+
+test "human approval receipt rejects blank approvers and future timestamps" {
+    provide { std.sys.Clock.Test } {
+        assert HumanApproval.record(.LocalTty, "", 0).is_none()
+        assert HumanApproval.record(.MenuBar, "   ", 0).is_none()
+        let .Some(future) = HumanApproval.record(.SystemDialog, "george", 99_000) else { fail std.NotFound {} }
+        assert future.source() == .SystemDialog
+        assert future.approved_by() == "george"
+        assert future.approved_at_ms() == 99_000
+
+        let st = store()
+        let .Ok(line) = st.create_session(foreground_manifest("fg"), MINE) else { fail std.NotFound {} }
+        assert st.grant_foreground_once(line.session_id, 10_000, future) == .Err(.ForegroundGrantRequired)
+
+        let allow_del = dracua.core.CapabilityManifest { allow_destructive: true, ..dracua.core.fake_manifest("qa") }
+        let .Ok(del_line) = st.create_session(allow_del, MINE) else { fail std.NotFound {} }
+        let scope = dracua.core.destructive_scope(.AxPress, dracua.core.FAKE_WINDOW, .Some(4))
+        assert st.grant_destructive_once(del_line.session_id, scope, 10_000, future)
+            == .Err(.DestructiveConfirmationRequired)
+    }
+}
+
 test "grant_foreground_once confirms one Rung 4 action, then refuses reuse and expiry" {
     let canvas = desk([.AddElement { element: dracua.core.fake_element(9, "AXStaticText", "Mark", []) }])
     canvas.traits_known = dracua.core.SurfaceTraits { surface_kind: .CanvasGpu }
     provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(canvas), dracua.core.FakePlatform } {
         let st = store()
         let quiet = open(mut st, "quiet", MINE)
-        assert st.grant_foreground_once(quiet, DEFAULT_GRANT_TTL_MS) == .Err(.BackgroundOnlyViolation)
-        assert st.grant_foreground_once("sess_missing", DEFAULT_GRANT_TTL_MS) == .Err(.UnknownSession)
+        assert st.grant_foreground_once(quiet, DEFAULT_GRANT_TTL_MS, human_ok()?) == .Err(.BackgroundOnlyViolation)
+        assert st.grant_foreground_once("sess_missing", DEFAULT_GRANT_TTL_MS, human_ok()?) == .Err(.UnknownSession)
 
         let .Ok(line) = st.create_session(foreground_manifest("fg"), MINE) else { fail std.NotFound {} }
         let id = line.session_id.clone()
-        let .Ok(grant_id) = st.grant_foreground_once(id, 10_000) else { fail std.NotFound {} }
+        let .Ok(grant_id) = st.grant_foreground_once(id, 10_000, human_ok()?) else { fail std.NotFound {} }
 
         let view = look(mut st, id, MINE)
         let call = dracua.core.ActionCall {
@@ -377,7 +402,7 @@ test "grant_foreground_once confirms one Rung 4 action, then refuses reuse and e
         assert dracua.core.FakeDesktop.load().sent.len() == 1
 
         // A grant whose TTL elapses on the test clock is refused as foreground_grant_expired.
-        let .Ok(expiring_id) = st.grant_foreground_once(id, 5_000) else { fail std.NotFound {} }
+        let .Ok(expiring_id) = st.grant_foreground_once(id, 5_000, human_ok()?) else { fail std.NotFound {} }
         std.sys.Clock.TestControl.advance(std.time.millis(5_000))
         let fresh = look(mut st, id, MINE)
         let expired_call = dracua.core.ActionCall {
@@ -412,7 +437,9 @@ test "grant_destructive_once confirms one destructive action and refuses missing
         assert dracua.core.FakeDesktop.load().sent.is_empty()
 
         let scope = dracua.core.destructive_scope(.AxPress, dracua.core.FAKE_WINDOW, .Some(4))
-        let .Ok(confirm_id) = st.grant_destructive_once(id, scope, DEFAULT_GRANT_TTL_MS) else { fail std.NotFound {} }
+        let .Ok(confirm_id) = st.grant_destructive_once(id, scope, DEFAULT_GRANT_TTL_MS, human_ok()?) else {
+            fail std.NotFound {}
+        }
         let fresh = look(mut st, id, MINE)
         let confirm_call = dracua.core.ActionCall {
             steps: [dracua.core.ActionStep {

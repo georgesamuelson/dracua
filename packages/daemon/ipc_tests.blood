@@ -1,0 +1,308 @@
+namespace dracua.daemon
+
+// Deterministic Tier 1 tests for local Unix-socket daemon IPC: framing, authentication,
+// session lifecycle (start -> ps -> inspect -> capture -> act -> stop), self-grant refusal,
+// and in-process Unix socket pair round-trip without touching live desktop apps.
+
+priv fn ipc_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"daemon-ipc-seed!"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+priv fn ipc_store() -> SessionStore { SessionStore.new(ipc_key()) }
+
+priv fn ipc_window() -> dracua.core.TargetSelector {
+    dracua.core.TargetSelector { kind: .Window, window_id: .Some(dracua.core.FAKE_WINDOW) }
+}
+
+priv fn ipc_desk(effects: Vec<dracua.core.FakeEffect>) -> dracua.core.FakeWorld {
+    let w = dracua.core.fake_textedit()
+    for e in effects { w.script.push(dracua.core.FakeStep { effect: e.clone() }) }
+    w
+}
+
+test "IPC framing keeps every message on one line and rejects malformed or oversized frames" {
+    assert encode_frame("{\"id\":1}\r\n") == "{\"id\":1}  \n"
+    assert SOCKET_MODE == 384
+
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = ipc_store()
+        let bad = dispatch_ipc(mut st, "{not json")
+        assert !bad.ok
+        assert bad.message == .Some("invalid IPC request JSON")
+
+        let unknown = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 7, method: "dance" }))
+        assert !unknown.ok
+        assert unknown.id == 7
+        assert unknown.message == .Some("unknown daemon method")
+
+        let ping = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 2, method: "ping" }))
+        assert ping.ok
+        assert ping.id == 2
+        assert ping.result.contains("\"status\":\"ok\"")
+    }
+}
+
+test "IPC refuses any unguarded RPC attempt to self-grant foreground or destructive approval" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = ipc_store()
+        for method in ["grant_foreground", "grant_foreground_once"] {
+            let resp = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest { id: 10, method: method.clone(), session_label: .Some("qa") })
+            )
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == .ForegroundGrantRequired
+            assert env.failure_stage == .Policy
+        }
+        for method in ["grant_destructive", "grant_destructive_once"] {
+            let resp = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest { id: 11, method: method.clone(), session_label: .Some("qa") })
+            )
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == .DestructiveConfirmationRequired
+            assert env.failure_stage == .Policy
+        }
+    }
+}
+
+test "IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed
+        dracua.core.FakeDesktop.Memory(ipc_desk([.SetChecked { element_id: 3, state: .Checked }]))
+        dracua.core.FakePlatform
+    } {
+        let st = ipc_store()
+
+        // 1. start
+        let start_req = IpcRequest {
+            id: 1
+            method: "start"
+            params: std.json.encode(StartParams { manifest: dracua.core.fake_manifest("qa") })
+        }
+        let start_resp = dispatch_ipc(mut st, std.json.encode(start_req))
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        assert started.session.session_label == "qa"
+        assert !started.caller_token.is_empty()
+        let token = started.caller_token.clone()
+
+        // 2. ps never leaks caller_token
+        let ps_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 2, method: "ps" }))
+        assert ps_resp.ok
+        assert !ps_resp.result.contains(token)
+        let lines: Vec<SessionSummary> = std.json.decode(ps_resp.result)?
+        assert lines.len() == 1
+        assert lines[0].session_label == "qa"
+
+        // 3. inspect with wrong token is refused
+        let inspect_params = std.json.encode(InspectParams { target: ipc_window() })
+        let bad_inspect = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 3, method: "inspect", session_label: .Some("qa")
+                caller_token: .Some("wrong-token"), params: inspect_params.clone()
+            })
+        )
+        assert !bad_inspect.ok
+        let .Some(unauth) = bad_inspect.error else { fail std.NotFound {} }
+        assert unauth.code == .UnauthorizedCaller
+
+        // 4. inspect with owner token succeeds and returns a view_id
+        let good_inspect = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 4, method: "inspect", session_label: .Some("qa")
+                caller_token: .Some(token.clone()), params: inspect_params
+            })
+        )
+        assert good_inspect.ok
+        let view: dracua.core.ViewSnapshot = std.json.decode(good_inspect.result)?
+        assert view.session_label == "qa"
+
+        // 5. capture with owner token succeeds
+        let cap_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 5, method: "capture", session_label: .Some("qa")
+                caller_token: .Some(token.clone())
+                params: std.json.encode(CaptureParams { target: ipc_window(), max_image_edge: 840 })
+            })
+        )
+        assert cap_resp.ok
+        let cap: dracua.core.CaptureInfo = std.json.decode(cap_resp.result)?
+        assert cap.width == 840
+
+        // 6. act with owner token confirms and spends the view
+        let act_params = std.json.encode(ActParams {
+            steps: [dracua.core.ActionStep { op: .AxPress, element_id: .Some(3) }]
+            view_id: .Some(view.view_id.clone())
+        })
+        let act_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 6, method: "act", session_label: .Some("qa")
+                caller_token: .Some(token.clone()), params: act_params.clone()
+            })
+        )
+        assert act_resp.ok
+        let ans: dracua.core.ActionResponse = std.json.decode(act_resp.result)?
+        assert ans.outcome == .Confirmed
+
+        // 7. stop with wrong token is refused; owner token succeeds
+        let bad_stop = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 7, method: "stop", session_label: .Some("qa"), caller_token: .Some("wrong-token")
+            })
+        )
+        assert !bad_stop.ok
+        let good_stop = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 8, method: "stop", session_label: .Some("qa"), caller_token: .Some(token)
+            })
+        )
+        assert good_stop.ok
+        let stopped: StopResult = std.json.decode(good_stop.result)?
+        assert stopped.stopped
+        assert stopped.sessions == 1
+    }
+}
+
+test "default socket path respects DRACUA_SOCKET, TMPDIR, and HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TMPDIR", "/var/tmp/dracua-test/")
+        std.sys.Env.TestControl.set("HOME", "/Users/tester")
+        assert default_socket_path() == "/var/tmp/dracua-test/dracua.sock"
+
+        std.sys.Env.TestControl.set("DRACUA_SOCKET", "/tmp/custom.sock")
+        assert default_socket_path() == "/tmp/custom.sock"
+    }
+}
+
+test "Unix socket pair round-trip serves pipelined start, ps, and shutdown frames" {
+    provide {
+        std.sys.Unix.Live, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let (server_fd, client_fd) = std.sys.Unix.pair()?
+        let start_req = std.json.encode(IpcRequest {
+            id: 1, method: "start"
+            params: std.json.encode(StartParams { manifest: dracua.core.fake_manifest("pair-qa") })
+        })
+        let ps_req = std.json.encode(IpcRequest { id: 2, method: "ps" })
+        let stop_req = std.json.encode(IpcRequest { id: 3, method: "shutdown" })
+
+        // Pipeline three frames before running serve_connection synchronously on the server end.
+        let w1 = try write_frame(client_fd, start_req)
+        let w2 = try write_frame(client_fd, ps_req)
+        let w3 = try write_frame(client_fd, stop_req)
+
+        let st = ipc_store()
+        let stopped = serve_connection(mut st, move server_fd)
+
+        let pending = std.bytes.Bytes.new()
+        let l1: Option<Option<str>> = try read_frame_buffered(client_fd, mut pending)
+        let l2: Option<Option<str>> = try read_frame_buffered(client_fd, mut pending)
+        let l3: Option<Option<str>> = try read_frame_buffered(client_fd, mut pending)
+        let _ = try std.sys.Fs.close(move client_fd)
+
+        assert w1.is_ok() && w2.is_ok() && w3.is_ok()
+        assert stopped
+        let .Some(.Some(line1)) = l1 else { fail std.NotFound {} }
+        let .Some(.Some(line2)) = l2 else { fail std.NotFound {} }
+        let .Some(.Some(line3)) = l3 else { fail std.NotFound {} }
+
+        let r1: IpcResponse = std.json.decode(line1)?
+        let r2: IpcResponse = std.json.decode(line2)?
+        let r3: IpcResponse = std.json.decode(line3)?
+        assert r1.ok && r1.id == 1
+        assert r2.ok && r2.id == 2
+        assert r3.ok && r3.id == 3
+        let listed: Vec<SessionSummary> = std.json.decode(r2.result)?
+        assert listed.len() == 1
+        assert listed[0].session_label == "pair-qa"
+    }
+}
+
+test "bind_unix_socket refuses regular files, directories, symlinks, and live sockets, and cleans stale sockets" {
+    provide { std.sys.Unix.Live, std.sys.SystemFs } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-sock-test")
+        let base = "/tmp/dracua-sock-test-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+
+        // 1. Regular file at socket path is refused AND remains intact with original content.
+        let regular = "$base/notes.txt"
+        std.sys.write_text(regular, "keep-my-notes")?
+        let reg_res = try prepare_socket_path(regular)
+        assert reg_res.is_err()
+        assert std.sys.Fs.read_text(regular)? == "keep-my-notes"
+
+        // 2. Directory at socket path is refused AND remains intact.
+        let dir_path = "$base/existing-dir"
+        std.sys.Fs.create_dir(dir_path)?
+        let dir_res = try prepare_socket_path(dir_path)
+        assert dir_res.is_err()
+        assert std.sys.Fs.lstat(dir_path)?.kind == .Dir
+
+        // 3. Symlinks (both dangling and pointing to a real file) are refused AND remain intact.
+        let link_path = "$base/dangling.sock"
+        std.sys.Fs.symlink("$base/does-not-exist", link_path)?
+        let link_res = try prepare_socket_path(link_path)
+        assert link_res.is_err()
+        assert std.sys.Fs.lstat(link_path)?.kind == .Symlink
+
+        let live_link = "$base/notes-link.sock"
+        std.sys.Fs.symlink(regular, live_link)?
+        let live_link_res = try prepare_socket_path(live_link)
+        assert live_link_res.is_err()
+        assert std.sys.Fs.lstat(live_link)?.kind == .Symlink
+        assert std.sys.Fs.read_text(regular)? == "keep-my-notes"
+
+        // 4. Live listening socket is refused AND the existing listener stays reachable.
+        let sock_path = "$base/live.sock"
+        let listener = bind_unix_socket(sock_path)?
+        let sock_stat_res = try std.sys.Fs.lstat(sock_path)
+        let second_res = try prepare_socket_path(sock_path)
+        let probe_res = try std.sys.Unix.connect(sock_path)
+        let probe_ok = match probe_res {
+            .Ok(probe) => {
+                let _ = close_quiet(move probe)
+                true
+            }
+            .Err(_) => false,
+        }
+        let _ = close_quiet(move listener)
+        let sock_stat = sock_stat_res?
+        assert sock_stat.kind == .Other
+        let file_type = sock_stat.mode & 0xF000u16
+        assert file_type == 0u16 || file_type == 0xC000u16
+        assert second_res.is_err()
+        assert probe_ok
+
+        // 5. Stale dead socket file (after listener closes without unlinking) IS safely removed and rebound.
+        let rebound = bind_unix_socket(sock_path)?
+        let probe2_res = try std.sys.Unix.connect(sock_path)
+        let probe2_ok = match probe2_res {
+            .Ok(probe2) => {
+                let _ = close_quiet(move probe2)
+                true
+            }
+            .Err(_) => false,
+        }
+        let _ = close_quiet(move rebound)
+        assert probe2_ok
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}

@@ -1,0 +1,7 @@
+query-v2 test scope=reaching
+dracua.cli.ps, inspect, capture, and act honor DRACUA_SOCKET without --socket (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.cli:dracua.cli.ps, inspect, capture, and act honor DRACUA_SOCKET without --socket (packages/cli/cli_tests.blood:488)
+0 != 1
+
+  rerun: blood test 'dracua.cli.ps, inspect, capture, and act honor DRACUA_SOCKET without --socket' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

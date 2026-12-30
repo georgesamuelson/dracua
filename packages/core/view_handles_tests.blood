@@ -131,10 +131,10 @@ test "another session cannot peek or spend a view or capture" {
     let view = r.issue_view("s1", w, sample_tree(), 1, BASE_NOW_MS)
     let cap = r.issue_capture("s1", w, 1, sample_frame(), BASE_NOW_MS)
 
-    assert r.peek_view(view.view_id, "s2", BASE_NOW_MS) == .Err(.UnauthorizedCaller)
-    assert take_view_err(mut r, view.view_id, "s2", BASE_NOW_MS) == .Some(.UnauthorizedCaller)
-    assert r.peek_capture(cap.capture_id, "s2", BASE_NOW_MS) == .Err(.UnauthorizedCaller)
-    assert take_capture_err(mut r, cap.capture_id, "s2", BASE_NOW_MS) == .Some(.UnauthorizedCaller)
+    assert r.peek_view(view.view_id, "s2", BASE_NOW_MS) == .Err(.StaleViewId)
+    assert take_view_err(mut r, view.view_id, "s2", BASE_NOW_MS) == .Some(.StaleViewId)
+    assert r.peek_capture(cap.capture_id, "s2", BASE_NOW_MS) == .Err(.StaleCaptureId)
+    assert take_capture_err(mut r, cap.capture_id, "s2", BASE_NOW_MS) == .Some(.StaleCaptureId)
 
     // The owner's handles remain unspent after the unauthorized attempts.
     assert r.live_views() == 1
@@ -326,8 +326,8 @@ test "single-use view and capture handles never confirm twice across sessions" (
 
         if !use_capture {
             let v = r.issue_view(owner, w, tree, 1, now)
-            // Another session never takes the view and never spends it.
-            assert take_view_err(mut r, v.view_id, stranger, now) == .Some(.UnauthorizedCaller)
+            // Another session never takes the view and never spends it, and gets the same stale code as a missing id.
+            assert take_view_err(mut r, v.view_id, stranger, now) == .Some(.StaleViewId)
             let first = take_view_err(mut r, v.view_id, owner, check_at)
             if dt < VIEW_TTL_MS {
                 assert first.is_none()
@@ -338,7 +338,7 @@ test "single-use view and capture handles never confirm twice across sessions" (
             assert take_view_err(mut r, v.view_id, owner, check_at) == .Some(.StaleViewId)
         } else {
             let c = r.issue_capture(owner, w, 1, frame, now)
-            assert take_capture_err(mut r, c.capture_id, stranger, now) == .Some(.UnauthorizedCaller)
+            assert take_capture_err(mut r, c.capture_id, stranger, now) == .Some(.StaleCaptureId)
             let first = take_capture_err(mut r, c.capture_id, owner, check_at)
             if dt < VIEW_TTL_MS {
                 assert first.is_none()
