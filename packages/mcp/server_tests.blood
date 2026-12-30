@@ -157,10 +157,8 @@ test "tools/call routes apps session_status and browser honest refusal" {
 
         let apps_req = "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session_status\"}}}"
         let .Some(apps_reply) = handle_line(cfg, mut st, apps_req) else { fail std.NotFound {} }
-        assert apps_reply.contains("\"isError\":false")
-        let apps_frame = std.json.Value.parse(apps_reply)?
-        let apps_text = apps_frame.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
-        assert apps_text.contains("\"qa\"")
+        assert apps_reply.contains("\"isError\":true")
+        assert apps_reply.contains("unsupported_action")
 
         let br_req = "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"open\",\"url\":\"https://example.com\"}}}"
         let .Some(br_reply) = handle_line(cfg, mut st, br_req) else { fail std.NotFound {} }
@@ -171,5 +169,33 @@ test "tools/call routes apps session_status and browser honest refusal" {
         let .Some(br_prof_reply) = handle_line(cfg, mut st, br_prof) else { fail std.NotFound {} }
         assert br_prof_reply.contains("\"isError\":true")
         assert br_prof_reply.contains("profile_grant_required")
+    }
+}
+
+test "tools/call refuses apps list, apps session_status, and computer session without cross-session leak" {
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "qa")
+        open_test_session(mut st, "private-billing")
+
+        let valid_cfg = local_cfg(.Some("qa"))
+        let wrong_cfg = McpServerConfig {
+            session_label: .Some("qa")
+            caller_token: "wrong-caller-token"
+            transport: .Local
+        }
+        let frames: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"list\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session_status\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session\"}}}"
+        ]
+        for cfg in [valid_cfg, wrong_cfg] {
+            for frame in frames {
+                let .Some(reply) = handle_line(cfg, mut st, frame) else { fail std.NotFound {} }
+                assert !reply.contains("private-billing")
+                assert reply.contains("\"isError\":true")
+                assert reply.contains("unsupported_action")
+            }
+        }
     }
 }

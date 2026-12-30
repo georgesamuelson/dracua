@@ -286,10 +286,7 @@ priv fn dispatch_apps(
     dracua.core.Input, dracua.core.Browser
 } {
     if action == "list" || action == "session_status" {
-        let req = dracua.daemon.IpcRequest {
-            id: 1, method: "ps", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
-        }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
     }
     if action == "windows" || action == "inspect" {
         let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
@@ -402,10 +399,7 @@ priv fn dispatch_computer(
     dracua.core.Input, dracua.core.Browser
 } {
     if action == "session" {
-        let req = dracua.daemon.IpcRequest {
-            id: 1, method: "ps", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
-        }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
     }
     if action == "snapshot" || action == "capture" {
         let target = match try args.get("target") {

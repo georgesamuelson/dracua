@@ -1,0 +1,6 @@
+query-v2 test scope=reaching
+dracua.mcp.tools/call refuses apps list, apps session_status, and computer session without cross-session leak (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.tools/call refuses apps list, apps session_status, and computer session without cross-session leak (packages/mcp/server_tests.blood:197)
+
+  rerun: blood test 'dracua.mcp.tools/call refuses apps list, apps session_status, and computer session without cross-session leak' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
