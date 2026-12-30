@@ -36,17 +36,17 @@
   <main id="main">
     <section id="top" class="hero">
       <div class="container">
-        <p class="eyebrow">Model-agnostic computer-use driver · Early Phase 1</p>
+        <p class="eyebrow">Model-agnostic computer-use driver · Phase 3 in progress</p>
         <h1>Background first. <span class="hero-hit">Honest</span> outcomes.</h1>
         <p class="hero-lead">
-          Dracua is designed to drive desktop apps and isolated browsers without stealing your focus, using a Blood 0.0.26 daemon-enforced <code>background_only</code> wall, single-use view tokens, and three compact MCP tools. Today in Early Phase 1 on macOS, the CLI runs <code>doctor</code> and <code>ps</code>, backed by a pure core with 199 deterministic tests and a pure C11 ABI v2.
+          Dracua is designed to drive desktop apps and isolated browsers without stealing your focus, using a Blood 0.0.26 daemon-enforced <code>background_only</code> wall, single-use view tokens, and three compact MCP tools. Today on macOS, the command line, the local daemon, and the stdio MCP server run, backed by 279 deterministic tests and a pure C11 ABI v4. No app has been verified on a live Mac yet.
         </p>
 
         <div class="badge-row" aria-label="Project metadata">
-          <span class="badge badge-accent">Early Phase 1</span>
+          <span class="badge badge-accent">Phase 3 in progress</span>
           <span class="badge badge-accent">blood-lang 0.0.26</span>
           <span class="badge">MIT License</span>
-          <span class="badge">Pure C11 ABI v2</span>
+          <span class="badge">Pure C11 ABI v4</span>
           <span class="badge">Contract 0.2.0-draft</span>
         </div>
 
@@ -282,26 +282,26 @@
 
           <article class="pkg-card" role="listitem">
             <h3 class="pkg-name">dracua.daemon</h3>
-            <span class="pkg-cap">in-process today</span>
-            <p>In-process session store, caller token checks, and cursor leases today; local Unix socket transport arrives in Phase 2.</p>
+            <span class="pkg-cap">local Unix socket</span>
+            <p>Session store, caller token checks, and cursor leases behind a local-only Unix socket with mode <code>0600</code>.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
             <h3 class="pkg-name">dracua.mcp</h3>
-            <span class="pkg-cap">Coming in Phase 2 (Planned)</span>
-            <p>Planned stdio MCP server exposing only <code>apps</code>, <code>browser</code>, and <code>computer</code> under 18 KB from <code>contract/schema.json</code>.</p>
+            <span class="pkg-cap">stdio JSON-RPC 2.0</span>
+            <p>Stdio MCP server exposing only <code>apps</code>, <code>browser</code>, and <code>computer</code> under 18 KB from <code>contract/schema.json</code>.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
             <h3 class="pkg-name">ffi/macos</h3>
-            <span class="pkg-cap">Pure C11 ABI v2</span>
-            <p>Isolated <code>dracua.macos</code> member wrapping Accessibility, per-PID events, ScreenCaptureKit, and TCC probes.</p>
+            <span class="pkg-cap">Pure C11 ABI v4</span>
+            <p>Isolated <code>dracua.macos</code> member wrapping Accessibility, per-process events, one-shot foreground input, window frames, ScreenCaptureKit, and permission probes.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
             <h3 class="pkg-name">dracua.cli</h3>
             <span class="pkg-cap">exit 0/2/3/4/5</span>
-            <p>Command line with working <code>doctor</code>, <code>ps</code>, <code>version</code>, and <code>help</code> today; <code>inspect</code>, <code>act</code>, and <code>capture</code> are wired for Phase 2 sessions.</p>
+            <p>Command line for sessions, <code>inspect</code>, <code>act</code>, <code>capture</code>, <code>doctor</code>, and <code>setup</code>, which lists what is left to do on this Mac.</p>
           </article>
         </div>
       </div>
@@ -310,10 +310,10 @@
     <section id="quickstart" class="section" aria-labelledby="quickstart-heading">
       <div class="container">
         <div class="section-head">
-          <p class="section-kicker">Local Build &amp; Planned MCP Client</p>
-          <h2 id="quickstart-heading">Quickstart &amp; MCP Preview</h2>
+          <p class="section-kicker">Local Build &amp; MCP Client</p>
+          <h2 id="quickstart-heading">Quickstart &amp; MCP</h2>
           <p class="section-desc">
-            Build from the pinned Blood 0.0.26 workspace and inspect local permissions and sessions without triggering capture prompts. The stdio MCP server arrives in Phase 2.
+            Build from the pinned Blood 0.0.26 workspace and inspect local permissions and sessions without triggering capture prompts. <code>dracua setup</code> lists what is left to do and prints this client configuration.
           </p>
         </div>
 
@@ -325,6 +325,7 @@
             </div>
             <pre id="cli-snippet" class="code-block"><code>blood build dracua.cli.main -o ./dracua
 ./dracua doctor --json
+./dracua setup
 ./dracua ps --json</code></pre>
             <div class="sr-live" aria-live="polite" data-copy-status="cli-snippet"></div>
           </div>
@@ -332,10 +333,10 @@
           <div class="card">
             <div class="copy-card-head">
               <h3>Stdio MCP Client Config</h3>
-              <span class="status-pill status-warn">Coming in Phase 2 (Planned)</span>
+              <span class="status-pill status-allowed">Available</span>
             </div>
             <p class="section-desc">
-              Non-runnable preview: <code>dracua mcp</code> is planned for Phase 2 and is not yet available in the Early Phase 1 CLI.
+              <code>dracua mcp</code> starts the stdio server and talks to the local daemon. If dracua is not on your PATH, use its full path as the command.
             </p>
             <pre id="mcp-snippet" class="code-block"><code>{
   "mcpServers": {

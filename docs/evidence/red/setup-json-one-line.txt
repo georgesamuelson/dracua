@@ -1,0 +1,8 @@
+# 2026-12-30: before the fix (issue #32), dracua setup --json printed the client configuration over several lines.
+query-v2 test scope=reaching
+dracua.cli.setup JSON holds the steps and a client configuration that starts dracua mcp (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.cli:dracua.cli.setup JSON holds the steps and a client configuration that starts dracua mcp (packages/cli/cli_tests.blood:327)
+9 != 2
+
+  rerun: blood test 'dracua.cli.setup JSON holds the steps and a client configuration that starts dracua mcp' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

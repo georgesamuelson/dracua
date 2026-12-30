@@ -8,6 +8,7 @@
 
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -26,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <xlocale.h>
 
 #define AX_TIMEOUT_SECONDS 0.25f
@@ -36,6 +38,9 @@
 #define KNOWN_ELEMENTS_LIMIT 20000
 #define ELEMENT_ID_MASK ((1ull << 53) - 1) // every JSON reader keeps these numbers exactly
 #define UNRESPONSIVE_LIMIT 3
+#define WINDOW_DEADLINE_MS 2000 // for finding, moving, or raising one window
+#define FRONT_POLL_US 5000      // between two looks at whether a window has come to the front
+#define OWN_PRESS_WAIT_MS 500   // how late macOS may count a press that dracua sent
 
 // ---------------------------------------------------------------- shared state
 
@@ -636,7 +641,7 @@ static int32_t ax_status(AXError error) {
 
 // Checks permission without touching the target, so a missing one cannot raise a prompt.
 static int32_t ax_preflight(int32_t pid) {
-    if (!process_exists(pid)) return DRACUA_MACOS_ERR_INVALID_ARG;
+    if (!process_exists(pid)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
     int32_t scope = accessibility_scope();
     if (scope == 0) return DRACUA_MACOS_ERR_PERMISSION_MISSING;
     if (scope == 1 && g_shim.ax_target_option) {
@@ -1070,15 +1075,402 @@ int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *
     }
 }
 
-// ---------------------------------------------------------------- background events
+// ---------------------------------------------------------------- a person's input
+
+static const CGEventType g_human_types[] = {
+    kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown};
+#define HUMAN_TYPES (sizeof g_human_types / sizeof g_human_types[0])
+
+typedef struct {
+    uint64_t window_id;
+    uint64_t used; // 0 for an empty slot
+    uint64_t seen; // the whole Mac's count at the last call
+    uint64_t count;
+    bool in_front;
+} human_slot;
+
+// Presses that dracua sent and macOS may or may not count. The counters do not say who pressed,
+// and reading the mark on each event would take an event tap, which needs a permission. So a rise
+// that these presses explain is held back. If they are not all counted in time, macOS does not
+// count this way of sending: what was held back was a person's, so it is given back, and nothing
+// is held back for this way again. A mistake here can delay a person's press or report one that
+// was not there. It can hide one only if a person presses at least as often, with the same kind
+// of press, before the first answer is in.
+typedef struct {
+    uint32_t owed[HUMAN_TYPES];
+    uint32_t held[HUMAN_TYPES];
+    uint64_t until; // 0 when nothing is owed
+    bool not_counted;
+} own_presses;
+
+enum { SENT_TO_FRONT, SENT_TO_PROCESS, WAYS_TO_SEND };
+
+// Guarded by `lock`.
+static struct {
+    os_unfair_lock lock;
+    uint32_t raw[HUMAN_TYPES];
+    uint64_t total;
+    uint64_t clock;
+    human_slot slots[HUMAN_SLOTS];
+    own_presses own[WAYS_TO_SEND];
+} g_human = {.lock = OS_UNFAIR_LOCK_INIT};
+
+// Closes a ledger that is settled, and returns how many held presses were a person's after all.
+static uint64_t settle_own(own_presses *own, uint64_t now) {
+    uint64_t held = 0;
+    bool all = true;
+    if (!own->until) return 0;
+    for (size_t i = 0; i < HUMAN_TYPES; i++) {
+        held += own->held[i];
+        if (own->held[i] < own->owed[i]) all = false;
+    }
+    if (!all && now < own->until) return 0;
+    *own = (own_presses){.not_counted = !all};
+    return all ? 0 : held;
+}
+
+// Adds what a person pressed since the last call. The counters are 32 bits wide and may wrap
+// around. They cover the whole Mac, so dracua's own presses are taken out here, once for every
+// window, and never from one window's count.
+static uint64_t human_total(const uint32_t raw[HUMAN_TYPES], uint64_t now) {
+    for (size_t i = 0; i < HUMAN_TYPES; i++) {
+        uint32_t rise = raw[i] - g_human.raw[i];
+        g_human.raw[i] = raw[i];
+        for (size_t way = 0; way < WAYS_TO_SEND; way++) {
+            own_presses *own = &g_human.own[way];
+            uint32_t mine = MIN(rise, own->owed[i] - own->held[i]);
+            own->held[i] += mine;
+            rise -= mine;
+        }
+        g_human.total += rise;
+    }
+    for (size_t way = 0; way < WAYS_TO_SEND; way++) g_human.total += settle_own(&g_human.own[way], now);
+    return g_human.total;
+}
+
+// Notes presses that are about to be sent. Count what came before them first.
+static void owe_presses(int way, const uint32_t presses[HUMAN_TYPES], uint64_t now) {
+    own_presses *own = &g_human.own[way];
+    uint64_t sum = 0;
+    for (size_t i = 0; i < HUMAN_TYPES; i++) sum += presses[i];
+    if (own->not_counted || sum == 0) return;
+    for (size_t i = 0; i < HUMAN_TYPES; i++) own->owed[i] += presses[i];
+    if (!own->until) own->until = now + OWN_PRESS_WAIT_MS; // later sends join, and never add time
+}
+
+// The person's count for the whole Mac. The caller holds the lock.
+static uint64_t read_human_total(void) {
+    uint32_t raw[HUMAN_TYPES];
+    for (size_t i = 0; i < HUMAN_TYPES; i++) {
+        raw[i] = CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, g_human_types[i]);
+    }
+    return human_total(raw, now_ms());
+}
+
+static uint64_t locked_human_total(void) {
+    os_unfair_lock_lock(&g_human.lock);
+    uint64_t total = read_human_total();
+    os_unfair_lock_unlock(&g_human.lock);
+    return total;
+}
+
+// The count for one window. A new window starts at the whole Mac's count, which no window's
+// own count can pass, so a window that lost its slot never goes down.
+static uint64_t human_credit(uint64_t window_id, uint64_t total, bool in_front) {
+    human_slot *slot = &g_human.slots[0];
+    for (size_t i = 0; i < HUMAN_SLOTS; i++) {
+        human_slot *other = &g_human.slots[i];
+        if (other->used && other->window_id == window_id) {
+            slot = other;
+            break;
+        }
+        if (other->used < slot->used) slot = other;
+    }
+    if (!slot->used || slot->window_id != window_id) *slot = (human_slot){window_id, 0, total, total, in_front};
+    if (in_front || slot->in_front) slot->count += total - slot->seen;
+    slot->seen = total;
+    slot->in_front = in_front;
+    slot->used = ++g_human.clock;
+    return slot->count;
+}
+
+int32_t dracua_macos_human_events(uint64_t window_id, uint64_t *out_count) {
+    if (!out_count) return DRACUA_MACOS_ERR_INVALID_ARG;
+    *out_count = 0;
+    if (window_id > UINT32_MAX) return DRACUA_MACOS_ERR_INVALID_ARG;
+    @autoreleasepool {
+        bool in_front = window_id == 0;
+        if (!in_front) {
+            int32_t front = front_pid();
+            in_front = front && window_of(front, window_id);
+        }
+        os_unfair_lock_lock(&g_human.lock);
+        *out_count = human_credit(window_id, read_human_total(), in_front);
+        os_unfair_lock_unlock(&g_human.lock);
+        return DRACUA_MACOS_OK;
+    }
+}
+
+// ---------------------------------------------------------------- moving and raising a window
+
+// One piece of work on one window, run on ax_queue while the caller waits. After something was
+// sent to the app, every failure is DRACUA_MACOS_ERR_ACTION_FAILED. Any other error means that
+// nothing was sent.
+typedef struct window_job {
+    int32_t (*work)(const struct window_job *job, AXUIElementRef app, AXUIElementRef window, uint64_t deadline);
+    int32_t pid;
+    uint64_t window_id;
+    CGRect frame;         // for set_frame
+    const CGPoint *point; // for bring_forward: where a click will land, or NULL for keys
+    int32_t status;
+    __unsafe_unretained dispatch_semaphore_t done;
+} window_job;
+
+static int32_t work_on_window(const window_job *job) {
+    uint64_t deadline = now_ms() + WINDOW_DEADLINE_MS;
+    int32_t status = ax_preflight(job->pid);
+    if (status != DRACUA_MACOS_OK) return status;
+    // Only borrowed references are passed on, so ARC must not let go of either one early.
+    id app __attribute__((objc_precise_lifetime)) = CFBridgingRelease(AXUIElementCreateApplication(job->pid));
+    if (!app) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    id found = nil;
+    status = find_ax_window((__bridge AXUIElementRef)app, job->pid, job->window_id, deadline, &found);
+    if (status != DRACUA_MACOS_OK) return status;
+    id window __attribute__((objc_precise_lifetime)) = found;
+    return job->work(job, (__bridge AXUIElementRef)app, (__bridge AXUIElementRef)window, deadline);
+}
+
+static void run_window_job(void *context) {
+    window_job *job = context;
+    dispatch_semaphore_t done = job->done;
+    @autoreleasepool {
+        job->status = work_on_window(job);
+    }
+    dispatch_semaphore_signal(done);
+}
+
+static int32_t wait_for_window_job(window_job job) {
+    dispatch_semaphore_t done __attribute__((objc_precise_lifetime)) = dispatch_semaphore_create(0);
+    job.done = done;
+    dispatch_async_f(g_shim.ax_queue, &job, run_window_job);
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    return job.status;
+}
+
+static int32_t check_settable(AXUIElementRef element, CFStringRef attribute, uint64_t deadline) {
+    Boolean settable = false;
+    set_timeout(element, deadline);
+    AXError error = AXUIElementIsAttributeSettable(element, attribute, &settable);
+    if (error == kAXErrorCannotComplete || error == kAXErrorAPIDisabled) return ax_status(error);
+    return error == kAXErrorSuccess && settable ? DRACUA_MACOS_OK : DRACUA_MACOS_ERR_UNSUPPORTED;
+}
+
+static bool set_geometry(AXUIElementRef element, CFStringRef attribute, AXValueType type, const void *value,
+                         uint64_t deadline) {
+    AXValueRef boxed = AXValueCreate(type, value);
+    if (!boxed) return false;
+    set_timeout(element, deadline);
+    AXError error = AXUIElementSetAttributeValue(element, attribute, boxed);
+    CFRelease(boxed);
+    return error == kAXErrorSuccess;
+}
+
+static bool frame_is_valid(CGRect frame) {
+    // The size is read from the struct, because CGRectGetWidth hides a negative one.
+    return isfinite(frame.origin.x) && isfinite(frame.origin.y) && isfinite(frame.size.width) &&
+           isfinite(frame.size.height) && frame.size.width > 0 && frame.size.height > 0;
+}
+
+// Asks only for what changes, so a window with a fixed size can still be moved.
+static int32_t set_frame(const window_job *job, AXUIElementRef app, AXUIElementRef window, uint64_t deadline) {
+    (void)app;
+    NSDictionary *target = window_of(job->pid, job->window_id);
+    if (!target) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    CGRect have = window_bounds(target), want = job->frame;
+    bool move = !CGPointEqualToPoint(have.origin, want.origin), resize = !CGSizeEqualToSize(have.size, want.size);
+    int32_t status = move ? check_settable(window, kAXPositionAttribute, deadline) : DRACUA_MACOS_OK;
+    if (status == DRACUA_MACOS_OK && resize) status = check_settable(window, kAXSizeAttribute, deadline);
+    if (status != DRACUA_MACOS_OK) return status;
+    if (now_ms() >= deadline) return DRACUA_MACOS_ERR_AX_UNRESPONSIVE;
+    if (move && !set_geometry(window, kAXPositionAttribute, kAXValueTypeCGPoint, &want.origin, deadline)) {
+        return DRACUA_MACOS_ERR_ACTION_FAILED;
+    }
+    if (resize && !set_geometry(window, kAXSizeAttribute, kAXValueTypeCGSize, &want.size, deadline)) {
+        return DRACUA_MACOS_ERR_ACTION_FAILED;
+    }
+    return DRACUA_MACOS_OK;
+}
+
+int32_t dracua_macos_set_window_frame(int32_t pid, uint64_t window_id, double x, double y, double width,
+                                      double height) {
+    window_job job = {.work = set_frame, .pid = pid, .window_id = window_id, .frame = {{x, y}, {width, height}}};
+    if (pid <= 0 || window_id == 0 || window_id > UINT32_MAX || !frame_is_valid(job.frame)) {
+        return DRACUA_MACOS_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        shim_init();
+        return wait_for_window_job(job);
+    }
+}
+
+// The window that real input would reach, from a list ordered front to back, or 0. Keys go to the
+// first normal window. A click goes to the first window under the point on any layer below the
+// pointer. A see-through overlay counts too: refusing a click is better than misplacing one.
+static uint64_t window_in_front(NSArray<NSDictionary *> *windows, const CGPoint *point) {
+    for (NSDictionary *window in windows) {
+        int layer = [window[(__bridge NSString *)kCGWindowLayer] intValue];
+        if ([window[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+        if (point ? layer >= CGWindowLevelForKey(kCGCursorWindowLevelKey) : layer != 0) continue;
+        if (point && !CGRectContainsPoint(window_bounds(window), *point)) continue;
+        return [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+    }
+    return 0;
+}
+
+// Asks the app itself, because the workspace's answer can be old when no main loop runs.
+static bool is_forward(const window_job *job, AXUIElementRef app, uint64_t deadline) {
+    CFTypeRef raw = NULL;
+    bool front = false;
+    set_timeout(app, deadline);
+    AXUIElementCopyAttributeValue(app, kAXFrontmostAttribute, &raw);
+    if (!as_bool(raw ? CFBridgingRelease(raw) : nil, &front) || !front) return false;
+    NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    return window_in_front(windows, job->point) == job->window_id;
+}
+
+// Brings one window to the front and waits until it is there. It gives up, and never tries again,
+// if a person presses anything meanwhile. It does not bring the old app back.
+static int32_t bring_forward(const window_job *job, AXUIElementRef app, AXUIElementRef window, uint64_t deadline) {
+    if (is_forward(job, app, deadline)) return DRACUA_MACOS_OK;
+    uint64_t touched = locked_human_total();
+    set_timeout(app, deadline);
+    AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+    set_timeout(window, deadline);
+    AXUIElementPerformAction(window, kAXRaiseAction);
+    while (now_ms() < deadline) {
+        @autoreleasepool {
+            if (locked_human_total() != touched) return DRACUA_MACOS_ERR_USER_INTERFERENCE;
+            if (is_forward(job, app, deadline)) return DRACUA_MACOS_OK;
+        }
+        usleep(FRONT_POLL_US);
+    }
+    return DRACUA_MACOS_ERR_NOT_IN_FRONT;
+}
+
+// ---------------------------------------------------------------- letters and digits as keys
+
+#define KEY_NAMES "abcdefghijklmnopqrstuvwxyz0123456789"
+#define KEY_NAME_COUNT (sizeof KEY_NAMES - 1)
+#define NO_KEY 0xFF
+
+typedef struct {
+    uint8_t codes[2][KEY_NAME_COUNT]; // without Command, and with it
+} key_table;
+
+// Where each letter and digit is on one layout. Some layouts change while Command is down, and
+// that is the state a shortcut is read in. The number pad is left out: its keys are different
+// keys to an app. A key that starts an accent does not count.
+static key_table read_layout(const UCKeyboardLayout *layout, uint32_t keyboard_type) {
+    key_table table;
+    memset(&table, NO_KEY, sizeof table);
+    for (int command = 0; command < 2; command++) {
+        for (uint16_t code = 0; code < 0x80; code++) {
+            if (code >= kVK_ANSI_KeypadDecimal && code <= kVK_ANSI_Keypad9) continue;
+            UniChar text[4];
+            UniCharCount length = 0;
+            UInt32 dead = 0;
+            OSStatus status = UCKeyTranslate(layout, code, kUCKeyActionDown, command ? cmdKey >> 8 : 0, keyboard_type,
+                                             0, &dead, 4, &length, text);
+            if (status != noErr || dead != 0 || length != 1 || text[0] == 0 || text[0] > 0x7F) continue;
+            const char *at = strchr(KEY_NAMES, text[0]);
+            if (at && table.codes[command][at - KEY_NAMES] == NO_KEY) {
+                table.codes[command][at - KEY_NAMES] = (uint8_t)code;
+            }
+        }
+    }
+    return table;
+}
+
+static uint32_t key_in_table(const key_table *table, char name, bool command) {
+    const char *at = name ? strchr(KEY_NAMES, name) : NULL;
+    return at ? table->codes[command][at - KEY_NAMES] : NO_KEY;
+}
+
+// The key code for a letter or digit on the layout in use, or NO_KEY. The layout is asked for on
+// every call and the table is kept only while it stays the same, because an old table could turn
+// one shortcut into another. A process without a run loop may be told of a new layout late, so the
+// answer must also match the one macOS stores.
+//
+// Apple allows these calls on the main thread, or from any one thread at a time in a process that
+// is not an app.
+static uint32_t key_for_name(char name, bool command) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static NSString *known; // guarded by `lock`, like the two below
+    static uint32_t known_type;
+    static key_table table;
+    if (!NSThread.isMainThread && NSApp) return NO_KEY;
+    uint32_t code = NO_KEY;
+    os_unfair_lock_lock(&lock);
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (source) {
+        NSString *layout = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+        CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+        CFPreferencesAppSynchronize(CFSTR("com.apple.HIToolbox"));
+        id stored = CFBridgingRelease(
+            CFPreferencesCopyAppValue(CFSTR("AppleCurrentKeyboardLayoutInputSourceID"), CFSTR("com.apple.HIToolbox")));
+        bool current = !as_text(stored) || [stored isEqual:layout];
+        if (layout && data && current) {
+            uint32_t type = LMGetKbdType();
+            if (type != known_type || ![known isEqualToString:layout]) {
+                table = read_layout((const UCKeyboardLayout *)(const void *)CFDataGetBytePtr(data), type);
+                known = [layout copy];
+                known_type = type;
+            }
+            code = key_in_table(&table, name, command);
+        }
+        CFRelease(source);
+    }
+    os_unfair_lock_unlock(&lock);
+    return code;
+}
+
+// ---------------------------------------------------------------- sending events
+
+static void count_presses(CFArrayRef events, uint32_t presses[HUMAN_TYPES]) {
+    memset(presses, 0, HUMAN_TYPES * sizeof presses[0]);
+    for (CFIndex i = 0; i < CFArrayGetCount(events); i++) {
+        CGEventType type = CGEventGetType((CGEventRef)CFArrayGetValueAtIndex(events, i));
+        for (size_t k = 0; k < HUMAN_TYPES; k++) presses[k] += type == g_human_types[k];
+    }
+}
 
 // Events are built in full before the first one is sent, so a failed allocation cannot
 // leave a button or key held down.
-static int32_t post_all(int32_t pid, CFArrayRef events) {
+static void post_all(bool to_front, int32_t pid, CFArrayRef events) {
     post_to_pid_fn post = g_shim.skylight_post ?: g_shim.public_post;
-    if (!post) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
-    for (CFIndex i = 0; i < CFArrayGetCount(events); i++) post(pid, (CGEventRef)CFArrayGetValueAtIndex(events, i));
-    return DRACUA_MACOS_OK;
+    uint32_t presses[HUMAN_TYPES];
+    count_presses(events, presses);
+    os_unfair_lock_lock(&g_human.lock);
+    read_human_total();
+    owe_presses(to_front ? SENT_TO_FRONT : SENT_TO_PROCESS, presses, now_ms());
+    os_unfair_lock_unlock(&g_human.lock);
+    for (CFIndex i = 0; i < CFArrayGetCount(events); i++) {
+        CGEventRef event = (CGEventRef)CFArrayGetValueAtIndex(events, i);
+        if (to_front) CGEventPost(kCGHIDEventTap, event);
+        else post(pid, event);
+    }
+    locked_human_total();
+}
+
+// The source of every event dracua sends. It has its own key state, it marks each event as
+// dracua's, and it never makes macOS ignore the person's own input for a moment.
+static CGEventSourceRef create_source(void) {
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!source) return NULL;
+    CGEventSourceSetUserData(source, DRACUA_EVENT_USER_DATA);
+    CGEventSourceSetLocalEventsSuppressionInterval(source, 0);
+    return source;
 }
 
 // Turns DRACUA_MACOS_MODIFIER_* into event flags. False for an unknown one.
@@ -1099,6 +1491,7 @@ static bool modifier_flags(uint32_t modifiers, CGEventFlags *flags) {
 
 static bool add_event(CFMutableArrayRef events, CGEventRef event, CGEventFlags flags) {
     if (!event) return false;
+    CGEventSetIntegerValueField(event, kCGEventSourceUserData, DRACUA_EVENT_USER_DATA);
     CGEventSetFlags(event, flags); // keys the user is holding must not change the meaning
     CFArrayAppendValue(events, event);
     CFRelease(event);
@@ -1116,14 +1509,14 @@ static bool window_takes_click(NSDictionary *window, CGPoint local, CGPoint *glo
 }
 
 static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, NSDictionary *window, CGPoint local,
-                           uint32_t button, uint32_t clicks, CGEventFlags flags) {
+                           uint32_t button, uint32_t clicks, CGEventFlags flags, bool to_front) {
     static const CGEventType down[] = {kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown};
     static const CGEventType up[] = {kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp};
     if (clicks == 0) clicks = 1;
     if (button > 2 || clicks > 3 || !isfinite(local.x) || !isfinite(local.y) || local.x < 0 || local.y < 0) {
         return DRACUA_MACOS_ERR_INVALID_ARG;
     }
-    if (!g_shim.set_window_location) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
+    if (!to_front && !g_shim.set_window_location) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
 
     CGPoint global;
     if (!window_takes_click(window, local, &global)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
@@ -1135,9 +1528,13 @@ static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, NS
                 CGEventCreateMouseEvent(source, release ? up[button] : down[button], global, (CGMouseButton)button);
             if (!event) return DRACUA_MACOS_ERR_INTERNAL;
             CGEventSetIntegerValueField(event, kCGMouseEventClickState, click);
-            CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, window_id);
-            CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, window_id);
-            g_shim.set_window_location(event, local);
+            // macOS itself finds the window for a click that goes to the front.
+            if (!to_front) {
+                CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, window_id);
+                CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+                                            window_id);
+                g_shim.set_window_location(event, local);
+            }
             add_event(events, event, flags);
         }
     }
@@ -1175,111 +1572,100 @@ static int32_t build_keys(CGEventSourceRef source, CFMutableArrayRef events, uin
     return DRACUA_MACOS_OK;
 }
 
-int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x, double local_y,
-                              uint32_t button, uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
-                              size_t text_len) {
+static int32_t build_named_key(CGEventSourceRef source, CFMutableArrayRef events, NSString *name, uint32_t presses,
+                               CGEventFlags flags) {
+    unichar c = name.length == 1 ? [name characterAtIndex:0] : 0;
+    if (c == 0 || c > 0x7F || !strchr(KEY_NAMES, c)) return DRACUA_MACOS_ERR_INVALID_ARG;
+    uint32_t code = key_for_name((char)c, (flags & kCGEventFlagMaskCommand) != 0);
+    if (code == NO_KEY) return DRACUA_MACOS_ERR_UNSUPPORTED;
+    return build_keys(source, events, code, presses, flags);
+}
+
+// One request to send input, as both calls take it.
+typedef struct {
+    int32_t pid;
+    uint64_t window_id;
+    uint32_t kind;
+    CGPoint local;
+    uint32_t button;
+    uint32_t count;
+    uint32_t modifiers;
+    const uint8_t *text;
+    size_t text_len;
+} input_request;
+
+static int32_t build_events(const input_request *r, bool to_front, CGEventFlags flags, NSString *text,
+                            NSDictionary *window, CFMutableArrayRef events) {
+    CGEventSourceRef source = create_source();
+    if (!source) return DRACUA_MACOS_ERR_INTERNAL;
+    int32_t status;
+    switch (r->kind) {
+        case DRACUA_MACOS_EVENT_MOUSE_CLICK:
+            status = build_click(source, events, window, r->local, r->button, r->count, flags, to_front);
+            break;
+        case DRACUA_MACOS_EVENT_TEXT_UNICODE: status = build_text(source, events, text); break;
+        case DRACUA_MACOS_EVENT_KEY_NAME: status = build_named_key(source, events, text, r->count, flags); break;
+        default: status = build_keys(source, events, r->button, r->count, flags); break;
+    }
+    CFRelease(source);
+    return status;
+}
+
+// Makes the window the one that real input reaches, and checks that it is still where it was.
+static int32_t prepare_front(const input_request *r, NSDictionary *window) {
+    CGPoint global = CGPointZero;
+    bool click = r->kind == DRACUA_MACOS_EVENT_MOUSE_CLICK;
+    if (click && !window_takes_click(window, r->local, &global)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    int32_t status = wait_for_window_job((window_job){
+        .work = bring_forward, .pid = r->pid, .window_id = r->window_id, .point = click ? &global : NULL});
+    if (status != DRACUA_MACOS_OK) return status;
+    NSDictionary *now = window_of(r->pid, r->window_id);
+    return now && CGRectEqualToRect(window_bounds(now), window_bounds(window)) ? DRACUA_MACOS_OK
+                                                                               : DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+}
+
+static int32_t send_input(const input_request *r, bool to_front) {
     CGEventFlags flags;
-    if (!process_exists(pid) || window_id == 0 || !modifier_flags(modifiers, &flags)) return DRACUA_MACOS_ERR_INVALID_ARG;
-    if (kind < DRACUA_MACOS_EVENT_MOUSE_CLICK || kind > DRACUA_MACOS_EVENT_KEY_CODE) return DRACUA_MACOS_ERR_INVALID_ARG;
+    bool takes_text = r->kind == DRACUA_MACOS_EVENT_TEXT_UNICODE || r->kind == DRACUA_MACOS_EVENT_KEY_NAME;
+    if (!process_exists(r->pid) || r->window_id == 0 || !modifier_flags(r->modifiers, &flags) ||
+        r->kind < DRACUA_MACOS_EVENT_MOUSE_CLICK || r->kind > DRACUA_MACOS_EVENT_KEY_NAME ||
+        takes_text != (r->text_len > 0)) {
+        return DRACUA_MACOS_ERR_INVALID_ARG;
+    }
     // Text says exactly what to type, so a modifier could only change its meaning.
-    if (kind == DRACUA_MACOS_EVENT_TEXT_UNICODE ? modifiers != 0 : text_len > 0) return DRACUA_MACOS_ERR_INVALID_ARG;
+    if (r->kind == DRACUA_MACOS_EVENT_TEXT_UNICODE && r->modifiers != 0) return DRACUA_MACOS_ERR_INVALID_ARG;
     @autoreleasepool {
         shim_init();
-        if (!g_shim.skylight_post && !g_shim.public_post) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
+        if (!to_front && !g_shim.skylight_post && !g_shim.public_post) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
         if (!CGPreflightPostEventAccess()) return DRACUA_MACOS_ERR_PERMISSION_MISSING;
-        NSString *text = text_from(text_utf8, text_len);
+        NSString *text = text_from(r->text, r->text_len);
         if (!text) return DRACUA_MACOS_ERR_INVALID_ARG;
-        NSDictionary *window = window_of(pid, window_id);
+        NSDictionary *window = window_of(r->pid, r->window_id);
         if (!window) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
-        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
-        if (!source) return DRACUA_MACOS_ERR_INTERNAL;
         CFMutableArrayRef events = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-        int32_t status;
-        if (kind == DRACUA_MACOS_EVENT_MOUSE_CLICK) {
-            status = build_click(source, events, window, CGPointMake(local_x, local_y), button, click_count, flags);
-        } else if (kind == DRACUA_MACOS_EVENT_TEXT_UNICODE) {
-            status = build_text(source, events, text);
-        } else {
-            status = build_keys(source, events, button, click_count, flags);
-        }
-        if (status == DRACUA_MACOS_OK) status = post_all(pid, events);
+        int32_t status = build_events(r, to_front, flags, text, window, events);
+        // The focus is taken last, so a request that cannot be sent never takes it.
+        if (status == DRACUA_MACOS_OK && to_front) status = prepare_front(r, window);
+        if (status == DRACUA_MACOS_OK) post_all(to_front, r->pid, events);
         CFRelease(events);
-        CFRelease(source);
         return status;
     }
 }
 
-// ---------------------------------------------------------------- a person's input
-
-static const CGEventType g_human_types[] = {
-    kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown};
-#define HUMAN_TYPES (sizeof g_human_types / sizeof g_human_types[0])
-
-typedef struct {
-    uint64_t window_id;
-    uint64_t used; // 0 for an empty slot
-    uint64_t seen; // the whole Mac's count at the last call
-    uint64_t count;
-    bool in_front;
-} human_slot;
-
-// Guarded by `lock`.
-static struct {
-    os_unfair_lock lock;
-    uint32_t raw[HUMAN_TYPES];
-    uint64_t total;
-    uint64_t clock;
-    human_slot slots[HUMAN_SLOTS];
-} g_human = {.lock = OS_UNFAIR_LOCK_INIT};
-
-// Adds what changed since the last call. The counters are 32 bits wide and may wrap around.
-static uint64_t human_total(const uint32_t raw[HUMAN_TYPES]) {
-    for (size_t i = 0; i < HUMAN_TYPES; i++) {
-        g_human.total += (uint32_t)(raw[i] - g_human.raw[i]);
-        g_human.raw[i] = raw[i];
-    }
-    return g_human.total;
+int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x, double local_y,
+                              uint32_t button, uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
+                              size_t text_len) {
+    input_request request = {pid,       window_id, kind,      CGPointMake(local_x, local_y), button, click_count,
+                             modifiers, text_utf8, text_len};
+    return send_input(&request, false);
 }
 
-// The count for one window. A new window starts at the whole Mac's count, which no window's
-// own count can pass, so a window that lost its slot never goes down.
-static uint64_t human_credit(uint64_t window_id, uint64_t total, bool in_front) {
-    human_slot *slot = &g_human.slots[0];
-    for (size_t i = 0; i < HUMAN_SLOTS; i++) {
-        human_slot *other = &g_human.slots[i];
-        if (other->used && other->window_id == window_id) {
-            slot = other;
-            break;
-        }
-        if (other->used < slot->used) slot = other;
-    }
-    if (!slot->used || slot->window_id != window_id) *slot = (human_slot){window_id, 0, total, total, in_front};
-    if (in_front || slot->in_front) slot->count += total - slot->seen;
-    slot->seen = total;
-    slot->in_front = in_front;
-    slot->used = ++g_human.clock;
-    return slot->count;
-}
-
-int32_t dracua_macos_human_events(uint64_t window_id, uint64_t *out_count) {
-    if (!out_count) return DRACUA_MACOS_ERR_INVALID_ARG;
-    *out_count = 0;
-    if (window_id > UINT32_MAX) return DRACUA_MACOS_ERR_INVALID_ARG;
-    @autoreleasepool {
-        bool in_front = window_id == 0;
-        if (!in_front) {
-            int32_t front = front_pid();
-            in_front = front && window_of(front, window_id);
-        }
-        os_unfair_lock_lock(&g_human.lock);
-        uint32_t raw[HUMAN_TYPES];
-        for (size_t i = 0; i < HUMAN_TYPES; i++) {
-            raw[i] = CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, g_human_types[i]);
-        }
-        *out_count = human_credit(window_id, human_total(raw), in_front);
-        os_unfair_lock_unlock(&g_human.lock);
-        return DRACUA_MACOS_OK;
-    }
+int32_t dracua_macos_fg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x, double local_y,
+                              uint32_t button, uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
+                              size_t text_len) {
+    input_request request = {pid,       window_id, kind,      CGPointMake(local_x, local_y), button, click_count,
+                             modifiers, text_utf8, text_len};
+    return send_input(&request, true);
 }
 
 // ---------------------------------------------------------------- capture

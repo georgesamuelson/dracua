@@ -69,6 +69,9 @@ priv fn refusal_for(status: i32, fallback: dracua.core.RefusalCode) -> dracua.co
     if status == ERR_DISPLAY_ASLEEP { return .DisplayAsleep }
     if status == ERR_DIRECT_CAPTURE_CONSENT { return .DirectCaptureConsentRequired }
     if status == ERR_ELEMENT_STALE { return .StaleElementToken }
+    if status == ERR_UNSUPPORTED { return .UnsupportedAction }
+    if status == ERR_NOT_IN_FRONT { return .FocusNotConfirmed }
+    if status == ERR_USER_INTERFERENCE { return .UserInterference }
     fallback
 }
 
@@ -173,9 +176,13 @@ pub layer MacWindows: dracua.core.Windows needs { Native } {
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
     fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { untested_traits() }
     fn frontmost_pid() -> Option<u64> { front_pid() }
-    /// The shim has no call that moves a window.
-    fn set_frame(_window_id: u64, _frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
-        not_sent(.AxValue, .UnsupportedAction)
+    /// Moves and resizes through accessibility, so the window stays where it is in the stack.
+    fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        if !frame_is_usable(frame) { return not_sent(.AxValue, .InvalidCoordinates) }
+        let .Some(w) = find_window(window_id) else { return not_sent(.AxValue, .WindowChanged) }
+        let before = front_pid()
+        let status = Native.set_window_frame(w.pid.to_i32(), window_id, frame.x, frame.y, frame.width, frame.height)
+        frame_dispatch(status, came_forward(before, front_pid(), w.pid))
     }
 }
 
@@ -209,7 +216,18 @@ priv fn ax_dispatch(route: dracua.core.Route, status: i32, activated: bool) -> d
         }
     }
     // Every other status comes from a check the shim makes before it sends anything.
-    not_sent(route, refusal_for(status, .StaleElementToken))
+    not_sent(route, refusal_for(status, .UnsupportedAction))
+}
+
+/// Whether a window can be given this frame. Only screen points say where a window goes.
+priv fn frame_is_usable(f: dracua.core.NormalizedRect) -> bool {
+    f.coord_space == .LogicalScreen && dracua.core.rect_is_sane(f) && f.width > 0.0 && f.height > 0.0
+}
+
+/// Reads one move or resize. Here the shim reports an app that did not answer only if nothing was sent yet.
+priv fn frame_dispatch(status: i32, activated: bool) -> dracua.core.Dispatch {
+    if status == ERR_AX_UNRESPONSIVE { return not_sent(.AxValue, .WindowUnresponsive) }
+    ax_dispatch(.AxValue, status, activated)
 }
 
 // ---------------------------------------------------------------- accessibility
@@ -393,7 +411,7 @@ pub layer MacAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
 
 // ---------------------------------------------------------------- input
 
-/// The arguments of one `send_bg_event` call.
+/// The arguments of one `send_bg_event` or `send_fg_event` call.
 @derive(Eq, Show)
 priv struct ShimEvent {
     kind: u32
@@ -425,6 +443,14 @@ priv fn key_code(name: str) -> Option<u32> {
     .None
 }
 
+/// The key's name if it is one letter or digit. Where that key sits depends on the keyboard layout: the key
+/// that is A on one layout is Q on another. So the shim looks it up on the layout in use, at the last moment.
+priv fn letter_or_digit(name: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(name)
+    if key.len() == 1 && "abcdefghijklmnopqrstuvwxyz0123456789".contains(key) { return .Some(key) }
+    .None
+}
+
 priv fn button_code(b: dracua.core.MouseButton) -> u32 {
     match b { .Left => 0, .Right => 1, .Middle => 2 }
 }
@@ -440,8 +466,8 @@ priv fn modifier_mask(held: Vec<dracua.core.Modifier>) -> u32 {
 }
 
 /// Turns an action into one shim event, or says why the shim cannot send it. It cannot drag, scroll, or
-/// hover. A letter key has no code here, because its place depends on the keyboard layout: the key that is A
-/// on one layout is Q on another, and Command-Q is not a small mistake.
+/// hover. Command-Q is refused, with or without other modifiers: it quits the app or logs the person out, and
+/// the core cannot yet ask for a confirmation by shortcut.
 priv fn plan_event(
     a: dracua.core.InputAction,
     window: dracua.core.NormalizedRect
@@ -465,43 +491,79 @@ priv fn plan_event(
             .Ok(ShimEvent { kind: EVENT_TEXT_UNICODE, text: a.text.clone() })
         }
         .Key | .KeyCombo => {
-            let .Some(code) = key_code(a.text) else { return .Err(.UnsupportedAction) }
-            .Ok(ShimEvent {
-                kind: EVENT_KEY_CODE, button: code, count: std.num.clamp(a.count, 1, 100).to_u32(), modifiers: mask
-            })
+            let count = std.num.clamp(a.count, 1, 100).to_u32()
+            if key_code(a.text) is .Some(code) {
+                return .Ok(ShimEvent { kind: EVENT_KEY_CODE, button: code, count: count, modifiers: mask })
+            }
+            let .Some(name) = letter_or_digit(a.text) else { return .Err(.UnsupportedAction) }
+            if name == "q" && a.modifiers.contains(.Cmd) { return .Err(.UnsupportedAction) }
+            .Ok(ShimEvent { kind: EVENT_KEY_NAME, text: name, count: count, modifiers: mask })
         }
         _ => .Err(.UnsupportedAction),
     }
 }
 
-pub layer MacInput: dracua.core.Input needs { Native } {
-    fn post_background(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
-        let route: dracua.core.Route = .MacosPidEvent
-        let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
-        if w.pid != pid { return not_sent(route, .WindowChanged) }
-        match plan_event(action, w.window_bounds) {
-            .Err(code) => not_sent(route, code),
-            .Ok(e) => {
-                let before = front_pid()
-                try {
-                    send_bg_event(pid.to_i32(), window_id, e.kind, e.x, e.y, e.button, e.count, e.modifiers, e.text)?
-                    // One request went out. The shim may post several events for it.
-                    dracua.core.Dispatch {
-                        route: route
-                        delivered: .Delivered
-                        events_sent: 1
-                        activation_detected: came_forward(before, front_pid(), pid)
-                    }
-                } catch {
-                    // The shim builds every event before it sends the first, so an error means none went out.
-                    NativeError { status } => not_sent(route, refusal_for(status, .UnsupportedAction)),
+/// What one send did. The shim builds every event, and for real input brings the window forward, before it
+/// sends the first one. So an error means that no input went out.
+priv fn input_dispatch(
+    route: dracua.core.Route,
+    sent: Result<(), i32>,
+    kind: u32,
+    activated: bool
+) -> dracua.core.Dispatch {
+    match sent {
+        // One request went out. The shim may post several events for it.
+        .Ok(_) => dracua.core.Dispatch {
+            route: route
+            delivered: .Delivered
+            events_sent: 1
+            activation_detected: activated
+            pointer_moved: route == .ForegroundHid && kind == EVENT_MOUSE_CLICK
+        },
+        .Err(status) => dracua.core.Dispatch {
+            activation_detected: activated
+            user_interference: status == ERR_USER_INTERFERENCE
+            ..not_sent(route, refusal_for(status, .UnsupportedAction))
+        },
+    }
+}
+
+priv fn send_input(
+    route: dracua.core.Route,
+    pid: u64,
+    window_id: u64,
+    action: dracua.core.InputAction
+) -> dracua.core.Dispatch needs { Native } {
+    let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
+    if w.pid != pid { return not_sent(route, .WindowChanged) }
+    match plan_event(action, w.window_bounds) {
+        .Err(code) => not_sent(route, code),
+        .Ok(e) => {
+            let before = front_pid()
+            let to = pid.to_i32()
+            let sent: Result<(), i32> = try {
+                if route == .ForegroundHid {
+                    send_fg_event(to, window_id, e.kind, e.x, e.y, e.button, e.count, e.modifiers, e.text)?
+                } else {
+                    send_bg_event(to, window_id, e.kind, e.x, e.y, e.button, e.count, e.modifiers, e.text)?
                 }
+                .Ok(())
+            } catch {
+                NativeError { status } => .Err(status),
             }
+            input_dispatch(route, sent, e.kind, came_forward(before, front_pid(), pid))
         }
     }
-    /// The shim has no foreground input at all.
-    fn post_foreground(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
-        not_sent(.ForegroundHid, .UnsupportedAction)
+}
+
+pub layer MacInput: dracua.core.Input needs { Native } {
+    fn post_background(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        send_input(.MacosPidEvent, pid, window_id, action)
+    }
+    /// The core calls this only after it has spent a one-shot grant, and never for a `background_only` session.
+    /// Nothing is tried again, and the app that was in front is not brought back.
+    fn post_foreground(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        send_input(.ForegroundHid, pid, window_id, action)
     }
     /// Key and mouse-button presses while the window's app was in front, so work in another app does not count.
     /// The shim refuses only an id that no window can have, and nobody can touch a window that is not there.

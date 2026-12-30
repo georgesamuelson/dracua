@@ -62,6 +62,8 @@ fresh; echo 'typedef CFTypeRef dracua_ref;' >> ffi/macos/dracua_macos_abi.h
 catches "Core Foundation type in the header" "leaks an Objective-C or Core Foundation name" $FFI
 fresh; sed -E -i '' 's/ABI_VERSION [0-9]+$/ABI_VERSION 999/' ffi/macos/dracua_macos_abi.h
 catches "ABI version drift" "ABI version differs" $FFI
+fresh; sed -i '' 's/if (slot->used) g_epoch++;//' ffi/macos/dracua_macos_shim.m
+catches "element ids that come back after a lost slot" "shim unit tests failed" $FFI
 
 # G3
 fresh; sed -i '' 's|"https://github.com/georgesamuelson/dracua/contract/schema.json"|"https://example.invalid/schema.json"|' contract/schema.json

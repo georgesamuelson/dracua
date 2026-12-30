@@ -30,7 +30,7 @@ priv fn sample_facts() -> dracua.macos.DoctorFacts {
         x: 0.0, y: 0.0, width: 1440.0, height: 900.0, coord_space: .LogicalScreen, display_id: "7"
     }
     dracua.macos.DoctorFacts {
-        abi_version: 3
+        abi_version: dracua.macos.EXPECTED_ABI_VERSION
         protocol: dracua.core.PROTOCOL
         accessibility_scope: .PerApp
         screen_recording: .NotDetermined
@@ -66,7 +66,7 @@ test "version has two spellings and one answer" {
         let st = test_store()
         for verb in ["version", "--version"] {
             assert run([verb.clone()], mut st, MINE)? == 0
-            assert printed() == "dracua 0.1.0-dev protocol=1 macos_abi=3\n"
+            assert printed() == "dracua 0.1.0-dev protocol=1 macos_abi=${dracua.macos.EXPECTED_ABI_VERSION}\n"
             std.sys.Stdio.Capture.clear_stdout()
         }
         assert complained().is_empty()
@@ -78,9 +78,13 @@ test "help names every command, and no command at all means help" {
         let st = test_store()
         assert run([], mut st, MINE)? == 0
         let bare = printed()
-        for verb in ["daemon", "mcp", "start", "stop", "doctor", "setup", "ps", "inspect", "capture", "act", "version", "help"] {
-            assert bare.contains(verb)
+        for verb in COMMANDS { assert bare.contains("\n  $verb ") }
+        // And nothing else: each line that starts a command names one from the list.
+        let named: u64 = 0
+        for line in std.text.split(bare, "\n") {
+            if line.starts_with("  ") && !line.starts_with("   ") { named += 1 }
         }
+        assert named == COMMANDS.len()
         for verb in ["help", "--help"] {
             std.sys.Stdio.Capture.clear_stdout()
             assert run([verb.clone()], mut st, MINE)? == 0
@@ -324,6 +328,9 @@ test "setup says nothing more about a step that is done, and never calls per-app
 test "setup JSON holds the steps and a client configuration that starts dracua mcp" {
     provide { std.sys.Stdio.Capture } {
         assert print_setup(.Ok(sample_facts()), true)? == 0
+        // One line, like doctor, so a line reader gets the whole report at once.
+        assert std.text.split(printed(), "\n").len() == 2
+        assert printed().ends_with("}\n")
         let whole = std.json.Value.parse(printed())?
         assert whole.encode().contains("\"mcpServers\":{\"dracua\":{\"command\":\"dracua\",\"args\":[\"mcp\"]}}")
         for id in ["code_signing", "accessibility", "screen_recording", "direct_capture"] {

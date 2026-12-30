@@ -12,6 +12,8 @@ Package {
             "dracua_macos_ax_snapshot_json"
             "dracua_macos_ax_perform"
             "dracua_macos_bg_event"
+            "dracua_macos_fg_event"
+            "dracua_macos_set_window_frame"
             "dracua_macos_human_events"
             "dracua_macos_capture_window_jpeg"
         ]
@@ -25,6 +27,7 @@ Package {
                 "CoreGraphics"
                 "ScreenCaptureKit"
                 "AppKit"
+                "Carbon"
                 "ImageIO"
                 "UniformTypeIdentifiers"
                 "Security"
