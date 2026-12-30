@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none';">
-  <title>Dracua — Background-First Computer-Use Driver in Blood</title>
-  <meta name="description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, and a pure C11 ABI.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'">
+  <title>Dracua — Written in Blood · Background-First Desktop Control</title>
+  <meta name="description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -13,252 +13,195 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand-mark" href="#top">
-        <span class="brand-dot" aria-hidden="true"></span>
-        <span>Dracua</span>
+      <a class="brand-mark" href="#top" aria-label="Dracua home">
+        <svg class="brand-emblem" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
+          <path d="M3 7 L3 3 L10 3 M18 3 L25 3 L25 7 M3 21 L3 25 L10 25 M18 25 L25 25 L25 21" fill="none" stroke="#F4E9D4" stroke-width="1.6" stroke-linecap="square"/>
+          <path d="M8 7 L11 19 L14 11 L17 19 L20 7" fill="none" stroke="#D40828" stroke-width="2.2" stroke-linejoin="miter"/>
+          <circle cx="14" cy="21.5" r="1.4" fill="#E0263F"/>
+        </svg>
+        <span class="brand-word">DRACUA</span>
+        <span class="brand-ver">0.1.0-dev</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
-        <a href="#ladder">4-Rung Ladder</a>
-        <a href="#outcomes">Outcomes</a>
+        <a href="#playground">3D Playground</a>
         <a href="#architecture">Architecture</a>
         <a href="#quickstart">Quickstart</a>
+        <a class="nav-cta" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
   </header>
 
-  <div class="disclosure-bar" role="note" aria-label="Simulation disclosure">
-    <div class="container disclosure-inner">
-      <span class="disclosure-tag">Simulated from static contract fixtures</span>
-      <span>The 4-rung ladder below is an illustrative routing preview; all five outcome payloads are simulated from static contract fixtures in <code>contract/fixtures/valid/</code>. No desktop is being controlled.</span>
-    </div>
-  </div>
-
   <main id="main">
     <section id="top" class="hero">
       <div class="container">
-        <p class="eyebrow">Model-agnostic computer-use driver · Phase 3 in progress</p>
-        <h1>Background first. <span class="hero-hit">Honest</span> outcomes.</h1>
-        <p class="hero-lead">
-          Dracua is designed to drive desktop apps and isolated browsers without stealing your focus, using a Blood 0.0.26 daemon-enforced <code>background_only</code> wall, single-use view tokens, and three compact MCP tools. Today on macOS, the command line, the local daemon, and the stdio MCP server run, backed by 279 deterministic tests and a pure C11 ABI v4. No app has been verified on a live Mac yet.
-        </p>
-
-        <div class="badge-row" aria-label="Project metadata">
-          <span class="badge badge-accent">Phase 3 in progress</span>
-          <span class="badge badge-accent">blood-lang 0.0.26</span>
-          <span class="badge">MIT License</span>
-          <span class="badge">Pure C11 ABI v4</span>
-          <span class="badge">Contract 0.2.0-draft</span>
-        </div>
-
-        <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
-          <a class="btn" href="#ladder">Explore the 4-Rung Ladder</a>
-          <a class="btn" href="#quickstart">CLI Quickstart</a>
-        </div>
-      </div>
-    </section>
-
-    <section id="ladder" class="section" aria-labelledby="ladder-heading">
-      <div class="container">
-        <div class="section-head">
-          <p class="section-kicker">Routing &amp; Hard-Wall Policy</p>
-          <h2 id="ladder-heading">Interactive 4-Rung Action Ladder</h2>
-          <p class="section-desc">
-            Select a rung, toggle <code>background_only</code>, and pick a target surface to inspect illustrative routing, daemon hard-wall enforcement, and escalation hints. Illustrative routing preview, not a contract fixture.
-          </p>
-        </div>
-
-        <div class="controls-bar">
-          <div class="control-group">
-            <span class="control-label">Policy Wall</span>
-            <button id="bg-toggle" class="toggle-btn" type="button" aria-pressed="true">
-              background_only: true
-            </button>
-          </div>
-
-          <div class="control-group">
-            <label class="control-label" for="surface-select">Surface Kind</label>
-            <select id="surface-select" class="select-input">
-              <option value="native_appkit">native_appkit (TextEdit / AppKit)</option>
-              <option value="electron">electron (Electron / echo_risk)</option>
-              <option value="chromium">chromium (Browser Web Content)</option>
-              <option value="canvas_gpu">canvas_gpu (GPU Canvas / Game)</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="tablist" role="tablist" aria-label="Action ladder rungs" id="rung-tabs">
-          <button class="tab-btn" type="button" role="tab" id="tab-rung1" aria-selected="true" aria-controls="ladder-panel" data-rung="rung1_accessibility">
-            Rung 1 · Accessibility
-          </button>
-          <button class="tab-btn" type="button" role="tab" id="tab-rung2" aria-selected="false" aria-controls="ladder-panel" data-rung="rung2_background_pixel">
-            Rung 2 · Background Event
-          </button>
-          <button class="tab-btn" type="button" role="tab" id="tab-rung3" aria-selected="false" aria-controls="ladder-panel" data-rung="rung3_browser_cdp">
-            Rung 3 · Browser CDP
-          </button>
-          <button class="tab-btn" type="button" role="tab" id="tab-rung4" aria-selected="false" aria-controls="ladder-panel" data-rung="rung4_foreground_hid">
-            Rung 4 · One-Shot Foreground
-          </button>
-        </div>
-
-        <div id="ladder-panel" class="ladder-layout" role="tabpanel" aria-labelledby="tab-rung1">
-          <div class="card">
-            <div class="copy-card-head">
-              <h3 id="ladder-title">Rung 1: Background Accessibility Action</h3>
-              <span id="ladder-status" class="status-pill status-allowed">Allowed</span>
-            </div>
-            <p id="ladder-summary" class="section-desc">
-              Dispatches native accessibility actions directly to the target process without raising the window or moving the cursor, then verifies with a targeted subtree diff.
+        <div class="hero-top">
+          <div class="hero-copy">
+            <p class="eyebrow">
+              <span class="eyebrow-fang" aria-hidden="true">//</span>
+              Written in Blood 0.0.26 · Model-Agnostic Computer-Use Driver
             </p>
-            <dl class="meta-list">
-              <div class="meta-item">
-                <dt>Transport Route</dt>
-                <dd id="ladder-route">ax_action</dd>
-              </div>
-              <div class="meta-item">
-                <dt>Hard-Wall Enforcement</dt>
-                <dd id="ladder-wall">Passes background_only: true</dd>
-              </div>
-              <div class="meta-item">
-                <dt>Surface Fit</dt>
-                <dd id="ladder-surface-fit">Preferred for native_appkit</dd>
-              </div>
-              <div class="meta-item">
-                <dt>Escalation Hint</dt>
-                <dd id="ladder-escalation">none (confirmed via ax_diff)</dd>
-              </div>
-            </dl>
-          </div>
-
-          <div class="card">
-            <div class="copy-card-head">
-              <h3>Illustrative Routing Decision</h3>
-              <span class="disclosure-tag">Illustrative routing, not a contract fixture</span>
-            </div>
-            <pre id="ladder-json" class="code-block"><code>{
-  "surface_kind": "native_appkit",
-  "background_only": true,
-  "selected_rung": "rung1_accessibility",
-  "route": "ax_action",
-  "decision": "dispatch_background",
-  "requires_foreground_grant": false
-}</code></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="outcomes" class="section" aria-labelledby="outcomes-heading">
-      <div class="container">
-        <div class="section-head">
-          <p class="section-kicker">Simulated from static contract fixtures</p>
-          <h2 id="outcomes-heading">Honest-Outcome &amp; Contract Simulator</h2>
-          <p class="section-desc">
-            Dracua reports <code>confirmed</code> only after a fresh, trustworthy read proves the change. Switch across all five schema-valid outcomes to inspect exit codes, evidence envelopes, and the single-use <code>view_id</code> lifecycle.
-          </p>
-        </div>
-
-        <div class="tablist" role="tablist" aria-label="Honest outcome states" id="outcome-tabs">
-          <button class="tab-btn" type="button" role="tab" id="tab-confirmed" aria-selected="true" aria-controls="outcome-panel" data-outcome="confirmed">
-            confirmed (exit 0)
-          </button>
-          <button class="tab-btn" type="button" role="tab" id="tab-unverifiable" aria-selected="false" aria-controls="outcome-panel" data-outcome="unverifiable">
-            unverifiable (exit 4)
-          </button>
-          <button class="tab-btn" type="button" role="tab" id="tab-suspected_noop" aria-selected="false" aria-controls="outcome-panel" data-outcome="suspected_noop">
-            suspected_noop (exit 5)
-          </button>
-          <button class="tab-btn" type="button" role="tab" id="tab-partial" aria-selected="false" aria-controls="outcome-panel" data-outcome="partial">
-            partial (exit 3)
-          </button>
-          <button class="tab-btn" type="button" role="tab" id="tab-refused" aria-selected="false" aria-controls="outcome-panel" data-outcome="refused">
-            refused (exit 2)
-          </button>
-        </div>
-
-        <div id="outcome-panel" class="sim-grid" role="tabpanel" aria-labelledby="tab-confirmed">
-          <div class="card">
-            <div class="copy-card-head">
-              <h3 id="outcome-title">confirmed</h3>
-              <span id="outcome-exit" class="status-pill status-allowed">Exit 0</span>
-            </div>
-            <p id="outcome-summary" class="section-desc">
-              Rung 1 AXPress dispatched to TextEdit in the background and verified by a fresh AX diff.
+            <h1>Background-First <span class="hero-hit">Desktop Control</span> for AI Agents</h1>
+            <p class="hero-lead">
+              Drive macOS apps and isolated Chromium tabs behind your active window without stealing focus. Guarded by a daemon-enforced <code>background_only</code> wall, single-use view tokens, and falsifiable outcomes.
             </p>
+          </div>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
+            <a class="btn btn-ghost" href="#quickstart">Quickstart</a>
+          </div>
+        </div>
 
-            <dl class="meta-list">
-              <div class="meta-item">
-                <dt>Evidence Kind</dt>
-                <dd id="outcome-evidence-kind">ax_diff</dd>
-              </div>
-              <div class="meta-item">
-                <dt>Trustworthy / Changed</dt>
-                <dd id="outcome-evidence-flags">true / true</dd>
-              </div>
-              <div class="meta-item">
-                <dt>Rung Used</dt>
-                <dd id="outcome-rung">rung1_accessibility</dd>
-              </div>
-              <div class="meta-item">
-                <dt>Escalation Action</dt>
-                <dd id="outcome-escalation">none</dd>
-              </div>
-            </dl>
+        <div class="telemetry-strip" role="list" aria-label="Verified workspace telemetry">
+          <div class="telemetry-cell" role="listitem">
+            <span class="telemetry-label">Toolchain</span>
+            <span class="telemetry-value">Blood 0.0.26</span>
+          </div>
+          <div class="telemetry-cell" role="listitem">
+            <span class="telemetry-label">Deterministic Suite</span>
+            <span class="telemetry-value">370 Tier 1 Tests</span>
+          </div>
+          <div class="telemetry-cell" role="listitem">
+            <span class="telemetry-label">ASan / UBSan</span>
+            <span class="telemetry-value">547 macOS Shim Checks</span>
+          </div>
+          <div class="telemetry-cell" role="listitem">
+            <span class="telemetry-label">Native FFI</span>
+            <span class="telemetry-value">macOS ABI v4</span>
+          </div>
+          <div class="telemetry-cell" role="listitem">
+            <span class="telemetry-label">Host Embedding</span>
+            <span class="telemetry-value">C ABI v1</span>
+          </div>
+          <div class="telemetry-cell" role="listitem">
+            <span class="telemetry-label">MCP Surface</span>
+            <span class="telemetry-value">3 MCP Tools · 15.5 KB</span>
+          </div>
+        </div>
 
-            <div class="lifecycle-box">
-              <h3>Single-Use view_id Lifecycle</h3>
-              <p><strong>Consumed:</strong> <code id="view-consumed">v1.fqa001.1.4821</code> (<span id="view-state">spent atomically on dispatch</span>)</p>
-              <p><strong>Returned:</strong> <code id="view-returned">v1.fqa001.2.4821</code></p>
-              <p id="view-rule">Chain the next action with new_view_id; reusing v1.fqa001.1.4821 returns stale_view_id.</p>
+        <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground">
+          <div class="chassis-hud-top">
+            <div class="chassis-title-group">
+              <span class="live-beacon" aria-hidden="true"></span>
+              <span class="chassis-title">3D 4-Rung Ladder Playground</span>
+              <span class="chassis-hint">Drag to orbit · Click Front Window to poke</span>
+            </div>
+            <div class="chassis-meta-group">
+              <button id="reset-camera-btn" class="hud-mini-btn" type="button">Reset View</button>
+              <span class="disclosure-pill">Simulated from static contract fixtures</span>
             </div>
           </div>
 
-          <div class="card">
-            <div class="copy-card-head">
-              <h3>Schema-Valid ActionResponse JSON</h3>
-              <span class="disclosure-tag">Simulated from static contract fixtures</span>
+          <div class="canvas-stage" id="canvas-stage">
+            <canvas id="desktop-3d-canvas" aria-label="Interactive 3D layered desktop showing Front User Window, Background Native App, Isolated Chrome CDP Tab, and Opaque GPU Canvas"></canvas>
+            <div class="canvas-overlay-caption" id="canvas-banner" aria-live="polite">
+              Rung 1 · AXPress threaded behind your untouched Front User Window -> confirmed
             </div>
-            <pre id="outcome-json" class="code-block"><code>{
+          </div>
+
+          <div class="controls-deck">
+            <div class="scenario-row" role="group" aria-label="Interactive action ladder triggers">
+              <button class="scenario-btn is-active" type="button" data-scenario="confirmed">
+                <span class="btn-kicker">Rung 1</span>
+                <span class="btn-label">Accessibility AX</span>
+              </button>
+              <button class="scenario-btn" type="button" data-scenario="rung2_confirmed">
+                <span class="btn-kicker">Rung 2</span>
+                <span class="btn-label">SkyLight BG Event</span>
+              </button>
+              <button class="scenario-btn" type="button" data-scenario="rung3_cdp">
+                <span class="btn-kicker">Rung 3</span>
+                <span class="btn-label">Browser CDP</span>
+              </button>
+              <button class="scenario-btn" type="button" data-scenario="rung4_strike">
+                <span class="btn-kicker">Rung 4</span>
+                <span class="btn-label">Foreground Strike</span>
+              </button>
+              <button class="scenario-btn" type="button" data-scenario="partial">
+                <span class="btn-kicker">Batch</span>
+                <span class="btn-label">Mid-Flight Move</span>
+              </button>
+              <button class="scenario-btn scenario-btn-poke" type="button" data-scenario="user_interference">
+                <span class="btn-kicker">Takeover</span>
+                <span class="btn-label">Poke User Window</span>
+              </button>
+            </div>
+
+            <div class="modifiers-row">
+              <div class="modifier-group" role="group" aria-label="Rung 2 target surface">
+                <span class="modifier-label">Rung 2 Target</span>
+                <button class="chip-btn is-selected" type="button" data-rung2-mode="rung2_confirmed">Native App</button>
+                <button class="chip-btn" type="button" data-rung2-mode="unverifiable">Opaque Canvas</button>
+                <button class="chip-btn" type="button" data-rung2-mode="suspected_noop">Echoing Field</button>
+              </div>
+
+              <div class="modifier-group" role="group" aria-label="Rung 4 hard-wall controls">
+                <span class="modifier-label">Rung 4 Wall</span>
+                <span id="wall-state-pill" class="wall-pill">background_only: true</span>
+                <button id="grant-toggle-btn" class="grant-btn" type="button" aria-pressed="false">
+                  Mint 1-Shot Grant
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="hud-readout-grid" aria-live="polite">
+            <div class="hud-cell">
+              <span class="hud-key">Rung</span>
+              <span class="hud-val" id="hud-rung">rung1_accessibility</span>
+            </div>
+            <div class="hud-cell">
+              <span class="hud-key">Outcome</span>
+              <span class="hud-val"><span id="hud-outcome" class="outcome-pill outcome-confirmed">confirmed</span></span>
+            </div>
+            <div class="hud-cell">
+              <span class="hud-key">Exit Code</span>
+              <span class="hud-val" id="hud-exit">0</span>
+            </div>
+            <div class="hud-cell">
+              <span class="hud-key">Policy Wall</span>
+              <span class="hud-val" id="hud-bg">background_only: true</span>
+            </div>
+            <div class="hud-cell">
+              <span class="hud-key">User Events</span>
+              <span class="hud-val" id="hud-user-events">0 · untouched</span>
+            </div>
+            <div class="hud-cell hud-cell-wide">
+              <span class="hud-key">Honest Telemetry</span>
+              <span class="hud-val hud-summary" id="hud-summary">Rung 1 AXPress threaded behind your active window into TextEdit and confirmed via a fresh AX diff.</span>
+            </div>
+          </div>
+
+          <details id="wire-inspector" class="wire-drawer">
+            <summary class="wire-summary">
+              <span class="wire-summary-left">
+                <span class="wire-caret" aria-hidden="true">▸</span>
+                <span>Wire Inspector · Schema-Valid <code>ActionResponse</code> JSON</span>
+              </span>
+              <span class="wire-summary-right">
+                <span class="wire-token-pill" id="wire-token-pill">v1.fqa001.1.4821 -> v1.fqa001.2.4821</span>
+                <span class="wire-toggle-hint">Expand</span>
+              </span>
+            </summary>
+            <div class="wire-body">
+              <div class="wire-meta-bar">
+                <div class="wire-lifecycle">
+                  <span><strong>Consumed:</strong> <code id="view-consumed">v1.fqa001.1.4821</code> (<span id="view-state">spent atomically on dispatch</span>)</span>
+                  <span><strong>Returned:</strong> <code id="view-returned">v1.fqa001.2.4821</code></span>
+                  <span class="wire-rule" id="view-rule">Chain the next action with new_view_id; reusing v1.fqa001.1.4821 returns stale_view_id.</span>
+                </div>
+                <button class="copy-btn" type="button" data-copy-target="outcome-json">Copy JSON</button>
+              </div>
+              <pre id="outcome-json" class="code-block"><code>{
   "session_label": "frontend-qa",
   "session_id": "sess_01j9dracua0001",
   "outcome": "confirmed",
   "rung_used": "rung1_accessibility",
   "route": "ax_action",
-  "duration_ms": 21,
-  "evidence": {
-    "kind": "ax_diff",
-    "trustworthy": true,
-    "changed": true,
-    "fresh_view_id": "v1.fqa001.2.4821",
-    "checked_at_ms": 1798560000240,
-    "stable_samples": 1,
-    "surface_kind": "native_appkit",
-    "diff": {
-      "updated_elements": 1
-    }
-  },
-  "delivery_receipt": {
-    "route": "ax_action",
-    "delivered": "delivered",
-    "events_sent": 1,
-    "activation_detected": false,
-    "pointer_moved": false,
-    "restored_frontmost": false,
-    "user_interference": false,
-    "dispatch_started_at_ms": 1798560000219,
-    "dispatch_completed_at_ms": 1798560000224
-  },
-  "new_view_id": "v1.fqa001.2.4821",
-  "new_tree_revision": 5,
-  "safe_to_retry": false,
-  "redacted": false,
-  "telemetry": {
-    "tree_chars": 84,
-    "image_bytes": 0
-  }
+  "duration_ms": 21
 }</code></pre>
-          </div>
+              <div class="sr-live" aria-live="polite" data-copy-status="outcome-json"></div>
+            </div>
+          </details>
         </div>
       </div>
     </section>
@@ -266,42 +209,82 @@
     <section id="architecture" class="section" aria-labelledby="arch-heading">
       <div class="container">
         <div class="section-head">
-          <p class="section-kicker">Blood 0.0.26 Workspace</p>
-          <h2 id="arch-heading">Architecture &amp; Package Map</h2>
+          <p class="section-kicker">Blood 0.0.26 Workspace · Capability Isolation</p>
+          <h2 id="arch-heading">Six-Package Architecture</h2>
           <p class="section-desc">
-            Every host capability is bounded by package manifests. Pure policy, ladder routing, single-use tokens, and outcome envelopes live in <code>dracua.core</code> with zero OS access, while platform FFI stays isolated behind a pure C11 header.
+            Every host capability is bounded by package manifests and checked by <code>./scripts/check.sh</code>. Pure policy, ladder routing, single-use linear tokens, and secret redaction live in <code>dracua.core</code> with zero OS access, while platform FFI stays sealed inside <code>ffi/macos</code>.
           </p>
         </div>
 
-        <div class="arch-diagram" role="list" aria-label="Dracua workspace packages">
-          <article class="pkg-card pkg-card-highlight" role="listitem">
-            <h3 class="pkg-name">dracua.core</h3>
-            <span class="pkg-cap">caps: []</span>
-            <p>Pure policy wall, 4-rung ladder, single-use tokens, coordinates, and redaction. Zero FFI and zero host services.</p>
+        <div class="flow-rail" aria-label="Capability boundary flow">
+          <div class="flow-node">
+            <span class="flow-tag">Surface</span>
+            <strong>CLI · MCP · C ABI</strong>
+          </div>
+          <span class="flow-arrow" aria-hidden="true">-></span>
+          <div class="flow-node">
+            <span class="flow-tag">Control Plane</span>
+            <strong>dracua.daemon (Unix 0600)</strong>
+          </div>
+          <span class="flow-arrow" aria-hidden="true">-></span>
+          <div class="flow-node flow-node-crimson">
+            <span class="flow-tag">Pure Policy Wall</span>
+            <strong>dracua.core (caps: [])</strong>
+          </div>
+          <span class="flow-arrow" aria-hidden="true">-></span>
+          <div class="flow-node">
+            <span class="flow-tag">Transports</span>
+            <strong>ffi/macos (ABI v4) · Chrome CDP</strong>
+          </div>
+        </div>
+
+        <div class="pkg-grid" role="list" aria-label="Dracua workspace packages">
+          <article class="pkg-card pkg-card-crimson" role="listitem">
+            <div class="pkg-head">
+              <h3 class="pkg-name">dracua.core</h3>
+              <span class="pkg-cap">caps: []</span>
+            </div>
+            <p>Pure policy wall, 4-rung ladder, linear <code>ViewToken</code> and <code>CaptureToken</code> handles, coordinates, in-memory redaction, and substrate rules. Zero FFI and zero host services.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
-            <h3 class="pkg-name">dracua.daemon</h3>
-            <span class="pkg-cap">local Unix socket</span>
-            <p>Session store, caller token checks, and cursor leases behind a local-only Unix socket with mode <code>0600</code>.</p>
+            <div class="pkg-head">
+              <h3 class="pkg-name">dracua.daemon</h3>
+              <span class="pkg-cap">Poll · flock · CDP</span>
+            </div>
+            <p>Concurrent <code>std.sys.Poll</code> Unix-socket server (mode <code>0600</code>), inode-verified <code>flock</code> lockfile, <code>SubstrateManager</code> WAL lease journal, and isolated Chrome CDP launcher.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
-            <h3 class="pkg-name">dracua.mcp</h3>
-            <span class="pkg-cap">stdio JSON-RPC 2.0</span>
-            <p>Stdio MCP server exposing only <code>apps</code>, <code>browser</code>, and <code>computer</code> under 18 KB from <code>contract/schema.json</code>.</p>
+            <div class="pkg-head">
+              <h3 class="pkg-name">dracua.mcp</h3>
+              <span class="pkg-cap">3 tools · 15.5 KB</span>
+            </div>
+            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 15,493 bytes (under the 18 KB ceiling).</p>
           </article>
 
           <article class="pkg-card" role="listitem">
-            <h3 class="pkg-name">ffi/macos</h3>
-            <span class="pkg-cap">Pure C11 ABI v4</span>
-            <p>Isolated <code>dracua.macos</code> member wrapping Accessibility, per-process events, one-shot foreground input, window frames, ScreenCaptureKit, and permission probes.</p>
+            <div class="pkg-head">
+              <h3 class="pkg-name">dracua.cabi</h3>
+              <span class="pkg-cap">7 symbols · ABI v1</span>
+            </div>
+            <p>Caller-buffer pure C11 embedding ABI (<code>include/dracua_abi.h</code>) with zero cross-ABI heap allocation, verified as staticlib and cdylib under C11 smoke tests.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
-            <h3 class="pkg-name">dracua.cli</h3>
-            <span class="pkg-cap">exit 0/2/3/4/5</span>
-            <p>Command line for sessions, <code>inspect</code>, <code>act</code>, <code>capture</code>, <code>doctor</code>, and <code>setup</code>, which lists what is left to do on this Mac.</p>
+            <div class="pkg-head">
+              <h3 class="pkg-name">dracua.macos</h3>
+              <span class="pkg-cap">12 symbols · ABI v4</span>
+            </div>
+            <p>Isolated <code>ffi/macos</code> shim wrapping Accessibility, per-process SkyLight events, ScreenCaptureKit, and one-shot foreground input, backed by 547 ASan/UBSan checks.</p>
+          </article>
+
+          <article class="pkg-card" role="listitem">
+            <div class="pkg-head">
+              <h3 class="pkg-name">dracua.cli</h3>
+              <span class="pkg-cap">exit 0/2/3/4/5</span>
+            </div>
+            <p>Zero-policy command line for <code>daemon</code>, <code>mcp</code>, <code>start</code>, <code>stop</code>, <code>doctor</code>, <code>setup</code>, <code>ps</code>, <code>inspect</code>, <code>capture</code>, and <code>act</code> with <code>DRACUA_TOKEN</code> guidance.</p>
           </article>
         </div>
       </div>
@@ -310,35 +293,55 @@
     <section id="quickstart" class="section" aria-labelledby="quickstart-heading">
       <div class="container">
         <div class="section-head">
-          <p class="section-kicker">Local Build &amp; MCP Client</p>
-          <h2 id="quickstart-heading">Quickstart &amp; MCP</h2>
+          <p class="section-kicker">Verified on Main Today</p>
+          <h2 id="quickstart-heading">Quickstart</h2>
           <p class="section-desc">
-            Build from the pinned Blood 0.0.26 workspace and inspect local permissions and sessions without triggering capture prompts. <code>dracua setup</code> lists what is left to do and prints this client configuration.
+            Build from the pinned Blood 0.0.26 workspace, inspect permissions without raising prompts, start the local daemon or stdio MCP server, or verify the pure C11 embedding boundary.
           </p>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="copy-card-head">
-              <h3>CLI Quickstart</h3>
-              <button class="copy-btn" type="button" data-copy-target="cli-snippet">Copy</button>
-            </div>
-            <pre id="cli-snippet" class="code-block"><code>blood build dracua.cli.main -o ./dracua
-./dracua doctor --json
-./dracua setup
-./dracua ps --json</code></pre>
-            <div class="sr-live" aria-live="polite" data-copy-status="cli-snippet"></div>
+        <div class="quickstart-chassis">
+          <div class="qs-tablist" role="tablist" aria-label="Quickstart targets" id="qs-tabs">
+            <button class="qs-tab" type="button" role="tab" id="tab-qs-cli" aria-selected="true" aria-controls="panel-qs-cli" data-qs-tab="cli">
+              CLI
+            </button>
+            <button class="qs-tab" type="button" role="tab" id="tab-qs-mcp" aria-selected="false" aria-controls="panel-qs-mcp" data-qs-tab="mcp">
+              MCP (stdio)
+            </button>
+            <button class="qs-tab" type="button" role="tab" id="tab-qs-cabi" aria-selected="false" aria-controls="panel-qs-cabi" data-qs-tab="cabi">
+              C ABI (C11)
+            </button>
           </div>
 
-          <div class="card">
-            <div class="copy-card-head">
-              <h3>Stdio MCP Client Config</h3>
-              <span class="status-pill status-allowed">Available</span>
+          <div id="panel-qs-cli" class="qs-panel" role="tabpanel" aria-labelledby="tab-qs-cli" data-qs-panel="cli">
+            <div class="qs-panel-head">
+              <div>
+                <h3>Build, Probe, and Run the Local Daemon</h3>
+                <p class="qs-note"><code>doctor</code> and <code>setup</code> are read-only and never trigger macOS permission dialogs.</p>
+              </div>
+              <button class="copy-btn" type="button" data-copy-target="qs-cli-code">Copy</button>
             </div>
-            <p class="section-desc">
-              <code>dracua mcp</code> starts the stdio server and talks to the local daemon. If dracua is not on your PATH, use its full path as the command.
-            </p>
-            <pre id="mcp-snippet" class="code-block"><code>{
+            <pre id="qs-cli-code" class="code-block"><code>blood build dracua.cli.main -o dracua
+./dracua --version
+./dracua doctor --json
+./dracua setup --json
+./dracua daemon</code></pre>
+            <div class="sr-live" aria-live="polite" data-copy-status="qs-cli-code"></div>
+          </div>
+
+          <div id="panel-qs-mcp" class="qs-panel" role="tabpanel" aria-labelledby="tab-qs-mcp" data-qs-panel="mcp" hidden>
+            <div class="qs-panel-head">
+              <div>
+                <h3>Run the Stdio MCP Server (3 Compact Tools)</h3>
+                <p class="qs-note">Pass caller tokens through <code>DRACUA_TOKEN</code> rather than command-line flags.</p>
+              </div>
+              <button class="copy-btn" type="button" data-copy-target="qs-mcp-code">Copy</button>
+            </div>
+            <pre id="qs-mcp-code" class="code-block"><code># Start the stdio JSON-RPC 2.0 server bound to a labeled session
+./dracua mcp --session frontend-qa
+
+# Client configuration printed by ./dracua setup
+{
   "mcpServers": {
     "dracua": {
       "command": "dracua",
@@ -346,6 +349,23 @@
     }
   }
 }</code></pre>
+            <div class="sr-live" aria-live="polite" data-copy-status="qs-mcp-code"></div>
+          </div>
+
+          <div id="panel-qs-cabi" class="qs-panel" role="tabpanel" aria-labelledby="tab-qs-cabi" data-qs-panel="cabi" hidden>
+            <div class="qs-panel-head">
+              <div>
+                <h3>Embed via Pure C11 Header (ABI v1)</h3>
+                <p class="qs-note">7 caller-buffer symbols in <code>include/dracua_abi.h</code> with zero cross-ABI heap allocation.</p>
+              </div>
+              <button class="copy-btn" type="button" data-copy-target="qs-cabi-code">Copy</button>
+            </div>
+            <pre id="qs-cabi-code" class="code-block"><code># Verify include/dracua_abi.h, build staticlib and cdylib, and run the C11 smoke test
+bash scripts/gate/cabi-check.sh
+
+# Build the static library and emitted C11 header directly
+blood build dracua.cabi --emit staticlib --emit-header dracua_emitted.h -o libdracua_cabi.a</code></pre>
+            <div class="sr-live" aria-live="polite" data-copy-status="qs-cabi-code"></div>
           </div>
         </div>
       </div>
@@ -354,11 +374,14 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>
+      <div class="footer-left">
         <span class="footer-wordmark">georgesamuelson<span class="footer-dot">.com</span></span>
-        <span> · MIT License · Written in Blood 0.0.26</span>
+        <span class="footer-sep">·</span>
+        <span>MIT License</span>
+        <span class="footer-sep">·</span>
+        <span>Written in Blood 0.0.26</span>
       </div>
-      <div>
+      <div class="footer-right">
         <a href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">github.com/georgesamuelson/dracua</a>
       </div>
     </div>

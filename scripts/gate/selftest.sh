@@ -143,6 +143,10 @@ catches "retired owner handle" "docs/x.md:1: retired owner handle" $DOC stale
 # S1-SITE
 fresh; sed -i '' 's|</body>|<script src="https://cdn.example.invalid/lib.js"></script></body>|' site/index.html
 catches "external script CDN in site" "external script is forbidden" $SITE
+fresh; sed -i '' 's|</body>|<img src="https://cdn.example.invalid/pic.png" alt="bad"></body>|' site/index.html
+catches "external image URL in site" "external image is forbidden" $SITE
+fresh; sed -i '' "s|base-uri 'self'|base-uri 'self'; frame-ancestors 'none'|" site/index.html
+catches "ineffective frame-ancestors in meta CSP" "ineffective frame-ancestors directive is forbidden" $SITE
 fresh; printf '\n@import url("https://fonts.example.invalid/css");\n' >> site/styles.css
 catches "external CSS @import CDN in site" "external @import is forbidden" $SITE
 fresh; printf '\n.bad { color: #ffffff; }\n' >> site/styles.css
@@ -151,8 +155,12 @@ fresh; node -e 'const fs = require("node:fs"); const css = fs.readFileSync("site
 catches "missing prefers-reduced-motion in site" "missing @media (prefers-reduced-motion: reduce)" $SITE
 fresh; sed -i '' 's|</body>|<h1>Duplicate</h1></body>|' site/index.html
 catches "duplicate h1 in site" "expected exactly 1 <h1>" $SITE
+fresh; printf 'const broken = (;\n' >> site/app.js
+catches "broken JS syntax in site" "syntax error" $SITE
 fresh; printf '{ invalid json\n' > site/data/fixtures.json
 catches "invalid JSON in site" "invalid JSON" $SITE
+fresh; node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileSync("site/data/fixtures.json","utf8")); d.outcomes.confirmed.payload.evidence.changed = false; fs.writeFileSync("site/data/fixtures.json", JSON.stringify(d, null, 2));'
+catches "schema-invalid ActionResponse in site fixtures" "failed ActionResponse schema" $SITE
 fresh; sed -i '' 's|</body>|<script type="module" src="./missing.js"></script></body>|' site/index.html
 catches "broken local asset link in site" "broken local asset link" $SITE
 
