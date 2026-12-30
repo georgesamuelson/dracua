@@ -261,3 +261,86 @@ test "timed-out UIA action (-32) maps to Unknown, never NotDelivered" {
     assert unsupported.events_sent == 0
     assert unsupported.refusal == .Some(.UnsupportedAction)
 }
+
+// ---------------------------------------------------------------- #74 hardening
+
+priv fn one_window(class_name: str, exe: str) -> dracua.core.SurfaceKind {
+    let row = "[{\"window_id\":7,\"pid\":42,\"display_id\":1,\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"bundle_id\":${std.json.encode(exe)},\"title\":\"\",\"class_name\":${std.json.encode(class_name)}}]"
+    let wins = decode_windows(row)
+    assert wins.len() == 1
+    wins[0].surface_kind
+}
+
+priv fn offered(native: str) -> Vec<str> {
+    let json = WIN_TREE_JSON.replace("[\"Toggle\"]", native)
+    let .Ok(t) = decode_tree(json, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1") else { return [] }
+    t.elements[1].actions.clone()
+}
+
+test "#74 partial SendInput or PostMessageW delivery maps to Unknown so a retry cannot double-type" {
+    for route in [dracua.core.Route.Win32Message, dracua.core.Route.ForegroundHid] {
+        for status in [ERR_ACTION_FAILED, ERR_INTERNAL, ERR_USER_INTERFERENCE] {
+            let d = input_dispatch(route, .Err(status), EVENT_TEXT_UNICODE, false)
+            assert d.delivered == .Unknown
+            assert d.events_sent == 1
+            assert d.refusal.is_none()
+            assert d.user_interference == (status == ERR_USER_INTERFERENCE)
+        }
+    }
+    // Statuses the shim returns before it sends anything stay honest refusals.
+    for status in [ERR_NOT_IN_FRONT, ERR_WIN_UIPI_BLOCKED, ERR_WIN_SURFACE_UNSUPPORTED, ERR_BACKGROUND_UNAVAILABLE] {
+        let d = input_dispatch(.Win32Message, .Err(status), EVENT_TEXT_UNICODE, false)
+        assert d.delivered == .NotDelivered
+        assert d.events_sent == 0
+        assert d.refusal.is_some()
+    }
+}
+
+test "#74 core finds a press on an element that offers a UI Automation pattern action" {
+    let e = dracua.core.UIElement { actions: offered("[\"press\",\"toggle\"]"), ..dracua.core.fake_element(1, "CheckBox", "Wrap", []) }
+    assert dracua.core.semantic_action(dracua.core.ActionStep { op: .AxPress }, .Some(e.clone())) == .Some("AXPress")
+    let item = dracua.core.UIElement { actions: offered("[\"select\"]"), ..e }
+    assert dracua.core.semantic_action(dracua.core.ActionStep { op: .Select }, .Some(item)) == .Some("AXPick")
+}
+
+test "#74 Rung 1 refuses focus before it looks for the window" {
+    provide { std.sys.Clock.Fixed, Native, WinAccessibility } {
+        for name in ["focus", "Focus", "AXFocus"] {
+            let d = dracua.core.Accessibility.perform(131072, 7, name)
+            assert d.delivered == .NotDelivered
+            assert d.refusal == .Some(.BackgroundOnlyViolation)
+        }
+    }
+}
+
+test "#74 window class and app decide the surface kind" {
+    assert one_window("#32770", "C:\\Tools\\setup.exe") == .UiaWin32
+    assert one_window("Notepad", "C:\\Windows\\System32\\notepad.exe") == .UiaWin32
+    assert one_window("HwndWrapper[Tool.exe;;1f3a]", "C:\\Tools\\Tool.exe") == .UiaWpf
+    assert one_window("WinUIDesktopWin32WindowClass", "C:\\Tools\\App.exe") == .UiaXaml
+    assert one_window("ApplicationFrameWindow", "C:\\Windows\\System32\\ApplicationFrameHost.exe") == .UiaXaml
+    assert one_window("Chrome_WidgetWin_1", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe") == .Chromium
+    assert one_window("Chrome_WidgetWin_1", "C:\\Users\\a\\AppData\\Local\\slack\\Slack.exe") == .Electron
+    assert one_window("UnityWndClass", "C:\\Games\\g.exe") == .CanvasGpu
+    // Packaged Notepad keeps the classic class name but draws XAML, so it must not unlock window messages.
+    assert one_window("Notepad", "C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad_11\\Notepad.exe") == .Unknown
+    assert one_window("CabinetWClass", "C:\\Windows\\explorer.exe") == .Unknown
+    assert one_window("", "") == .Unknown
+}
+
+test "#74 every action a tree offers goes back to the shim under the name it came from" {
+    let native = ["press", "invoke", "toggle", "select"]
+    let shown = core_actions(["press", "invoke", "toggle", "select", "set_value"])
+    assert shown == ["AXPress", "invoke", "toggle", "AXPick"]
+    for i in 0..shown.len() { assert shim_action(shown[i]) == .Ok(native[i].clone()) }
+    assert shim_action("set_value") == .Err(.UnsupportedAction)
+}
+
+test "#74 a known surface kind stays conservative until it is tested on real Windows" {
+    for kind in [dracua.core.SurfaceKind.UiaWin32, dracua.core.SurfaceKind.Chromium, dracua.core.SurfaceKind.Unknown] {
+        let known = untested_traits(kind)
+        assert known.surface_kind == kind
+        assert known.echo_risk
+        assert !known.accepts_background_events && !known.browser_channel
+    }
+}

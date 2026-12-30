@@ -370,7 +370,7 @@ static void test_modifiers_and_ax_action_allowlist(void) {
     CHECK(dracua_win_modifier_vks(0u, NULL, &n) == DRACUA_WINDOWS_ERR_INVALID_ARG);
     CHECK(dracua_win_modifier_vks(0u, vks, NULL) == DRACUA_WINDOWS_ERR_INVALID_ARG);
 
-    /* Strict ax_perform allowlist: only press, invoke, toggle, set_value, and focus. */
+    /* Strict ax_perform allowlist: only press, invoke, toggle, select, set_value, and focus. */
     CHECK(dracua_win_classify_ax_action((const uint8_t *)"press", 5) == DRACUA_WIN_ACTION_PRESS);
     CHECK(dracua_win_classify_ax_action((const uint8_t *)"invoke", 6) == DRACUA_WIN_ACTION_INVOKE);
     CHECK(dracua_win_classify_ax_action((const uint8_t *)"toggle", 6) == DRACUA_WIN_ACTION_TOGGLE);
@@ -385,6 +385,44 @@ static void test_modifiers_and_ax_action_allowlist(void) {
     CHECK(dracua_win_classify_ax_action((const uint8_t *)"expand", 6) == DRACUA_WIN_ACTION_UNKNOWN);
 }
 
+static void test_offered_actions_match_what_perform_runs(void) {
+    char out[64];
+    CHECK(dracua_win_actions_json(0u, out, sizeof(out)) == 2 && strcmp(out, "[]") == 0);
+    CHECK(dracua_win_actions_json(DRACUA_WIN_PATTERN_TOGGLE, out, sizeof(out)) > 0);
+    CHECK(strcmp(out, "[\"press\",\"toggle\"]") == 0);
+    CHECK(dracua_win_actions_json(DRACUA_WIN_PATTERN_SELECT, out, sizeof(out)) > 0);
+    CHECK(strcmp(out, "[\"select\"]") == 0);
+
+    /* For every pattern mix, each offered name must be one that ax_perform accepts on Rung 1. */
+    for (uint32_t mask = 0; mask < 16u; mask++) {
+        size_t len = dracua_win_actions_json(mask, out, sizeof(out));
+        CHECK(len >= 2 && len == strlen(out));
+        const char *p = out;
+        while ((p = strchr(p, '"')) != NULL) {
+            const char *end = strchr(p + 1, '"');
+            CHECK(end != NULL);
+            if (!end) break;
+            int32_t kind =
+                dracua_win_classify_ax_action((const uint8_t *)(p + 1), (size_t)(end - p - 1));
+            CHECK(dracua_win_check_ax_action(kind) == DRACUA_WINDOWS_OK);
+            p = end + 1;
+        }
+    }
+
+    /* A short buffer is refused, never overrun. */
+    size_t full = dracua_win_actions_json(15u, out, sizeof(out));
+    for (size_t cap = 0; cap <= full; cap++) {
+        CHECK(dracua_win_actions_json(15u, out, cap) == 0);
+    }
+    CHECK(dracua_win_actions_json(15u, NULL, 64) == 0);
+
+    /* Rung 1 refuses focus by name, and anything it does not know. */
+    CHECK(dracua_win_check_ax_action(DRACUA_WIN_ACTION_FOCUS) ==
+          DRACUA_WINDOWS_ERR_BACKGROUND_UNAVAILABLE);
+    CHECK(dracua_win_check_ax_action(DRACUA_WIN_ACTION_UNKNOWN) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_check_ax_action(99) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+}
+
 int main(void) {
     test_multimonitor_dip_scaling();
     test_sendinput_virtual_desk_clamping();
@@ -394,6 +432,7 @@ int main(void) {
     test_password_redaction_and_runtime_id();
     test_buffer_protocol_and_host_stubs();
     test_modifiers_and_ax_action_allowlist();
+    test_offered_actions_match_what_perform_runs();
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

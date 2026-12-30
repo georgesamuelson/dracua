@@ -326,3 +326,26 @@ test "property: Wayland portal grant enforcement always fails closed without act
     }
     assert checked == 60
 }
+
+test "#76 a broken human-event monitor never looks like no user interference" {
+    provide { Native, LinuxInput } {
+        // The host stub always fails, as a Linux desktop with no live monitor does.
+        let first = dracua.core.Input.human_events(4096)
+        let second = dracua.core.Input.human_events(4096)
+        let third = dracua.core.Input.human_events(4097)
+        assert first < second
+        assert second < third
+    }
+}
+
+test "#76 the guarded event count changes on every monitor failure and never goes down" {
+    let failures: u64 = 0
+    let reads: Vec<Result<u64, i32>> = [.Ok(0), .Ok(5), .Err(ERR_UNSUPPORTED), .Err(ERR_INTERNAL), .Ok(5), .Err(ERR_UNSUPPORTED), .Ok(5)]
+    let seen: Vec<u64> = []
+    for r in reads { seen.push(guarded_event_count(r, mut failures)) }
+    assert seen[0] == 0 && seen[1] == 5
+    for i in 1..seen.len() { assert seen[i - 1] < seen[i] }
+    assert failures == 3
+    // With a working monitor and no new input, two reads agree.
+    assert guarded_event_count(.Ok(5), mut failures) == guarded_event_count(.Ok(5), mut failures)
+}

@@ -6,6 +6,10 @@
  * and libXi.so.6 under ASan + UBSan.
  * Touches no real display server, D-Bus service, or desktop window.
  */
+/* glibc hides clock_gettime and nanosleep under strict -std=c11 unless POSIX is asked for first. */
+#if defined(__linux__) && !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #define DRACUA_LINUX_TEST_POSIX_MOCK 1
 
 #include "dracua_linux_core.c"
@@ -52,6 +56,7 @@ struct DBusMessage {
     char arg0[128];
     char arg1[128];
     int arg_count;
+    int auto_start; /* libdbus defaults to 1: the bus may start the destination service. */
 
     mock_dbus_reply_kind_t reply_kind;
     uint32_t bool_val;
@@ -109,6 +114,8 @@ typedef struct mock_posix_state {
     int dbus_portal_get_sc_calls;
     int dbus_portal_get_ic_calls;
     int dbus_activating_method_calls;
+    int dbus_set_auto_start_calls;
+    int dbus_portal_auto_start_sends;
     int dbus_live_messages;
     int dbus_live_connections;
 
@@ -132,6 +139,10 @@ typedef struct mock_posix_state {
 
     int move_resize_calls;
     int move_resize_x11_error;
+    int move_resize_ignored;     /* the window manager keeps the old frame */
+    int move_resize_lag_reads;   /* reads that still see the old frame after a move */
+    int move_resize_pending;
+    int fail_attrs_after_move;
     X11Window last_mr_win;
     int last_mr_x;
     int last_mr_y;
@@ -338,6 +349,7 @@ static DBusMessage *mock_dbus_message_new_method_call(const char *dest, const ch
     mock_copy_str(msg->path, sizeof(msg->path), path);
     mock_copy_str(msg->iface, sizeof(msg->iface), iface);
     mock_copy_str(msg->method, sizeof(msg->method), method);
+    msg->auto_start = 1;
     g_mock.dbus_live_messages++;
 
     /* Track any service-activating or consent-prompting portal method calls. */
@@ -348,6 +360,13 @@ static DBusMessage *mock_dbus_message_new_method_call(const char *dest, const ch
         g_mock.dbus_activating_method_calls++;
     }
     return msg;
+}
+
+static void mock_dbus_message_set_auto_start(DBusMessage *msg, int auto_start) {
+    g_mock.dbus_set_auto_start_calls++;
+    if (msg != NULL) {
+        msg->auto_start = auto_start;
+    }
 }
 
 static int mock_dbus_message_append_args(DBusMessage *msg, int first_arg_type, ...) {
@@ -418,6 +437,9 @@ static DBusMessage *mock_dbus_connection_send_with_reply_and_block(DBusConnectio
         strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
         strcmp(msg->method, "Get") == 0 && strcmp(msg->arg1, "version") == 0) {
         g_mock.dbus_portal_get_version_calls++;
+        if (msg->auto_start != 0) {
+            g_mock.dbus_portal_auto_start_sends++;
+        }
         if (g_mock.dbus_error_on_portal_iface != NULL &&
             strcmp(msg->arg0, g_mock.dbus_error_on_portal_iface) == 0) {
             if (err != NULL) {
@@ -659,11 +681,28 @@ static int mock_XGetWindowProperty(X11Display *dpy, X11Window w, X11Atom prop, l
     return 1;
 }
 
+static void mock_apply_pending_move(void) {
+    if (g_mock.move_resize_pending == 0) {
+        return;
+    }
+    if (g_mock.move_resize_lag_reads > 0) {
+        g_mock.move_resize_lag_reads--;
+        return;
+    }
+    g_mock.move_resize_pending = 0;
+    g_mock.root_x = g_mock.last_mr_x;
+    g_mock.root_y = g_mock.last_mr_y;
+    g_mock.attr_w = (int)g_mock.last_mr_w;
+    g_mock.attr_h = (int)g_mock.last_mr_h;
+}
+
 static int mock_XGetWindowAttributes(X11Display *dpy, X11Window w, X11WindowAttributes *attrs) {
     (void)dpy;
-    if (w != g_mock.target_win) {
+    if (w != g_mock.target_win ||
+        (g_mock.fail_attrs_after_move != 0 && g_mock.move_resize_calls > 0)) {
         return 0;
     }
+    mock_apply_pending_move();
     memset(attrs, 0, sizeof(*attrs));
     attrs->x = g_mock.attr_x;
     attrs->y = g_mock.attr_y;
@@ -700,6 +739,8 @@ static int mock_XMoveResizeWindow(X11Display *dpy, X11Window w, int x, int y, un
     g_mock.last_mr_h = height;
     if (g_mock.move_resize_x11_error != 0 && g_mock.error_handler != NULL) {
         g_mock.error_handler(dpy, NULL);
+    } else if (g_mock.move_resize_ignored == 0) {
+        g_mock.move_resize_pending = 1;
     }
     return 1;
 }
@@ -851,6 +892,8 @@ static void *dracua_mock_dlsym(void *handle, const char *symbol) {
         if (strcmp(symbol, "dbus_connection_unref") == 0) return (void *)mock_dbus_connection_unref;
         if (strcmp(symbol, "dbus_message_new_method_call") == 0)
             return (void *)mock_dbus_message_new_method_call;
+        if (strcmp(symbol, "dbus_message_set_auto_start") == 0)
+            return (void *)mock_dbus_message_set_auto_start;
         if (strcmp(symbol, "dbus_message_append_args") == 0)
             return (void *)mock_dbus_message_append_args;
         if (strcmp(symbol, "dbus_connection_send_with_reply_and_block") == 0)
@@ -949,6 +992,9 @@ static void test_dbus_non_activating_probes_and_doctor(void) {
     CHECK(g_mock.dbus_portal_get_rd_calls == 1);
     CHECK(g_mock.dbus_portal_get_sc_calls == 1);
     CHECK(g_mock.dbus_portal_get_ic_calls == 1);
+    /* Every portal version read turns auto-start off, so an exiting portal is never restarted. */
+    CHECK(g_mock.dbus_set_auto_start_calls == 3);
+    CHECK(g_mock.dbus_portal_auto_start_sends == 0);
     CHECK(g_mock.dbus_activating_method_calls == 0);
     CHECK(g_mock.dbus_live_messages == 0);
     CHECK(g_mock.dbus_live_connections == 0);
@@ -1039,6 +1085,18 @@ static void test_dbus_non_activating_probes_and_doctor(void) {
     CHECK(g_mock.dbus_open_private_calls == 1);
     CHECK(g_mock.dbus_activating_method_calls == 0);
     CHECK(g_mock.dbus_live_messages == 0);
+    CHECK(g_mock.dbus_live_connections == 0);
+    /* Both private connections are closed before they are released, never only unreferenced. */
+    CHECK(g_mock.dbus_conn_close_calls == 2);
+    CHECK(g_mock.dbus_conn_unref_calls == 2);
+
+    /* With no accessibility bus, the session bus is the only connection, and it is still closed. */
+    mock_reset();
+    g_mock.dbus_own_a11y_bus = 0;
+    CHECK(dracua_linux_ax_snapshot_json(&ax_req, &ax_stats, ax_buf, sizeof(ax_buf)) ==
+          DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE);
+    CHECK(g_mock.dbus_open_private_calls == 0);
+    CHECK(g_mock.dbus_conn_close_calls == 1);
     CHECK(g_mock.dbus_live_connections == 0);
 }
 
@@ -1215,6 +1273,15 @@ static void test_b3_focus_pid_format_and_root_coordinates(void) {
     CHECK(dracua_linux_frontmost_pid(&front_pid) == DRACUA_LINUX_OK);
     CHECK(front_pid == 4242);
 
+    /* A _NET_WM_PID that is not 32-bit has a 2-byte buffer here; reading it as a long would trip ASan. */
+    for (int fmt = 8; fmt <= 16; fmt += 8) {
+        mock_reset();
+        g_mock.target_pid_fmt = fmt;
+        front_pid = 99;
+        CHECK(dracua_linux_frontmost_pid(&front_pid) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+        CHECK(front_pid == 0);
+    }
+
     /* Foreground click uses root-screen coords from XTranslateCoordinates. */
     mock_reset();
     dracua_posix_test_set_human_monitor(1, 0u);
@@ -1300,6 +1367,7 @@ static void test_set_window_frame_x11_xvfb_and_wayland(void) {
     mock_reset();
     g_mock.env_display = ":0";
     g_mock.env_xdg_session = "x11";
+    dracua_posix_test_set_human_monitor(1, 0u);
     CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_OK);
     CHECK(g_mock.move_resize_calls == 1);
     CHECK(g_mock.last_mr_win == 0x2001ul);
@@ -1311,6 +1379,7 @@ static void test_set_window_frame_x11_xvfb_and_wayland(void) {
     g_mock.env_display = ":99";
     g_mock.env_xdg_session = "x11";
     g_mock.env_xvfb = "1";
+    dracua_posix_test_set_human_monitor(1, 0u);
     CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_OK);
     CHECK(g_mock.move_resize_calls == 1);
     CHECK(g_mock.last_mr_win == 0x2001ul);
@@ -1318,6 +1387,7 @@ static void test_set_window_frame_x11_xvfb_and_wayland(void) {
     /* X11 error during XMoveResizeWindow reports DRACUA_LINUX_ERR_WINDOW_NOT_FOUND (-6). */
     mock_reset();
     g_mock.move_resize_x11_error = 1;
+    dracua_posix_test_set_human_monitor(1, 0u);
     CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
     CHECK(g_mock.move_resize_calls == 1);
 
@@ -1342,6 +1412,60 @@ static void test_set_window_frame_x11_xvfb_and_wayland(void) {
     g_mock.have_x11 = 0;
     CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_DLOPEN_MISSING);
     CHECK(g_mock.move_resize_calls == 0);
+}
+
+static void test_set_window_frame_owner_monitor_and_readback(void) {
+    dracua_linux_frame_t frame = {
+        .pid = 4242,
+        .flags = 0u,
+        .window_id = 0x2001ul,
+        .x = 120.0,
+        .y = 80.0,
+        .width = 640.0,
+        .height = 480.0,
+    };
+
+    /* No live human-event monitor: refuse before anything moves. */
+    mock_reset();
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(g_mock.move_resize_calls == 0);
+
+    /* The window now belongs to another process: refuse before anything moves. */
+    mock_reset();
+    dracua_posix_test_set_human_monitor(1, 0u);
+    g_mock.target_pid = 7777;
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+    CHECK(g_mock.move_resize_calls == 0);
+
+    /* A _NET_WM_PID that is not 32-bit proves nothing about the owner. */
+    mock_reset();
+    dracua_posix_test_set_human_monitor(1, 0u);
+    g_mock.target_pid_fmt = 16;
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+    CHECK(g_mock.move_resize_calls == 0);
+
+    /* The window manager keeps the old frame. The request went out, so this is never OK or a refusal. */
+    mock_reset();
+    dracua_posix_test_set_human_monitor(1, 0u);
+    g_mock.move_resize_ignored = 1;
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_ACTION_FAILED);
+    CHECK(g_mock.move_resize_calls == 1);
+
+    /* The window closes right after the move, so there is no geometry to confirm. */
+    mock_reset();
+    dracua_posix_test_set_human_monitor(1, 0u);
+    g_mock.fail_attrs_after_move = 1;
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_ACTION_FAILED);
+    CHECK(g_mock.move_resize_calls == 1);
+
+    /* A window manager that applies the move a few reads later is still confirmed. */
+    mock_reset();
+    dracua_posix_test_set_human_monitor(1, 0u);
+    g_mock.move_resize_lag_reads = 3;
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_OK);
+    CHECK(g_mock.move_resize_calls == 1);
+    CHECK(g_mock.move_resize_pending == 0);
+    CHECK(g_mock.root_x == 120 && g_mock.root_y == 80);
 }
 
 static void test_bonus_xvfb_display_zero_not_isolated(void) {
@@ -1387,6 +1511,7 @@ int main(void) {
     test_b2_modifiers_press_release_and_fail_closed();
     test_b3_focus_pid_format_and_root_coordinates();
     test_set_window_frame_x11_xvfb_and_wayland();
+    test_set_window_frame_owner_monitor_and_readback();
     test_bonus_xvfb_display_zero_not_isolated();
 
     printf("%d posix mock checks, %d failed\n", g_checks, g_failures);

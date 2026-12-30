@@ -48,6 +48,13 @@ extern "C" {
 #define DRACUA_WIN_ACTION_TOGGLE 3
 #define DRACUA_WIN_ACTION_SET_VALUE 4
 #define DRACUA_WIN_ACTION_FOCUS 5
+#define DRACUA_WIN_ACTION_SELECT 6
+
+/* UIA control patterns an element supports, as a bitmask for dracua_win_actions_json. */
+#define DRACUA_WIN_PATTERN_INVOKE 1u
+#define DRACUA_WIN_PATTERN_TOGGLE 2u
+#define DRACUA_WIN_PATTERN_SELECT 4u
+#define DRACUA_WIN_PATTERN_SET_VALUE 8u /* value pattern present and not read-only */
 
 /* #49 Per-Monitor V2 non-overlapping coordinate math. */
 int32_t dracua_win_phys_to_local_dip(const dracua_windows_display_t *display, double phys_x,
@@ -95,9 +102,21 @@ int32_t dracua_win_modifier_vks(uint32_t modifiers, uint16_t out_vks[4], size_t 
 
 /*
  * Classifies a UTF-8 UIA action name against the strict allowlist (press, invoke, toggle,
- * set_value, and focus). Returns DRACUA_WIN_ACTION_UNKNOWN (0) for any other name.
+ * select, set_value, and focus). Returns DRACUA_WIN_ACTION_UNKNOWN (0) for any other name.
  */
 int32_t dracua_win_classify_ax_action(const uint8_t *action_utf8, size_t action_len);
+
+/*
+ * Rung 1 gate for a classified action. "focus" is recognized only so it can be refused by name:
+ * moving keyboard focus can bring a window forward, and Rung 1 is always background work.
+ */
+int32_t dracua_win_check_ax_action(int32_t action_kind);
+
+/*
+ * Writes the JSON array of action names dracua_windows_ax_perform can run for these patterns, such
+ * as ["press","toggle"]. Returns the length without the terminating NUL, or 0 if it does not fit.
+ */
+size_t dracua_win_actions_json(uint32_t pattern_mask, char *out, size_t cap);
 
 /* In-C UIA password and sensitive-field redaction gate. */
 int32_t dracua_win_should_redact_uia_element(int32_t is_password, int32_t control_type_id,

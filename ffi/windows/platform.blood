@@ -133,6 +133,7 @@ priv struct ShimWindow {
     height: f64
     bundle_id: str
     title: str
+    class_name: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -222,6 +223,33 @@ priv fn screen_rect(x: f64, y: f64, width: f64, height: f64, display_id: str) ->
     }
 }
 
+/// The last part of a Windows path, in lower case.
+priv fn exe_name(path: str) -> str {
+    let name = ""
+    for part in std.text.lower(path).split("\\") { name = "${part}" }
+    name
+}
+
+/// Guesses the toolkit from the window class and the app's path. Every rule here comes from published
+/// class names and is Untested on real Windows. Anything not listed stays `.Unknown`, because
+/// `.UiaWin32` is the one kind the shim lets receive window messages.
+priv fn classify_surface(class_name: str, app_path: str) -> dracua.core.SurfaceKind {
+    if class_name.starts_with("Chrome_WidgetWin_") {
+        let electron: Vec<str> = ["code.exe", "slack.exe", "discord.exe", "electron.exe"]
+        return if electron.contains(exe_name(app_path)) { .Electron } else { .Chromium }
+    }
+    if class_name.starts_with("HwndWrapper[") { return .UiaWpf }
+    let xaml: Vec<str> = ["ApplicationFrameWindow", "Windows.UI.Core.CoreWindow", "WinUIDesktopWin32WindowClass"]
+    if xaml.contains(class_name) { return .UiaXaml }
+    let canvas: Vec<str> = ["UnityWndClass", "UnrealWindow", "GLFW30", "SDL_app"]
+    if canvas.contains(class_name) { return .CanvasGpu }
+    // Packaged apps can keep a classic class name around XAML content.
+    let packaged = std.text.lower(app_path).contains("\\windowsapps\\")
+    let classic: Vec<str> = ["#32770", "Notepad", "WordPadClass", "RegEdit_RegEdit"]
+    if !packaged && classic.contains(class_name) { return .UiaWin32 }
+    .Unknown
+}
+
 priv fn decode_windows(json: str) -> Vec<dracua.core.WindowMeta> {
     let rows: Vec<ShimWindow> = std.json.decode(json) ?? []
     let out: Vec<dracua.core.WindowMeta> = []
@@ -235,7 +263,7 @@ priv fn decode_windows(json: str) -> Vec<dracua.core.WindowMeta> {
             window_title: w.title.clone()
             window_bounds: physical_rect(w.x, w.y, w.width, w.height, display)
             display_id: display.clone()
-            surface_kind: .Unknown
+            surface_kind: classify_surface(w.class_name ?? "", w.bundle_id)
         })
     }
     out
@@ -293,8 +321,10 @@ pub layer WinDisplays: dracua.core.Displays needs { Native } {
     }
 }
 
-priv fn untested_traits() -> dracua.core.SurfaceTraits {
-    dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
+/// Nothing has been tried on real Windows, so every surface may echo and none is known to accept
+/// background events.
+priv fn untested_traits(kind: dracua.core.SurfaceKind) -> dracua.core.SurfaceTraits {
+    dracua.core.SurfaceTraits { surface_kind: kind, echo_risk: true }
 }
 
 priv fn not_sent(route: dracua.core.Route, code: dracua.core.RefusalCode) -> dracua.core.Dispatch {
@@ -342,7 +372,10 @@ pub layer WinWindows: dracua.core.Windows needs { Native } {
     fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows(WINDOWS_OFFSCREEN)) }
     fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows(0) }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
-    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { untested_traits() }
+    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
+        let .Some(w) = find_window(window_id) else { return untested_traits(.Unknown) }
+        untested_traits(w.surface_kind)
+    }
     fn frontmost_pid() -> Option<u64> { front_pid() }
     fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
         if !frame_is_usable(frame) { return not_sent(.Win32Message, .InvalidCoordinates) }
@@ -362,6 +395,29 @@ priv fn parse_checked(raw: Option<str>) -> Option<dracua.core.CheckState> {
     if text == "checked" || text == "1" { return .Some(.Checked) }
     if text == "mixed" || text == "2" { return .Some(.Mixed) }
     .None
+}
+
+/// Renames the shim's actions to the names `dracua.core` looks for. `set_value` has its own call that
+/// carries the text, so offering it as a plain action would let a caller blank a field by mistake.
+priv fn core_actions(offered: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in offered {
+        if name == "press" { out.push("AXPress") }
+        else if name == "select" { out.push("AXPick") }
+        else if name != "set_value" { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The shim's name for an action `dracua.core` asks for. Focus is refused here because it can bring the
+/// window forward, and Rung 1 is background work whatever the session allows.
+priv fn shim_action(action: str) -> Result<str, dracua.core.RefusalCode> {
+    if action == "AXPress" { return .Ok("press") }
+    if action == "AXPick" { return .Ok("select") }
+    let name = std.text.lower(action)
+    if name == "focus" || name == "axfocus" { return .Err(.BackgroundOnlyViolation) }
+    if name == "set_value" { return .Err(.UnsupportedAction) }
+    .Ok(action.clone())
 }
 
 priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> dracua.core.UIElement {
@@ -389,9 +445,9 @@ priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> d
         interactive: .Some(!e.actions.is_empty())
         bounds_known: e.x.is_some()
         bounds: bounds
-        echo_risk: untested_traits().echo_risk
+        echo_risk: untested_traits(.Unknown).echo_risk
         ax_identifier: e.identifier.clone()
-        actions: e.actions.clone()
+        actions: core_actions(e.actions)
     }
 }
 
@@ -509,7 +565,10 @@ pub layer WinAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
         }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
-        perform_on(.UiaPattern, window_id, element_id, action, "")
+        match shim_action(action) {
+            .Ok(name) => perform_on(.UiaPattern, window_id, element_id, name, ""),
+            .Err(code) => not_sent(.UiaPattern, code),
+        }
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
         perform_on(.UiaPattern, window_id, element_id, "set_value", value)
@@ -615,6 +674,9 @@ priv fn plan_event(
     }
 }
 
+/// Reads one input attempt. The shim reports `ERR_ACTION_FAILED`, `ERR_INTERNAL`, and
+/// `ERR_USER_INTERFERENCE` when some or all of the input may already be out, so those are `.Unknown`:
+/// calling them "not delivered" would invite a retry that types the text twice.
 priv fn input_dispatch(
     route: dracua.core.Route,
     sent: Result<(), i32>,
@@ -629,11 +691,21 @@ priv fn input_dispatch(
             activation_detected: activated
             pointer_moved: route == .ForegroundHid && kind == EVENT_MOUSE_CLICK
         },
-        .Err(status) => dracua.core.Dispatch {
-            activation_detected: activated
-            user_interference: status == ERR_USER_INTERFERENCE
-            ..not_sent(route, refusal_for(status, .UnsupportedAction))
-        },
+        .Err(status) => {
+            if status == ERR_ACTION_FAILED || status == ERR_INTERNAL || status == ERR_USER_INTERFERENCE {
+                return dracua.core.Dispatch {
+                    route: route
+                    delivered: .Unknown
+                    events_sent: 1
+                    activation_detected: activated
+                    user_interference: status == ERR_USER_INTERFERENCE
+                }
+            }
+            dracua.core.Dispatch {
+                activation_detected: activated
+                ..not_sent(route, refusal_for(status, .UnsupportedAction))
+            }
+        }
     }
 }
 

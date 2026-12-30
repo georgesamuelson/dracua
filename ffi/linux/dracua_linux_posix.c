@@ -14,6 +14,10 @@
  * Missing shared libraries fail closed with DRACUA_LINUX_ERR_DLOPEN_MISSING (-45).
  * No doctor or read call ever prompts or activates D-Bus services.
  */
+/* glibc hides clock_gettime and nanosleep under strict -std=c11 unless POSIX is asked for first. */
+#if defined(__linux__) && !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "dracua_linux_internal.h"
 
 #if defined(__linux__) || defined(DRACUA_LINUX_TEST_POSIX_MOCK)
@@ -144,6 +148,7 @@ typedef struct dracua_dbus_api {
     void (*connection_close)(DBusConnection *);
     void (*connection_unref)(DBusConnection *);
     DBusMessage *(*message_new_method_call)(const char *, const char *, const char *, const char *);
+    void (*message_set_auto_start)(DBusMessage *, int);
     int (*message_append_args)(DBusMessage *, int, ...);
     DBusMessage *(*connection_send_with_reply_and_block)(DBusConnection *, DBusMessage *, int,
                                                         DBusError *);
@@ -253,6 +258,8 @@ static void dracua_load_libs_once(void) {
         *(void **)&g_dbus.connection_unref = dracua_sym(g_dbus.handle, "dbus_connection_unref");
         *(void **)&g_dbus.message_new_method_call =
             dracua_sym(g_dbus.handle, "dbus_message_new_method_call");
+        *(void **)&g_dbus.message_set_auto_start =
+            dracua_sym(g_dbus.handle, "dbus_message_set_auto_start");
         *(void **)&g_dbus.message_append_args =
             dracua_sym(g_dbus.handle, "dbus_message_append_args");
         *(void **)&g_dbus.connection_send_with_reply_and_block =
@@ -270,7 +277,8 @@ static void dracua_load_libs_once(void) {
         if (g_dbus.error_init && g_dbus.error_free && g_dbus.error_is_set &&
             g_dbus.bus_get_private && g_dbus.connection_set_exit_on_disconnect &&
             g_dbus.connection_close && g_dbus.connection_unref &&
-            g_dbus.message_new_method_call && g_dbus.message_append_args &&
+            g_dbus.message_new_method_call && g_dbus.message_set_auto_start &&
+            g_dbus.message_append_args &&
             g_dbus.connection_send_with_reply_and_block && g_dbus.message_unref &&
             g_dbus.message_iter_init && g_dbus.message_iter_get_arg_type &&
             g_dbus.message_iter_get_basic && g_dbus.message_iter_recurse &&
@@ -435,6 +443,8 @@ static int32_t dracua_dbus_portal_version(DBusConnection *conn, const char *ifac
     if (msg == NULL) {
         return 0;
     }
+    /* The portal can exit after NameHasOwner said yes; this read must not start it again. */
+    g_dbus.message_set_auto_start(msg, 0);
     if (!g_dbus.message_append_args(msg, DRACUA_DBUS_TYPE_STRING, &iface_name,
                                     DRACUA_DBUS_TYPE_STRING, &prop, DRACUA_DBUS_TYPE_INVALID)) {
         g_dbus.message_unref(msg);
@@ -929,6 +939,31 @@ static int32_t dracua_x11_resolve_modifiers(X11Display *dpy, uint32_t modifiers,
     return DRACUA_LINUX_OK;
 }
 
+/*
+ * Process that owns `win` by _NET_WM_PID, or 0 when that is not known. Only a 32-bit property is read,
+ * because Xlib returns a smaller buffer for the other formats.
+ */
+static long dracua_x11_window_pid(X11Display *dpy, X11Window win) {
+    X11Atom a_pid = g_x11.intern_atom(dpy, "_NET_WM_PID", 1);
+    if (a_pid == 0ul) {
+        return 0;
+    }
+    X11Atom pt = 0ul;
+    int pf = 0;
+    unsigned long pn = 0ul, pa = 0ul;
+    unsigned char *pp = NULL;
+    g_x11_last_error = 0;
+    int prc = g_x11.get_window_property(dpy, win, a_pid, 0l, 1l, 0, 0ul, &pt, &pf, &pn, &pa, &pp);
+    long pid_val = 0;
+    if (prc == 0 && pp != NULL && pf == 32 && pn >= 1ul && g_x11_last_error == 0) {
+        pid_val = *(const long *)pp;
+    }
+    if (pp != NULL) {
+        g_x11.free_mem(pp);
+    }
+    return (pid_val > 0) ? pid_val : 0;
+}
+
 static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
                                          const uint8_t *text_utf8, size_t text_len) {
     if (!g_x11.loaded_x11 || !g_x11.loaded_xtst) {
@@ -951,30 +986,9 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
     }
 
     /* Verify target window PID via _NET_WM_PID (requiring 32-bit format to avoid over-read). */
-    X11Atom a_pid = g_x11.intern_atom(dpy, "_NET_WM_PID", 1);
-    if (a_pid == 0ul) {
+    if (dracua_x11_window_pid(dpy, target) != (long)event->pid) {
         g_x11.close_display(dpy);
         return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
-    }
-    {
-        X11Atom pt = 0ul;
-        int pf = 0;
-        unsigned long pn = 0ul, pa = 0ul;
-        unsigned char *pp = NULL;
-        g_x11_last_error = 0;
-        int prc = g_x11.get_window_property(dpy, target, a_pid, 0l, 1l, 0, 0ul, &pt, &pf, &pn, &pa,
-                                            &pp);
-        long pid_val = 0;
-        if (prc == 0 && pp != NULL && pf == 32 && pn >= 1ul && g_x11_last_error == 0) {
-            pid_val = *(const long *)pp;
-        }
-        if (pp != NULL) {
-            g_x11.free_mem(pp);
-        }
-        if (pid_val <= 0 || pid_val != (long)event->pid) {
-            g_x11.close_display(dpy);
-            return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
-        }
     }
 
     /* Verify target window is frontmost via _NET_ACTIVE_WINDOW (requiring 32-bit format). */
@@ -1140,6 +1154,50 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_foreground_event(const dracua_linux_eve
     return DRACUA_LINUX_ERR_UNSUPPORTED;
 }
 
+#define DRACUA_X11_FRAME_SETTLE_MS 250
+#define DRACUA_X11_FRAME_POLL_MS 5
+
+static int64_t dracua_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return -1;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+/*
+ * Waits until `win` reports the requested client geometry in root coordinates. A window manager handles
+ * the request on its own time, so one read right after XSync can still show the old frame. Returns 0 if
+ * the window never gets there before the deadline or can no longer be read.
+ */
+static int dracua_x11_frame_landed(X11Display *dpy, X11Window win, int x, int y, int width,
+                                   int height) {
+    X11Window root = g_x11.default_root_window(dpy);
+    int64_t start = dracua_mono_ms();
+    for (;;) {
+        X11WindowAttributes attrs;
+        memset(&attrs, 0, sizeof(attrs));
+        int now_x = 0;
+        int now_y = 0;
+        X11Window child = 0ul;
+        g_x11_last_error = 0;
+        if (g_x11.get_window_attributes(dpy, win, &attrs) == 0 ||
+            g_x11.translate_coordinates(dpy, win, root, 0, 0, &now_x, &now_y, &child) == 0 ||
+            g_x11_last_error != 0) {
+            return 0;
+        }
+        if (now_x == x && now_y == y && attrs.width == width && attrs.height == height) {
+            return 1;
+        }
+        int64_t now = dracua_mono_ms();
+        if (start < 0 || now < 0 || now - start >= DRACUA_X11_FRAME_SETTLE_MS) {
+            return 0;
+        }
+        struct timespec pause = {0, DRACUA_X11_FRAME_POLL_MS * 1000000l};
+        nanosleep(&pause, NULL);
+    }
+}
+
 DRACUA_LINUX_EXPORT int32_t dracua_linux_set_window_frame(const dracua_linux_frame_t *frame) {
     dracua_ensure_runtime_init();
     int32_t vrc = dracua_linux_validate_frame(frame);
@@ -1155,18 +1213,41 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_set_window_frame(const dracua_linux_fra
     if (!g_x11.loaded_x11) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
+    /* Without a live human-event monitor nobody could tell that a person took over mid-move. */
+    pthread_mutex_lock(&g_state_mu);
+    int32_t monitor_active = g_human_monitor_active;
+    pthread_mutex_unlock(&g_state_mu);
+    if (!monitor_active) {
+        return DRACUA_LINUX_ERR_UNSUPPORTED;
+    }
     X11Display *dpy = g_x11.open_display(NULL);
     if (dpy == NULL) {
         return DRACUA_LINUX_ERR_X11_UNAVAILABLE;
     }
     g_x11.set_error_handler(dracua_x11_nonfatal_error_handler);
-    g_x11_last_error = 0;
 
-    g_x11.move_resize_window(dpy, (X11Window)frame->window_id, (int)frame->x, (int)frame->y,
-                             (unsigned int)frame->width, (unsigned int)frame->height);
+    /* X11 reuses window IDs, so check that this one still belongs to the caller's process. */
+    X11Window target = (X11Window)frame->window_id;
+    if (dracua_x11_window_pid(dpy, target) != (long)frame->pid) {
+        g_x11.close_display(dpy);
+        return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+    }
+
+    int x = (int)frame->x;
+    int y = (int)frame->y;
+    int width = (int)frame->width;
+    int height = (int)frame->height;
+    g_x11_last_error = 0;
+    g_x11.move_resize_window(dpy, target, x, y, (unsigned int)width, (unsigned int)height);
     g_x11.sync(dpy, 0);
+    if (g_x11_last_error != 0) {
+        g_x11.close_display(dpy);
+        return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+    }
+    /* The request went out, so anything but a matching read is ACTION_FAILED, never "not sent". */
+    int landed = dracua_x11_frame_landed(dpy, target, x, y, width, height);
     g_x11.close_display(dpy);
-    return (g_x11_last_error != 0) ? DRACUA_LINUX_ERR_WINDOW_NOT_FOUND : DRACUA_LINUX_OK;
+    return landed ? DRACUA_LINUX_OK : DRACUA_LINUX_ERR_ACTION_FAILED;
 }
 
 DRACUA_LINUX_EXPORT int32_t dracua_linux_human_events(uint64_t window_id, uint64_t *out_count) {
