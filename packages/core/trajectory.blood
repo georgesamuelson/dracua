@@ -1,11 +1,15 @@
 namespace dracua.core
 
 // In-memory secret-redacted trajectory recording and deterministic offline replay.
-// Every event is redacted in memory before it enters a `TrajectoryEvent` or leaves as
-// `RedactedJsonl`. No host capability or file I/O lives in this file.
+// Recorded entries retain unrendered structured payloads until rendering/export so late-registered
+// secrets are redacted across all raw fields and all JSON-escape depths before `step_summary`
+// formatting and `std.json.encode`. No host capability or file I/O lives in this file.
 
 /// Default cap on events retained by one recorder.
 pub const DEFAULT_MAX_TRAJECTORY_EVENTS: u64 = 1_000
+
+/// Safety cap on iterative JSON-escape depth expansion.
+priv const MAX_ESCAPE_DEPTH: u64 = 32
 
 /// Controls opt-in trajectory recording for one session.
 @derive(Copy, Eq, Show, std.Json)
@@ -127,31 +131,133 @@ pub fn is_password_element(e: UIElement) -> bool {
     false
 }
 
-priv fn redact_opt_str(value: Option<str>, secrets: [str]) -> (Option<str>, bool) {
+/// Extracts the JSON-escaped interior of `s` without its outer quotes.
+priv fn json_escape_inner(s: str) -> str {
+    let quoted = std.json.encode(s.clone())
+    if quoted.len() >= 2 {
+        let inner: view str = quoted[1..quoted.len() - 1]
+        inner.to_owned()
+    } else {
+        ""
+    }
+}
+
+/// Enumerates every JSON-escaped form of `val` (0x raw, 1x, 2x, ...) whose byte length is at most
+/// `max_len`, capped at `MAX_ESCAPE_DEPTH` iterations. Because `json_escape_inner` strictly grows
+/// whenever escapable characters exist, no escape depth longer than `max_len` can appear in a
+/// haystack of length `max_len`.
+priv fn escape_forms_up_to(val: str, max_len: u64) -> Vec<str> {
+    let forms: Vec<str> = []
+    if val.is_empty() || val.len() > max_len { return forms }
+    let cur = val.clone()
+    let depth: u64 = 0
+    while depth < MAX_ESCAPE_DEPTH {
+        forms.push(cur.clone())
+        let next = json_escape_inner(cur)
+        if next.is_empty() || next == cur || next.len() > max_len { break }
+        cur = next
+        depth += 1
+    }
+    forms
+}
+
+priv fn traj_matches_at(text: [u8], at: u64, want: [u8]) -> bool {
+    at + want.len() <= text.len() && std.slice.eq(text[at..at + want.len()], want)
+}
+
+/// Replaces every registered secret at every length-bounded JSON-escape depth in longest-first
+/// order so deeper-escaped forms are masked cleanly before shorter ones.
+priv fn hide_registered_all_depths_bytes(text: [u8], secrets: [str]) -> std.bytes.Bytes {
+    let max_len = text.len()
+    let wanted: Vec<Vec<u8>> = []
+    for s in secrets {
+        if s.is_empty() { continue }
+        for form in escape_forms_up_to(s, max_len) {
+            wanted.push(std.bytes.of_str(form))
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    if wanted.is_empty() {
+        out.push_bytes(text)
+        return out
+    }
+    wanted.sort_by { a, b => b.len().cmp(a.len()) }
+    let at: u64 = 0
+    while at < max_len {
+        let hit: u64 = 0
+        for w in wanted {
+            if hit == 0 && traj_matches_at(text, at, w) { hit = w.len() }
+        }
+        if hit > 0 {
+            out.push_str(REDACTED)
+            at += hit
+        } else {
+            out.push_byte(text[at])
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn hide_registered_all_depths(input: str, secrets: [str]) -> str {
+    if input.is_empty() || secrets.is_empty() { return input.clone() }
+    let raw = std.bytes.of_str(input)
+    hide_registered_all_depths_bytes(raw.view_of(), secrets).to_str() ?? REDACTED.clone()
+}
+
+/// Redacts all registered secrets across every JSON-escape depth (longest-first) and then applies
+/// shape-based credential redaction.
+priv fn redact_text_all_depths(input: str, secrets: [str]) -> str {
+    let masked = hide_registered_all_depths(input, secrets)
+    redact_text(masked, secrets)
+}
+
+priv fn traj_redact_opt_str(value: Option<str>, secrets: [str]) -> (Option<str>, bool) {
     let .Some(raw) = value else { return (.None, false) }
-    let safe = redact_text(raw, secrets)
+    let safe = redact_text_all_depths(raw, secrets)
     (.Some(safe.clone()), safe != raw)
+}
+
+/// Checks whether any non-empty secret appears in `haystack` at any length-bounded JSON-escape
+/// depth (0x raw, 1x, 2x, 3x, ... up to `haystack.len()`).
+priv fn contains_any_secret(haystack: str, secrets: [str]) -> bool {
+    let max_len = haystack.len()
+    for s in secrets {
+        if s.is_empty() { continue }
+        for form in escape_forms_up_to(s, max_len) {
+            if haystack.contains(form) { return true }
+        }
+    }
+    false
 }
 
 /// Sanitizes one `UIElement` in memory before trajectory serialization.
 pub fn redact_element_for_trajectory(e: UIElement, secrets: [str]) -> (UIElement, bool) {
-    let changed = false
-    let (title, c1) = redact_opt_str(e.title, secrets)
-    let (description, c2) = redact_opt_str(e.description, secrets)
-    let (help, c3) = redact_opt_str(e.help, secrets)
-    let (placeholder, c4) = redact_opt_str(e.placeholder, secrets)
-    changed = c1 || c2 || c3 || c4
+    let password_like = is_password_element(e)
+    let safe_role = redact_text_all_depths(e.role, secrets)
+    let (title, c1) = traj_redact_opt_str(e.title, secrets)
+    let (description, c2) = traj_redact_opt_str(e.description, secrets)
+    let (help, c3) = traj_redact_opt_str(e.help, secrets)
+    let (placeholder, c4) = traj_redact_opt_str(e.placeholder, secrets)
+    let changed = safe_role != e.role || c1 || c2 || c3 || c4
+
+    let safe_actions: Vec<str> = []
+    for act in e.actions {
+        let safe_act = redact_text_all_depths(act, secrets)
+        if safe_act != act { changed = true }
+        safe_actions.push(safe_act)
+    }
 
     let safe_value: Option<str> = .None
     let value_redacted: Option<bool> = e.value_redacted
-    if is_password_element(e) {
+    if password_like {
         if e.value.is_some() {
             safe_value = .Some(REDACTED.clone())
         }
         value_redacted = .Some(true)
         changed = true
     } else if e.value is .Some(raw) {
-        let safe = redact_text(raw, secrets)
+        let safe = redact_text_all_depths(raw, secrets)
         if safe != raw {
             changed = true
             value_redacted = .Some(true)
@@ -160,21 +266,23 @@ pub fn redact_element_for_trajectory(e: UIElement, secrets: [str]) -> (UIElement
     }
 
     let cleaned = UIElement {
+        role: safe_role
         title: title
         description: description
         help: help
         placeholder: placeholder
         value: safe_value
         value_redacted: value_redacted
+        actions: safe_actions
         ..e.clone()
     }
     (cleaned, changed)
 }
 
 priv fn redact_predicate_for_trajectory(p: VerifyPredicate, secrets: [str]) -> (VerifyPredicate, bool) {
-    let (label_contains, c1) = redact_opt_str(p.label_contains, secrets)
-    let (value_equals, c2) = redact_opt_str(p.value_equals, secrets)
-    let (text_contains, c3) = redact_opt_str(p.text_contains, secrets)
+    let (label_contains, c1) = traj_redact_opt_str(p.label_contains, secrets)
+    let (value_equals, c2) = traj_redact_opt_str(p.value_equals, secrets)
+    let (text_contains, c3) = traj_redact_opt_str(p.text_contains, secrets)
     (
         VerifyPredicate {
             label_contains: label_contains
@@ -199,21 +307,22 @@ pub fn redact_step_for_trajectory(step: ActionStep, secrets: [str]) -> (ActionSt
     let safe_text: Option<str> = if step.secret {
         if step.text.is_some() { .Some(REDACTED.clone()) } else { .None }
     } else {
-        let (t, c) = redact_opt_str(step.text, combined)
+        let (t, c) = traj_redact_opt_str(step.text, combined)
         if c { changed = true }
         t
     }
     let safe_value: Option<str> = if step.secret {
         if step.value.is_some() { .Some(REDACTED.clone()) } else { .None }
     } else {
-        let (v, c) = redact_opt_str(step.value, combined)
+        let (v, c) = traj_redact_opt_str(step.value, combined)
         if c { changed = true }
         v
     }
-    let (safe_key, ck) = redact_opt_str(step.key, combined)
-    let (safe_action, ca) = redact_opt_str(step.action, combined)
-    let (safe_secret_ref, cr) = redact_opt_str(step.secret_ref, combined)
-    if ck || ca || cr { changed = true }
+    let (safe_token, ct) = traj_redact_opt_str(step.element_token, combined)
+    let (safe_key, ck) = traj_redact_opt_str(step.key, combined)
+    let (safe_action, ca) = traj_redact_opt_str(step.action, combined)
+    let (safe_secret_ref, cr) = traj_redact_opt_str(step.secret_ref, combined)
+    if ct || ck || ca || cr { changed = true }
 
     let safe_expect: Vec<VerifyPredicate> = []
     for pred in step.expect {
@@ -223,6 +332,7 @@ pub fn redact_step_for_trajectory(step: ActionStep, secrets: [str]) -> (ActionSt
     }
 
     let cleaned = ActionStep {
+        element_token: safe_token
         text: safe_text
         value: safe_value
         key: safe_key
@@ -234,38 +344,168 @@ pub fn redact_step_for_trajectory(step: ActionStep, secrets: [str]) -> (ActionSt
     (cleaned, changed)
 }
 
-/// Extracts the JSON-escaped interior of `s` without its outer quotes.
-priv fn json_escape_inner(s: str) -> str {
-    let quoted = std.json.encode(s.clone())
-    if quoted.len() >= 2 {
-        let inner: view str = quoted[1..quoted.len() - 1]
-        inner.to_owned()
-    } else {
-        ""
+// ---------------------------------------------------------------------------
+// Unrendered structured entry storage (step_summary deferred to render/export)
+// ---------------------------------------------------------------------------
+
+priv struct RawSnapshotPayload {
+    window_id: u64
+    ui_tree_revision: u64
+    window_title: Option<str>
+    elements: Vec<UIElement>
+}
+
+priv struct RawActionPayload {
+    step: ActionStep
+    warnings: Vec<str>
+}
+
+priv struct RawCapturePayload {
+    capture_id: str
+    width: u64
+    height: u64
+    mime_type: ImageMimeType
+}
+
+priv struct RawRefusalPayload {
+    code: RefusalCode
+    reason: str
+}
+
+priv enum RawTrajectoryPayload {
+    Snapshot { data: RawSnapshotPayload }
+    Action { data: RawActionPayload }
+    Capture { data: RawCapturePayload }
+    Refusal { data: RawRefusalPayload }
+}
+
+priv struct RawTrajectoryEntry {
+    seq: u64
+    monotonic_offset_ms: u64
+    wall_timestamp_ms: u64
+    session_label: str
+    session_id: str
+    op: Option<ActionOp> = .None
+    outcome: Option<OutcomeStatus> = .None
+    rung: Option<Rung> = .None
+    refusal_code: Option<RefusalCode> = .None
+    image_sha256: Option<str> = .None
+    already_redacted: bool = false
+    payload: RawTrajectoryPayload
+}
+
+/// Renders one raw structured trajectory entry into a redacted `TrajectoryEvent` using the full
+/// secret set. Every raw string field is redacted across all JSON-escape depths BEFORE any
+/// `step_summary` formatting or JSON quoting runs.
+priv fn render_entry(entry: RawTrajectoryEntry, secrets: [str]) -> TrajectoryEvent {
+    let was_redacted = entry.already_redacted
+
+    let safe_label = redact_text_all_depths(entry.session_label, secrets)
+    if safe_label != entry.session_label { was_redacted = true }
+
+    let safe_session_id = redact_text_all_depths(entry.session_id, secrets)
+    if safe_session_id != entry.session_id { was_redacted = true }
+
+    let (safe_sha, sha_changed) = traj_redact_opt_str(entry.image_sha256, secrets)
+    if sha_changed { was_redacted = true }
+
+    let (kind, raw_summary) = match entry.payload {
+        .Snapshot { data } => {
+            let (safe_title, title_changed) = traj_redact_opt_str(data.window_title, secrets)
+            if title_changed { was_redacted = true }
+
+            let elem_summaries: Vec<str> = []
+            for e in data.elements {
+                let (safe_e, e_changed) = redact_element_for_trajectory(e, secrets)
+                if e_changed { was_redacted = true }
+                elem_summaries.push(element_line(safe_e))
+            }
+
+            let summary = "snapshot window=${data.window_id} rev=${data.ui_tree_revision} title=${safe_title ?? ""} elements=[${std.text.join(elem_summaries, "; ")}]"
+            (TrajectoryEventKind.Snapshot, summary)
+        }
+        .Action { data } => {
+            let (safe_step, step_changed) = redact_step_for_trajectory(data.step, secrets)
+            if step_changed { was_redacted = true }
+
+            let safe_warnings: Vec<str> = []
+            for w in data.warnings {
+                let safe_w = redact_text_all_depths(w, secrets)
+                if safe_w != w { was_redacted = true }
+                safe_warnings.push(safe_w)
+            }
+
+            let target_part = if safe_step.element_id is .Some(eid) {
+                " element=${eid}"
+            } else if safe_step.element_token is .Some(tok) {
+                " token=${tok}"
+            } else {
+                ""
+            }
+            let value_part = if safe_step.value is .Some(v) {
+                " value=${std.json.encode(v.clone())}"
+            } else if safe_step.text is .Some(t) {
+                " text=${std.json.encode(t.clone())}"
+            } else if safe_step.key is .Some(k) {
+                " key=${std.json.encode(k.clone())}"
+            } else {
+                ""
+            }
+            let warn_part = if !safe_warnings.is_empty() {
+                let joined = std.text.join(safe_warnings, "; ")
+                " warnings=${std.json.encode(joined)}"
+            } else {
+                ""
+            }
+            let summary = "action op=${action_op_name(safe_step.op)}$target_part$value_part outcome=${opt_outcome_label(entry.outcome)}$warn_part"
+            (TrajectoryEventKind.Action, summary)
+        }
+        .Capture { data } => {
+            let safe_id = redact_text_all_depths(data.capture_id, secrets)
+            if safe_id != data.capture_id { was_redacted = true }
+            let summary = "capture id=${safe_id} ${data.width}x${data.height} ${image_mime_type_name(data.mime_type)}"
+            (TrajectoryEventKind.Capture, summary)
+        }
+        .Refusal { data } => {
+            let safe_reason = redact_text_all_depths(data.reason, secrets)
+            if safe_reason != data.reason { was_redacted = true }
+            let summary = "refusal code=${refusal_code_name(data.code)} reason=${safe_reason}"
+            (TrajectoryEventKind.Refusal, summary)
+        }
+    }
+
+    // Final registered-secret sweep across all escape depths on the rendered summary string
+    // (before outer `std.json.encode`, without shape-based mutation so valid text like a
+    // trailing `password:` is preserved intact).
+    let safe_summary = hide_registered_all_depths(raw_summary, secrets)
+    if safe_summary != raw_summary { was_redacted = true }
+
+    TrajectoryEvent {
+        seq: entry.seq
+        monotonic_offset_ms: entry.monotonic_offset_ms
+        wall_timestamp_ms: entry.wall_timestamp_ms
+        session_label: safe_label
+        session_id: safe_session_id
+        kind: kind
+        step_summary: safe_summary
+        op: entry.op
+        outcome: entry.outcome
+        rung: entry.rung
+        refusal_code: entry.refusal_code
+        image_sha256: safe_sha
+        redacted: was_redacted
     }
 }
 
-/// Checks whether any non-empty secret (raw, once-JSON-encoded, or twice-JSON-encoded) appears in
-/// `haystack`.
-priv fn contains_any_secret(haystack: str, secrets: [str]) -> bool {
-    for s in secrets {
-        if s.is_empty() { continue }
-        if haystack.contains(s) { return true }
-        let once = json_escape_inner(s)
-        if !once.is_empty() && once != s && haystack.contains(once) { return true }
-        let twice = json_escape_inner(once)
-        if !twice.is_empty() && twice != once && twice != s && haystack.contains(twice) { return true }
-    }
-    false
-}
-
-/// In-memory trajectory recorder that redacts every event before storage and serialization.
+/// In-memory trajectory recorder that stores structured payloads, redacts upfront secrets on
+/// ingest, defers `step_summary` rendering until export/read so late-registered secrets are
+/// redacted across all escape depths, and fails closed on serialization.
 pub struct TrajectoryRecorder {
     priv config: TrajectoryConfig
     priv session_label: str
     priv session_id: str
     priv start_mono_ms: u64
-    priv events: Vec<TrajectoryEvent>
+    priv entries: Vec<RawTrajectoryEntry>
     priv dropped_events: u64
     priv secrets_seen: Vec<std.Redacted<str>>
 }
@@ -282,7 +522,7 @@ pub fn TrajectoryRecorder.new(
         session_label: session_label.clone()
         session_id: session_id.clone()
         start_mono_ms: start_mono_ms
-        events: []
+        entries: []
         dropped_events: 0
         secrets_seen: []
     }
@@ -308,11 +548,17 @@ pub fn TrajectoryRecorder.config(r: TrajectoryRecorder) -> TrajectoryConfig { r.
 
 pub fn TrajectoryRecorder.is_enabled(r: TrajectoryRecorder) -> bool { r.config.record_trajectory }
 
-pub fn TrajectoryRecorder.len(r: TrajectoryRecorder) -> u64 { r.events.len() }
+pub fn TrajectoryRecorder.len(r: TrajectoryRecorder) -> u64 { r.entries.len() }
 
 pub fn TrajectoryRecorder.dropped(r: TrajectoryRecorder) -> u64 { r.dropped_events }
 
-pub fn TrajectoryRecorder.events(r: TrajectoryRecorder) -> Vec<TrajectoryEvent> { r.events.clone() }
+/// Renders all recorded events using the secrets currently known to this recorder.
+pub fn TrajectoryRecorder.events(r: TrajectoryRecorder) -> Vec<TrajectoryEvent> {
+    let all = r.all_secrets([])
+    let out: Vec<TrajectoryEvent> = []
+    for entry in r.entries { out.push(render_entry(entry, all)) }
+    out
+}
 
 priv fn TrajectoryRecorder.remember_all(mut r: TrajectoryRecorder, secrets: [str]) {
     for s in secrets {
@@ -330,17 +576,22 @@ priv fn TrajectoryRecorder.all_secrets(r: TrajectoryRecorder, extra: [str]) -> V
     out
 }
 
-priv fn TrajectoryRecorder.push_event(mut r: TrajectoryRecorder, ev: TrajectoryEvent) -> Option<TrajectoryEvent> {
+priv fn TrajectoryRecorder.push_entry(
+    mut r: TrajectoryRecorder,
+    entry: RawTrajectoryEntry,
+    secrets: [str]
+) -> Option<TrajectoryEvent> {
     if !r.config.record_trajectory { return .None }
-    if r.events.len() >= r.config.max_events {
+    if r.entries.len() >= r.config.max_events {
         r.dropped_events += 1
         return .None
     }
-    r.events.push(ev.clone())
-    .Some(ev.clone())
+    r.entries.push(entry.clone())
+    .Some(render_entry(entry, secrets))
 }
 
-/// Records a snapshot event after redacting window metadata, tree text, and every UI element.
+/// Records a snapshot event, masking password elements and upfront secrets immediately while
+/// preserving unrendered structured fields so late-registered secrets are redacted before export.
 pub fn TrajectoryRecorder.record_snapshot(
     mut r: TrajectoryRecorder,
     now: Now,
@@ -352,26 +603,27 @@ pub fn TrajectoryRecorder.record_snapshot(
     let all = r.all_secrets(secrets)
 
     let any_redacted = false
-    let (safe_title, title_changed) = redact_opt_str(snapshot.window_title, all)
+    let (safe_title, title_changed) = traj_redact_opt_str(snapshot.window_title, all)
     if title_changed { any_redacted = true }
 
-    let elem_summaries: Vec<str> = []
+    let safe_elements: Vec<UIElement> = []
     for e in snapshot.elements {
         let (safe_e, e_changed) = redact_element_for_trajectory(e, all)
         if e_changed { any_redacted = true }
-        elem_summaries.push(element_line(safe_e))
+        safe_elements.push(safe_e)
     }
 
-    let raw_summary = "snapshot window=${snapshot.window_id} rev=${snapshot.ui_tree_revision} title=${safe_title ?? ""} elements=[${std.text.join(elem_summaries, "; ")}]"
-    let safe_summary = redact_text(raw_summary, all)
-    if safe_summary != raw_summary { any_redacted = true }
-
-    let safe_label = redact_text(r.session_label, all)
+    let safe_label = redact_text_all_depths(r.session_label, all)
     if safe_label != r.session_label { any_redacted = true }
+
+    let safe_session_id = redact_text_all_depths(r.session_id, all)
+    if safe_session_id != r.session_id { any_redacted = true }
 
     let sha: Option<str> = if r.config.record_images {
         if snapshot.screenshot is .Some(cap) {
-            .Some(redact_text(cap.image_sha256, all))
+            let safe_sha = redact_text_all_depths(cap.image_sha256, all)
+            if safe_sha != cap.image_sha256 { any_redacted = true }
+            .Some(safe_sha)
         } else {
             .None
         }
@@ -379,21 +631,28 @@ pub fn TrajectoryRecorder.record_snapshot(
         .None
     }
 
-    let ev = TrajectoryEvent {
-        seq: r.events.len() + 1
+    let entry = RawTrajectoryEntry {
+        seq: r.entries.len() + 1
         monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
         wall_timestamp_ms: now.wall_ms
         session_label: safe_label
-        session_id: r.session_id.clone()
-        kind: .Snapshot
-        step_summary: safe_summary
+        session_id: safe_session_id
         image_sha256: sha
-        redacted: any_redacted
+        already_redacted: any_redacted
+        payload: .Snapshot {
+            data: RawSnapshotPayload {
+                window_id: snapshot.window_id
+                ui_tree_revision: snapshot.ui_tree_revision
+                window_title: safe_title
+                elements: safe_elements
+            }
+        }
     }
-    r.push_event(ev)
+    r.push_entry(entry, all)
 }
 
-/// Records an action step and its honest outcome after masking secret fields and redacting text.
+/// Records an action step and its honest outcome, masking secret steps and upfront secrets
+/// immediately while deferring `step_summary` rendering until read/export.
 pub fn TrajectoryRecorder.record_action(
     mut r: TrajectoryRecorder,
     now: Now,
@@ -412,49 +671,38 @@ pub fn TrajectoryRecorder.record_action(
     let all = r.all_secrets(secrets)
     let (safe_step, step_redacted) = redact_step_for_trajectory(step, all)
 
-    let target_part = if safe_step.element_id is .Some(eid) {
-        " element=${eid}"
-    } else if safe_step.element_token is .Some(tok) {
-        " token=${redact_text(tok, all)}"
-    } else {
-        ""
+    let safe_warnings: Vec<str> = []
+    let warn_redacted = false
+    for w in response.warnings {
+        let safe_w = redact_text_all_depths(w, all)
+        if safe_w != w { warn_redacted = true }
+        safe_warnings.push(safe_w)
     }
-    let value_part = if safe_step.value is .Some(v) {
-        " value=${std.json.encode(v.clone())}"
-    } else if safe_step.text is .Some(t) {
-        " text=${std.json.encode(t.clone())}"
-    } else if safe_step.key is .Some(k) {
-        " key=${std.json.encode(k.clone())}"
-    } else {
-        ""
-    }
-    let warn_part = if !response.warnings.is_empty() {
-        let joined = std.text.join(response.warnings, "; ")
-        " warnings=${std.json.encode(redact_text(joined, all))}"
-    } else {
-        ""
-    }
-    let raw_summary = "action op=${action_op_name(safe_step.op)}$target_part$value_part outcome=${outcome_name(response.outcome)}$warn_part"
-    let safe_summary = redact_text(raw_summary, all)
-    let safe_label = redact_text(r.session_label, all)
-    let was_redacted = response.redacted || step_redacted || safe_summary != raw_summary
-        || safe_label != r.session_label
 
-    let ev = TrajectoryEvent {
-        seq: r.events.len() + 1
+    let safe_label = redact_text_all_depths(r.session_label, all)
+    let safe_session_id = redact_text_all_depths(r.session_id, all)
+    let was_redacted = response.redacted || step_redacted || warn_redacted
+        || safe_label != r.session_label || safe_session_id != r.session_id
+
+    let entry = RawTrajectoryEntry {
+        seq: r.entries.len() + 1
         monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
         wall_timestamp_ms: now.wall_ms
         session_label: safe_label
-        session_id: r.session_id.clone()
-        kind: .Action
-        step_summary: safe_summary
+        session_id: safe_session_id
         op: .Some(safe_step.op)
         outcome: .Some(response.outcome)
         rung: .Some(response.rung_used)
         refusal_code: response.refusal_code
-        redacted: was_redacted
+        already_redacted: was_redacted
+        payload: .Action {
+            data: RawActionPayload {
+                step: safe_step
+                warnings: safe_warnings
+            }
+        }
     }
-    r.push_event(ev)
+    r.push_entry(entry, all)
 }
 
 /// Records a capture event. Image SHA-256 is included only when `record_images` is true; raw image
@@ -469,31 +717,44 @@ pub fn TrajectoryRecorder.record_capture(
     r.remember_all(secrets)
     let all = r.all_secrets(secrets)
 
-    let raw_summary = "capture id=${capture.capture_id} ${capture.width}x${capture.height} ${image_mime_type_name(capture.mime_type)}"
-    let safe_summary = redact_text(raw_summary, all)
-    let safe_label = redact_text(r.session_label, all)
+    let safe_capture_id = redact_text_all_depths(capture.capture_id, all)
+    let safe_label = redact_text_all_depths(r.session_label, all)
+    let safe_session_id = redact_text_all_depths(r.session_id, all)
+    let sha_changed = false
     let sha: Option<str> = if r.config.record_images {
-        .Some(redact_text(capture.image_sha256, all))
+        let safe_sha = redact_text_all_depths(capture.image_sha256, all)
+        sha_changed = safe_sha != capture.image_sha256
+        .Some(safe_sha)
     } else {
         .None
     }
 
-    let was_redacted = safe_summary != raw_summary || safe_label != r.session_label
-    let ev = TrajectoryEvent {
-        seq: r.events.len() + 1
+    let was_redacted = safe_capture_id != capture.capture_id
+        || safe_label != r.session_label
+        || safe_session_id != r.session_id
+        || sha_changed
+    let entry = RawTrajectoryEntry {
+        seq: r.entries.len() + 1
         monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
         wall_timestamp_ms: now.wall_ms
         session_label: safe_label
-        session_id: r.session_id.clone()
-        kind: .Capture
-        step_summary: safe_summary
+        session_id: safe_session_id
         image_sha256: sha
-        redacted: was_redacted
+        already_redacted: was_redacted
+        payload: .Capture {
+            data: RawCapturePayload {
+                capture_id: safe_capture_id
+                width: capture.width
+                height: capture.height
+                mime_type: capture.mime_type
+            }
+        }
     }
-    r.push_event(ev)
+    r.push_entry(entry, all)
 }
 
-/// Records a refusal event after redacting its explanation text.
+/// Records a refusal event after redacting its explanation text against upfront secrets and
+/// retaining the raw reason for late-secret redaction at export time.
 pub fn TrajectoryRecorder.record_refusal(
     mut r: TrajectoryRecorder,
     now: Now,
@@ -507,56 +768,39 @@ pub fn TrajectoryRecorder.record_refusal(
     r.remember_all(secrets)
     let all = r.all_secrets(secrets)
 
-    let safe_reason = redact_text(reason, all)
-    let raw_summary = "refusal code=${refusal_code_name(code)} reason=$safe_reason"
-    let safe_summary = redact_text(raw_summary, all)
-    let safe_label = redact_text(r.session_label, all)
+    let safe_reason = redact_text_all_depths(reason, all)
+    let safe_label = redact_text_all_depths(r.session_label, all)
+    let safe_session_id = redact_text_all_depths(r.session_id, all)
+    let was_redacted = safe_reason != reason
+        || safe_label != r.session_label
+        || safe_session_id != r.session_id
 
-    let was_redacted = safe_reason != reason || safe_summary != raw_summary || safe_label != r.session_label
-    let ev = TrajectoryEvent {
-        seq: r.events.len() + 1
+    let entry = RawTrajectoryEntry {
+        seq: r.entries.len() + 1
         monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
         wall_timestamp_ms: now.wall_ms
         session_label: safe_label
-        session_id: r.session_id.clone()
-        kind: .Refusal
-        step_summary: safe_summary
+        session_id: safe_session_id
         op: op
         outcome: .Some(.Refused)
         rung: rung
         refusal_code: .Some(code)
-        redacted: was_redacted
+        already_redacted: was_redacted
+        payload: .Refusal {
+            data: RawRefusalPayload {
+                code: code
+                reason: safe_reason
+            }
+        }
     }
-    r.push_event(ev)
-}
-
-/// Redacts every string field on `ev` in memory before JSON serialization so late-registered
-/// secrets (including once-JSON-escaped forms inside `step_summary`) are removed without mutating
-/// the outer JSONL syntax.
-priv fn redact_event_for_jsonl(ev: TrajectoryEvent, secrets: [str]) -> TrajectoryEvent {
-    let safe_label = redact_text(ev.session_label, secrets)
-    let safe_session_id = redact_text(ev.session_id, secrets)
-    let safe_summary = redact_text(ev.step_summary, secrets)
-    let (safe_image_sha, sha_changed) = redact_opt_str(ev.image_sha256, secrets)
-    let changed = safe_label != ev.session_label
-        || safe_session_id != ev.session_id
-        || safe_summary != ev.step_summary
-        || sha_changed
-    TrajectoryEvent {
-        session_label: safe_label
-        session_id: safe_session_id
-        step_summary: safe_summary
-        image_sha256: safe_image_sha
-        redacted: ev.redacted || changed
-        ..ev.clone()
-    }
+    r.push_entry(entry, all)
 }
 
 /// Encodes all recorded events as newline-delimited JSON wrapped in `RedactedJsonl`.
-/// Redacts every string field on each event before JSON encoding, then runs a detection-only
-/// verification sweep over every serialized line (checking raw, once-JSON-encoded, and
-/// twice-JSON-encoded forms) and fails closed with `RefusalCode.RedactionFailed` if any
-/// registered secret substring survives.
+/// Redacts every unrendered raw string field across all JSON-escape depths using the full combined
+/// secret set (`recorder.secrets` + `secrets`), renders `step_summary` from those already-redacted
+/// fields, calls `std.json.encode(ev)` with zero post-encode mutations, and runs a detection-only
+/// fail-closed sweep over every serialized line across all length-bounded escape depths.
 pub fn TrajectoryRecorder.encode_jsonl(
     r: TrajectoryRecorder,
     secrets: [str]
@@ -566,9 +810,9 @@ pub fn TrajectoryRecorder.encode_jsonl(
     }
     let all = r.all_secrets(secrets)
     let out = std.bytes.Bytes.new()
-    for ev in r.events {
-        let ev_redacted = redact_event_for_jsonl(ev, all)
-        let encoded = std.json.encode(ev_redacted)
+    for entry in r.entries {
+        let ev = render_entry(entry, all)
+        let encoded = std.json.encode(ev)
         if contains_any_secret(encoded, all) { return .Err(.RedactionFailed) }
         out.push_str(encoded)
         out.push_byte('\n')
@@ -578,7 +822,7 @@ pub fn TrajectoryRecorder.encode_jsonl(
         .Err(_) => { return .Err(.RedactionFailed) }
     }
     if contains_any_secret(text, all) { return .Err(.RedactionFailed) }
-    .Ok(RedactedJsonl { content: text, event_count: r.events.len(), recording_enabled: true })
+    .Ok(RedactedJsonl { content: text, event_count: r.entries.len(), recording_enabled: true })
 }
 
 // ---------------------------------------------------------------------------
