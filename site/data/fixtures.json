@@ -1,0 +1,307 @@
+{
+  "meta": {
+    "schema_version": "0.2.0-draft",
+    "protocol": 1,
+    "disclosure": "Simulated from static contract fixtures. No live desktop is being controlled.",
+    "source": "contract/fixtures/valid/*.json"
+  },
+  "session": {
+    "label": "frontend-qa",
+    "mode": "background",
+    "execution_substrate": "host_desktop",
+    "allow_apps": [
+      "com.apple.TextEdit"
+    ],
+    "deny_apps": [
+      "com.apple.keychainaccess"
+    ],
+    "background_only": true,
+    "foreground_grant": {
+      "enabled": false,
+      "max_actions": 0,
+      "require_human_approval": true
+    },
+    "rung_ceiling": "rung3_browser_cdp",
+    "allow_virtual_display": true,
+    "allow_nested_helpers": false,
+    "allow_clipboard": false,
+    "allow_destructive": false,
+    "grant_existing_browser_profile": false,
+    "max_actions_per_minute": 60,
+    "max_steps_per_batch": 32,
+    "max_script_calls": 100,
+    "max_snapshot_chars": 8000,
+    "max_image_edge": 1280,
+    "idle_timeout_seconds": 900,
+    "record_trajectory": false,
+    "record_images": "none",
+    "redact_secrets": true
+  },
+  "outcomes": {
+    "confirmed": {
+      "exit_code": 0,
+      "summary": "Rung 1 AXPress dispatched to TextEdit in the background and verified by a fresh AX diff.",
+      "view_lifecycle": {
+        "consumed_view_id": "v1.fqa001.1.4821",
+        "token_state": "spent atomically on dispatch",
+        "new_view_id": "v1.fqa001.2.4821",
+        "next_rule": "Chain the next action with new_view_id; reusing v1.fqa001.1.4821 returns stale_view_id."
+      },
+      "payload": {
+        "session_label": "frontend-qa",
+        "session_id": "sess_01j9dracua0001",
+        "outcome": "confirmed",
+        "rung_used": "rung1_accessibility",
+        "route": "ax_action",
+        "duration_ms": 21,
+        "evidence": {
+          "kind": "ax_diff",
+          "trustworthy": true,
+          "changed": true,
+          "fresh_view_id": "v1.fqa001.2.4821",
+          "checked_at_ms": 1798560000240,
+          "stable_samples": 1,
+          "surface_kind": "native_appkit",
+          "diff": {
+            "updated_elements": 1
+          }
+        },
+        "delivery_receipt": {
+          "route": "ax_action",
+          "delivered": "delivered",
+          "events_sent": 1,
+          "activation_detected": false,
+          "pointer_moved": false,
+          "restored_frontmost": false,
+          "user_interference": false,
+          "dispatch_started_at_ms": 1798560000219,
+          "dispatch_completed_at_ms": 1798560000224
+        },
+        "new_view_id": "v1.fqa001.2.4821",
+        "new_tree_revision": 5,
+        "safe_to_retry": false,
+        "redacted": false,
+        "telemetry": {
+          "tree_chars": 84,
+          "image_bytes": 0
+        }
+      }
+    },
+    "unverifiable": {
+      "exit_code": 4,
+      "summary": "Background event was delivered to an Electron text view, but the surface has echo_risk: true and no trustworthy post-action diff.",
+      "view_lifecycle": {
+        "consumed_view_id": "v1.fqa001.2.4821",
+        "token_state": "spent atomically on dispatch",
+        "new_view_id": "v1.fqa001.3.4821",
+        "next_rule": "Verify through an independent postcondition (file system, DOM, or fresh snapshot) before retrying."
+      },
+      "payload": {
+        "session_label": "frontend-qa",
+        "session_id": "sess_01j9dracua0001",
+        "outcome": "unverifiable",
+        "rung_used": "rung2_background_pixel",
+        "route": "macos_pid_event",
+        "duration_ms": 34,
+        "evidence": {
+          "kind": "dispatch_only",
+          "trustworthy": false,
+          "changed": false,
+          "fresh_view_id": "v1.fqa001.3.4821",
+          "checked_at_ms": 1798560000510,
+          "surface_kind": "electron",
+          "warnings": [
+            "echo_risk_surface: echoed value alone does not prove state change"
+          ]
+        },
+        "delivery_receipt": {
+          "route": "macos_pid_event",
+          "delivered": "delivered",
+          "events_sent": 2,
+          "activation_detected": false,
+          "pointer_moved": false,
+          "restored_frontmost": false,
+          "user_interference": false,
+          "dispatch_started_at_ms": 1798560000476,
+          "dispatch_completed_at_ms": 1798560000484
+        },
+        "escalation": {
+          "recommended_action": "verify_postcondition",
+          "reason": "The target Electron surface only echoed the input without an independent trustworthy state readback.",
+          "reason_code": "echo_risk_unverifiable",
+          "requires_authorization": false,
+          "retryable": false,
+          "next_call": {
+            "tool": "computer",
+            "args": {
+              "session_label": "frontend-qa",
+              "action": "verify"
+            }
+          }
+        },
+        "new_view_id": "v1.fqa001.3.4821",
+        "safe_to_retry": false,
+        "redacted": false
+      }
+    },
+    "suspected_noop": {
+      "exit_code": 5,
+      "summary": "Event reached the target process, yet two consecutive stable readback samples showed zero UI change.",
+      "view_lifecycle": {
+        "consumed_view_id": "v1.fqa001.3.4821",
+        "token_state": "spent atomically on dispatch",
+        "new_view_id": "v1.fqa001.4.4821",
+        "next_rule": "Escalate to the recommended rung or inspect target readiness instead of blind retries."
+      },
+      "payload": {
+        "session_label": "frontend-qa",
+        "session_id": "sess_01j9dracua0001",
+        "outcome": "suspected_noop",
+        "rung_used": "rung2_background_pixel",
+        "route": "macos_pid_event",
+        "duration_ms": 57,
+        "evidence": {
+          "kind": "ax_diff",
+          "trustworthy": true,
+          "changed": false,
+          "fresh_view_id": "v1.fqa001.4.4821",
+          "checked_at_ms": 1798560000690,
+          "stable_samples": 2,
+          "surface_kind": "chromium"
+        },
+        "delivery_receipt": {
+          "route": "macos_pid_event",
+          "delivered": "delivered",
+          "events_sent": 2,
+          "activation_detected": false,
+          "pointer_moved": false,
+          "restored_frontmost": false,
+          "user_interference": false,
+          "dispatch_started_at_ms": 1798560000633,
+          "dispatch_completed_at_ms": 1798560000641
+        },
+        "escalation": {
+          "recommended_action": "switch_to_browser_cdp",
+          "reason": "Synthetic per-PID mouse events did not mutate Chromium web content across two stable samples. Use Rung 3 CDP.",
+          "reason_code": "suspected_noop_chromium_pid_event",
+          "next_rung": "rung3_browser_cdp",
+          "requires_authorization": false,
+          "retryable": false
+        },
+        "new_view_id": "v1.fqa001.4.4821",
+        "safe_to_retry": false,
+        "redacted": false
+      }
+    },
+    "partial": {
+      "exit_code": 3,
+      "summary": "Step 0 succeeded via AXPress, then the pre-step window watch detected a bounds change before step 1 and halted cleanly.",
+      "view_lifecycle": {
+        "consumed_view_id": "v1.fqa001.2.4821",
+        "token_state": "invalidated mid-batch by window_changed",
+        "new_view_id": "v1.fqa001.3.4821",
+        "next_rule": "Re-snapshot the moved window before issuing step 1."
+      },
+      "payload": {
+        "session_label": "frontend-qa",
+        "session_id": "sess_01j9dracua0001",
+        "outcome": "partial",
+        "rung_used": "rung1_accessibility",
+        "route": "ax_action",
+        "duration_ms": 48,
+        "evidence": {
+          "kind": "ax_diff",
+          "trustworthy": true,
+          "changed": true,
+          "fresh_view_id": "v1.fqa001.3.4821",
+          "checked_at_ms": 1798560000900,
+          "surface_kind": "native_appkit"
+        },
+        "completed_steps": 1,
+        "total_steps": 2,
+        "failed_step_index": 1,
+        "failed_step_outcome": "refused",
+        "refusal_code": "window_changed",
+        "failure_stage": "window_watch",
+        "step_results": [
+          {
+            "index": 0,
+            "op": "ax_press",
+            "ok": true,
+            "outcome": "confirmed",
+            "duration_ms": 19
+          },
+          {
+            "index": 1,
+            "op": "type",
+            "ok": false,
+            "outcome": "refused",
+            "refusal_code": "window_changed",
+            "failure_stage": "window_watch",
+            "duration_ms": 3,
+            "escalation": {
+              "recommended_action": "re_snapshot",
+              "reason": "The window bounds changed before step 1.",
+              "reason_code": "window_changed",
+              "requires_authorization": false,
+              "retryable": false
+            }
+          }
+        ],
+        "escalation": {
+          "recommended_action": "re_snapshot",
+          "reason": "Step 0 completed, then the window moved before step 1. Take a fresh snapshot before continuing.",
+          "reason_code": "window_changed",
+          "requires_authorization": false,
+          "retryable": false,
+          "next_call": {
+            "tool": "computer",
+            "args": {
+              "session_label": "frontend-qa",
+              "action": "snapshot",
+              "screenshot_policy": "never"
+            }
+          }
+        },
+        "new_view_id": "v1.fqa001.3.4821",
+        "safe_to_retry": false,
+        "redacted": false
+      }
+    },
+    "refused": {
+      "exit_code": 2,
+      "summary": "Hard-wall policy refusal before dispatch: canvas_gpu rejected background events, and background_only: true blocks Rung 4.",
+      "view_lifecycle": {
+        "consumed_view_id": "v1.fqa001.1.4821",
+        "token_state": "blocked at policy stage before dispatch",
+        "new_view_id": null,
+        "next_rule": "No foreground retry happens automatically. Request a one-shot foreground grant from a human."
+      },
+      "payload": {
+        "session_label": "frontend-qa",
+        "session_id": "sess_01j9dracua0001",
+        "outcome": "refused",
+        "rung_used": "rung4_foreground_hid",
+        "duration_ms": 2,
+        "evidence": {
+          "kind": "none",
+          "trustworthy": true,
+          "changed": false,
+          "surface_kind": "canvas_gpu"
+        },
+        "refusal_code": "background_only_violation",
+        "failure_stage": "policy",
+        "escalation": {
+          "recommended_action": "request_foreground_permission",
+          "reason": "This canvas window rejects background events, and the session enforces background_only: true.",
+          "reason_code": "background_only_violation",
+          "next_rung": "rung4_foreground_hid",
+          "requires_authorization": true,
+          "retryable": false
+        },
+        "safe_to_retry": false,
+        "redacted": false
+      }
+    }
+  }
+}

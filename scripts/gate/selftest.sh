@@ -41,6 +41,7 @@ TALLY="bash scripts/gate/tally-blood-tests.sh"
 LIC="node scripts/gate/licenses.mjs"
 SCAN="node scripts/gate/keyscan.mjs"
 DOC="node scripts/gate/doc-hygiene.mjs --only"
+SITE="node scripts/gate/site-check.mjs"
 
 fresh
 passes G2-FFI-MACOS $FFI
@@ -48,6 +49,7 @@ passes G3-SCHEMA $SCHEMA
 passes X1-LICENSES $LIC
 passes X2-KEYS $SCAN
 for mode in us-english oxford hygiene stale; do passes "doc-hygiene $mode" $DOC $mode; done
+passes S1-SITE $SITE
 
 # G2
 fresh; echo 'int32_t dracua_macos_extra(void);' >> ffi/macos/dracua_macos_abi.h
@@ -115,6 +117,22 @@ fresh; grep -v '^#' scripts/gate/banned-terms.txt | head -1 > docs/x.md
 catches "banned name" "docs/x.md:1: banned term" $DOC stale
 fresh; printf 'by %s%s%s\n' always the goal > docs/x.md
 catches "retired owner handle" "docs/x.md:1: retired owner handle" $DOC stale
+
+# S1-SITE
+fresh; sed -i '' 's|</body>|<script src="https://cdn.example.invalid/lib.js"></script></body>|' site/index.html
+catches "external script CDN in site" "external script is forbidden" $SITE
+fresh; printf '\n@import url("https://fonts.example.invalid/css");\n' >> site/styles.css
+catches "external CSS @import CDN in site" "external @import is forbidden" $SITE
+fresh; printf '\n.bad { color: #ffffff; }\n' >> site/styles.css
+catches "pure-white text color in site" "pure white hex color" $SITE
+fresh; node -e 'const fs = require("node:fs"); const css = fs.readFileSync("site/styles.css","utf8").replace(/@media\s*\([^)]*prefers-reduced-motion[^)]*\)\s*\{[\s\S]*$/m, ""); fs.writeFileSync("site/styles.css", css);'
+catches "missing prefers-reduced-motion in site" "missing @media (prefers-reduced-motion: reduce)" $SITE
+fresh; sed -i '' 's|</body>|<h1>Duplicate</h1></body>|' site/index.html
+catches "duplicate h1 in site" "expected exactly 1 <h1>" $SITE
+fresh; printf '{ invalid json\n' > site/data/fixtures.json
+catches "invalid JSON in site" "invalid JSON" $SITE
+fresh; sed -i '' 's|</body>|<script type="module" src="./missing.js"></script></body>|' site/index.html
+catches "broken local asset link in site" "broken local asset link" $SITE
 
 # check.sh itself: a missing compiler must be a failure, never a skipped row.
 fresh

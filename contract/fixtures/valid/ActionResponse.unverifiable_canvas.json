@@ -1,0 +1,47 @@
+{
+  "session_label": "frontend-qa",
+  "session_id": "sess_01j9dracua0001",
+  "outcome": "unverifiable",
+  "rung_used": "rung2_background_pixel",
+  "route": "macos_pid_event",
+  "duration_ms": 34,
+  "evidence": {
+    "kind": "dispatch_only",
+    "trustworthy": false,
+    "changed": false,
+    "fresh_view_id": "v1.fqa001.3.4821",
+    "checked_at_ms": 1798560000510,
+    "surface_kind": "electron",
+    "warnings": [
+      "echo_risk_surface: echoed value alone does not prove state change"
+    ]
+  },
+  "delivery_receipt": {
+    "route": "macos_pid_event",
+    "delivered": "delivered",
+    "events_sent": 2,
+    "activation_detected": false,
+    "pointer_moved": false,
+    "restored_frontmost": false,
+    "user_interference": false,
+    "dispatch_started_at_ms": 1798560000476,
+    "dispatch_completed_at_ms": 1798560000484
+  },
+  "escalation": {
+    "recommended_action": "verify_postcondition",
+    "reason": "The target Electron surface only echoed the input without an independent trustworthy state readback.",
+    "reason_code": "echo_risk_unverifiable",
+    "requires_authorization": false,
+    "retryable": false,
+    "next_call": {
+      "tool": "computer",
+      "args": {
+        "session_label": "frontend-qa",
+        "action": "verify"
+      }
+    }
+  },
+  "new_view_id": "v1.fqa001.3.4821",
+  "safe_to_retry": false,
+  "redacted": false
+}

@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none';">
+  <title>Dracua — Background-First Computer-Use Driver in Blood</title>
+  <meta name="description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, and a pure C11 ABI.">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-mark" href="#top">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>Dracua</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#ladder">4-Rung Ladder</a>
+        <a href="#outcomes">Outcomes</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#quickstart">Quickstart</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="disclosure-bar" role="note" aria-label="Simulation disclosure">
+    <div class="container disclosure-inner">
+      <span class="disclosure-tag">Simulated from static contract fixtures</span>
+      <span>The 4-rung ladder below is an illustrative routing preview; all five outcome payloads are simulated from static contract fixtures in <code>contract/fixtures/valid/</code>. No desktop is being controlled.</span>
+    </div>
+  </div>
+
+  <main id="main">
+    <section id="top" class="hero">
+      <div class="container">
+        <p class="eyebrow">Model-agnostic computer-use driver · Early Phase 1</p>
+        <h1>Background first. <span class="hero-hit">Honest</span> outcomes.</h1>
+        <p class="hero-lead">
+          Dracua is designed to drive desktop apps and isolated browsers without stealing your focus, using a Blood 0.0.26 daemon-enforced <code>background_only</code> wall, single-use view tokens, and three compact MCP tools. Today in Early Phase 1 on macOS, the CLI runs <code>doctor</code> and <code>ps</code>, backed by a pure core with 199 deterministic tests and a pure C11 ABI v2.
+        </p>
+
+        <div class="badge-row" aria-label="Project metadata">
+          <span class="badge badge-accent">Early Phase 1</span>
+          <span class="badge badge-accent">blood-lang 0.0.26</span>
+          <span class="badge">MIT License</span>
+          <span class="badge">Pure C11 ABI v2</span>
+          <span class="badge">Contract 0.2.0-draft</span>
+        </div>
+
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
+          <a class="btn" href="#ladder">Explore the 4-Rung Ladder</a>
+          <a class="btn" href="#quickstart">CLI Quickstart</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="ladder" class="section" aria-labelledby="ladder-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-kicker">Routing &amp; Hard-Wall Policy</p>
+          <h2 id="ladder-heading">Interactive 4-Rung Action Ladder</h2>
+          <p class="section-desc">
+            Select a rung, toggle <code>background_only</code>, and pick a target surface to inspect illustrative routing, daemon hard-wall enforcement, and escalation hints. Illustrative routing preview, not a contract fixture.
+          </p>
+        </div>
+
+        <div class="controls-bar">
+          <div class="control-group">
+            <span class="control-label">Policy Wall</span>
+            <button id="bg-toggle" class="toggle-btn" type="button" aria-pressed="true">
+              background_only: true
+            </button>
+          </div>
+
+          <div class="control-group">
+            <label class="control-label" for="surface-select">Surface Kind</label>
+            <select id="surface-select" class="select-input">
+              <option value="native_appkit">native_appkit (TextEdit / AppKit)</option>
+              <option value="electron">electron (Electron / echo_risk)</option>
+              <option value="chromium">chromium (Browser Web Content)</option>
+              <option value="canvas_gpu">canvas_gpu (GPU Canvas / Game)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="tablist" role="tablist" aria-label="Action ladder rungs" id="rung-tabs">
+          <button class="tab-btn" type="button" role="tab" id="tab-rung1" aria-selected="true" aria-controls="ladder-panel" data-rung="rung1_accessibility">
+            Rung 1 · Accessibility
+          </button>
+          <button class="tab-btn" type="button" role="tab" id="tab-rung2" aria-selected="false" aria-controls="ladder-panel" data-rung="rung2_background_pixel">
+            Rung 2 · Background Event
+          </button>
+          <button class="tab-btn" type="button" role="tab" id="tab-rung3" aria-selected="false" aria-controls="ladder-panel" data-rung="rung3_browser_cdp">
+            Rung 3 · Browser CDP
+          </button>
+          <button class="tab-btn" type="button" role="tab" id="tab-rung4" aria-selected="false" aria-controls="ladder-panel" data-rung="rung4_foreground_hid">
+            Rung 4 · One-Shot Foreground
+          </button>
+        </div>
+
+        <div id="ladder-panel" class="ladder-layout" role="tabpanel" aria-labelledby="tab-rung1">
+          <div class="card">
+            <div class="copy-card-head">
+              <h3 id="ladder-title">Rung 1: Background Accessibility Action</h3>
+              <span id="ladder-status" class="status-pill status-allowed">Allowed</span>
+            </div>
+            <p id="ladder-summary" class="section-desc">
+              Dispatches native accessibility actions directly to the target process without raising the window or moving the cursor, then verifies with a targeted subtree diff.
+            </p>
+            <dl class="meta-list">
+              <div class="meta-item">
+                <dt>Transport Route</dt>
+                <dd id="ladder-route">ax_action</dd>
+              </div>
+              <div class="meta-item">
+                <dt>Hard-Wall Enforcement</dt>
+                <dd id="ladder-wall">Passes background_only: true</dd>
+              </div>
+              <div class="meta-item">
+                <dt>Surface Fit</dt>
+                <dd id="ladder-surface-fit">Preferred for native_appkit</dd>
+              </div>
+              <div class="meta-item">
+                <dt>Escalation Hint</dt>
+                <dd id="ladder-escalation">none (confirmed via ax_diff)</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="card">
+            <div class="copy-card-head">
+              <h3>Illustrative Routing Decision</h3>
+              <span class="disclosure-tag">Illustrative routing, not a contract fixture</span>
+            </div>
+            <pre id="ladder-json" class="code-block"><code>{
+  "surface_kind": "native_appkit",
+  "background_only": true,
+  "selected_rung": "rung1_accessibility",
+  "route": "ax_action",
+  "decision": "dispatch_background",
+  "requires_foreground_grant": false
+}</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="outcomes" class="section" aria-labelledby="outcomes-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-kicker">Simulated from static contract fixtures</p>
+          <h2 id="outcomes-heading">Honest-Outcome &amp; Contract Simulator</h2>
+          <p class="section-desc">
+            Dracua reports <code>confirmed</code> only after a fresh, trustworthy read proves the change. Switch across all five schema-valid outcomes to inspect exit codes, evidence envelopes, and the single-use <code>view_id</code> lifecycle.
+          </p>
+        </div>
+
+        <div class="tablist" role="tablist" aria-label="Honest outcome states" id="outcome-tabs">
+          <button class="tab-btn" type="button" role="tab" id="tab-confirmed" aria-selected="true" aria-controls="outcome-panel" data-outcome="confirmed">
+            confirmed (exit 0)
+          </button>
+          <button class="tab-btn" type="button" role="tab" id="tab-unverifiable" aria-selected="false" aria-controls="outcome-panel" data-outcome="unverifiable">
+            unverifiable (exit 4)
+          </button>
+          <button class="tab-btn" type="button" role="tab" id="tab-suspected_noop" aria-selected="false" aria-controls="outcome-panel" data-outcome="suspected_noop">
+            suspected_noop (exit 5)
+          </button>
+          <button class="tab-btn" type="button" role="tab" id="tab-partial" aria-selected="false" aria-controls="outcome-panel" data-outcome="partial">
+            partial (exit 3)
+          </button>
+          <button class="tab-btn" type="button" role="tab" id="tab-refused" aria-selected="false" aria-controls="outcome-panel" data-outcome="refused">
+            refused (exit 2)
+          </button>
+        </div>
+
+        <div id="outcome-panel" class="sim-grid" role="tabpanel" aria-labelledby="tab-confirmed">
+          <div class="card">
+            <div class="copy-card-head">
+              <h3 id="outcome-title">confirmed</h3>
+              <span id="outcome-exit" class="status-pill status-allowed">Exit 0</span>
+            </div>
+            <p id="outcome-summary" class="section-desc">
+              Rung 1 AXPress dispatched to TextEdit in the background and verified by a fresh AX diff.
+            </p>
+
+            <dl class="meta-list">
+              <div class="meta-item">
+                <dt>Evidence Kind</dt>
+                <dd id="outcome-evidence-kind">ax_diff</dd>
+              </div>
+              <div class="meta-item">
+                <dt>Trustworthy / Changed</dt>
+                <dd id="outcome-evidence-flags">true / true</dd>
+              </div>
+              <div class="meta-item">
+                <dt>Rung Used</dt>
+                <dd id="outcome-rung">rung1_accessibility</dd>
+              </div>
+              <div class="meta-item">
+                <dt>Escalation Action</dt>
+                <dd id="outcome-escalation">none</dd>
+              </div>
+            </dl>
+
+            <div class="lifecycle-box">
+              <h3>Single-Use view_id Lifecycle</h3>
+              <p><strong>Consumed:</strong> <code id="view-consumed">v1.fqa001.1.4821</code> (<span id="view-state">spent atomically on dispatch</span>)</p>
+              <p><strong>Returned:</strong> <code id="view-returned">v1.fqa001.2.4821</code></p>
+              <p id="view-rule">Chain the next action with new_view_id; reusing v1.fqa001.1.4821 returns stale_view_id.</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="copy-card-head">
+              <h3>Schema-Valid ActionResponse JSON</h3>
+              <span class="disclosure-tag">Simulated from static contract fixtures</span>
+            </div>
+            <pre id="outcome-json" class="code-block"><code>{
+  "session_label": "frontend-qa",
+  "session_id": "sess_01j9dracua0001",
+  "outcome": "confirmed",
+  "rung_used": "rung1_accessibility",
+  "route": "ax_action",
+  "duration_ms": 21,
+  "evidence": {
+    "kind": "ax_diff",
+    "trustworthy": true,
+    "changed": true,
+    "fresh_view_id": "v1.fqa001.2.4821",
+    "checked_at_ms": 1798560000240,
+    "stable_samples": 1,
+    "surface_kind": "native_appkit",
+    "diff": {
+      "updated_elements": 1
+    }
+  },
+  "delivery_receipt": {
+    "route": "ax_action",
+    "delivered": "delivered",
+    "events_sent": 1,
+    "activation_detected": false,
+    "pointer_moved": false,
+    "restored_frontmost": false,
+    "user_interference": false,
+    "dispatch_started_at_ms": 1798560000219,
+    "dispatch_completed_at_ms": 1798560000224
+  },
+  "new_view_id": "v1.fqa001.2.4821",
+  "new_tree_revision": 5,
+  "safe_to_retry": false,
+  "redacted": false,
+  "telemetry": {
+    "tree_chars": 84,
+    "image_bytes": 0
+  }
+}</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="section" aria-labelledby="arch-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-kicker">Blood 0.0.26 Workspace</p>
+          <h2 id="arch-heading">Architecture &amp; Package Map</h2>
+          <p class="section-desc">
+            Every host capability is bounded by package manifests. Pure policy, ladder routing, single-use tokens, and outcome envelopes live in <code>dracua.core</code> with zero OS access, while platform FFI stays isolated behind a pure C11 header.
+          </p>
+        </div>
+
+        <div class="arch-diagram" role="list" aria-label="Dracua workspace packages">
+          <article class="pkg-card pkg-card-highlight" role="listitem">
+            <h3 class="pkg-name">dracua.core</h3>
+            <span class="pkg-cap">caps: []</span>
+            <p>Pure policy wall, 4-rung ladder, single-use tokens, coordinates, and redaction. Zero FFI and zero host services.</p>
+          </article>
+
+          <article class="pkg-card" role="listitem">
+            <h3 class="pkg-name">dracua.daemon</h3>
+            <span class="pkg-cap">in-process today</span>
+            <p>In-process session store, caller token checks, and cursor leases today; local Unix socket transport arrives in Phase 2.</p>
+          </article>
+
+          <article class="pkg-card" role="listitem">
+            <h3 class="pkg-name">dracua.mcp</h3>
+            <span class="pkg-cap">Coming in Phase 2 (Planned)</span>
+            <p>Planned stdio MCP server exposing only <code>apps</code>, <code>browser</code>, and <code>computer</code> under 18 KB from <code>contract/schema.json</code>.</p>
+          </article>
+
+          <article class="pkg-card" role="listitem">
+            <h3 class="pkg-name">ffi/macos</h3>
+            <span class="pkg-cap">Pure C11 ABI v2</span>
+            <p>Isolated <code>dracua.macos</code> member wrapping Accessibility, per-PID events, ScreenCaptureKit, and TCC probes.</p>
+          </article>
+
+          <article class="pkg-card" role="listitem">
+            <h3 class="pkg-name">dracua.cli</h3>
+            <span class="pkg-cap">exit 0/2/3/4/5</span>
+            <p>Command line with working <code>doctor</code>, <code>ps</code>, <code>version</code>, and <code>help</code> today; <code>inspect</code>, <code>act</code>, and <code>capture</code> are wired for Phase 2 sessions.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section" aria-labelledby="quickstart-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-kicker">Local Build &amp; Planned MCP Client</p>
+          <h2 id="quickstart-heading">Quickstart &amp; MCP Preview</h2>
+          <p class="section-desc">
+            Build from the pinned Blood 0.0.26 workspace and inspect local permissions and sessions without triggering capture prompts. The stdio MCP server arrives in Phase 2.
+          </p>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="copy-card-head">
+              <h3>CLI Quickstart</h3>
+              <button class="copy-btn" type="button" data-copy-target="cli-snippet">Copy</button>
+            </div>
+            <pre id="cli-snippet" class="code-block"><code>blood build dracua.cli.main -o ./dracua
+./dracua doctor --json
+./dracua ps --json</code></pre>
+            <div class="sr-live" aria-live="polite" data-copy-status="cli-snippet"></div>
+          </div>
+
+          <div class="card">
+            <div class="copy-card-head">
+              <h3>Stdio MCP Client Config</h3>
+              <span class="status-pill status-warn">Coming in Phase 2 (Planned)</span>
+            </div>
+            <p class="section-desc">
+              Non-runnable preview: <code>dracua mcp</code> is planned for Phase 2 and is not yet available in the Early Phase 1 CLI.
+            </p>
+            <pre id="mcp-snippet" class="code-block"><code>{
+  "mcpServers": {
+    "dracua": {
+      "command": "dracua",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <span class="footer-wordmark">georgesamuelson<span class="footer-dot">.com</span></span>
+        <span> · MIT License · Written in Blood 0.0.26</span>
+      </div>
+      <div>
+        <a href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">github.com/georgesamuelson/dracua</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

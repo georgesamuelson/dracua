@@ -1,0 +1,39 @@
+{
+  "session_label": "frontend-qa",
+  "session_id": "sess_01j9dracua0001",
+  "outcome": "suspected_noop",
+  "rung_used": "rung2_background_pixel",
+  "route": "macos_pid_event",
+  "duration_ms": 57,
+  "evidence": {
+    "kind": "ax_diff",
+    "trustworthy": true,
+    "changed": false,
+    "fresh_view_id": "v1.fqa001.4.4821",
+    "checked_at_ms": 1798560000690,
+    "stable_samples": 2,
+    "surface_kind": "chromium"
+  },
+  "delivery_receipt": {
+    "route": "macos_pid_event",
+    "delivered": "delivered",
+    "events_sent": 2,
+    "activation_detected": false,
+    "pointer_moved": false,
+    "restored_frontmost": false,
+    "user_interference": false,
+    "dispatch_started_at_ms": 1798560000633,
+    "dispatch_completed_at_ms": 1798560000641
+  },
+  "escalation": {
+    "recommended_action": "switch_to_browser_cdp",
+    "reason": "Synthetic per-PID mouse events did not mutate Chromium web content across two stable samples. Use Rung 3 CDP.",
+    "reason_code": "suspected_noop_chromium_pid_event",
+    "next_rung": "rung3_browser_cdp",
+    "requires_authorization": false,
+    "retryable": false
+  },
+  "new_view_id": "v1.fqa001.4.4821",
+  "safe_to_retry": false,
+  "redacted": false
+}
