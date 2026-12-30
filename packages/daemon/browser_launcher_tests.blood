@@ -1138,3 +1138,70 @@ test "SessionStore mixes Isolated and Persistent sessions side by side, enforces
         assert prefs2 == .Some("{\"signed_in\":true}")
     }
 }
+
+test "clear_stale_devtools_active_port removes regular stale file and refuses symlinks and directories" {
+    provide { std.sys.MemFs } {
+        let profile_dir = "/Users/alice/Library/Application Support/dracua/profiles/work"
+        std.sys.Fs.make_dir_all(profile_dir)?
+
+        // 1. Missing DevToolsActivePort succeeds cleanly.
+        assert clear_stale_devtools_active_port(profile_dir) == .Ok(())
+
+        // 2. Regular stale DevToolsActivePort file is removed.
+        let port_file = "$profile_dir/DevToolsActivePort"
+        std.sys.write_text(port_file, "11111\n/devtools/browser/stale\n")?
+        assert (try std.sys.Fs.lstat(port_file)).is_ok()
+        assert clear_stale_devtools_active_port(profile_dir) == .Ok(())
+        assert (try std.sys.Fs.lstat(port_file)).is_err()
+
+        // 3. Symlinked DevToolsActivePort is refused with BrowserEndpointMismatch and target stays intact.
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/victim-port.txt", "keep-me")?
+        std.sys.Fs.symlink("/tmp/victim-port.txt", port_file)?
+        assert clear_stale_devtools_active_port(profile_dir) == .Err(.BrowserEndpointMismatch)
+        let victim: Option<str> = try std.sys.Fs.read_text("/tmp/victim-port.txt")
+        assert victim == .Some("keep-me")
+        std.sys.Fs.remove(port_file)?
+
+        // 4. Directory at DevToolsActivePort is refused with BrowserEndpointMismatch.
+        std.sys.Fs.make_dir_all(port_file)?
+        assert clear_stale_devtools_active_port(profile_dir) == .Err(.BrowserEndpointMismatch)
+    }
+}
+
+test "LiveBrowserLauncher.launch clears stale DevToolsActivePort before spawning and returns fresh endpoint" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live
+        LiveBrowserLauncher
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-stale-port")
+        let base = "/tmp/dracua-stale-port-$pid-$seq"
+        let profile_dir = "$base/dracua/profiles/work"
+        std.sys.Fs.make_dir_all(profile_dir)?
+
+        let port_file = "$profile_dir/DevToolsActivePort"
+        std.sys.write_text(port_file, "11111\n/devtools/browser/stale\n")?
+
+        let standin = "$base/standin.sh"
+        std.sys.write_text(
+            standin
+            "#!/bin/sh\nsleep 0.12\nprintf 'DevTools listening on ws://127.0.0.1:45678/devtools/browser/fresh\\n' >&2\n"
+        )?
+
+        let launch_res = BrowserLauncher.launch(
+            "/bin/sh", [standin], profile_dir, "127.0.0.1", 5_000
+        )
+        let stale_still_exists = (try std.sys.Fs.lstat(port_file)).is_ok()
+        if launch_res is .Ok(sp) {
+            if sp.ws_url != "ws://127.0.0.1:45678/devtools/browser/fresh" && sp.pid > 0 {
+                let _ = BrowserLauncher.terminate(sp.pid, 0)
+            }
+        }
+        let _ = try std.sys.Fs.remove_tree(base)
+
+        let .Ok(spawned) = launch_res else { fail std.NotFound {} }
+        assert !stale_still_exists
+        assert spawned.ws_url == "ws://127.0.0.1:45678/devtools/browser/fresh"
+        assert spawned.ws_url != "ws://127.0.0.1:11111/devtools/browser/stale"
+    }
+}

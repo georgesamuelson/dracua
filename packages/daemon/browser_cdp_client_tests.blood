@@ -1011,6 +1011,7 @@ test "verify_persistent_profile_dir creates 0700 dirs, refuses default Chrome an
         // Visible persistent launch omits --headless=new and mock keychain flags when allow_visible == true.
         let visible_grant = dracua.core.ProfileGrant {
             grant_id: "pg-vis"
+            profile_mode: .Persistent
             profile_dir: profile_dir.clone()
             session_id: "s1"
             expires_at_ms: now + 60_000
@@ -1048,6 +1049,7 @@ test "verify_persistent_profile_dir creates 0700 dirs, refuses default Chrome an
         let escape_dir = "/Users/alice/Library/Application Support/dracua/profiles/escape"
         let escape_grant = dracua.core.ProfileGrant {
             grant_id: "pg-esc"
+            profile_mode: .Persistent
             profile_dir: escape_dir.clone()
             session_id: "s1"
             expires_at_ms: now + 60_000

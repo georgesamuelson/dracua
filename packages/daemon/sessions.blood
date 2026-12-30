@@ -336,6 +336,7 @@ pub fn SessionStore.grant_browser_profile(
     let grant_id = "pg1.$session_id.${st.profile_grant_serial}"
     st.profile_grants.insert(grant_id.clone(), dracua.core.ProfileGrant {
         grant_id: grant_id.clone()
+        profile_mode: .ExistingSignedIn
         profile_dir: dir
         session_id: session_id.clone()
         expires_at_ms: expires
@@ -397,6 +398,7 @@ pub fn SessionStore.grant_persistent_browser_profile(
     let grant_id = "pg1.$session_id.${st.profile_grant_serial}"
     st.profile_grants.insert(grant_id.clone(), dracua.core.ProfileGrant {
         grant_id: grant_id.clone()
+        profile_mode: .Persistent
         profile_dir: dir
         session_id: session_id.clone()
         expires_at_ms: expires
@@ -547,27 +549,56 @@ pub fn SessionStore.open_browser(
         .Isolated => .None,
         .Persistent | .ExistingSignedIn => lookup_profile_grant(st, session_id, cfg.profile_grant_id, now),
     }
-    if cfg.profile_mode == .Persistent {
-        if cfg.url is .Some(nav_url) {
-            if grant is .Some(g) {
-                let eff_domains = match compute_effective_allowed_domains(
-                    cfg.allowed_domains, g.allowed_domains
-                ) {
-                    .Ok(domains) => domains,
-                    .Err(code) => { return .Err(refused(code, .Policy, label, session_id)) }
-                }
-                if !dracua.core.url_matches_allowed_domains(nav_url, eff_domains) {
-                    let base_env = refused(.ProfileGrantRequired, .Policy, label, session_id)
-                    let hint = dracua.core.EscalationHint {
-                        reason: "URL host is outside the browser target's allowed_domains allowlist."
-                        ..base_env.hint
+    if cfg.url is .Some(nav_url) {
+        let maybe_eff: Option<Vec<str>> = match cfg.profile_mode {
+            .Isolated => match normalize_caller_allowed_domains(cfg.allowed_domains) {
+                .Ok(domains) => .Some(domains),
+                .Err(code) => { return .Err(refused(code, .Policy, label, session_id)) }
+            },
+            .Persistent => match grant {
+                .Some(g) => {
+                    if g.profile_mode == .Persistent {
+                        match compute_effective_allowed_domains(cfg.allowed_domains, g.allowed_domains) {
+                            .Ok(domains) => .Some(domains),
+                            .Err(code) => { return .Err(refused(code, .Policy, label, session_id)) }
+                        }
+                    } else {
+                        .None
                     }
-                    return .Err(dracua.core.ErrorEnvelope {
-                        message: "Initial navigation URL host is not in allowed_domains."
-                        hint: hint
-                        ..base_env
-                    })
                 }
+                .None => .None,
+            },
+            .ExistingSignedIn => match grant {
+                .Some(g) => {
+                    if g.profile_mode == .ExistingSignedIn {
+                        let res = if !g.allowed_domains.is_empty() {
+                            compute_effective_allowed_domains(cfg.allowed_domains, g.allowed_domains)
+                        } else {
+                            normalize_caller_allowed_domains(cfg.allowed_domains)
+                        }
+                        match res {
+                            .Ok(domains) => .Some(domains),
+                            .Err(code) => { return .Err(refused(code, .Policy, label, session_id)) }
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            },
+        }
+        if maybe_eff is .Some(eff_domains) {
+            if !eff_domains.is_empty() && !dracua.core.url_matches_allowed_domains(nav_url, eff_domains) {
+                let base_env = refused(.ProfileGrantRequired, .Policy, label, session_id)
+                let hint = dracua.core.EscalationHint {
+                    reason: "URL host is outside the browser target's allowed_domains allowlist."
+                    ..base_env.hint
+                }
+                return .Err(dracua.core.ErrorEnvelope {
+                    message: "Initial navigation URL host is not in allowed_domains."
+                    hint: hint
+                    ..base_env
+                })
             }
         }
     }

@@ -298,6 +298,27 @@ pub fn parse_devtools_active_port(content: str, host: str) -> Option<str> {
     if dracua.core.validate_cdp_ws_url(url).is_ok() { .Some(url) } else { .None }
 }
 
+/// Removes a regular stale `<profile_dir>/DevToolsActivePort` file left by a prior crashed
+/// browser process before spawning a new one. Missing files succeed cleanly; symlinks and
+/// directories are refused with `BrowserEndpointMismatch`.
+pub fn clear_stale_devtools_active_port(
+    profile_dir: str
+) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let port_file = std.path.join(profile_dir, "DevToolsActivePort")
+    match try std.sys.Fs.lstat(port_file) {
+        .Err(e) => {
+            if e.kind == .NotFound { .Ok(()) } else { .Err(.BrowserCdpUnavailable) }
+        }
+        .Ok(st) => {
+            if st.kind != .File { return .Err(.BrowserEndpointMismatch) }
+            match try std.sys.Fs.remove(port_file) {
+                .Ok(_) => .Ok(()),
+                .Err(_) => .Err(.BrowserCdpUnavailable),
+            }
+        }
+    }
+}
+
 priv fn check_active_port_file(profile_dir: str, debug_host: str) -> Option<str> needs { std.sys.Fs } {
     let port_file = std.path.join(profile_dir, "DevToolsActivePort")
     let maybe_content: Option<str> = try std.sys.Fs.read_text(port_file)
@@ -322,6 +343,7 @@ pub layer LiveBrowserLauncher: BrowserLauncher needs {
     ) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
         if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
         if !dracua.core.is_loopback_host(debug_host) { return .Err(.BrowserEndpointMismatch) }
+        clear_stale_devtools_active_port(profile_dir)?
         let cmd = std.sys.command(binary)
         for a in args { std.sys.arg(mut cmd, a) }
         let opts = std.sys.SpawnOptions {
@@ -531,6 +553,20 @@ priv fn resolve_persistent_profile_dir(
     }
 }
 
+/// Validates and deduplicates caller-supplied `allowed_domains` patterns when no grant-level
+/// domain allowlist is present.
+priv fn normalize_caller_allowed_domains(
+    requested: Vec<str>
+) -> Result<Vec<str>, dracua.core.RefusalCode> {
+    if requested.len() > 64 { return .Err(.ProfileGrantRequired) }
+    let out: Vec<str> = []
+    for rd in requested {
+        let n = dracua.core.normalize_domain_pattern(rd)?
+        if !out.contains(n) { out.push(n) }
+    }
+    .Ok(out)
+}
+
 /// Computes the normalized effective `allowed_domains` allowlist for a `.Persistent` target:
 /// uses the caller-requested subset when non-empty (every pattern must be covered by `grant_domains`),
 /// otherwise inherits `grant_domains`.
@@ -554,6 +590,33 @@ priv fn compute_effective_allowed_domains(
         if !norm_req.contains(n) { norm_req.push(n) }
     }
     .Ok(norm_req)
+}
+
+/// Computes the normalized effective `allowed_domains` across all browser profile modes.
+priv fn resolve_effective_allowed_domains(
+    mode: dracua.core.BrowserProfileMode,
+    requested: Vec<str>,
+    grant: Option<dracua.core.ProfileGrant>
+) -> Result<Vec<str>, dracua.core.RefusalCode> {
+    match mode {
+        .Isolated => normalize_caller_allowed_domains(requested),
+        .Persistent => {
+            let .Some(g) = grant else { return .Err(.ProfileGrantRequired) }
+            if g.profile_mode != .Persistent { return .Err(.ProfileGrantRequired) }
+            compute_effective_allowed_domains(requested, g.allowed_domains)
+        }
+        .ExistingSignedIn => match grant {
+            .Some(g) => {
+                if g.profile_mode != .ExistingSignedIn { return .Err(.ProfileGrantRequired) }
+                if !g.allowed_domains.is_empty() {
+                    compute_effective_allowed_domains(requested, g.allowed_domains)
+                } else {
+                    normalize_caller_allowed_domains(requested)
+                }
+            }
+            .None => .Err(.ProfileGrantRequired),
+        },
+    }
 }
 
 /// Prepares, verifies, and launches an isolated, persistent, or explicitly granted existing Chrome
@@ -597,6 +660,7 @@ pub fn spawn_browser_with_config(
                 password_store_basic: true
                 remote_debugging_host: cfg.remote_debugging_host.clone()
                 remote_debugging_port: cfg.remote_debugging_port
+                allowed_domains: cfg.allowed_domains.clone()
             }
         }
         .Persistent => {
@@ -629,6 +693,7 @@ pub fn spawn_browser_with_config(
                 remote_debugging_host: cfg.remote_debugging_host.clone()
                 remote_debugging_port: cfg.remote_debugging_port
                 profile_grant_id: cfg.profile_grant_id.clone()
+                allowed_domains: cfg.allowed_domains.clone()
             }
         }
     }
@@ -642,9 +707,19 @@ pub fn spawn_browser_with_config(
         }
     }
 
-    if cfg.profile_mode == .Persistent {
-        let .Some(g) = grant else { return .Err(.ProfileGrantRequired) }
-        effective_domains = compute_effective_allowed_domains(cfg.allowed_domains, g.allowed_domains)?
+    effective_domains = match resolve_effective_allowed_domains(
+        cfg.profile_mode, cfg.allowed_domains, grant
+    ) {
+        .Ok(domains) => domains,
+        .Err(code) => {
+            let _ = cleanup_isolated_quiet(prepared.profile_dir, created_job_root)
+            return .Err(code)
+        }
+    }
+
+    if clear_stale_devtools_active_port(prepared.profile_dir) is .Err(code) {
+        let _ = cleanup_isolated_quiet(prepared.profile_dir, created_job_root)
+        return .Err(code)
     }
 
     let spawned = match BrowserLauncher.launch(

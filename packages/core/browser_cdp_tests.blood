@@ -1170,6 +1170,7 @@ test "validate_browser_launch gates persistent profiles, domain narrowing, and v
     }
     let grant = ProfileGrant {
         grant_id: "pg-p1"
+        profile_mode: .Persistent
         profile_dir: profile.clone()
         session_id: "s1"
         expires_at_ms: now + 60_000
@@ -1220,4 +1221,82 @@ test "validate_browser_launch gates persistent profiles, domain narrowing, and v
     let arbitrary_grant = ProfileGrant { profile_dir: "/tmp/not-persistent", ..grant }
     assert validate_browser_launch(granted_m, "s1", arbitrary_spec, .Some(arbitrary_grant), now)
         == .Err(.BrowserEndpointMismatch)
+}
+
+test "validate_browser_launch enforces allowed_domains on Isolated and ExistingSignedIn modes" {
+    let now: u64 = 1_798_560_000_000
+    let base_m = cdp_manifest("web-domains")
+    let granted_m = CapabilityManifest {
+        grant_existing_browser_profile: true
+        profile_grant_expires_at_ms: .Some(now + 120_000)
+        ..base_m.clone()
+    }
+
+    // Isolated mode must validate non-empty allowed_domains and refuse invalid wildcard patterns.
+    let iso_bad = BrowserLaunchSpec {
+        user_data_dir: "/tmp/dracua-cdp-job-dom/profile"
+        allowed_domains: ["*.com"]
+    }
+    assert validate_browser_launch(base_m, "s1", iso_bad, .None, now) == .Err(.ProfileGrantRequired)
+
+    let iso_ok = BrowserLaunchSpec {
+        user_data_dir: "/tmp/dracua-cdp-job-dom/profile"
+        allowed_domains: ["example.com"]
+    }
+    assert validate_browser_launch(base_m, "s1", iso_ok, .None, now) == .Ok(())
+
+    // ExistingSignedIn mode with grant allowed_domains must refuse widening caller allowed_domains.
+    let signed_dir = "/Users/alice/CustomSignedIn"
+    let signed_grant = ProfileGrant {
+        grant_id: "pg-s-dom"
+        profile_dir: signed_dir.clone()
+        session_id: "s1"
+        expires_at_ms: now + 60_000
+        human_approved: true
+        allowed_domains: ["example.com"]
+    }
+    let signed_wider = BrowserLaunchSpec {
+        profile_mode: .ExistingSignedIn
+        user_data_dir: signed_dir
+        profile_grant_id: .Some("pg-s-dom")
+        allowed_domains: ["evil.com"]
+    }
+    assert validate_browser_launch(granted_m, "s1", signed_wider, .Some(signed_grant), now)
+        == .Err(.ProfileGrantRequired)
+
+    // ExistingSignedIn grant cannot be used in Persistent mode, and Persistent grant cannot be downgraded to ExistingSignedIn.
+    let pers_dir = "/Users/alice/Library/Application Support/dracua/profiles/cross"
+    let pers_grant = ProfileGrant {
+        grant_id: "pg-pers-only"
+        profile_mode: .Persistent
+        profile_dir: pers_dir.clone()
+        session_id: "s1"
+        expires_at_ms: now + 60_000
+        human_approved: true
+        allowed_domains: ["example.com"]
+    }
+    let downgrade_spec = BrowserLaunchSpec {
+        profile_mode: .ExistingSignedIn
+        user_data_dir: pers_dir.clone()
+        profile_grant_id: .Some("pg-pers-only")
+    }
+    assert validate_browser_launch(granted_m, "s1", downgrade_spec, .Some(pers_grant), now)
+        == .Err(.ProfileGrantRequired)
+
+    let existing_grant = ProfileGrant {
+        grant_id: "pg-exist-only"
+        profile_mode: .ExistingSignedIn
+        profile_dir: pers_dir.clone()
+        session_id: "s1"
+        expires_at_ms: now + 60_000
+        human_approved: true
+        allowed_domains: ["example.com"]
+    }
+    let upgrade_spec = BrowserLaunchSpec {
+        profile_mode: .Persistent
+        user_data_dir: pers_dir
+        profile_grant_id: .Some("pg-exist-only")
+    }
+    assert validate_browser_launch(granted_m, "s1", upgrade_spec, .Some(existing_grant), now)
+        == .Err(.ProfileGrantRequired)
 }

@@ -411,3 +411,158 @@ test "handle_browser_navigate enforces allowed_domains on persistent targets wit
         assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before_refusals
     }
 }
+
+test "SessionStore refuses cross-mode ProfileGrant downgrade between Persistent and ExistingSignedIn" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let persistent_dir = "$root/work"
+        std.sys.Fs.make_dir_all(persistent_dir)?
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = wall_ms()
+
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..live_browser_manifest("cross-mode")
+        }
+        let .Ok(sess) = st.create_session(m, "tok-cm") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+
+        // 1. Mint a Persistent grant for ["example.com"] and try to downgrade it to ExistingSignedIn.
+        let .Ok(pers_gid) = st.grant_persistent_browser_profile(
+            sess.session_id, persistent_dir, ["example.com"], false, 60_000, approval
+        ) else { fail std.NotFound {} }
+        let downgrade = st.open_browser(sess.session_id, "tok-cm", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some(persistent_dir.clone())
+            profile_grant_id: .Some(pers_gid)
+        })
+        assert downgrade.is_err()
+        let .Err(down_env) = downgrade else { fail std.NotFound {} }
+        assert down_env.code == .ProfileGrantRequired
+
+        // 2. Mint an ExistingSignedIn grant and try to upgrade/use it with Persistent mode.
+        let .Ok(existing_gid) = st.grant_browser_profile(
+            sess.session_id, persistent_dir, 60_000, approval
+        ) else { fail std.NotFound {} }
+        let upgrade = st.open_browser(sess.session_id, "tok-cm", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work")
+            profile_grant_id: .Some(existing_gid)
+        })
+        assert upgrade.is_err()
+        let .Err(up_env) = upgrade else { fail std.NotFound {} }
+        assert up_env.code == .ProfileGrantRequired
+    }
+}
+
+test "SessionStore and handle_browser_navigate honor caller-supplied allowed_domains on Isolated mode" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("iso-dom"), "tok-iso-dom") else {
+            fail std.NotFound {}
+        }
+
+        // Invalid allowed_domains pattern on Isolated is refused cleanly before launch.
+        let bad_pat = st.open_browser(sess.session_id, "tok-iso-dom", BrowserOpenConfig {
+            base_temp_dir: "/tmp/iso-bad-pat"
+            allowed_domains: ["*.com"]
+        })
+        assert bad_pat.is_err()
+        let .Err(bad_pat_env) = bad_pat else { fail std.NotFound {} }
+        assert bad_pat_env.code == .ProfileGrantRequired
+
+        // Disallowed initial URL on Isolated with allowed_domains is refused before launch.
+        let bad_open = st.open_browser(sess.session_id, "tok-iso-dom", BrowserOpenConfig {
+            base_temp_dir: "/tmp/iso-bad-url"
+            allowed_domains: ["example.com"]
+            url: .Some("https://evil.com/steal")
+        })
+        assert bad_open.is_err()
+        let .Err(bad_open_env) = bad_open else { fail std.NotFound {} }
+        assert bad_open_env.code == .ProfileGrantRequired
+        assert st.browsers.count() == 0
+
+        // Allowed initial URL succeeds and preserves normalized allowed_domains on BrowserTarget.
+        let .Ok(target) = st.open_browser(sess.session_id, "tok-iso-dom", BrowserOpenConfig {
+            base_temp_dir: "/tmp/iso-ok"
+            allowed_domains: ["Example.COM"]
+            url: .Some("https://example.com/start")
+        }) else { fail std.NotFound {} }
+        assert target.allowed_domains == ["example.com"]
+
+        // Navigate enforces target.allowed_domains on Isolated without dispatching Page.navigate on refusal.
+        let calls_before = LiveBrowserTestBus.load().cdp_calls.len()
+        let bad_nav = handle_browser_navigate(
+            mut st, sess.session_id, "tok-iso-dom"
+            BrowserNavigateParams { target_id: .Some(target.target_id.clone()), url: "https://evil.com/" }
+        )
+        assert bad_nav.is_err()
+        let .Err(bad_nav_env) = bad_nav else { fail std.NotFound {} }
+        assert bad_nav_env.code == .ProfileGrantRequired
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before
+
+        assert handle_browser_navigate(
+            mut st, sess.session_id, "tok-iso-dom"
+            BrowserNavigateParams { target_id: .Some(target.target_id), url: "https://example.com/next" }
+        ).is_ok()
+
+        // ExistingSignedIn mode also honors caller-supplied allowed_domains on open_browser and navigate.
+        let now = wall_ms()
+        let signed_dir = "/Users/alice/CustomSignedInDomains"
+        std.sys.Fs.make_dir_all(signed_dir)?
+        let signed_m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..live_browser_manifest("signed-dom")
+        }
+        let .Ok(s_signed) = st.create_session(signed_m, "tok-signed-dom") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+        let .Ok(signed_gid) = st.grant_browser_profile(
+            s_signed.session_id, signed_dir, 60_000, approval
+        ) else { fail std.NotFound {} }
+
+        let bad_signed_open = st.open_browser(s_signed.session_id, "tok-signed-dom", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some(signed_dir.clone())
+            profile_grant_id: .Some(signed_gid.clone())
+            allowed_domains: ["example.com"]
+            url: .Some("https://evil.com/")
+        })
+        assert bad_signed_open.is_err()
+        let .Err(bad_signed_env) = bad_signed_open else { fail std.NotFound {} }
+        assert bad_signed_env.code == .ProfileGrantRequired
+
+        let .Ok(signed_target) = st.open_browser(s_signed.session_id, "tok-signed-dom", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some(signed_dir)
+            profile_grant_id: .Some(signed_gid)
+            allowed_domains: ["Example.COM"]
+            url: .Some("https://example.com/home")
+        }) else { fail std.NotFound {} }
+        assert signed_target.allowed_domains == ["example.com"]
+
+        let signed_calls_before = LiveBrowserTestBus.load().cdp_calls.len()
+        let bad_signed_nav = handle_browser_navigate(
+            mut st, s_signed.session_id, "tok-signed-dom"
+            BrowserNavigateParams { target_id: .Some(signed_target.target_id.clone()), url: "https://evil.com/" }
+        )
+        assert bad_signed_nav.is_err()
+        let .Err(bad_signed_nav_env) = bad_signed_nav else { fail std.NotFound {} }
+        assert bad_signed_nav_env.code == .ProfileGrantRequired
+        assert LiveBrowserTestBus.load().cdp_calls.len() == signed_calls_before
+    }
+}

@@ -1,6 +1,6 @@
 Package {
     name: "dracua.daemon"
     caps: [.Clock]
-    test_caps: [.Fs, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Random, .Scheduler, .Process]
     deps: [Dep { name: "dracua.core", caps: [] }]
 }

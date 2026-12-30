@@ -35,6 +35,7 @@ pub struct BrowserLaunchSpec {
 @derive(Eq, Show)
 pub struct ProfileGrant {
     pub grant_id: str
+    pub profile_mode: BrowserProfileMode = .ExistingSignedIn
     pub profile_dir: str
     pub session_id: str
     pub expires_at_ms: u64
@@ -495,6 +496,10 @@ pub fn validate_browser_launch(
             if !is_valid_isolated_profile_path(dir) {
                 return .Err(.BrowserEndpointMismatch)
             }
+            if spec.allowed_domains.len() > 64 { return .Err(.ProfileGrantRequired) }
+            for req_d in spec.allowed_domains {
+                if normalize_domain_pattern(req_d).is_err() { return .Err(.ProfileGrantRequired) }
+            }
             .Ok(())
         }
         .Persistent => {
@@ -508,7 +513,8 @@ pub fn validate_browser_launch(
             let .Some(req_id) = spec.profile_grant_id else { return .Err(.ProfileGrantRequired) }
             if req_id.is_empty() { return .Err(.ProfileGrantRequired) }
             let .Some(g) = grant else { return .Err(.ProfileGrantRequired) }
-            if !g.human_approved || g.grant_id != req_id || g.session_id != session_id {
+            if !g.human_approved || g.profile_mode != .Persistent || g.grant_id != req_id
+                || g.session_id != session_id {
                 return .Err(.ProfileGrantRequired)
             }
             if g.profile_dir.trim() != dir || now_ms >= g.expires_at_ms {
@@ -539,11 +545,27 @@ pub fn validate_browser_launch(
             let .Some(req_id) = spec.profile_grant_id else { return .Err(.ProfileGrantRequired) }
             if req_id.is_empty() { return .Err(.ProfileGrantRequired) }
             let .Some(g) = grant else { return .Err(.ProfileGrantRequired) }
-            if !g.human_approved || g.grant_id != req_id || g.session_id != session_id {
+            if !g.human_approved || g.profile_mode != .ExistingSignedIn || g.grant_id != req_id
+                || g.session_id != session_id {
                 return .Err(.ProfileGrantRequired)
             }
             if g.profile_dir.trim() != dir || now_ms >= g.expires_at_ms {
                 return .Err(.ProfileGrantRequired)
+            }
+            if !g.allowed_domains.is_empty() {
+                for gd in g.allowed_domains {
+                    if normalize_domain_pattern(gd).is_err() { return .Err(.ProfileGrantRequired) }
+                }
+                for req_d in spec.allowed_domains {
+                    if !domain_pattern_covered_by(req_d, g.allowed_domains) {
+                        return .Err(.ProfileGrantRequired)
+                    }
+                }
+            } else {
+                if spec.allowed_domains.len() > 64 { return .Err(.ProfileGrantRequired) }
+                for req_d in spec.allowed_domains {
+                    if normalize_domain_pattern(req_d).is_err() { return .Err(.ProfileGrantRequired) }
+                }
             }
             if !spec.headless && !g.allow_visible {
                 return .Err(.ProfileGrantRequired)

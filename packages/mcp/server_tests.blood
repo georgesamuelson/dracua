@@ -1139,3 +1139,45 @@ test "MCP browser open persistent works end-to-end with daemon-minted ProfileGra
         assert prefs == .Some("{\"ok\":true}")
     }
 }
+
+test "MCP browser open refuses downgrading a Persistent ProfileGrant to existing_profile_granted" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState {})
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+
+        let st = mcp_test_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let profile_dir = "$root/work-downgrade"
+        std.sys.Fs.make_dir_all(profile_dir)?
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = dracua.daemon.wall_ms()
+
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..browser_mcp_manifest("downgrade-mcp")
+        }
+        let .Ok(sess) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("downgrade-mcp"))
+
+        let .Some(approval) = dracua.daemon.HumanApproval.record(.LocalTty, "george", now) else {
+            fail std.NotFound {}
+        }
+        let .Ok(gid) = st.grant_persistent_browser_profile(
+            sess.session_id, profile_dir, ["example.com"], false, 60_000, approval
+        ) else { fail std.NotFound {} }
+
+        // Attempting to reuse the Persistent grant under existing_profile_granted MUST be refused.
+        let downgrade_req = "{\"jsonrpc\":\"2.0\",\"id\":150,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"downgrade-mcp\",\"action\":\"open\",\"profile_strategy\":\"existing_profile_granted\",\"profile_name\":\"$profile_dir\",\"profile_grant_id\":\"$gid\"}}}"
+        let .Some(r_down) = handle_line(cfg, mut st, downgrade_req) else { fail std.NotFound {} }
+        assert r_down.contains("\"isError\":true")
+        assert r_down.contains("profile_grant_required")
+        assert st.browsers.count() == 0
+    }
+}
