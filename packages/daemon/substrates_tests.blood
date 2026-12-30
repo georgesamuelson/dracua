@@ -260,3 +260,61 @@ test "copy-on-write clone path validator rejects traversal and root directories"
     assert !is_safe_clone_path("/var/tmp/dracua-vm-clones", "/var/tmp/dracua-vm-clones/../other")
     assert !is_safe_clone_path("/var/tmp/dracua-vm-clones", "/Users/someone/important")
 }
+
+test "dispatch_ipc start fails closed with substrate_unavailable for unbacked non-host_desktop substrates" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = SessionStore.new(sub_mgr_key())
+
+        // Exact attack probe: headless_vm + guest_hid: true + background_only: true over socket IPC
+        // MUST fail closed with substrate_unavailable so no unbacked VM session can open on the host.
+        let unbacked: Vec<dracua.core.CapabilityManifest> = [
+            manifest_for("attack-vm", .HeadlessVm, true, false)
+            manifest_for("attack-vm-no-hid", .HeadlessVm, false, false)
+            manifest_for("attack-vdisp", .VirtualDisplay, false, true)
+            manifest_for("attack-aqua", .SecondAquaSession, false, false)
+            manifest_for("attack-xvfb", .Xvfb, false, false)
+            manifest_for("attack-wayland", .HeadlessWayland, false, false)
+        ]
+
+        let req_id: u64 = 1
+        for m in unbacked {
+            let line = std.json.encode(IpcRequest {
+                id: req_id
+                method: "start"
+                params: std.json.encode(StartParams { manifest: m.clone() })
+            })
+            let resp = dispatch_ipc(mut st, line)
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == .SubstrateUnavailable
+            assert env.failure_stage == .Policy
+            req_id += 1
+        }
+        assert st.list_sessions().is_empty()
+
+        // guest_hid: true on non-HeadlessVm stays rejected as well.
+        let bad_vdisp_line = std.json.encode(IpcRequest {
+            id: 99
+            method: "start"
+            params: std.json.encode(StartParams {
+                manifest: manifest_for("bad-vdisp-hid", .VirtualDisplay, true, true)
+            })
+        })
+        let bad_vdisp = dispatch_ipc(mut st, bad_vdisp_line)
+        assert !bad_vdisp.ok
+        assert st.list_sessions().is_empty()
+
+        // Default host_desktop session still opens cleanly.
+        let host_line = std.json.encode(IpcRequest {
+            id: 100
+            method: "start"
+            params: std.json.encode(StartParams { manifest: dracua.core.fake_manifest("host-ok") })
+        })
+        let host_resp = dispatch_ipc(mut st, host_line)
+        assert host_resp.ok
+        assert st.list_sessions().len() == 1
+    }
+}

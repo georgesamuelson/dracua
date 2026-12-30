@@ -62,6 +62,35 @@ priv fn setup_view(m: CapabilityManifest, world: FakeWorld) -> (TokenRegistry, S
     (reg, ctx, snap)
 }
 
+priv fn test_vm_lease(session_id: str, label: str, expires_mono_ms: u64) -> SubstrateLease {
+    SubstrateLease {
+        lease_id: 1
+        session_id: session_id.clone()
+        session_label: label.clone()
+        kind: .HeadlessVm
+        state: .Active
+        display_ids: ["vm1:display-0"]
+        display_generation: 2
+        guest_hid: true
+        guest_hid_paused: false
+        shares_host_hid: false
+        configure_display_origin_forbidden: false
+        created_mono_ms: 0
+        expires_mono_ms: expires_mono_ms
+        vsock_endpoint: .Some("vsock://vm-1:5000")
+        clone_path: .Some("/var/tmp/dracua-vm-clones/dracua-vm-lease-1")
+    }
+}
+
+priv fn setup_view_with_vm_lease(
+    m: CapabilityManifest,
+    world: FakeWorld
+) -> (TokenRegistry, SessionContext, ViewSnapshot) fails { std.NotFound } {
+    let (reg, ctx, snap) = setup_view(m, world)?
+    ctx.attach_verified_vm_lease(test_vm_lease(ctx.session_id, ctx.session_label, world.now.mono_ms + 60_000))
+    (reg, ctx, snap)
+}
+
 test "substrate capabilities honestly describe isolation boundaries" {
     let host = substrate_capabilities(.HostDesktop)
     assert !host.visuals_isolated && !host.capture_isolated && !host.host_input_isolated
@@ -119,8 +148,10 @@ test "non-HeadlessVm substrates reject guest_hid and never reach Rung 4 under ba
                 assert manifest_problem(m).is_none()
                 assert validate_substrate_manifest(m).allowed
             }
-            // Policy MUST refuse Rung 4 under background_only: true regardless of guest_hid.
+            // Policy MUST refuse Rung 4 under background_only: true regardless of guest_hid or lease flag.
             assert evaluate_policy(m, ask_r4, usage, SUB_NOW_MS) == .Err(.BackgroundOnlyViolation)
+            let ask_r4_verified = PolicyRequest { guest_hid_lease_verified: true, ..ask_r4.clone() }
+            assert evaluate_policy(m, ask_r4_verified, usage, SUB_NOW_MS) == .Err(.BackgroundOnlyViolation)
             // Ladder MUST NOT select Rung 4 either.
             assert select_rung(canvas_click, .None, canvas_traits, m).is_err()
         }
@@ -163,10 +194,11 @@ test "HeadlessVm with guest_hid true tries Rungs 1-3 first before guest-local Ru
     let web_traits = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
     assert select_rung(click, .None, web_traits, m) == .Ok(.BrowserCdp)
 
-    // 4. CanvasGpu where Rungs 1-3 fail escalates to guest-local Rung 4 and confirms on readback!
+    // 4. CanvasGpu where Rungs 1-3 fail escalates to guest-local Rung 4 ONLY with a verified VM lease!
     let w = canvas_world()?
     w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Painted" } }]
-    let (reg, ctx, snap) = setup_view(m, w)?
+    let (reg, ctx, snap) = setup_view_with_vm_lease(m, w)?
+    assert ctx.has_active_guest_hid_lease(w.now.mono_ms)
     provide { FakeDesktop.Memory(move w), FakePlatform } {
         let resp = execute_step(mut reg, mut ctx, .Some(snap.view_id), click)
         assert resp.outcome == .Confirmed
@@ -184,8 +216,8 @@ test "HeadlessVm with guest_hid true still enforces destructive confirmations an
         op: .Click, x: .Some(-950.0), y: .Some(230.0), coord_space: .Some(.LogicalScreen)
     }
 
-    // Without confirmation grant -> refused even with guest_hid: true!
-    let (reg1, ctx1, snap1) = setup_view(m, w)?
+    // Without confirmation grant -> refused even with guest_hid: true and verified VM lease!
+    let (reg1, ctx1, snap1) = setup_view_with_vm_lease(m, w)?
     provide { FakeDesktop.Memory(move w.clone()), FakePlatform } {
         let resp = execute_step(mut reg1, mut ctx1, .Some(snap1.view_id), destructive_click)
         assert resp.outcome == .Refused
@@ -196,7 +228,7 @@ test "HeadlessVm with guest_hid true still enforces destructive confirmations an
     // With valid confirmation grant -> allowed and confirmed!
     let w2 = canvas_world()?
     w2.script = [FakeStep { effect: .RemoveElement { element_id: 4 } }]
-    let (reg2, ctx2, snap2) = setup_view(m, w2)?
+    let (reg2, ctx2, snap2) = setup_view_with_vm_lease(m, w2)?
     let scope = destructive_scope(.Click, FAKE_WINDOW, .Some(4))
     let confirm_id = reg2.issue_grant("s-sub", .Destructive, scope, true, w2.now.wall_ms + 30_000)
     let confirmed_click = ActionStep { confirm_token: .Some(confirm_id), ..destructive_click.clone() }
@@ -208,7 +240,7 @@ test "HeadlessVm with guest_hid true still enforces destructive confirmations an
 
     // Window moved before step -> refused with WindowChanged!
     let w3 = canvas_world()?
-    let (reg3, ctx3, snap3) = setup_view(m, w3)?
+    let (reg3, ctx3, snap3) = setup_view_with_vm_lease(m, w3)?
     w3.timeline = [FakeTiming { read: 1, effect: .MoveWindow { dx: 20.0, dy: 0.0 } }]
     let safe_click = ActionStep { op: .Click, x: .Some(-1000.0), y: .Some(260.0), coord_space: .Some(.LogicalScreen) }
     provide { FakeDesktop.Memory(move w3), FakePlatform } {
@@ -222,7 +254,7 @@ test "HeadlessVm with guest_hid true still enforces destructive confirmations an
 test "human takeover immediately pauses guest_hid and refuses until explicitly resumed" {
     let m = vm_manifest(true)
     let w = canvas_world()?
-    let (reg, ctx, snap1) = setup_view(m, w)?
+    let (reg, ctx, snap1) = setup_view_with_vm_lease(m, w)?
     // Human touches window during read_tree before dispatch -> immediate pause + UserInterference!
     w.timeline = [FakeTiming { read: 1, effect: .UserTouches }]
     let click = ActionStep { op: .Click, x: .Some(-1000.0), y: .Some(260.0), coord_space: .Some(.LogicalScreen) }
@@ -336,6 +368,7 @@ test "property: Option 3 substrate invariants hold across randomized combination
     ]
     let kind = kinds[t.pick(kinds.len())]
     let guest_hid = t.pick(2) == 1
+    let verified_lease = t.pick(2) == 1
     let paused = t.pick(2) == 1
     let destructive = t.pick(2) == 1
     let allow_destructive = t.pick(2) == 1
@@ -357,6 +390,7 @@ test "property: Option 3 substrate invariants hold across randomized combination
         destructive: destructive
         destructive_scope: "click:912:4"
         guest_hid_paused: paused
+        guest_hid_lease_verified: verified_lease
     }
     let usage = SessionUsage { session_id: "s-prop" }
     let res = evaluate_policy(m, ask_r4, usage, SUB_NOW_MS + seed % 1000)
@@ -367,14 +401,191 @@ test "property: Option 3 substrate invariants hold across randomized combination
     } else if !guest_hid {
         // Invariant 2: HeadlessVm + guest_hid: false refuses Rung 4 under background_only: true.
         assert res == .Err(.BackgroundOnlyViolation)
+    } else if !verified_lease {
+        // Invariant 3: Manifest flags without a daemon-verified VM lease NEVER unlock Rung 4.
+        assert res == .Err(.BackgroundOnlyViolation)
     } else if paused {
-        // Invariant 3: Paused guest_hid refuses Rung 4 with UserInterference.
+        // Invariant 4: Paused guest_hid refuses Rung 4 with UserInterference.
         assert res == .Err(.UserInterference)
     } else if destructive {
-        // Invariant 4: Destructive confirmation is NEVER bypassed by guest_hid: true.
+        // Invariant 5: Destructive confirmation is NEVER bypassed by guest_hid: true.
         assert res == .Err(.DestructiveConfirmationRequired)
     } else {
-        // Invariant 5: Unpaused, non-destructive guest-local Rung 4 on HeadlessVm + guest_hid: true succeeds.
+        // Invariant 6: Unpaused, non-destructive guest-local Rung 4 on leased HeadlessVm + guest_hid succeeds.
         assert res.is_ok()
+    }
+}
+
+test "HeadlessVm manifest without a verified VM lease cannot unlock Rung 4" {
+    let m = vm_manifest(true)
+    let click = ActionStep { op: .Click, x: .Some(-1000.0), y: .Some(250.0), coord_space: .Some(.LogicalScreen) }
+    let canvas_traits = SurfaceTraits { surface_kind: .CanvasGpu, accepts_background_events: false }
+
+    // 1. Bare select_rung without a verified lease stays fail-closed.
+    assert select_rung(click, .None, canvas_traits, m)
+        == .Err(RungRefusal { code: .BackgroundOnlyViolation, rung: .ForegroundHid })
+
+    // 2. No attached lease (`verified_vm_lease: .None`) -> refused!
+    let w = canvas_world()?
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Should never land" } }]
+    let (reg, ctx, snap) = setup_view(m, w)?
+    assert !ctx.has_active_guest_hid_lease(w.now.mono_ms)
+    provide { FakeDesktop.Memory(move w), FakePlatform } {
+        let resp = execute_step(mut reg, mut ctx, .Some(snap.view_id), click)
+        assert resp.outcome == .Refused
+        assert resp.refusal_code == .Some(.BackgroundOnlyViolation)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 3. Invalid leases (wrong session_id, expired, non-VM, guest_hid=false, missing vsock, released,
+    //    or shares_host_hid=true) ALL fail closed and NEVER unlock Rung 4.
+    let base_w = canvas_world()?
+    let good = test_vm_lease("s-sub", m.label, base_w.now.mono_ms + 60_000)
+    let bad_leases: Vec<SubstrateLease> = [
+        SubstrateLease { session_id: "s-other", ..good.clone() }
+        SubstrateLease { expires_mono_ms: base_w.now.mono_ms, ..good.clone() }
+        SubstrateLease { kind: .VirtualDisplay, ..good.clone() }
+        SubstrateLease { guest_hid: false, ..good.clone() }
+        SubstrateLease { vsock_endpoint: .None, ..good.clone() }
+        SubstrateLease { vsock_endpoint: .Some("   "), ..good.clone() }
+        SubstrateLease { state: .Released, ..good.clone() }
+        SubstrateLease { shares_host_hid: true, ..good.clone() }
+    ]
+    for bad in bad_leases {
+        let w_bad = canvas_world()?
+        w_bad.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Never" } }]
+        let (r_bad, ctx_bad, snap_bad) = setup_view(m, w_bad)?
+        ctx_bad.attach_verified_vm_lease(bad.clone())
+        assert !ctx_bad.has_active_guest_hid_lease(w_bad.now.mono_ms)
+        provide { FakeDesktop.Memory(move w_bad), FakePlatform } {
+            let resp = execute_step(mut r_bad, mut ctx_bad, .Some(snap_bad.view_id), click)
+            assert resp.outcome == .Refused
+            assert resp.refusal_code == .Some(.BackgroundOnlyViolation)
+            assert FakeDesktop.load().sent.is_empty()
+        }
+    }
+}
+
+test "WaitForSettle human takeover pauses guest_hid and refuses subsequent Rung 4 clicks" {
+    let m = vm_manifest(true)
+    let w = canvas_world()?
+    // Inside FakeDesktop: Read 1 is WaitForSettle sample 1 (human touches window during read 1).
+    w.timeline = [FakeTiming { read: 1, effect: .UserTouches }]
+    let (reg, ctx, snap1) = setup_view_with_vm_lease(m, w)?
+    let wait_step = ActionStep {
+        op: .WaitForSettle
+        stable_samples: .Some(3)
+        timeout_ms: .Some(50)
+    }
+    let click = ActionStep { op: .Click, x: .Some(-1000.0), y: .Some(260.0), coord_space: .Some(.LogicalScreen) }
+
+    provide { FakeDesktop.Memory(move w), FakePlatform } {
+        assert !ctx.guest_hid_paused
+        let wait_resp = execute_step(mut reg, mut ctx, .Some(snap1.view_id), wait_step)
+        assert wait_resp.outcome == .Refused
+        assert wait_resp.refusal_code == .Some(.UserInterference)
+        assert ctx.guest_hid_paused
+        assert !ctx.has_active_guest_hid_lease(FakeDesktop.load().now.mono_ms)
+
+        // Even with a fresh snapshot, subsequent canvas click stays refused with UserInterference until resumed.
+        let cur = FakeDesktop.load()
+        cur.timeline = []
+        cur.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Blocked" } }]
+        FakeDesktop.store(cur)
+
+        let .Ok(snap2) = take_snapshot(
+            mut reg, ctx, TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }, SnapshotOptions {}
+        ) else { fail std.NotFound {} }
+        let click_resp = execute_step(mut reg, mut ctx, .Some(snap2.view_id), click)
+        assert click_resp.outcome == .Refused
+        assert click_resp.refusal_code == .Some(.UserInterference)
+        assert FakeDesktop.load().sent.is_empty()
+
+        // Explicit resume re-enables guest-local Rung 4.
+        ctx.resume_guest_hid()
+        assert ctx.has_active_guest_hid_lease(FakeDesktop.load().now.mono_ms)
+        let .Ok(snap3) = take_snapshot(
+            mut reg, ctx, TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }, SnapshotOptions {}
+        ) else { fail std.NotFound {} }
+        let resumed_resp = execute_step(mut reg, mut ctx, .Some(snap3.view_id), click)
+        assert resumed_resp.outcome == .Confirmed
+        assert resumed_resp.rung_used == .ForegroundHid
+    }
+}
+
+test "execute_script human takeover pauses guest_hid and refuses subsequent Rung 4 clicks" {
+    let m = vm_manifest(true)
+    let click = ActionStep { op: .Click, x: .Some(-1000.0), y: .Some(260.0), coord_space: .Some(.LogicalScreen) }
+
+    // Probe A: Human touches window between step 1 and step 2 (caught by check_script_guards).
+    let w = canvas_world()?
+    w.script = [FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }]
+    w.timeline = [FakeTiming { read: 2, effect: .UserTouches }]
+    let (reg, ctx, snap1) = setup_view_with_vm_lease(m, w)?
+    let call = ScriptCall {
+        view_id: .Some(snap1.view_id)
+        instructions: [
+            .Step { step: ActionStep { op: .AxPress, element_id: .Some(3) } }
+            .Step { step: ActionStep { op: .SetValue, element_id: .Some(2), value: .Some("blocked") } }
+        ]
+    }
+    provide { FakeDesktop.Memory(move w), FakePlatform } {
+        assert !ctx.guest_hid_paused
+        let script_resp = execute_script(mut reg, mut ctx, call)
+        assert script_resp.outcome == .Partial
+        assert script_resp.refusal_code == .Some(.UserInterference)
+        assert ctx.guest_hid_paused
+
+        let cur = FakeDesktop.load()
+        cur.timeline = []
+        cur.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Blocked" } }]
+        FakeDesktop.store(cur)
+
+        let .Ok(snap2) = take_snapshot(
+            mut reg, ctx, TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }, SnapshotOptions {}
+        ) else { fail std.NotFound {} }
+        let click_resp = execute_step(mut reg, mut ctx, .Some(snap2.view_id), click)
+        assert click_resp.outcome == .Refused
+        assert click_resp.refusal_code == .Some(.UserInterference)
+        assert FakeDesktop.load().sent.len() == 1
+
+        // Explicit resume re-enables guest-local Rung 4.
+        ctx.resume_guest_hid()
+        let .Ok(snap3) = take_snapshot(
+            mut reg, ctx, TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }, SnapshotOptions {}
+        ) else { fail std.NotFound {} }
+        let resumed_resp = execute_step(mut reg, mut ctx, .Some(snap3.view_id), click)
+        assert resumed_resp.outcome == .Confirmed
+        assert resumed_resp.rung_used == .ForegroundHid
+    }
+
+    // Probe B: Human touches window during a WaitForSettle step inside execute_script.
+    let w2 = canvas_world()?
+    w2.timeline = [FakeTiming { read: 1, effect: .UserTouches }]
+    let (reg2, ctx2, snap_w) = setup_view_with_vm_lease(m, w2)?
+    let wait_script = ScriptCall {
+        view_id: .Some(snap_w.view_id)
+        instructions: [
+            .Step { step: ActionStep { op: .WaitForSettle, stable_samples: .Some(3), timeout_ms: .Some(50) } }
+        ]
+    }
+    provide { FakeDesktop.Memory(move w2), FakePlatform } {
+        let resp = execute_script(mut reg2, mut ctx2, wait_script)
+        assert resp.outcome == .Refused
+        assert resp.refusal_code == .Some(.UserInterference)
+        assert ctx2.guest_hid_paused
+
+        let cur = FakeDesktop.load()
+        cur.timeline = []
+        cur.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Blocked" } }]
+        FakeDesktop.store(cur)
+
+        let .Ok(snap_next) = take_snapshot(
+            mut reg2, ctx2, TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }, SnapshotOptions {}
+        ) else { fail std.NotFound {} }
+        let click_resp = execute_step(mut reg2, mut ctx2, .Some(snap_next.view_id), click)
+        assert click_resp.outcome == .Refused
+        assert click_resp.refusal_code == .Some(.UserInterference)
+        assert FakeDesktop.load().sent.is_empty()
     }
 }

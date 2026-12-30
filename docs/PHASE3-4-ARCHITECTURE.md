@@ -46,7 +46,7 @@ package behind one flat, versioned, pure-C11 header (`dracua_<os>_abi.h`).
    too small, the call returns `ERR_BUFFER_TOO_SMALL (-2)`, writes the required byte count into the length
    out-parameter, and leaves the caller buffer untouched. For array queries such as
    `dracua_macos_list_displays`, the shim writes the first `cap` entries that fit, writes the full count to
-   `*out_count`, and returns `ERR_BUFFER_TOO_SMALL (-2)` (`ffi/macos/dracua_macos_abi.h:130`). A null buffer
+   `*out_count`, and returns `ERR_BUFFER_TOO_SMALL (-2)` (`ffi/macos/dracua_macos_abi.h:137-138`). A null buffer
    with zero capacity is a size query.
 3. **No surprise prompts:** No ABI read or status call raises an OS permission or consent dialog on
    purpose. Calls that require an ungranted permission check first and return an explicit refusal status.
@@ -730,7 +730,7 @@ producing full cuts.
 
 | Upstream Stream | Active Branch / Issues | Unlocked Downstream Slices |
 |---|---|---|
-| **Wave 3A** | `claude/p3-macos-abi-complete` (`#1`, `#30`, `#31`) | Finalizes macOS ABI v3 polish, C shim unit harness, and event semantics before macOS ABI v4 (`CGVirtualDisplay` and `set_window_frame`) lands |
+| **Wave 3A** | `claude/p3-macos-abi-complete` (`#1`, `#30`, `#31`) | Finalized macOS ABI v4 (`dracua_macos_fg_event` and `dracua_macos_set_window_frame`), C shim unit harness, and event semantics before macOS ABI v5 (`CGVirtualDisplay`) lands |
 | **Wave 3B** | `antigravity/p3-live-cdp` (`#11`, `#42`, `#43`, `#44`) | Completes live Rung 3 Browser CDP transport and viewport mapping shared across macOS, Windows, and Linux Chromium/Electron surfaces |
 | **Wave 3C** | `antigravity/p3-trajectories-cabi` (`#14`, `#15`) | Ships redacted trajectory storage/replay (required by `ReplayController` and M3) and versioned `dracua_abi.h` static/cdylib builds (optional linking for `Dracua.app`) |
 | **Phase 2 Hygiene** | `#26` (concurrent IPC + deadlines), `#28` (daemon RPC schemas) | Mandatory foundation before `SubstrateManager` watchdog and `Dracua.app` instant panic stop |
@@ -745,7 +745,7 @@ sequence.
 |---|---|---|---|---|---|---|
 | **P3-W2-0** | `#26`, `#28`, `#18` | `contract/schema.json`, `contract/fixtures/**`, `packages/core/enums.blood`, `packages/core/types.blood`, `packages/daemon/ipc.blood`, `packages/daemon/daemon_tests.blood` | ~650 | Wave 3C merged | Neon High / Opus 5.6 | `./scripts/check.sh` (`FAILS: 0`), concurrent panic-under-load Tier 1 test |
 | **P3-W2-1** | `#18` | `packages/core/substrate.blood`, `packages/core/fakes.blood`, `packages/core/ladder.blood`, `packages/daemon/substrates.blood`, `packages/daemon/sessions.blood` | ~700 | P3-W2-0 | Neon High / Opus 5.6 | `./scripts/check.sh` (`FAILS: 0`), deterministic lease/watchdog/panic-reap and `caps: []` tests |
-| **P3-W2-2** | `#18` | `ffi/macos/dracua_macos_abi.h`, `ffi/macos/dracua_macos_shim.m`, `ffi/macos/package.blood`, `ffi/macos/native.blood`, `ffi/macos/platform.blood`, `ffi/macos/platform_tests.blood` | ~750 | Wave 3A, P3-W2-1 | Opus 5.6 Medium / separate `gemini-4-neon` | `./scripts/check.sh` (`G2-FFI-MACOS` ABI v4, `FAILS: 0`), zero `CGConfigureDisplayOrigin` check |
+| **P3-W2-2** | `#18` | `ffi/macos/dracua_macos_abi.h`, `ffi/macos/dracua_macos_shim.m`, `ffi/macos/package.blood`, `ffi/macos/native.blood`, `ffi/macos/platform.blood`, `ffi/macos/platform_tests.blood` | ~750 | Wave 3A, P3-W2-1 | Opus 5.6 Medium / separate `gemini-4-neon` | `./scripts/check.sh` (`G2-FFI-MACOS` ABI v5, `FAILS: 0`), zero `CGConfigureDisplayOrigin` check |
 | **P3-W2-3** | `#18` | `ffi/macos/dracua_macos_vm.m`, `ffi/macos/package.blood`, `packages/daemon/vm_proxy.blood` | ~850 | P3-W2-2 | Opus 5.6 Medium (Obj-C) + Neon High (proxy) / cross-family | `./scripts/check.sh` (`FAILS: 0`), fake-vsock + 2-VM `flock` Tier 1 tests |
 | **P3-W2-4** | `#16` | `ffi/windows/dracua_windows_abi.h`, `ffi/windows/dracua_windows_core.c`, `ffi/windows/package.blood`, `ffi/windows/native.blood`, `ffi/windows/platform.blood`, `ffi/windows/platform_tests.blood`, `scripts/gate/ffi-windows.sh` (+ append hooks in `scripts/check.sh`, `selftest.sh`) | ~900 | P3-W2-0 | Opus 5.6 Medium (C11/ABI) + Neon High (Blood decoder) / cross-family | `./scripts/check.sh` (`G2-FFI-WINDOWS`, `FAILS: 0`) + `selftest.sh` locally on macOS and in planned `.github/` macOS CI |
 | **P3-W2-5** | `#16` | `ffi/windows/dracua_windows_shim.cpp`, `.github/workflows/windows-ci.yml`, `docs/action-support.md` | ~950 | P3-W2-4 | Opus 5.6 Medium / separate `gemini-4-neon` | Planned Windows CI (`windows-latest`): shim compile, export diff, `blood test`, Session-0 smoke |

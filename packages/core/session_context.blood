@@ -14,6 +14,9 @@ pub struct SessionContext {
     /// True once a human takes over a `headless_vm` session with `guest_hid: true`.
     /// While paused, guest-local Rung 4 attempts are refused with `UserInterference` until resumed.
     pub guest_hid_paused: bool = false
+    /// Daemon-bound verified VM substrate lease. Never parsed from caller JSON; only attached explicitly
+    /// via `attach_verified_vm_lease` once a live isolated `headless_vm` with guest-routed layers is bound.
+    pub verified_vm_lease: Option<SubstrateLease> = .None
 }
 
 priv const MINUTE_MS: u64 = 60_000
@@ -44,6 +47,47 @@ pub fn SessionContext.pause_guest_hid(mut c: SessionContext) {
 /// Resumes `guest_hid` after an explicit operator resume signal.
 pub fn SessionContext.resume_guest_hid(mut c: SessionContext) {
     c.guest_hid_paused = false
+}
+
+/// Attaches a daemon-verified VM substrate lease to this session context.
+/// Never populated from caller JSON; only called by the daemon once a live isolated VM is bound.
+pub fn SessionContext.attach_verified_vm_lease(mut c: SessionContext, lease: SubstrateLease) {
+    c.verified_vm_lease = .Some(lease.clone())
+}
+
+/// Clears any daemon-verified VM substrate lease attached to this session context.
+pub fn SessionContext.clear_verified_vm_lease(mut c: SessionContext) {
+    c.verified_vm_lease = .None
+}
+
+priv fn vsock_endpoint_ready(ep: Option<str>) -> bool {
+    if ep is .Some(addr) { !addr.trim().is_empty() } else { false }
+}
+
+/// True when `c` carries a daemon-bound, live, unexpired `headless_vm` `guest_hid` lease matching
+/// `c.session_id`, independent of whether `guest_hid` is currently paused after human takeover.
+pub fn SessionContext.has_verified_vm_lease(c: SessionContext, now_mono_ms: u64) -> bool {
+    if c.manifest.execution_substrate != .HeadlessVm || !c.manifest.guest_hid { return false }
+    let .Some(lease) = c.verified_vm_lease else { return false }
+    lease.session_id == c.session_id
+        && lease.kind == .HeadlessVm
+        && lease.guest_hid
+        && !lease.shares_host_hid
+        && lease.state == .Active
+        && vsock_endpoint_ready(lease.vsock_endpoint)
+        && now_mono_ms < lease.expires_mono_ms
+}
+
+/// True when `guest_hid` is currently paused on either the session context or its attached VM lease.
+pub fn SessionContext.is_guest_hid_paused(c: SessionContext) -> bool {
+    if c.guest_hid_paused { return true }
+    if c.verified_vm_lease is .Some(lease) { lease.guest_hid_paused } else { false }
+}
+
+/// True ONLY when `c` carries a live, daemon-bound, unexpired `headless_vm` `guest_hid` lease
+/// AND `guest_hid` is not currently paused by human takeover.
+pub fn SessionContext.has_active_guest_hid_lease(c: SessionContext, now_mono_ms: u64) -> bool {
+    !c.is_guest_hid_paused() && c.has_verified_vm_lease(now_mono_ms)
 }
 
 /// Remembers a value to hide from now on.

@@ -196,7 +196,8 @@ priv fn run_script_step(
     if state.stopped { return }
     let began = Ticker.now().mono_ms
     if check_script_guards(state, ctx, true) is .Some(guard_fail) {
-        record_script_run(mut state, step.op, guard_fail, began)
+        let finalized = finalize_step_run(mut ctx, guard_fail)
+        record_script_run(mut state, step.op, finalized, began)
         return
     }
     let reuses = state.steps_executed > 0 && step.capture_id.is_some() && step.capture_id != state.capture_id
@@ -211,11 +212,13 @@ priv fn run_script_step(
 }
 
 priv fn eval_script_condition(
-    ctx: SessionContext,
+    mut ctx: SessionContext,
     mut state: ScriptState,
     preds: [VerifyPredicate]
 ) -> Result<PredicateVerdict, StepRun> needs { Ticker, Accessibility, Windows, Input, Displays } {
-    if check_script_guards(state, ctx, false) is .Some(guard_fail) { return .Err(guard_fail) }
+    if check_script_guards(state, ctx, false) is .Some(guard_fail) {
+        return .Err(finalize_step_run(mut ctx, guard_fail))
+    }
     let now = Ticker.now()
     let req = PolicyRequest {
         app_bundle_id: state.scope.bound.window.app_bundle_id.clone(), op: .Verify, step_count: 1
@@ -241,6 +244,14 @@ priv fn eval_script_condition(
 /// Runs a bounded script inside pure `dracua.core`, enforcing step, call, iteration, and monotonic time
 /// budgets, and re-checking policy, window watch, display generation, and human events before every step.
 pub fn execute_script(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    call: ScriptCall
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    apply_interference_pause(mut ctx, execute_script_inner(mut r, mut ctx, call))
+}
+
+priv fn execute_script_inner(
     mut r: TokenRegistry,
     mut ctx: SessionContext,
     call: ScriptCall
@@ -353,7 +364,7 @@ pub fn execute_script(
             .Step { step } => { run_script_step(mut r, mut ctx, mut state, step) }
             .IfPredicate { condition, then_steps, else_steps } => {
                 let began = Ticker.now().mono_ms
-                match eval_script_condition(ctx, mut state, condition) {
+                match eval_script_condition(mut ctx, mut state, condition) {
                     .Ok(verdict) => {
                         let chosen = if verdict == .Satisfied { then_steps.clone() } else { else_steps.clone() }
                         for s in chosen {
@@ -377,7 +388,7 @@ pub fn execute_script(
                 let satisfied = false
                 let iter: u64 = 0
                 while iter <= max_runs && !state.stopped {
-                    match eval_script_condition(ctx, mut state, until) {
+                    match eval_script_condition(mut ctx, mut state, until) {
                         .Ok(verdict) => {
                             if verdict == .Satisfied {
                                 satisfied = true

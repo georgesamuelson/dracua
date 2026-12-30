@@ -16,10 +16,14 @@ pub struct PolicyRequest {
     pub foreground_grant: Option<OneShotGrant> = .None
     pub existing_profile: bool = false
     pub guest_hid_paused: bool = false
+    /// True ONLY when the daemon attached a live, unexpired `headless_vm` lease for this session.
+    /// Defaults to `false` so manifest flags alone can never unlock Rung 4.
+    pub guest_hid_lease_verified: bool = false
 }
 
 /// True only when the manifest opted into guest-local Rung 4 inside an isolated `headless_vm`.
-/// Host `background_only` is never loosened for any other substrate.
+/// Host `background_only` is never loosened for any other substrate, and unlocking guest-local Rung 4
+/// also requires a daemon-bound active VM lease (`guest_hid_lease_verified: true`).
 pub fn guest_hid_active(m: CapabilityManifest) -> bool {
     m.execution_substrate == .HeadlessVm && m.guest_hid
 }
@@ -95,7 +99,7 @@ pub fn evaluate_policy(
         if !m.grant_existing_browser_profile || now_ms >= until { return .Err(.ProfileGrantRequired) }
     }
     if req.rung is .Some(rung) {
-        let guest_rung4 = rung == .ForegroundHid && guest_hid_active(m)
+        let guest_rung4 = rung == .ForegroundHid && guest_hid_active(m) && req.guest_hid_lease_verified
         if guest_rung4 {
             if req.guest_hid_paused { return .Err(.UserInterference) }
         } else {

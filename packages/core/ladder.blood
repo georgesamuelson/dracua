@@ -47,17 +47,16 @@ priv fn is_pointer(op: ActionOp) -> bool {
 
 priv fn is_keyboard(op: ActionOp) -> bool { op is .Type | .Key | .KeyCombo }
 
-/// Picks the first rung that can do the step. It never picks the foreground unless the step itself carries
-/// a grant, and policy still has to accept that grant.
-pub fn select_rung(
+priv fn select_rung_with_guest_hid(
     step: ActionStep,
     element: Option<UIElement>,
     known: SurfaceTraits,
-    m: CapabilityManifest
+    m: CapabilityManifest,
+    guest_hid_lease_verified: bool
 ) -> Result<Rung, RungRefusal> {
     let ceiling = rung_number(m.rung_ceiling)
     let asks_foreground = step.foreground_grant_id.is_some()
-    let can_try_rung4 = asks_foreground || guest_hid_active(m)
+    let can_try_rung4 = asks_foreground || (guest_hid_active(m) && guest_hid_lease_verified)
     let needs_foreground: RungRefusal = RungRefusal {
         code: if m.background_only { .BackgroundOnlyViolation } else { .ForegroundGrantRequired }
         rung: .ForegroundHid
@@ -95,6 +94,29 @@ pub fn select_rung(
     }
     let .Some(why) = blocked else { return .Ok(.BackgroundPixel) }
     if can_try_rung4 { .Ok(.ForegroundHid) } else { .Err(why) }
+}
+
+/// Picks the first rung that can do the step. Without a daemon-verified VM lease, it never picks the
+/// foreground unless the step itself carries a grant, and policy still has to accept that grant.
+pub fn select_rung(
+    step: ActionStep,
+    element: Option<UIElement>,
+    known: SurfaceTraits,
+    m: CapabilityManifest
+) -> Result<Rung, RungRefusal> {
+    select_rung_with_guest_hid(step, element, known, m, false)
+}
+
+/// Session-aware rung selection that unlocks guest-local Rung 4 only when `ctx` carries a live,
+/// unexpired, daemon-verified `headless_vm` `guest_hid` lease.
+pub fn select_rung_for_session(
+    step: ActionStep,
+    element: Option<UIElement>,
+    known: SurfaceTraits,
+    ctx: SessionContext,
+    now_mono_ms: u64
+) -> Result<Rung, RungRefusal> {
+    select_rung_with_guest_hid(step, element, known, ctx.manifest, ctx.has_verified_vm_lease(now_mono_ms))
 }
 
 /// What two reads of a tree say about an action.
@@ -404,9 +426,41 @@ priv fn resolve_cdp_dom_target(
     .Ok(.Some(dom_elem))
 }
 
+/// Central choke-point: whenever any step, wait, batch, or script surfaces `UserInterference` on a
+/// `guest_hid` session, immediately pause `guest_hid` until explicitly resumed.
+priv fn pause_if_interference_code(mut ctx: SessionContext, code: Option<RefusalCode>) {
+    if code == .Some(.UserInterference) && guest_hid_active(ctx.manifest) {
+        ctx.pause_guest_hid()
+    }
+}
+
+/// Choke-point for every `StepRun` exit (`run_step`, `run_wait_step`, and script guards).
+priv fn finalize_step_run(mut ctx: SessionContext, run: StepRun) -> StepRun {
+    pause_if_interference_code(mut ctx, run.code)
+    run.clone()
+}
+
+/// Choke-point for every `ActionResponse` exit (`execute_batch` and `execute_script`).
+priv fn apply_interference_pause(mut ctx: SessionContext, resp: ActionResponse) -> ActionResponse {
+    pause_if_interference_code(mut ctx, resp.refusal_code)
+    for sr in resp.step_results {
+        pause_if_interference_code(mut ctx, sr.refusal_code)
+    }
+    resp.clone()
+}
+
 /// Runs one step. The order matters: nothing before the send touches the app, and nothing after it is
 /// called a refusal unless the transport says nothing went out.
 priv fn run_step(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    scope: StepScope,
+    step: ActionStep
+) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    finalize_step_run(mut ctx, run_step_inner(mut r, mut ctx, scope, step))
+}
+
+priv fn run_step_inner(
     mut r: TokenRegistry,
     mut ctx: SessionContext,
     scope: StepScope,
@@ -435,7 +489,7 @@ priv fn run_step(
     if step.view_id is .Some(id) {
         if id != bound.view_id { return refuse(.StaleViewId, .Token, .Accessibility, surface, label) }
     }
-    if is_wait_op(step.op) { return run_wait_step(ctx, scope, step, touched) }
+    if is_wait_op(step.op) { return run_wait_step(mut ctx, scope, step, touched) }
 
     let before = match Accessibility.read_tree(window_id, bound.budget) {
         .Ok(t) => t.clone(),
@@ -509,7 +563,8 @@ priv fn run_step(
         }
     }
 
-    let rung = match select_rung(step, element, known, ctx.manifest) {
+    let select_now = Ticker.now()
+    let rung = match select_rung_for_session(step, element, known, ctx, select_now.mono_ms) {
         .Ok(found) => found,
         .Err(why) => { return refuse(why.code, .Policy, why.rung, surface, label) }
     }
@@ -523,16 +578,17 @@ priv fn run_step(
     }
 
     let risky = step_is_destructive(step, element, before, input.at)
+    let check_now = Ticker.now()
     let full = PolicyRequest {
         rung: .Some(rung)
         destructive: risky.is_some()
         destructive_scope: destructive_scope(step.op, window_id, risky)
         confirm_grant: if step.confirm_token is .Some(id) { r.peek_grant(id) } else { .None }
         foreground_grant: if step.foreground_grant_id is .Some(id) { r.peek_grant(id) } else { .None }
-        guest_hid_paused: ctx.guest_hid_paused
+        guest_hid_paused: ctx.is_guest_hid_paused()
+        guest_hid_lease_verified: ctx.has_verified_vm_lease(check_now.mono_ms)
         ..request
     }
-    let check_now = Ticker.now()
     if evaluate_policy(ctx.manifest, full, ctx.usage(check_now.mono_ms), check_now.wall_ms) is .Err(code) {
         return refuse(code, .Policy, rung, surface, label)
     }
@@ -558,14 +614,16 @@ priv fn run_step(
         }
         // Re-evaluate destructiveness against the resolved CDP DOM element and page tree.
         risky = step_is_destructive(step, element, page, input.at)
+        page_before = .Some(page)
+        // Re-check policy with a fresh clock so a grant or VM lease that expired during the page read is never spent.
+        check_now = Ticker.now()
         full = PolicyRequest {
             destructive: risky.is_some()
             destructive_scope: destructive_scope(step.op, window_id, risky)
+            guest_hid_paused: ctx.is_guest_hid_paused()
+            guest_hid_lease_verified: ctx.has_verified_vm_lease(check_now.mono_ms)
             ..full
         }
-        page_before = .Some(page)
-        // Re-check policy with a fresh clock so a grant that expired during the page read is never spent.
-        check_now = Ticker.now()
         if evaluate_policy(ctx.manifest, full, ctx.usage(check_now.mono_ms), check_now.wall_ms) is .Err(code) {
             return refuse(code, .Policy, rung, surface, label)
         }
@@ -574,7 +632,6 @@ priv fn run_step(
     // The last look before sending: a person who touched the window since the step began comes first,
     // and a script whose monotonic deadline already elapsed never dispatches another action.
     if Input.human_events(window_id) != touched {
-        if guest_hid_active(ctx.manifest) { ctx.pause_guest_hid() }
         return refuse(.UserInterference, .WindowWatch, rung, surface, label)
     }
     if scope.deadline_mono_ms is .Some(cap) {
@@ -583,10 +640,17 @@ priv fn run_step(
         }
     }
     // Grants are spent now, so a crash after this point can never leave one usable.
-    // Guest-local Rung 4 in an isolated `headless_vm` with `guest_hid: true` does not consume a host
-    // foreground grant, while destructive confirmations are always enforced and spent.
-    let uses_guest_hid = rung == .ForegroundHid && guest_hid_active(ctx.manifest)
+    // Guest-local Rung 4 requires a live, unexpired, unpaused, daemon-verified `headless_vm` lease;
+    // without one, host `background_only: true` always holds and destructive confirmations are still spent.
+    let spend_now = Ticker.now()
+    let uses_guest_hid = rung == .ForegroundHid && ctx.has_active_guest_hid_lease(spend_now.mono_ms)
     if rung == .ForegroundHid && !uses_guest_hid {
+        if ctx.is_guest_hid_paused() && ctx.has_verified_vm_lease(spend_now.mono_ms) {
+            return refuse(.UserInterference, .Policy, rung, surface, label)
+        }
+        if ctx.manifest.background_only {
+            return refuse(.BackgroundOnlyViolation, .Policy, rung, surface, label)
+        }
         if !r.spend_grant(step.foreground_grant_id ?? "") {
             return refuse(.ForegroundGrantConsumed, .Policy, rung, surface, label)
         }
@@ -640,7 +704,6 @@ priv fn run_step(
     if to_target && rung != .ForegroundHid { run.warnings.push("The app brought itself to the front.") }
     let nothing_sent = sent.delivered == .NotDelivered && sent.events_sent == 0
     if interfered {
-        if guest_hid_active(ctx.manifest) { ctx.pause_guest_hid() }
         // The person keeps the screen as they left it. Nothing is read, retried, or switched back.
         run.code = .Some(.UserInterference)
         run.stage = .Some(.Dispatch)
@@ -696,7 +759,6 @@ priv fn run_step(
     while !done_reading {
         if samples > 0 {
             if Input.human_events(window_id) != touched {
-                if guest_hid_active(ctx.manifest) { ctx.pause_guest_hid() }
                 run.code = .Some(.UserInterference)
                 run.stage = .Some(.Dispatch)
                 run.hint = .Some(refusal_hint(.UserInterference, label))
@@ -1016,6 +1078,14 @@ priv fn single_response(base: ResponseBase, run: StepRun, view: Option<str>) -> 
 /// next. Every step checks policy, the window, and the tree again. The first step that is not confirmed
 /// ends the call.
 pub fn execute_batch(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    call: ActionCall
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    apply_interference_pause(mut ctx, execute_batch_inner(mut r, mut ctx, call))
+}
+
+priv fn execute_batch_inner(
     mut r: TokenRegistry,
     mut ctx: SessionContext,
     call: ActionCall
