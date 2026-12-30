@@ -458,7 +458,8 @@ test "cdp_exchange_over_fd_with_deadline handles fragmented replies, interleaved
             WsFrame { fin: true, opcode: .Continuation, payload: std.bytes.of_str("\"result\":{\"ok\":true}}") }
             .None
         ).view_of())
-        let send_ok = (try std.sys.Net.send(server_fd, wire.view_of())).is_ok()
+        let send_deadline = mono_ms().saturating_add(1_000)
+        let send_ok = net_send_with_deadline(server_fd, wire.view_of(), send_deadline).is_ok()
 
         let _ = try std.sys.Net.set_nonblocking(client_fd, true)
         let cmd = dracua.core.CdpCommand { id: 7, method: "DOM.getDocument", params: "{\"depth\":1}" }
@@ -468,10 +469,10 @@ test "cdp_exchange_over_fd_with_deadline handles fragmented replies, interleaved
         )
         std.sys.Net.close_quiet(move client_fd)
 
-        // Drain all client bytes received by server_fd and verify distinct per-frame masks.
-        let _ = try std.sys.Net.set_nonblocking(server_fd, true)
+        // Drain all client bytes received by server_fd until EOF (n == 0).
+        // client_fd is already closed, so blocking recv reads every segment up to FIN with zero sleep.
         let received = std.bytes.Bytes.new()
-        for _ in 0..16 {
+        while true {
             let chunk = std.bytes.Bytes.new()
             match try std.sys.Net.recv(server_fd, mut chunk) {
                 .Ok(n) => {
@@ -501,5 +502,206 @@ test "cdp_exchange_over_fd_with_deadline handles fragmented replies, interleaved
         assert dec2.frame.payload == std.bytes.of_str("hb")
         // Command frame and Pong reply MUST use distinct fresh random 4-byte masks.
         assert mask1 != mask2
+    }
+}
+
+test "RFC 6455 client rejects masked server frames over loopback TCP per section 5.1" {
+    let server_mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let masked_reply = encode_ws_frame(
+        WsFrame { fin: true, opcode: .Text, payload: std.bytes.of_str("{\"id\":9,\"result\":{}}") }
+        .Some(server_mask)
+    )
+    assert decode_ws_server_frame(masked_reply.view_of()) == .Err(.MaskedServerFrame)
+
+    provide { std.sys.Net.Live, SequenceRandom, std.sys.Clock.Live } {
+        let bind_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+            port: 0u16
+        }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        let port_res = try std.sys.Net.local_port(listener)
+        let port: u16 = match port_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port }
+        let client_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))
+        let client_fd = match client_res {
+            .Ok(fd) => move fd,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let accept_res = try std.sys.Net.accept(listener)
+        std.sys.Net.close_quiet(move listener)
+        let server_fd = match accept_res {
+            .Ok(fd) => move fd,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move client_fd)
+                fail e
+            }
+        }
+
+        let sec_key = base64_encode(std.bytes.of_str("masked-srv-nonce"))
+        let accept_hdr = ws_compute_accept_key(sec_key)
+        let wire = std.bytes.Bytes.new()
+        wire.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+        wire.push_str("Sec-WebSocket-Accept: $accept_hdr\r\n\r\n")
+        wire.push_bytes(masked_reply.view_of())
+        let send_ok = (try std.sys.Net.send(server_fd, wire.view_of())).is_ok()
+
+        let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+        let cmd = dracua.core.CdpCommand { id: 9, method: "DOM.getDocument", params: "{\"depth\":1}" }
+        let deadline = mono_ms().saturating_add(1_000)
+        let reply_res = cdp_exchange_over_fd_with_deadline(
+            client_fd, "127.0.0.1", port.to_u64(), "/devtools/page/1", sec_key, cmd, deadline
+        )
+        std.sys.Net.close_quiet(move client_fd)
+        std.sys.Net.close_quiet(move server_fd)
+
+        assert send_ok
+        assert reply_res == .Err(.BrowserCdpUnavailable)
+    }
+}
+
+priv fn read_http_request_head(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 16_384 {
+        let chunk = std.bytes.Bytes.new()
+        match try std.sys.Net.recv(fd, mut chunk) {
+            .Ok(n) => {
+                if n == 0 { break }
+                buf.push_bytes(chunk.view_of())
+                if find_header_end(buf.view_of()) is .Some(hend) {
+                    let hdr = std.bytes.Bytes.with_capacity(hend)
+                    hdr.push_bytes(buf.view_of()[0..hend])
+                    return (try hdr.to_str()).ok()
+                }
+            }
+            .Err(_) => { break }
+        }
+    }
+    .None
+}
+
+priv fn extract_sec_ws_key(req: str) -> Option<str> {
+    for line in req.split("\r\n") {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("sec-websocket-key:") {
+            return .Some(line[18..line.len()].trim())
+        }
+    }
+    .None
+}
+
+test "parse_cdp_json_list filters page targets and rejects cross-host or cross-port debugger URLs" {
+    let json = std.text.join([
+        "["
+        "{\"id\":\"sw-1\",\"type\":\"service_worker\",\"title\":\"SW\",\"url\":\"https://example.com/sw.js\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/page/sw-1\"},"
+        "{\"id\":\"bad-host\",\"type\":\"page\",\"title\":\"Evil\",\"url\":\"https://evil.test\",\"webSocketDebuggerUrl\":\"ws://192.168.1.9:9222/devtools/page/bad-host\"},"
+        "{\"id\":\"bad-port\",\"type\":\"page\",\"title\":\"OtherPort\",\"url\":\"https://other.test\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9999/devtools/page/bad-port\"},"
+        "{\"id\":\"p1\",\"type\":\"page\",\"title\":\"Example\",\"url\":\"https://example.com\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/page/p1\"}"
+        "]"
+    ], "")
+    let .Ok(pages) = parse_cdp_json_list(json, "127.0.0.1", 9222) else { fail std.NotFound {} }
+    assert pages.len() == 1
+    assert pages[0].id == "p1"
+    assert pages[0].ws_url == .Some("ws://127.0.0.1:9222/devtools/page/p1")
+}
+
+test "loopback page-target discovery resolves /devtools/browser to /devtools/page and drives CdpBrowserLayer" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, SequenceRandom, std.sys.Clock.Live } {
+        let bind_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+            port: 0u16
+        }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let port_u64 = port.to_u64()
+        let page_ws_url = "ws://127.0.0.1:$port_u64/devtools/page/p1"
+        let browser_ws_url = "ws://127.0.0.1:$port_u64/devtools/browser/b1"
+        let list_body = std.text.join([
+            "["
+            "{\"id\":\"sw-1\",\"type\":\"service_worker\",\"title\":\"SW\",\"url\":\"https://example.com/sw.js\"},"
+            "{\"id\":\"evil\",\"type\":\"page\",\"title\":\"Evil\",\"url\":\"https://evil.test\",\"webSocketDebuggerUrl\":\"ws://192.168.1.9:$port_u64/devtools/page/evil\"},"
+            "{\"id\":\"p1\",\"type\":\"page\",\"title\":\"Docs\",\"url\":\"https://example.com\",\"webSocketDebuggerUrl\":\"$page_ws_url\"}"
+            "]"
+        ], "")
+        let ax_payload = "{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Continue\"},\"backendDOMNodeId\":401}]}"
+
+        scope {
+            let server = fork {
+                // Connection 1: HTTP GET /json/list
+                if (try std.sys.Net.accept(listener)) is .Ok(c1) {
+                    let req = read_http_request_head(c1) ?? ""
+                    if req.starts_with("GET /json/list ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${list_body.len()}\r\nConnection: close\r\n\r\n$list_body"
+                        let _ = try std.sys.Net.send(c1, std.bytes.of_str(resp))
+                    }
+                    std.sys.Net.close_quiet(move c1)
+                }
+                // Connection 2: WebSocket upgrade to /devtools/page/p1 for Accessibility.getFullAXTree
+                if (try std.sys.Net.accept(listener)) is .Ok(c2) {
+                    let req = read_http_request_head(c2) ?? ""
+                    if req.starts_with("GET /devtools/page/p1 ") {
+                        if extract_sec_ws_key(req) is .Some(key) {
+                            let acc = ws_compute_accept_key(key)
+                            let reply_json = "{\"id\":1,\"result\":$ax_payload}"
+                            let wire = std.bytes.Bytes.new()
+                            wire.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+                            wire.push_str("Sec-WebSocket-Accept: $acc\r\n\r\n")
+                            wire.push_bytes(encode_ws_frame(
+                                WsFrame { fin: true, opcode: .Text, payload: std.bytes.of_str(reply_json) }, .None
+                            ).view_of())
+                            let _ = try std.sys.Net.send(c2, wire.view_of())
+                        }
+                    }
+                    std.sys.Net.close_quiet(move c2)
+                }
+            }
+
+            let read_res = provide { PageLoopbackCdpTransport(browser_ws_url, .None, 2_000) } {
+                provide { dracua.core.CdpBrowserLayer("target-1", []) } {
+                    dracua.core.Browser.read_page(1, dracua.core.SnapshotOptions {}.budget())
+                }
+            }
+            std.tasks.Task.join_ok(move server)
+            std.sys.Net.close_quiet(move listener)
+
+            let .Ok(tree) = read_res else { fail std.NotFound {} }
+            assert tree.elements.len() == 1
+            assert tree.elements[0].element_id == 401
+            assert tree.elements[0].title == .Some("Continue")
+            assert tree.elements[0].ax_identifier == .Some("cdp_dom:401")
+        }
+    }
+}
+
+test "DaemonBrowser and LiveCdpBrowser fail closed when no browser target is attached" {
+    provide { DaemonBrowser } {
+        assert dracua.core.Browser.read_page(1, dracua.core.SnapshotOptions {}.budget())
+            == .Err(.BrowserCdpUnavailable)
+        let disp = dracua.core.Browser.send(1, .Some(501), dracua.core.InputAction { op: .Click })
+        assert disp.delivered == .NotDelivered
+        assert disp.events_sent == 0
+        assert disp.refusal == .Some(.BrowserCdpUnavailable)
+    }
+
+    provide { NoopBrowserLauncher, LiveCdpBrowser(.None, .None, 1_000, []) } {
+        assert dracua.core.Browser.read_page(1, dracua.core.SnapshotOptions {}.budget())
+            == .Err(.BrowserCdpUnavailable)
+        let disp = dracua.core.Browser.send(1, .Some(501), dracua.core.InputAction { op: .Click })
+        assert disp.delivered == .NotDelivered
+        assert disp.refusal == .Some(.BrowserCdpUnavailable)
     }
 }

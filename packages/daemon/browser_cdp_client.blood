@@ -48,6 +48,7 @@ pub enum WsFrameError {
     InvalidRsvBits
     InvalidControlFrame
     FrameTooLarge
+    MaskedServerFrame
 }
 
 priv fn opcode_to_u8(op: WsOpcode) -> u8 {
@@ -186,6 +187,14 @@ pub fn decode_ws_frame(bytes: [u8]) -> Result<WsDecoded, WsFrameError> {
         }
         consumed: pos + payload_len
     })
+}
+
+/// Decodes one server-to-client RFC 6455 frame and rejects masked frames (`(b1 & 0x80) != 0`),
+/// as required by RFC 6455 section 5.1.
+pub fn decode_ws_server_frame(bytes: [u8]) -> Result<WsDecoded, WsFrameError> {
+    let dec = decode_ws_frame(bytes)?
+    if dec.frame.masked { return .Err(.MaskedServerFrame) }
+    .Ok(dec)
 }
 
 // ---------------------------------------------------------------- Pure-Blood SHA-1 & Base64 (RFC 6455 §1.3)
@@ -579,7 +588,7 @@ pub fn cdp_exchange_over_fd_with_deadline(
     let frames_seen: u64 = 0
     while frames_seen < 256 {
         if mono_ms() >= deadline_mono_ms { return .Err(.BrowserCdpUnavailable) }
-        match decode_ws_frame(pending.view_of()) {
+        match decode_ws_server_frame(pending.view_of()) {
             .Ok(dec) => {
                 let tail = std.bytes.Bytes.with_capacity(pending.len() - dec.consumed)
                 tail.push_bytes(pending.view_of()[dec.consumed..pending.len()])
@@ -686,6 +695,370 @@ pub layer LoopbackCdpTransport(
         }
         let cmd = dracua.core.CdpCommand { id: id, method: method.clone(), params: params_json.clone() }
         let reply = cdp_call_loopback_with_timeout(ws_url, cmd, timeout_ms)?
+        if reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+        .Ok(reply.result)
+    }
+}
+
+// ---------------------------------------------------------------- Page-Target Discovery & Attachment
+
+/// One DevTools target entry returned by Chromium's loopback HTTP `/json/list` or `Target.getTargets`.
+@derive(Eq, Show, std.Json)
+pub struct CdpPageTarget {
+    pub id: str = ""
+    @std.Json(rename: "type") pub kind: str = ""
+    pub title: str = ""
+    pub url: str = ""
+    @std.Json(omit_empty, rename: "webSocketDebuggerUrl") pub ws_url: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpTargetInfo {
+    targetId: str = ""
+    @std.Json(rename: "type") kind: str = ""
+    title: str = ""
+    url: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpGetTargetsResult {
+    targetInfos: Vec<CdpTargetInfo> = []
+}
+
+priv fn normalized_loopback_host(host: str) -> str {
+    let trimmed = host.trim()
+    if trimmed == "[::1]" { "::1" } else { trimmed }
+}
+
+priv fn loopback_ws_host_header(host: str) -> str {
+    let norm = normalized_loopback_host(host)
+    if norm == "::1" { "[::1]" } else { norm }
+}
+
+priv fn is_safe_target_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates and filters Chromium's `/json/list` JSON array, keeping only `"page"` targets whose
+/// WebSocket debugger URL is loopback on the exact `(expected_host, expected_port)` under `/devtools/page/`.
+pub fn parse_cdp_json_list(
+    body: str,
+    expected_host: str,
+    expected_port: u64
+) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+    if !dracua.core.is_loopback_host(expected_host) || expected_port == 0 || expected_port > 65535 {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    let norm_host = normalized_loopback_host(expected_host)
+    let host_hdr = loopback_ws_host_header(norm_host)
+    let .Ok(raw_targets) = try std.json.decode<Vec<CdpPageTarget>>(body) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let pages: Vec<CdpPageTarget> = []
+    for t in raw_targets {
+        if t.kind != "page" || !is_safe_target_id(t.id) { continue }
+        let candidate_url = match t.ws_url {
+            .Some(u) => u.clone(),
+            .None => "ws://$host_hdr:$expected_port/devtools/page/${t.id}",
+        }
+        let .Ok((h, p, path)) = dracua.core.validate_cdp_ws_url(candidate_url) else { continue }
+        if normalized_loopback_host(h) != norm_host || p != expected_port { continue }
+        if !path.starts_with("/devtools/page/") { continue }
+        pages.push(CdpPageTarget {
+            id: t.id.clone()
+            kind: "page"
+            title: t.title.clone()
+            url: t.url.clone()
+            ws_url: .Some(candidate_url)
+        })
+    }
+    .Ok(pages)
+}
+
+priv fn parse_hex_u64(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > 16 { return .None }
+    let acc: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn decode_http_chunked(body: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < body.len() {
+        let crlf: Option<u64> = .None
+        let i = pos
+        while i + 1 < body.len() {
+            if body[i] == '\r' && body[i + 1] == '\n' {
+                crlf = .Some(i)
+                break
+            }
+            i += 1
+        }
+        let .Some(line_end) = crlf else { return .None }
+        let line_buf = std.bytes.Bytes.with_capacity(line_end - pos)
+        line_buf.push_bytes(body[pos..line_end])
+        let .Ok(line_str) = try line_buf.to_str() else { return .None }
+        let size_str = line_str.split(";")[0].trim()
+        let .Some(chunk_len) = parse_hex_u64(size_str) else { return .None }
+        pos = line_end + 2
+        if chunk_len == 0 {
+            return .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        if chunk_len > MAX_WS_FRAME_BYTES || pos + chunk_len + 2 > body.len() { return .None }
+        if out.len() + chunk_len > MAX_WS_FRAME_BYTES { return .None }
+        out.push_bytes(body[pos..pos + chunk_len])
+        pos += chunk_len + 2
+    }
+    .None
+}
+
+/// Sends a loopback-only HTTP/1.1 GET request (such as `/json/list`) to a local DevTools server
+/// with a hard monotonic deadline and returns the decoded response body.
+pub fn cdp_http_get_loopback(
+    host: str,
+    port: u64,
+    path: str,
+    timeout_ms: u64
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Clock } {
+    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    if !dracua.core.is_loopback_host(host) || port == 0 || port > 65535 || !path.starts_with("/") {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    let addr = loopback_socket_addr(host, port)?
+    let host_hdr = "${loopback_ws_host_header(host)}:$port"
+    let req = std.text.join([
+        "GET $path HTTP/1.1\r\n"
+        "Host: $host_hdr\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ], "")
+
+    let deadline = mono_ms().saturating_add(timeout_ms)
+    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(ms_to_timespec(timeout_ms))) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if net_send_with_deadline(fd, std.bytes.of_str(req), deadline) is .Err(code) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(code)
+    }
+
+    let raw = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    let expected_body_len: Option<u64> = .None
+    let is_chunked = false
+
+    while raw.len() < MAX_WS_FRAME_BYTES {
+        if mono_ms() >= deadline {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(.BrowserCdpUnavailable)
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = match net_recv_with_deadline(fd, mut chunk, deadline) {
+            .Ok(got) => got,
+            .Err(code) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(code)
+            }
+        }
+        if n == 0 { break }
+        let room = MAX_WS_FRAME_BYTES - raw.len()
+        raw.push_bytes(chunk.view_of()[0..std.num.min(chunk.len(), room)])
+
+        if header_end.is_none() {
+            if find_header_end(raw.view_of()) is .Some(hend) {
+                header_end = .Some(hend)
+                let hdr_buf = std.bytes.Bytes.with_capacity(hend)
+                hdr_buf.push_bytes(raw.view_of()[0..hend])
+                let .Ok(hdr_text) = try hdr_buf.to_str() else {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err(.BrowserCdpUnavailable)
+                }
+                let lines = hdr_text.split("\r\n")
+                if lines.is_empty() || (!lines[0].starts_with("HTTP/1.1 200") && !lines[0].starts_with("HTTP/1.0 200")) {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err(.BrowserCdpUnavailable)
+                }
+                for i in 1..lines.len() {
+                    let line = lines[i]
+                    if line.is_empty() { break }
+                    let colon: Option<u64> = .None
+                    for j in 0..line.len() {
+                        if line.byte(j) == ':' {
+                            colon = .Some(j)
+                            break
+                        }
+                    }
+                    let .Some(sep) = colon else { continue }
+                    let name = std.text.ascii_lower_str(line[0..sep].trim())
+                    let val = std.text.ascii_lower_str(line[sep + 1..line.len()].trim())
+                    if name == "content-length" {
+                        expected_body_len = try std.num.parse_u64(val)
+                    } else if name == "transfer-encoding" && val.contains("chunked") {
+                        is_chunked = true
+                    }
+                }
+            }
+        }
+        if header_end is .Some(hend) {
+            if expected_body_len is .Some(clen) {
+                if raw.len() >= hend + clen { break }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+
+    let .Some(hend) = header_end else { return .Err(.BrowserCdpUnavailable) }
+    let body_slice = raw.view_of()[hend..raw.len()]
+    let body_bytes: Vec<u8> = if is_chunked {
+        let .Some(decoded) = decode_http_chunked(body_slice) else { return .Err(.BrowserCdpUnavailable) }
+        decoded
+    } else if expected_body_len is .Some(clen) {
+        let take = std.num.min(clen, body_slice.len())
+        let b = std.bytes.Bytes.with_capacity(take)
+        b.push_bytes(body_slice[0..take])
+        std.bytes.Bytes.into_vec(move b)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(body_slice.len())
+        b.push_bytes(body_slice)
+        std.bytes.Bytes.into_vec(move b)
+    }
+    let .Ok(body_text) = try std.text.from_utf8(body_bytes) else { return .Err(.BrowserCdpUnavailable) }
+    .Ok(body_text)
+}
+
+/// Discovers page targets for a loopback DevTools WebSocket URL, probing HTTP `/json/list` first and
+/// falling back to CDP `Target.getTargets` over the browser WebSocket when `/json/list` is unavailable.
+pub fn cdp_list_page_targets_with_timeout(
+    ws_url: str,
+    timeout_ms: u64
+) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let (host, port, _) = dracua.core.validate_cdp_ws_url(ws_url)?
+    let norm_host = normalized_loopback_host(host)
+    let host_hdr = loopback_ws_host_header(norm_host)
+
+    if cdp_http_get_loopback(norm_host, port, "/json/list", timeout_ms) is .Ok(body) {
+        if parse_cdp_json_list(body, norm_host, port) is .Ok(pages) {
+            return .Ok(pages)
+        }
+    }
+
+    // Fallback: query CDP `Target.getTargets` directly over the browser-level WebSocket.
+    let cmd = dracua.core.CdpCommand { id: 1, method: "Target.getTargets", params: "{}" }
+    let reply = cdp_call_loopback_with_timeout(ws_url, cmd, timeout_ms)?
+    if reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+    let .Ok(parsed) = try std.json.decode<CdpGetTargetsResult>(reply.result) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let pages: Vec<CdpPageTarget> = []
+    for info in parsed.targetInfos {
+        if info.kind != "page" || !is_safe_target_id(info.targetId) { continue }
+        let page_url = "ws://$host_hdr:$port/devtools/page/${info.targetId}"
+        if dracua.core.validate_cdp_ws_url(page_url).is_err() { continue }
+        pages.push(CdpPageTarget {
+            id: info.targetId.clone()
+            kind: "page"
+            title: info.title.clone()
+            url: info.url.clone()
+            ws_url: .Some(page_url)
+        })
+    }
+    .Ok(pages)
+}
+
+/// Resolves a browser-level `/devtools/browser/...` or page-level `/devtools/page/...` loopback URL
+/// to one validated loopback page WebSocket URL (`/devtools/page/...`).
+pub fn resolve_page_ws_url_with_timeout(
+    ws_url: str,
+    preferred_tab_id: Option<str>,
+    timeout_ms: u64
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let (_, _, path) = dracua.core.validate_cdp_ws_url(ws_url)?
+    if path.starts_with("/devtools/page/") && preferred_tab_id.is_none() {
+        return .Ok(ws_url.clone())
+    }
+    let pages = cdp_list_page_targets_with_timeout(ws_url, timeout_ms)?
+    if preferred_tab_id is .Some(want_id) {
+        for p in pages {
+            if p.id == want_id {
+                if p.ws_url is .Some(u) { return .Ok(u.clone()) }
+            }
+        }
+        return .Err(.BrowserEndpointMismatch)
+    }
+    for p in pages {
+        if p.ws_url is .Some(u) { return .Ok(u.clone()) }
+    }
+    .Err(.BrowserCdpUnavailable)
+}
+
+/// Sends one CDP command against either a page-level `/devtools/page/...` URL or a browser-level
+/// `/devtools/browser/...` URL (automatically resolving and validating the page target first).
+pub fn cdp_send_to_page_with_timeout(
+    browser_or_page_ws_url: str,
+    preferred_tab_id: Option<str>,
+    method: str,
+    params_json: str,
+    timeout_ms: u64
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let page_ws_url = resolve_page_ws_url_with_timeout(browser_or_page_ws_url, preferred_tab_id, timeout_ms)?
+    let cmd = dracua.core.CdpCommand { id: 1, method: method.clone(), params: params_json.clone() }
+    let reply = cdp_call_loopback_with_timeout(page_ws_url, cmd, timeout_ms)?
+    if reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+    .Ok(reply.result)
+}
+
+/// Production `dracua.core.CdpTransport` layer that resolves a browser-level `/devtools/browser/...`
+/// URL to a validated loopback `/devtools/page/...` URL on first use and caches it for subsequent commands.
+pub layer PageLoopbackCdpTransport(
+    browser_ws_url: str,
+    preferred_tab_id: Option<str>,
+    timeout_ms: u64
+): dracua.core.CdpTransport needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let resolved_page: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(.None)
+    let next_id: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn send_cdp(target_id: str, method: str, params_json: str) -> Result<str, dracua.core.RefusalCode> {
+        if target_id.is_empty() { return .Err(.BrowserEndpointMismatch) }
+        let cached = resolved_page.with { mut slot => slot.clone() }
+        let page_url = match cached {
+            .Some(u) => u,
+            .None => {
+                let u = resolve_page_ws_url_with_timeout(browser_ws_url, preferred_tab_id, timeout_ms)?
+                resolved_page.with { mut slot => slot = .Some(u.clone()) }
+                u
+            }
+        }
+        let id = next_id.with { mut n =>
+            n += 1
+            n
+        }
+        let cmd = dracua.core.CdpCommand { id: id, method: method.clone(), params: params_json.clone() }
+        let reply = cdp_call_loopback_with_timeout(page_url, cmd, timeout_ms)?
         if reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
         .Ok(reply.result)
     }

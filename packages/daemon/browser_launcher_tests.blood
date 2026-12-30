@@ -20,6 +20,7 @@ priv struct FakeLauncherState {
     fail_with: Option<dracua.core.RefusalCode> = .None
     launches: Vec<FakeLaunchRecord> = []
     killed_pids: Vec<u64> = []
+    killed_graces: Vec<u64> = []
 }
 
 priv shareable service FakeLauncherBus {
@@ -62,11 +63,26 @@ priv layer FakeBrowserLauncher: BrowserLauncher needs { FakeLauncherBus, std.sys
         .Ok(SpawnedBrowser { pid: pid, ws_url: url })
     }
 
-    fn terminate(pid: u64) -> bool {
+    fn terminate(pid: u64, grace_ms: u64) -> bool {
         let st = FakeLauncherBus.load()
         st.killed_pids.push(pid)
+        st.killed_graces.push(grace_ms)
         FakeLauncherBus.store(st)
         true
+    }
+
+    fn cdp_list_targets(_ws_url: str, _timeout_ms: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+
+    fn cdp_send(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _method: str,
+        _params_json: str,
+        _timeout_ms: u64
+    ) -> Result<str, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
     }
 }
 
@@ -85,29 +101,55 @@ priv fn launcher_store() -> SessionStore {
     SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
 }
 
-test "discover_chrome_binary supports explicit path, macOS/Linux defaults, and rejects traversal or missing files" {
+test "discover_chrome_binary enforces browser executable allowlist, supports DRACUA_CHROME_BIN, and rejects arbitrary paths" {
     provide { std.sys.MemFs } {
         // No browser installed yet -> BrowserCdpUnavailable.
         assert discover_chrome_binary(.None) == .Err(.BrowserCdpUnavailable)
         assert discover_chrome_binary(.Some("relative/chrome")) == .Err(.BrowserEndpointMismatch)
         assert discover_chrome_binary(.Some("/usr/bin/../bin/chrome")) == .Err(.BrowserEndpointMismatch)
-        assert discover_chrome_binary(.Some("/opt/missing/chrome")) == .Err(.BrowserCdpUnavailable)
+        assert discover_chrome_binary(.Some("/opt/missing/chrome")) == .Err(.BrowserEndpointMismatch)
 
-        // Explicit binary path succeeds when present as a regular file.
+        // Arbitrary caller-supplied executables (even if they exist on disk!) are strictly refused.
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/sh", "bin")?
         std.sys.Fs.make_dir_all("/opt/testing/bin")?
         std.sys.write_text("/opt/testing/bin/chromium", "bin")?
-        assert discover_chrome_binary(.Some("/opt/testing/bin/chromium")) == .Ok("/opt/testing/bin/chromium")
+        assert discover_chrome_binary(.Some("/bin/sh")) == .Err(.BrowserEndpointMismatch)
+        assert discover_chrome_binary(.Some("/opt/testing/bin/chromium")) == .Err(.BrowserEndpointMismatch)
 
-        // Standard Linux path discovered when explicit path is omitted.
+        // Local daemon-side configured override (e.g., DRACUA_CHROME_BIN) permits that exact path.
+        assert discover_chrome_binary_with_config(.Some("/opt/testing/bin/chromium"), .Some("/opt/testing/bin/chromium"))
+            == .Ok("/opt/testing/bin/chromium")
+        assert discover_chrome_binary_with_config(.None, .Some("/opt/testing/bin/chromium"))
+            == .Ok("/opt/testing/bin/chromium")
+        assert discover_chrome_binary_with_config(.Some("/bin/sh"), .Some("/opt/testing/bin/chromium"))
+            == .Err(.BrowserEndpointMismatch)
+
+        // Standard Linux path discovered and accepted as explicit allowlisted binary.
         std.sys.Fs.make_dir_all("/usr/bin")?
         std.sys.write_text("/usr/bin/chromium", "bin")?
         assert discover_chrome_binary(.None) == .Ok("/usr/bin/chromium")
+        assert discover_chrome_binary(.Some("/usr/bin/chromium")) == .Ok("/usr/bin/chromium")
 
-        // macOS standard path takes priority over Linux path when both exist.
+        // Standard macOS Edge path is allowlisted.
+        std.sys.Fs.make_dir_all("/Applications/Microsoft Edge.app/Contents/MacOS")?
+        std.sys.write_text("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "bin")?
+        assert discover_chrome_binary(.Some("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"))
+            == .Ok("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
+
+        // macOS standard Chrome path takes priority over Edge and Linux paths when explicit path is omitted.
         std.sys.Fs.make_dir_all("/Applications/Google Chrome.app/Contents/MacOS")?
         std.sys.write_text("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "bin")?
         assert discover_chrome_binary(.None)
             == .Ok("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    }
+
+    provide { std.sys.Env.Test } {
+        assert configured_chrome_binary_from_env().is_none()
+        std.sys.Env.TestControl.set("DRACUA_CHROME_BIN", "relative/bad")
+        assert configured_chrome_binary_from_env().is_none()
+        std.sys.Env.TestControl.set("DRACUA_CHROME_BIN", "/opt/local/bin/chromium")
+        assert configured_chrome_binary_from_env() == .Some("/opt/local/bin/chromium")
     }
 }
 
@@ -337,6 +379,8 @@ test "ExistingSignedIn browser launch omits mock keychain flags and reap never d
         let report = reap_browser_target(target)
         assert report.pids_killed == 1
         assert report.job_roots_cleaned == 0
+        // ExistingSignedIn teardown MUST request the bounded SIGTERM grace window before SIGKILL.
+        assert FakeLauncherBus.load().killed_graces == [SIGNED_IN_SIGTERM_GRACE_MS]
         // Signed-in user profile directory must NEVER be deleted on reap!
         assert (try std.sys.Fs.exists("/Users/me/ChromeSignedIn/Cookies")).unwrap_or(false)
     }
@@ -430,8 +474,10 @@ test "IPC browser_list requires caller authorization and never leaks another ses
         assert !anon_no_token.ok
         let .Some(env_anon2) = anon_no_token.error else { fail std.NotFound {} }
         assert env_anon2.code == .UnauthorizedCaller
+        assert env_anon2.session_id.is_none()
+        assert !std.json.encode(anon_no_token).contains(s1.session.session_id)
 
-        // (b) Wrong caller credential (and another session's credential) must be refused.
+        // (b) Wrong caller credential (and another session's credential) must be refused without leaking session_id.
         let bad_cred = dispatch_ipc(mut st, std.json.encode(IpcRequest {
             id: 12, method: "browser_list", session_label: .Some("sec-a")
             caller_token: .Some("wrong-caller-credential")
@@ -439,6 +485,8 @@ test "IPC browser_list requires caller authorization and never leaks another ses
         assert !bad_cred.ok
         let .Some(env_bad) = bad_cred.error else { fail std.NotFound {} }
         assert env_bad.code == .UnauthorizedCaller
+        assert env_bad.session_id.is_none()
+        assert !std.json.encode(bad_cred).contains(s1.session.session_id)
 
         let cross_cred = dispatch_ipc(mut st, std.json.encode(IpcRequest {
             id: 13, method: "browser_list", session_label: .Some("sec-a")
@@ -447,6 +495,8 @@ test "IPC browser_list requires caller authorization and never leaks another ses
         assert !cross_cred.ok
         let .Some(env_cross) = cross_cred.error else { fail std.NotFound {} }
         assert env_cross.code == .UnauthorizedCaller
+        assert env_cross.session_id.is_none()
+        assert !std.json.encode(cross_cred).contains(s1.session.session_id)
 
         // (c) Authorized browser_list for session A returns ONLY session A's browser target.
         let list_a = dispatch_ipc(mut st, std.json.encode(IpcRequest {
@@ -648,5 +698,276 @@ test "SessionStore.grant_browser_profile mints daemon-side ProfileGrant bound to
         assert env_exp.failure_stage == .Policy
         // Only the single valid launch should ever have reached BrowserLauncher.
         assert FakeLauncherBus.load().launches.len() == 1
+    }
+}
+
+@derive(Eq, Show)
+priv struct FakeSignalState {
+    exit_after_probes: u64 = 0
+    probes_seen: u64 = 0
+    signals: Vec<i32> = []
+}
+
+priv shareable service FakeSignalBus {
+    fn load() -> FakeSignalState;
+    fn store(st: FakeSignalState);
+}
+
+priv layer FakeSignalBus.Memory(move st: FakeSignalState): FakeSignalBus {
+    let cell: std.sync.Mutex<FakeSignalState> = std.sync.Mutex.new(move st)
+    fn load() -> FakeSignalState { cell.with { mut s => s.clone() } }
+    fn store(st: FakeSignalState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv layer FakeSignalProbe: SignalProbe needs { FakeSignalBus } {
+    fn send_signal(_pid: u64, sig: i32) -> bool {
+        let st = FakeSignalBus.load()
+        st.signals.push(sig)
+        if sig == 0 {
+            st.probes_seen += 1
+            let alive = st.probes_seen < st.exit_after_probes
+            FakeSignalBus.store(st)
+            return alive
+        }
+        FakeSignalBus.store(st)
+        true
+    }
+}
+
+test "startup_timeout_ms is capped at MAX_CHROME_STARTUP_TIMEOUT_MS and defaults cleanly" {
+    assert clamp_startup_timeout_ms(0) == DEFAULT_CHROME_STARTUP_TIMEOUT_MS
+    assert clamp_startup_timeout_ms(4_500) == 4_500
+    assert clamp_startup_timeout_ms(MAX_CHROME_STARTUP_TIMEOUT_MS) == MAX_CHROME_STARTUP_TIMEOUT_MS
+    assert clamp_startup_timeout_ms(9_999_999) == MAX_CHROME_STARTUP_TIMEOUT_MS
+
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let m = launcher_manifest("cap")
+        let now: u64 = 1_798_560_000_000
+
+        // Excessive caller timeout is clamped to 30_000 ms before reaching BrowserLauncher.
+        let cfg = BrowserOpenConfig { base_temp_dir: "/tmp", startup_timeout_ms: 600_000 }
+        let .Ok(_) = spawn_isolated_chrome(m, "s1", cfg, .None, now) else { fail std.NotFound {} }
+        assert FakeLauncherBus.load().launches[0].timeout_ms == MAX_CHROME_STARTUP_TIMEOUT_MS
+
+        // Zero timeout falls back to 10_000 ms default.
+        let cfg_zero = BrowserOpenConfig { base_temp_dir: "/tmp/z", startup_timeout_ms: 0 }
+        let .Ok(_) = spawn_isolated_chrome(m, "s1", cfg_zero, .None, now) else { fail std.NotFound {} }
+        assert FakeLauncherBus.load().launches[1].timeout_ms == DEFAULT_CHROME_STARTUP_TIMEOUT_MS
+    }
+}
+
+test "terminate_with_sigterm_grace avoids SIGKILL on clean exit and escalates after monotonic deadline" {
+    // 1. Process exits on the second liveness probe -> SIGTERM + probes only, NEVER SIGKILL.
+    provide {
+        std.sys.Clock.Test
+        FakeSignalBus.Memory(FakeSignalState { exit_after_probes: 2 })
+        FakeSignalProbe
+    } {
+        assert terminate_with_sigterm_grace(77_001, SIGNED_IN_SIGTERM_GRACE_MS)
+        let sigs = FakeSignalBus.load().signals
+        assert sigs[0] == 15
+        assert !sigs.contains(std.sys.SIGKILL)
+        assert mono_ms() < SIGNED_IN_SIGTERM_GRACE_MS
+    }
+
+    // 2. Process ignores SIGTERM past the monotonic deadline -> escalates to SIGKILL.
+    provide {
+        std.sys.Clock.Test
+        FakeSignalBus.Memory(FakeSignalState { exit_after_probes: 999 })
+        FakeSignalProbe
+    } {
+        assert terminate_with_sigterm_grace(77_002, SIGNED_IN_SIGTERM_GRACE_MS)
+        let sigs = FakeSignalBus.load().signals
+        assert sigs[0] == 15
+        assert sigs[sigs.len() - 1] == std.sys.SIGKILL
+        assert mono_ms() >= SIGNED_IN_SIGTERM_GRACE_MS
+    }
+}
+
+test "reap_pending retains failed isolated-profile cleanups and succeeds on retry" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let mgr = BrowserSessionManager.new()
+        let now: u64 = 1_798_560_000_000
+        let .Ok(target) = mgr.open_for_session(
+            launcher_manifest("retry"), "s-retry", BrowserOpenConfig { base_temp_dir: "/tmp" }, .None, now
+        ) else { fail std.NotFound {} }
+        let .Some(jr) = target.job_root.clone() else { fail std.NotFound {} }
+
+        // Place an extra file inside job_root so the first cleanup attempt leaves job_root non-empty.
+        let lock_file = "$jr/lingering.lock"
+        std.sys.write_text(lock_file, "busy")?
+
+        assert mgr.queue_session_reap("s-retry") == 1
+        let first = mgr.reap_pending()
+        assert first.pids_killed == 1
+        assert first.job_roots_cleaned == 0
+        assert first.targets_closed == 0
+        // Target MUST be retained in pending_reap rather than dropped.
+        assert mgr.pending_reap_count() == 1
+        assert (try std.sys.Fs.exists(jr)).unwrap_or(false)
+
+        // Once the lingering blocker clears, a subsequent reap_pending retries cleanup without re-killing PID.
+        std.sys.Fs.remove(lock_file)?
+        let kills_before = FakeLauncherBus.load().killed_pids.len()
+        let second = mgr.reap_pending()
+        assert second.pids_killed == 0
+        assert second.job_roots_cleaned == 1
+        assert second.targets_closed == 1
+        assert mgr.pending_reap_count() == 0
+        assert FakeLauncherBus.load().killed_pids.len() == kills_before
+        assert !(try std.sys.Fs.exists(jr)).unwrap_or(true)
+    }
+}
+
+test "idle-expired sessions proactively reap browsers on ticks and reap_all_browsers clears daemon teardown" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = launcher_store()
+
+        let short_m = dracua.core.CapabilityManifest {
+            idle_timeout_seconds: 60
+            ..launcher_manifest("idle-web")
+        }
+        let r1 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 1, method: "start", params: std.json.encode(StartParams { manifest: short_m })
+        }))
+        assert r1.ok
+        let s1: StartResult = std.json.decode(r1.result)?
+
+        let open1 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 2, method: "browser_open", session_label: .Some("idle-web")
+            caller_token: .Some(s1.caller_token.clone())
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/idle1" })
+        }))
+        assert open1.ok
+        let t1: BrowserTarget = std.json.decode(open1.result)?
+        let .Some(jr1) = t1.job_root.clone() else { fail std.NotFound {} }
+        assert st.browsers.count() == 1
+
+        // Advance past idle limit; a plain ping tick proactively reaps the expired session's browser!
+        std.sys.Clock.TestControl.advance(std.time.seconds(61))
+        let ping = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 3, method: "ping" }))
+        assert ping.ok
+        assert st.browsers.count() == 0
+        assert FakeLauncherBus.load().killed_pids.contains(t1.pid)
+        assert !(try std.sys.Fs.exists(jr1)).unwrap_or(true)
+
+        // Daemon teardown reap_all_browsers kills and cleans every remaining live browser target.
+        let r2 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 4, method: "start", params: std.json.encode(StartParams { manifest: launcher_manifest("teardown") })
+        }))
+        assert r2.ok
+        let s2: StartResult = std.json.decode(r2.result)?
+        let open2 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 5, method: "browser_open", session_label: .Some("teardown")
+            caller_token: .Some(s2.caller_token.clone())
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/td" })
+        }))
+        assert open2.ok
+        let t2: BrowserTarget = std.json.decode(open2.result)?
+        let .Some(jr2) = t2.job_root.clone() else { fail std.NotFound {} }
+
+        let report = st.reap_all_browsers()
+        assert report.targets_closed == 1
+        assert report.pids_killed == 1
+        assert report.job_roots_cleaned == 1
+        assert st.browsers.count() == 0
+        assert FakeLauncherBus.load().killed_pids.contains(t2.pid)
+        assert !(try std.sys.Fs.exists(jr2)).unwrap_or(true)
+    }
+}
+
+test "SessionStore.profile_grants are revoked on session close, idle expiry, and panic_stop" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        std.sys.Fs.make_dir_all("/Users/me/ChromeSignedIn")?
+        let st = launcher_store()
+        let now = wall_ms()
+
+        let granted_m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 300_000)
+            idle_timeout_seconds: 60
+            ..launcher_manifest("rev-close")
+        }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+
+        // 1. Revocation on session close.
+        let .Ok(s_close) = st.create_session(granted_m, "tok-close") else { fail std.NotFound {} }
+        let .Ok(gid_close) = st.grant_browser_profile(
+            s_close.session_id, "/Users/me/ChromeSignedIn", 120_000, approval
+        ) else { fail std.NotFound {} }
+        assert st.live_profile_grants() == 1
+        assert st.end_session_and_reap(s_close.session_id, "tok-close").is_ok()
+        assert st.live_profile_grants() == 0
+        assert st.open_browser(s_close.session_id, "tok-close", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some("/Users/me/ChromeSignedIn")
+            profile_grant_id: .Some(gid_close)
+        }).is_err()
+
+        // 2. Revocation on idle expiry.
+        let .Ok(s_idle) = st.create_session(
+            dracua.core.CapabilityManifest { label: "rev-idle", ..granted_m.clone() }, "tok-idle"
+        ) else { fail std.NotFound {} }
+        let .Ok(gid_idle) = st.grant_browser_profile(
+            s_idle.session_id, "/Users/me/ChromeSignedIn", 120_000, approval
+        ) else { fail std.NotFound {} }
+        assert st.live_profile_grants() == 1
+        std.sys.Clock.TestControl.advance(std.time.seconds(61))
+        let _ = st.tick_reap_idle_browsers()
+        assert st.live_profile_grants() == 0
+        assert st.open_browser(s_idle.session_id, "tok-idle", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some("/Users/me/ChromeSignedIn")
+            profile_grant_id: .Some(gid_idle)
+        }).is_err()
+
+        // 3. Revocation on panic_stop.
+        let now2 = wall_ms()
+        let .Some(approval2) = HumanApproval.record(.MenuBar, "george", now2) else { fail std.NotFound {} }
+        let .Ok(s_panic) = st.create_session(
+            dracua.core.CapabilityManifest {
+                label: "rev-panic"
+                profile_grant_expires_at_ms: .Some(now2 + 300_000)
+                ..granted_m
+            }
+            "tok-panic"
+        ) else { fail std.NotFound {} }
+        let .Ok(gid_panic) = st.grant_browser_profile(
+            s_panic.session_id, "/Users/me/ChromeSignedIn", 120_000, approval2
+        ) else { fail std.NotFound {} }
+        assert st.live_profile_grants() == 1
+        let _ = st.panic_stop_and_reap()
+        assert st.live_profile_grants() == 0
+        assert st.open_browser(s_panic.session_id, "tok-panic", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some("/Users/me/ChromeSignedIn")
+            profile_grant_id: .Some(gid_panic)
+        }).is_err()
     }
 }

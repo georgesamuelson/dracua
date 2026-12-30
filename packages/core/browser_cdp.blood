@@ -573,6 +573,12 @@ pub fn cdp_dom_identifier(backend_node_id: u64) -> str {
     "${CDP_DOM_ID_PREFIX}${backend_node_id}"
 }
 
+/// Returns `true` when `e` carries the explicit `cdp_dom:<id>` tag from a real CDP `backendDOMNodeId`.
+pub fn has_cdp_dom_tag(e: UIElement) -> bool {
+    e.element_id > 0 && !is_cdp_synthetic_node_id(e.element_id)
+        && e.ax_identifier == .Some(cdp_dom_identifier(e.element_id))
+}
+
 /// Returns `true` when `e` represents an actionable DOM node (not a synthetic fallback ID).
 pub fn is_cdp_actionable_dom_element(e: UIElement) -> bool {
     if e.element_id == 0 || is_cdp_synthetic_node_id(e.element_id) { return false }
@@ -615,7 +621,10 @@ priv fn has_sensitive_word(lower_hint: str) -> bool {
 
 priv fn is_sensitive_field_node(node: CdpAxNode, role: str, title: Option<str>, desc: Option<str>) -> bool {
     let lower_role = std.text.ascii_lower_str(role)
-    if lower_role == "password" || lower_role == "passwordtext" { return true }
+    if lower_role == "password" || lower_role == "passwordtext" || lower_role == "axsecuretextfield"
+        || lower_role == "securetextfield" {
+        return true
+    }
     for prop in node.properties {
         let pname = std.text.ascii_lower_str(prop.name)
         let pval = std.text.ascii_lower_str(ax_str(.Some(prop.value.clone())) ?? "")
@@ -666,6 +675,8 @@ pub fn parse_cdp_ax_tree(
     let depths = Map.new<str, u64>()
     let id_map = Map.new<str, u64>()
     let dom_backed = Map.new<str, bool>()
+    let parent_of = Map.new<str, str>()
+    let direct_sensitive = Map.new<str, bool>()
     let next_fallback: u64 = CDP_SYNTHETIC_NODE_ID_MIN
 
     for node in raw.nodes {
@@ -684,12 +695,41 @@ pub fn parse_cdp_ax_tree(
         }
         id_map.insert(node.nodeId.clone(), eid)
         dom_backed.insert(node.nodeId.clone(), has_dom_id)
-        let d: u64 = if node.parentId is .Some(pid) {
-            (depths.lookup(pid) ?? 0) + 1
-        } else {
-            0
+        if node.parentId is .Some(pid) {
+            if !pid.is_empty() { parent_of.insert(node.nodeId.clone(), pid.clone()) }
+        }
+        for cid in node.childIds {
+            if !cid.is_empty() && !parent_of.contains(cid) {
+                parent_of.insert(cid.clone(), node.nodeId.clone())
+            }
+        }
+        let n_role = ax_str(node.role.clone()) ?? "unknown"
+        let n_title = ax_str(node.name.clone())
+        let n_desc = ax_str(node.description.clone())
+        direct_sensitive.insert(
+            node.nodeId.clone()
+            is_sensitive_field_node(node.clone(), n_role, n_title, n_desc)
+        )
+    }
+
+    // Compute tree depth and propagate `within_sensitive` down every parent->child chain
+    // (including across ignored wrapper nodes and out-of-order node arrays) with cycle protection.
+    let ancestor_sensitive = Map.new<str, bool>()
+    let max_hops = raw.nodes.len()
+    for node in raw.nodes {
+        let cur = node.nodeId.clone()
+        let d: u64 = 0
+        let inherited = false
+        let hops: u64 = 0
+        while hops < max_hops {
+            let .Some(pid) = parent_of.lookup(cur) else { break }
+            d += 1
+            if (direct_sensitive.lookup(pid) ?? false) { inherited = true }
+            cur = pid.clone()
+            hops += 1
         }
         depths.insert(node.nodeId.clone(), d)
+        ancestor_sensitive.insert(node.nodeId.clone(), inherited)
     }
 
     let elements: Vec<UIElement> = []
@@ -731,7 +771,11 @@ pub fn parse_cdp_ax_tree(
         let raw_val = ax_str(node.value.clone())
         let eid = id_map.lookup(node.nodeId) ?? (CDP_SYNTHETIC_NODE_ID_MIN + visited)
         let has_dom_id = dom_backed.lookup(node.nodeId) ?? false
-        let parent_eid: Option<u64> = if node.parentId is .Some(pid) { id_map.lookup(pid) } else { .None }
+        let parent_eid: Option<u64> = if parent_of.lookup(node.nodeId) is .Some(pid) {
+            id_map.lookup(pid)
+        } else {
+            .None
+        }
 
         let enabled: Option<bool> = .Some(true)
         let focused: Option<bool> = .None
@@ -757,12 +801,25 @@ pub fn parse_cdp_ax_tree(
             }
         }
 
-        let sensitive = is_sensitive_field_node(node.clone(), role, raw_title, raw_desc)
-        let final_title: Option<str> = if raw_title is .Some(t) { .Some(redact_text(t, secrets)) } else { .None }
-        let final_desc: Option<str> = if raw_desc is .Some(s) { .Some(redact_text(s, secrets)) } else { .None }
+        let self_sensitive = direct_sensitive.lookup(node.nodeId) ?? false
+        let within_sensitive = ancestor_sensitive.lookup(node.nodeId) ?? false
+        let final_title: Option<str> = if within_sensitive {
+            if raw_title.is_some() { .Some(REDACTED) } else { .None }
+        } else if raw_title is .Some(t) {
+            .Some(redact_text(t, secrets))
+        } else {
+            .None
+        }
+        let final_desc: Option<str> = if within_sensitive {
+            if raw_desc.is_some() { .Some(REDACTED) } else { .None }
+        } else if raw_desc is .Some(s) {
+            .Some(redact_text(s, secrets))
+        } else {
+            .None
+        }
         let final_val: Option<str> = .None
         let val_redacted: Option<bool> = .None
-        if sensitive {
+        if self_sensitive || within_sensitive {
             final_val = .Some(REDACTED)
             val_redacted = .Some(true)
         } else if raw_val is .Some(v) {

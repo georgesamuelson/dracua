@@ -715,3 +715,110 @@ test "CDP AX tree redacts sensitive fields, session secrets, and reports depth t
         }
     }
 }
+
+test "parse_cdp_ax_tree propagates within_sensitive to redact all descendant StaticText and InlineTextBox nodes" {
+    let raw = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Login\"},\"childIds\":[\"2\",\"5\",\"8\",\"10\"],\"backendDOMNodeId\":700},"
+        "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Account Password\"},\"value\":{\"type\":\"string\",\"value\":\"pw-top-99\"},\"properties\":[{\"name\":\"type\",\"value\":{\"type\":\"string\",\"value\":\"password\"}}],\"childIds\":[\"3\"],\"backendDOMNodeId\":701},"
+        "{\"nodeId\":\"3\",\"parentId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"GenericContainer\"},\"childIds\":[\"4\"],\"backendDOMNodeId\":702},"
+        "{\"nodeId\":\"4\",\"parentId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"pw-top-99\"},\"value\":{\"type\":\"string\",\"value\":\"pw-top-99\"},\"backendDOMNodeId\":703},"
+        "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"AXSecureTextField\"},\"name\":{\"type\":\"computedString\",\"value\":\"Passcode\"},\"childIds\":[\"6\"],\"backendDOMNodeId\":704},"
+        "{\"nodeId\":\"6\",\"parentId\":\"5\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"482910\"},\"childIds\":[\"7\"],\"backendDOMNodeId\":705},"
+        "{\"nodeId\":\"7\",\"parentId\":\"6\",\"role\":{\"type\":\"role\",\"value\":\"InlineTextBox\"},\"name\":{\"type\":\"computedString\",\"value\":\"482910\"},\"backendDOMNodeId\":706},"
+        "{\"nodeId\":\"8\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Card CVV\"},\"childIds\":[\"9\"],\"backendDOMNodeId\":707},"
+        "{\"nodeId\":\"9\",\"parentId\":\"8\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"739\"},\"backendDOMNodeId\":708},"
+        "{\"nodeId\":\"10\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Display Name\"},\"value\":{\"type\":\"string\",\"value\":\"Alice\"},\"childIds\":[\"11\"],\"backendDOMNodeId\":709},"
+        "{\"nodeId\":\"11\",\"parentId\":\"10\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"Alice\"},\"backendDOMNodeId\":710}"
+        "]}"
+    ], "")
+
+    let .Ok(tree) = parse_cdp_ax_tree(raw, SnapshotOptions {}.budget(), []) else { fail std.NotFound {} }
+    let encoded = std.json.encode(tree.elements)
+    assert !encoded.contains("pw-top-99")
+    assert !encoded.contains("482910")
+    assert !encoded.contains("739")
+    // Non-sensitive sibling field and its StaticText remain intact.
+    assert encoded.contains("Alice")
+
+    for e in tree.elements {
+        // Parent sensitive field keeps its label so the agent knows which field it is, while value is redacted.
+        if e.element_id == 701 {
+            assert e.title == .Some("Account Password")
+            assert e.value == .Some(REDACTED)
+            assert e.value_redacted == .Some(true)
+        }
+        // Descendant StaticText and InlineTextBox nodes under sensitive fields must have text and value redacted.
+        if e.element_id == 703 || e.element_id == 705 || e.element_id == 706 || e.element_id == 708 {
+            assert e.title == .Some(REDACTED)
+            assert e.value == .Some(REDACTED)
+            assert e.value_redacted == .Some(true)
+        }
+        if e.element_id == 710 {
+            assert e.title == .Some("Alice")
+            assert e.value_redacted.is_none()
+        }
+    }
+}
+
+test "Rung 3 allows valid raw CDP backendDOMNodeId overlapping desktop AX ID while refusing desktop-only AX IDs" {
+    // Desktop AX has element_id 3 ("Back") and 4 ("Reload").
+    // CDP DOM has a legitimate backendDOMNodeId 3 ("Next", tagged cdp_dom:3), and does NOT have node 4.
+    let before_ax = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Next\"},\"backendDOMNodeId\":3}"
+        "]}"
+    ], "")
+    let after_ax = before_ax.replace("\"value\":\"Next\"", "\"value\":\"Opened\"")
+    let bus = FakeCdpState { ax_json: before_ax, next_ax_json: .Some(after_ax) }
+
+    provide {
+        FakeDesktop.Memory(cdp_distinct_world())
+        FakeCdpBus.Memory(bus)
+        Ticker.Fake
+        Accessibility.Fake
+        Windows.Fake
+        Input.Fake
+        Capture.Fake
+        Displays.Fake
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1", [])
+    } {
+        let r = TokenRegistry.new(cdp_test_key())
+        let ctx = SessionContext {
+            session_label: "web", session_id: "s1", manifest: cdp_manifest("web"), last_activity_mono_ms: 5_000
+        }
+        let target = TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }
+
+        // 1. Raw CDP backendDOMNodeId 3 (no element_token) succeeds on Rung 3 despite desktop AX ID 3 overlap.
+        let .Ok(snap1) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let ok_dom = execute_step(
+            mut r, mut ctx, .Some(snap1.view_id.clone()), ActionStep { op: .Click, element_id: .Some(3) }
+        )
+        assert ok_dom.outcome == .Confirmed
+        assert ok_dom.rung_used == .BrowserCdp
+        assert ok_dom.route == .Some(.CdpInput)
+
+        // 2. Desktop AX-only ID 4 (absent from CDP page_before) is still refused cleanly.
+        let calls_before = FakeCdpBus.load().calls.len()
+        let .Ok(snap2) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let ax_only = execute_step(
+            mut r, mut ctx, .Some(snap2.view_id.clone()), ActionStep { op: .Click, element_id: .Some(4) }
+        )
+        assert ax_only.outcome == .Refused
+        assert ax_only.refusal_code == .Some(.StaleElementToken)
+        let calls_after = FakeCdpBus.load().calls
+        for i in calls_before..calls_after.len() {
+            assert !calls_after[i].contains("DOM.getBoxModel")
+            assert !calls_after[i].contains("Input.")
+        }
+
+        // 3. Synthetic ID (>= 900_000_000) is still refused cleanly.
+        let .Ok(snap3) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let synth = execute_step(
+            mut r, mut ctx, .Some(snap3.view_id.clone()), ActionStep { op: .Click, element_id: .Some(900_000_001) }
+        )
+        assert synth.outcome == .Refused
+        assert synth.refusal_code == .Some(.UnsupportedAction)
+    }
+}

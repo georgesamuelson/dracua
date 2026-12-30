@@ -369,23 +369,220 @@ priv fn dispatch_apps(
     .Err(RpcFault { code: INVALID_PARAMS, message: "unknown apps action" })
 }
 
-priv fn dispatch_browser(label: str, action: str, args: std.json.Value) -> Result<str, RpcFault> {
+priv fn dispatch_browser(
+    cfg: McpServerConfig,
+    mut store: dracua.daemon.SessionStore,
+    label: str,
+    action: str,
+    args: std.json.Value
+) -> Result<str, RpcFault> needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
     let valid = action == "open" || action == "tabs" || action == "navigate" || action == "dom_snapshot" ||
         action == "click" || action == "type" || action == "select" || action == "pointer" ||
         action == "eval_readonly" || action == "screenshot" || action == "close"
     if !valid {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "unknown browser action" })
     }
-    let .Ok(strategy) = opt_str_field(args, "profile_strategy") else {
-        return .Err(RpcFault { code: INVALID_PARAMS, message: "profile_strategy must be a string" })
+
+    let .Ok(target_id) = opt_str_field(args, "target_id") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "target_id must be a string" })
     }
-    let .Ok(grant) = opt_str_field(args, "profile_grant_id") else {
-        return .Err(RpcFault { code: INVALID_PARAMS, message: "profile_grant_id must be a string" })
+    let .Ok(tab_id) = opt_str_field(args, "tab_id") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "tab_id must be a string" })
     }
-    if strategy == .Some("existing_profile_granted") && grant.is_none() {
-        return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
+
+    if action == "open" {
+        let .Ok(strategy) = opt_str_field(args, "profile_strategy") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "profile_strategy must be a string" })
+        }
+        let .Ok(profile_name) = opt_str_field(args, "profile_name") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "profile_name must be a string" })
+        }
+        let .Ok(grant) = opt_str_field(args, "profile_grant_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "profile_grant_id must be a string" })
+        }
+        let .Ok(allow_launch) = opt_bool_field(args, "allow_launch") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "allow_launch must be a boolean" })
+        }
+        let .Ok(headless) = opt_bool_field(args, "headless") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "headless must be a boolean" })
+        }
+        let .Ok(mute_audio) = opt_bool_field(args, "mute_audio") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "mute_audio must be a boolean" })
+        }
+        let .Ok(url) = opt_str_field(args, "url") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "url must be a string" })
+        }
+        if strategy is .Some(s) {
+            if s != "isolated_new" && s != "isolated_named" && s != "existing_profile_granted" {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: "unknown profile_strategy" })
+            }
+        }
+        if strategy == .Some("existing_profile_granted") && grant.is_none() {
+            return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
+        }
+        let is_existing = strategy == .Some("existing_profile_granted")
+        if !is_existing && (headless == .Some(false) || mute_audio == .Some(false)) {
+            return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
+        }
+        if allow_launch == .Some(false) {
+            let list_req = dracua.daemon.IpcRequest {
+                id: 1
+                method: "browser_list"
+                session_label: .Some(label.clone())
+                caller_token: .Some(cfg.caller_token.clone())
+            }
+            return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, list_req), false))
+        }
+        let open_cfg = dracua.daemon.BrowserOpenConfig {
+            profile_mode: if is_existing { .ExistingSignedIn } else { .Isolated }
+            user_data_dir: if is_existing { profile_name } else { .None }
+            profile_grant_id: grant
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "browser_open"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(open_cfg)
+        }
+        let open_res = send_backend(cfg, mut store, req)
+        if url is .Some(nav_url) {
+            if !nav_url.trim().is_empty() {
+                if open_res is .Ok(resp) {
+                    if resp.ok {
+                        if (try std.json.decode<dracua.daemon.BrowserTarget>(resp.result)) is .Ok(opened) {
+                            let nav_req = dracua.daemon.IpcRequest {
+                                id: 2
+                                method: "browser_navigate"
+                                session_label: .Some(label.clone())
+                                caller_token: .Some(cfg.caller_token.clone())
+                                params: std.json.encode(dracua.daemon.BrowserNavigateParams {
+                                    target_id: .Some(opened.target_id)
+                                    url: nav_url
+                                })
+                            }
+                            let _ = send_backend(cfg, mut store, nav_req)
+                        }
+                    }
+                }
+            }
+        }
+        return .Ok(ipc_to_tool_result(open_res, false))
     }
-    .Ok(tool_refusal(.BrowserCdpUnavailable, .Dispatch, label))
+
+    if action == "close" {
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "browser_close"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.BrowserCloseParams { target_id: target_id })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+
+    if action == "tabs" {
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "browser_tabs"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.BrowserTabsParams { target_id: target_id })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+
+    if action == "navigate" {
+        let .Ok(maybe_url) = opt_str_field(args, "url") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "url must be a string" })
+        }
+        let .Some(url) = maybe_url else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "navigate requires url" })
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "browser_navigate"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.BrowserNavigateParams {
+                target_id: target_id, tab_id: tab_id, url: url
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+
+    if action == "dom_snapshot" {
+        let .Ok(depth) = opt_u64_field(args, "depth") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "depth must be a whole number" })
+        }
+        let .Ok(snapshot_format) = opt_str_field(args, "snapshot_format") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "snapshot_format must be a string" })
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "browser_snapshot"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.BrowserSnapshotParams {
+                target_id: target_id, tab_id: tab_id, depth: depth, snapshot_format: snapshot_format
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+
+    // Remaining actions: click, type, select, pointer, eval_readonly, screenshot.
+    let .Ok(element_ref) = opt_str_field(args, "element_ref") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "element_ref must be a string" })
+    }
+    let .Ok(text) = opt_str_field(args, "text") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "text must be a string" })
+    }
+    let .Ok(value) = opt_str_field(args, "value") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "value must be a string" })
+    }
+    let .Ok(secret) = opt_bool_field(args, "secret") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "secret must be a boolean" })
+    }
+    let .Ok(secret_ref) = opt_str_field(args, "secret_ref") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "secret_ref must be a string" })
+    }
+    if secret_ref.is_some() {
+        return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
+    }
+    let .Ok(expression) = opt_str_field(args, "expression") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "expression must be a string" })
+    }
+    let .Ok(screenshot_format) = opt_str_field(args, "screenshot_format") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "screenshot_format must be a string" })
+    }
+    let .Ok(screenshot_quality) = opt_u64_field(args, "screenshot_quality") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "screenshot_quality must be a whole number" })
+    }
+
+    let req = dracua.daemon.IpcRequest {
+        id: 1
+        method: "browser_act"
+        session_label: .Some(label.clone())
+        caller_token: .Some(cfg.caller_token.clone())
+        params: std.json.encode(dracua.daemon.BrowserActParams {
+            target_id: target_id
+            tab_id: tab_id
+            action: action.clone()
+            element_ref: element_ref
+            text: text
+            value: value
+            secret: secret ?? false
+            expression: expression
+            screenshot_format: screenshot_format
+            screenshot_quality: screenshot_quality
+        })
+    }
+    let is_action_resp = action == "click" || action == "type" || action == "select" || action == "pointer"
+    .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), is_action_resp))
 }
 
 priv fn dispatch_computer(
@@ -540,7 +737,7 @@ priv fn handle_tools_call(
         return dispatch_apps(cfg, mut store, label, action, args)
     }
     if call.name == "browser" {
-        return dispatch_browser(label, action, args)
+        return dispatch_browser(cfg, mut store, label, action, args)
     }
     dispatch_computer(cfg, mut store, label, action, args)
 }

@@ -1,0 +1,6 @@
+query-v2 test scope=workspace
+dracua.core.parse_cdp_ax_tree propagates within_sensitive to redact all descendant StaticText and InlineTextBox nodes (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.parse_cdp_ax_tree propagates within_sensitive to redact all descendant StaticText and InlineTextBox nodes (packages/core/browser_cdp_tests.blood:738)
+
+  rerun: blood test 'dracua.core.parse_cdp_ax_tree propagates within_sensitive to redact all descendant StaticText and InlineTextBox nodes' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

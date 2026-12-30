@@ -1,0 +1,758 @@
+namespace dracua.daemon
+
+// Production Rung 3 live CDP `Browser` layers (`DaemonBrowser` and `LiveCdpBrowser`) and authenticated
+// session-scoped browser CDP operations (tabs, navigate, dom_snapshot, click, type, select, pointer,
+// eval_readonly, screenshot). Zero `ffi:`; every connection is strictly loopback-only.
+
+/// Production fail-closed `dracua.core.Browser` layer provided in `main()` in place of the macOS stub.
+/// When a session has an open browser target, `handle_act_live` binds the session's live CDP transport
+/// and `CdpBrowserLayer` for that action; any call without an open browser target fails closed here.
+pub layer DaemonBrowser: dracua.core.Browser {
+    fn send(
+        _window_id: u64,
+        _element_id: Option<u64>,
+        _action: dracua.core.InputAction
+    ) -> dracua.core.Dispatch {
+        dracua.core.Dispatch {
+            route: .CdpInput
+            delivered: .NotDelivered
+            events_sent: 0
+            refusal: .Some(.BrowserCdpUnavailable)
+        }
+    }
+
+    fn read_page(
+        _window_id: u64,
+        _budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+}
+
+/// Bridges `BrowserLauncher.cdp_send` into `dracua.core.CdpTransport`, caching the resolved
+/// loopback `/devtools/page/...` URL on first use when given a browser-level `/devtools/browser/...` URL.
+pub layer LauncherCdpTransport(
+    browser_ws_url: str,
+    preferred_tab_id: Option<str>,
+    timeout_ms: u64
+): dracua.core.CdpTransport needs { BrowserLauncher } {
+    let resolved_page: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(.None)
+
+    fn send_cdp(target_id: str, method: str, params_json: str) -> Result<str, dracua.core.RefusalCode> {
+        if target_id.is_empty() { return .Err(.BrowserEndpointMismatch) }
+        let cached = resolved_page.with { mut slot => slot.clone() }
+        let endpoint = match cached {
+            .Some(u) => u,
+            .None => {
+                let (_, _, path) = dracua.core.validate_cdp_ws_url(browser_ws_url)?
+                if path.starts_with("/devtools/page/") && preferred_tab_id.is_none() {
+                    resolved_page.with { mut slot => slot = .Some(browser_ws_url.clone()) }
+                    browser_ws_url.clone()
+                } else {
+                    match BrowserLauncher.cdp_list_targets(browser_ws_url, timeout_ms) {
+                        .Ok(pages) => {
+                            let picked: Option<str> = .None
+                            if preferred_tab_id is .Some(want) {
+                                for p in pages {
+                                    if p.id == want && p.ws_url.is_some() {
+                                        picked = p.ws_url.clone()
+                                        break
+                                    }
+                                }
+                                if picked.is_none() { return .Err(.BrowserEndpointMismatch) }
+                            } else {
+                                for p in pages {
+                                    if p.ws_url.is_some() {
+                                        picked = p.ws_url.clone()
+                                        break
+                                    }
+                                }
+                            }
+                            let .Some(page_url) = picked else { return .Err(.BrowserCdpUnavailable) }
+                            resolved_page.with { mut slot => slot = .Some(page_url.clone()) }
+                            page_url
+                        }
+                        .Err(_) => browser_ws_url.clone(),
+                    }
+                }
+            }
+        }
+        BrowserLauncher.cdp_send(endpoint, preferred_tab_id, method, params_json, timeout_ms)
+    }
+}
+
+priv struct LiveBrowserDomCache {
+    populated: bool = false
+    ids: Vec<u64> = []
+}
+
+/// Standalone production `dracua.core.Browser` layer combining `BrowserTarget`, page-target
+/// resolution via `LauncherCdpTransport` (backed by `LiveBrowserLauncher` -> `LoopbackCdpTransport`),
+/// and `dracua.core.CdpBrowserLayer` with session-registered redacted values.
+/// Fails closed cleanly with `BrowserCdpUnavailable` when `target` is `.None`.
+pub layer LiveCdpBrowser(
+    target: Option<BrowserTarget>,
+    preferred_tab_id: Option<str>,
+    timeout_ms: u64,
+    secrets: Vec<std.Redacted<str>>
+): dracua.core.Browser needs { BrowserLauncher } {
+    let cache: std.sync.Mutex<LiveBrowserDomCache> = std.sync.Mutex.new(LiveBrowserDomCache {})
+
+    fn read_page(
+        window_id: u64,
+        budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        let .Some(bt) = target else { return .Err(.BrowserCdpUnavailable) }
+        let tree = provide { LauncherCdpTransport(bt.ws_url, preferred_tab_id, timeout_ms) } {
+            provide { dracua.core.CdpBrowserLayer(bt.target_id.clone(), secrets.clone()) } {
+                dracua.core.Browser.read_page(window_id, budget)
+            }
+        }?
+        let valid_ids: Vec<u64> = []
+        for e in tree.elements {
+            if dracua.core.is_cdp_actionable_dom_element(e) { valid_ids.push(e.element_id) }
+        }
+        cache.with { mut c =>
+            c.populated = true
+            c.ids = valid_ids.clone()
+        }
+        .Ok(tree)
+    }
+
+    fn send(
+        window_id: u64,
+        element_id: Option<u64>,
+        action: dracua.core.InputAction
+    ) -> dracua.core.Dispatch {
+        let .Some(bt) = target else {
+            return dracua.core.Dispatch {
+                route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(.BrowserCdpUnavailable)
+            }
+        }
+        if element_id is .Some(bid) {
+            if bid == 0 || dracua.core.is_cdp_synthetic_node_id(bid) {
+                return dracua.core.Dispatch {
+                    route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(.UnsupportedAction)
+                }
+            }
+            let allowed = cache.with { mut c => !c.populated || c.ids.contains(bid) }
+            if !allowed {
+                return dracua.core.Dispatch {
+                    route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(.UnsupportedAction)
+                }
+            }
+        }
+        provide { LauncherCdpTransport(bt.ws_url, preferred_tab_id, timeout_ms) } {
+            provide { dracua.core.CdpBrowserLayer(bt.target_id.clone(), secrets.clone()) } {
+                dracua.core.Browser.send(window_id, element_id, action)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Browser RPC Param & Result Types
+
+/// Optional parameters for `browser_close`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserCloseParams {
+    @std.Json(omit_empty) pub target_id: Option<str> = .None
+}
+
+/// Optional parameters for `browser_tabs`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserTabsParams {
+    @std.Json(omit_empty) pub target_id: Option<str> = .None
+}
+
+/// One discovered page tab returned by `browser_tabs`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserTabInfo {
+    pub target_id: str
+    pub tab_id: str
+    pub title: str
+    pub url: str
+}
+
+/// Parameters for `browser_navigate`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserNavigateParams {
+    @std.Json(omit_empty) pub target_id: Option<str> = .None
+    @std.Json(omit_empty) pub tab_id: Option<str> = .None
+    pub url: str
+}
+
+/// Result of `browser_navigate`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserNavigateResult {
+    pub session_label: str
+    pub session_id: str
+    pub target_id: str
+    pub url: str
+    @std.Json(omit_empty) pub frame_id: Option<str> = .None
+}
+
+/// Parameters for `browser_snapshot`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserSnapshotParams {
+    @std.Json(omit_empty) pub target_id: Option<str> = .None
+    @std.Json(omit_empty) pub tab_id: Option<str> = .None
+    @std.Json(omit_empty) pub depth: Option<u64> = .None
+    @std.Json(omit_empty) pub snapshot_format: Option<str> = .None
+}
+
+/// Redacted CDP DOM/ARIA snapshot returned by `browser_snapshot`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserSnapshotResult {
+    pub session_label: str
+    pub session_id: str
+    pub target_id: str
+    pub revision: u64
+    pub elements: Vec<dracua.core.UIElement>
+    pub truncated: bool
+    @std.Json(omit_empty) pub truncation_reason: Option<dracua.core.TruncationReason> = .None
+    @std.Json(omit_empty) pub focus_element_id: Option<u64> = .None
+}
+
+/// Parameters for `browser_act` (`click`, `type`, `select`, `pointer`, `eval_readonly`, `screenshot`).
+@derive(Eq, Show, std.Json)
+pub struct BrowserActParams {
+    @std.Json(omit_empty) pub target_id: Option<str> = .None
+    @std.Json(omit_empty) pub tab_id: Option<str> = .None
+    pub action: str
+    @std.Json(omit_empty) pub element_ref: Option<str> = .None
+    @std.Json(omit_empty) pub text: Option<str> = .None
+    @std.Json(omit_empty) pub value: Option<str> = .None
+    pub secret: bool = false
+    @std.Json(omit_empty) pub expression: Option<str> = .None
+    @std.Json(omit_empty) pub screenshot_format: Option<str> = .None
+    @std.Json(omit_empty) pub screenshot_quality: Option<u64> = .None
+}
+
+/// Result of `browser_act` with `action: "eval_readonly"`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserEvalResult {
+    pub session_label: str
+    pub session_id: str
+    pub target_id: str
+    pub value: str
+    pub redacted: bool = false
+}
+
+/// Result of `browser_act` with `action: "screenshot"`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserScreenshotResult {
+    pub session_label: str
+    pub session_id: str
+    pub target_id: str
+    pub mime_type: str
+    pub data_base64: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NavigateReplyBody {
+    @std.Json(omit_empty) frameId: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CaptureScreenshotParams {
+    format: str
+    @std.Json(omit_empty) quality: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CaptureScreenshotReply {
+    data: str = ""
+}
+
+/// Parses a caller-supplied `element_ref` (`"cdp_dom:<id>"` or `"<id>"`) into a valid non-synthetic
+/// CDP `backendDOMNodeId`.
+pub fn parse_browser_element_ref(ref_str: str) -> Result<u64, dracua.core.RefusalCode> {
+    let trimmed = ref_str.trim()
+    if trimmed.is_empty() { return .Err(.InvalidCoordinates) }
+    let digits = if trimmed.starts_with(dracua.core.CDP_DOM_ID_PREFIX) {
+        trimmed[dracua.core.CDP_DOM_ID_PREFIX.len()..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(id) = parsed else { return .Err(.InvalidCoordinates) }
+    if id == 0 || dracua.core.is_cdp_synthetic_node_id(id) {
+        return .Err(.UnsupportedAction)
+    }
+    .Ok(id)
+}
+
+priv fn cdp_action_op_for(name: str) -> Option<dracua.core.ActionOp> {
+    if name == "click" { return .Some(.Click) }
+    if name == "type" { return .Some(.Type) }
+    if name == "select" { return .Some(.Select) }
+    if name == "pointer" { return .Some(.Hover) }
+    .None
+}
+
+priv fn find_element_in_tree(tree: dracua.core.TreeRead, element_id: u64) -> Option<dracua.core.UIElement> {
+    for e in tree.elements {
+        if e.element_id == element_id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Lists discovered page tabs across an authorized session's live browser targets.
+pub fn handle_browser_tabs(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    params: BrowserTabsParams
+) -> Result<Vec<BrowserTabInfo>, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(ctx) = session_context_of(st, session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let targets = st.browsers.list_for_session(session_id)
+    if targets.is_empty() {
+        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+    }
+    let tabs: Vec<BrowserTabInfo> = []
+    let matched_any = false
+    for t in targets {
+        if params.target_id is .Some(want) {
+            if t.target_id != want { continue }
+        }
+        matched_any = true
+        let pages = match BrowserLauncher.cdp_list_targets(t.ws_url, DEFAULT_CDP_TIMEOUT_MS) {
+            .Ok(list) => list,
+            .Err(code) => { return .Err(refused(code, .Dispatch, ctx.session_label, session_id)) }
+        }
+        for p in pages {
+            tabs.push(BrowserTabInfo {
+                target_id: t.target_id.clone()
+                tab_id: p.id.clone()
+                title: ctx.redact(p.title)
+                url: ctx.redact(p.url)
+            })
+        }
+    }
+    if !matched_any {
+        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+    }
+    .Ok(tabs)
+}
+
+/// Navigates an authorized session's live browser target to `params.url` over CDP `Page.navigate`.
+pub fn handle_browser_navigate(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    params: BrowserNavigateParams
+) -> Result<BrowserNavigateResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(ctx) = session_context_of(st, session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let url = params.url.trim()
+    if url.is_empty() {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+    if dracua.core.rung_number(ctx.manifest.rung_ceiling) < 3 {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+    let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
+        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+    }
+    let cmd = dracua.core.cdp_page_navigate(1, url)
+    let reply_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+        dracua.core.CdpTransport.send_cdp(target.target_id, cmd.method, cmd.params)
+    }
+    let raw = match reply_res {
+        .Ok(r) => r,
+        .Err(code) => { return .Err(refused(code, .Dispatch, ctx.session_label, session_id)) }
+    }
+    let frame_id: Option<str> = match try std.json.decode<NavigateReplyBody>(raw) {
+        .Ok(body) => body.frameId,
+        .Err(_) => .None,
+    }
+    .Ok(BrowserNavigateResult {
+        session_label: ctx.session_label.clone()
+        session_id: session_id.clone()
+        target_id: target.target_id.clone()
+        url: ctx.redact(url)
+        frame_id: frame_id
+    })
+}
+
+/// Takes a redacted CDP AX/DOM snapshot from an authorized session's live browser target.
+pub fn handle_browser_snapshot(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    params: BrowserSnapshotParams
+) -> Result<BrowserSnapshotResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(ctx) = session_context_of(st, session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
+        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+    }
+    let base_budget = dracua.core.SnapshotOptions {}.budget()
+    let depth = match params.depth {
+        .Some(d) => std.num.clamp(d, 1, 64),
+        .None => base_budget.depth_budget,
+    }
+    let budget = dracua.core.SnapshotBudget { depth_budget: depth, ..base_budget }
+    let read_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+        provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } {
+            dracua.core.Browser.read_page(1, budget)
+        }
+    }
+    let tree = match read_res {
+        .Ok(t) => ctx.redact_tree(t),
+        .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) }
+    }
+    .Ok(BrowserSnapshotResult {
+        session_label: ctx.session_label.clone()
+        session_id: session_id.clone()
+        target_id: target.target_id.clone()
+        revision: tree.revision
+        elements: tree.elements
+        truncated: tree.truncated
+        truncation_reason: tree.truncation_reason
+        focus_element_id: tree.focus_element_id
+    })
+}
+
+/// Executes one CDP browser action (`click`, `type`, `select`, `pointer`, `eval_readonly`, or `screenshot`)
+/// for an authorized session, enforcing rate limits, secret redaction, destructive checks, and honest
+/// `DomDiff` readback outcomes. Returns the JSON-encoded response body.
+pub fn handle_browser_act(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    params: BrowserActParams
+) -> Result<str, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(ctx) = session_context_of(st, session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let start_mono = mono_ms()
+    let start_wall = wall_ms()
+
+    if params.secret {
+        let raw_val = params.text ?? params.value ?? ""
+        ctx.remember_secret(raw_val)
+        update_session_context_of(mut st, session_id, ctx, start_wall)
+    }
+
+    if dracua.core.rung_number(ctx.manifest.rung_ceiling) < 3 {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+    let usage = ctx.usage(start_mono)
+    if usage.actions_last_minute >= ctx.manifest.max_actions_per_minute {
+        return .Err(refused(.RateLimitExceeded, .Policy, ctx.session_label, session_id))
+    }
+
+    let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
+        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+    }
+
+    if params.action == "eval_readonly" {
+        let .Some(expr) = params.expression else {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        if expr.trim().is_empty() || expr.len() > 4_096 {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        let cmd = dracua.core.cdp_runtime_evaluate_readonly(1, expr)
+        let eval_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+            dracua.core.CdpTransport.send_cdp(target.target_id, cmd.method, cmd.params)
+        }
+        let raw = match eval_res {
+            .Ok(r) => r,
+            .Err(code) => { return .Err(refused(code, .Dispatch, ctx.session_label, session_id)) }
+        }
+        let clean = ctx.redact(raw)
+        return .Ok(std.json.encode(BrowserEvalResult {
+            session_label: ctx.session_label.clone()
+            session_id: session_id.clone()
+            target_id: target.target_id.clone()
+            value: clean.clone()
+            redacted: clean != raw
+        }))
+    }
+
+    if params.action == "screenshot" {
+        let fmt = params.screenshot_format ?? "jpeg"
+        if fmt != "jpeg" && fmt != "webp" && fmt != "png" {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        let quality: Option<u64> = if fmt == "png" {
+            .None
+        } else {
+            .Some(std.num.clamp(params.screenshot_quality ?? 80, 1, 95))
+        }
+        let cap_params = std.json.encode(CaptureScreenshotParams { format: fmt.clone(), quality: quality })
+        let cap_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+            dracua.core.CdpTransport.send_cdp(target.target_id, "Page.captureScreenshot", cap_params)
+        }
+        let raw = match cap_res {
+            .Ok(r) => r,
+            .Err(_) => { return .Err(refused(.CaptureUnavailable, .Readback, ctx.session_label, session_id)) }
+        }
+        let .Ok(body) = try std.json.decode<CaptureScreenshotReply>(raw) else {
+            return .Err(refused(.CaptureUnavailable, .Readback, ctx.session_label, session_id))
+        }
+        if body.data.is_empty() {
+            return .Err(refused(.CaptureUnavailable, .Readback, ctx.session_label, session_id))
+        }
+        return .Ok(std.json.encode(BrowserScreenshotResult {
+            session_label: ctx.session_label.clone()
+            session_id: session_id.clone()
+            target_id: target.target_id.clone()
+            mime_type: "image/$fmt"
+            data_base64: body.data
+        }))
+    }
+
+    let .Some(op) = cdp_action_op_for(params.action) else {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+
+    let elem_id: Option<u64> = match params.element_ref {
+        .Some(er) => match parse_browser_element_ref(er) {
+            .Ok(id) => .Some(id),
+            .Err(code) => { return .Err(refused(code, .Token, ctx.session_label, session_id)) }
+        },
+        .None => .None,
+    }
+    if (op == .Click || op == .Select || op == .Hover) && elem_id.is_none() {
+        return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
+    }
+    let input = dracua.core.InputAction { op: op }
+    if op == .Type {
+        let .Some(txt) = (if params.text.is_some() { params.text.clone() } else { params.value.clone() }) else {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        input.text = txt
+    }
+
+    let budget = dracua.core.SnapshotOptions {}.budget()
+    let outcome_json = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+        provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } {
+            let before = match dracua.core.Browser.read_page(1, budget) {
+                .Ok(t) => ctx.redact_tree(t),
+                .Err(code) => {
+                    let base = dracua.core.ResponseBase {
+                        session_label: ctx.session_label.clone()
+                        session_id: session_id.clone()
+                        rung_used: .BrowserCdp
+                        duration_ms: mono_ms().saturating_sub(start_mono)
+                        redacted: params.secret
+                        surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_refused(
+                        base, code, .Dispatch, dracua.core.refusal_hint(code, ctx.session_label)
+                    )))
+                }
+            }
+            if elem_id is .Some(bid) {
+                let .Some(found) = find_element_in_tree(before, bid) else {
+                    let base = dracua.core.ResponseBase {
+                        session_label: ctx.session_label.clone()
+                        session_id: session_id.clone()
+                        rung_used: .BrowserCdp
+                        duration_ms: mono_ms().saturating_sub(start_mono)
+                        redacted: params.secret
+                        surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_refused(
+                        base, .StaleElementToken, .Token
+                        dracua.core.refusal_hint(.StaleElementToken, ctx.session_label)
+                    )))
+                }
+                if !dracua.core.is_cdp_actionable_dom_element(found) {
+                    let base = dracua.core.ResponseBase {
+                        session_label: ctx.session_label.clone()
+                        session_id: session_id.clone()
+                        rung_used: .BrowserCdp
+                        duration_ms: mono_ms().saturating_sub(start_mono)
+                        redacted: params.secret
+                        surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_refused(
+                        base, .UnsupportedAction, .Token
+                        dracua.core.refusal_hint(.UnsupportedAction, ctx.session_label)
+                    )))
+                }
+                if (op == .Click || op == .Select)
+                    && dracua.core.label_is_destructive("${found.title ?? ""} ${found.description ?? ""}") {
+                    let base = dracua.core.ResponseBase {
+                        session_label: ctx.session_label.clone()
+                        session_id: session_id.clone()
+                        rung_used: .BrowserCdp
+                        duration_ms: mono_ms().saturating_sub(start_mono)
+                        redacted: params.secret
+                        surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_refused(
+                        base, .DestructiveConfirmationRequired, .Policy
+                        dracua.core.refusal_hint(.DestructiveConfirmationRequired, ctx.session_label)
+                    )))
+                }
+            }
+
+            let dispatch_start = wall_ms()
+            ctx.record_action(mono_ms())
+            let disp = dracua.core.Browser.send(1, elem_id, input)
+            let dispatch_end = wall_ms()
+            update_session_context_of(mut st, session_id, ctx, dispatch_end)
+
+            let receipt = dracua.core.DeliveryReceipt {
+                route: disp.route
+                delivered: disp.delivered
+                events_sent: .Some(disp.events_sent)
+                activation_detected: .Some(false)
+                pointer_moved: .Some(false)
+                restored_frontmost: .Some(false)
+                user_interference: .Some(false)
+                dispatch_started_at_ms: .Some(dispatch_start)
+                dispatch_completed_at_ms: .Some(dispatch_end)
+            }
+            let base = dracua.core.ResponseBase {
+                session_label: ctx.session_label.clone()
+                session_id: session_id.clone()
+                rung_used: .BrowserCdp
+                route: .Some(.CdpInput)
+                duration_ms: mono_ms().saturating_sub(start_mono)
+                redacted: params.secret
+                surface_kind: .Some(.Chromium)
+            }
+
+            if disp.delivered == .NotDelivered && disp.events_sent == 0 {
+                let code = disp.refusal ?? .BrowserCdpUnavailable
+                return .Ok(std.json.encode(dracua.core.make_refused(
+                    base, code, .Dispatch, dracua.core.refusal_hint(code, ctx.session_label)
+                )))
+            }
+            if disp.delivered == .Unknown {
+                let ev = dracua.core.Evidence {
+                    kind: .DispatchOnly, trustworthy: false, changed: false, surface_kind: .Some(.Chromium)
+                }
+                return .Ok(std.json.encode(dracua.core.make_unverifiable(
+                    base, ev, .Some(receipt)
+                    dracua.core.unverified_hint("The CDP connection dropped during dispatch.", ctx.session_label)
+                )))
+            }
+
+            let after1 = match dracua.core.Browser.read_page(1, budget) {
+                .Ok(t) => ctx.redact_tree(t),
+                .Err(_) => {
+                    let ev = dracua.core.Evidence {
+                        kind: .DomDiff, trustworthy: false, changed: false, surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_unverifiable(
+                        base, ev, .Some(receipt)
+                        dracua.core.unverified_hint("The page could not be read back after dispatch.", ctx.session_label)
+                    )))
+                }
+            }
+            let changed = after1.revision != before.revision
+            if changed {
+                let ev = dracua.core.Evidence {
+                    kind: .DomDiff
+                    trustworthy: true
+                    changed: true
+                    checked_at_ms: .Some(wall_ms())
+                    stable_samples: .Some(1)
+                    surface_kind: .Some(.Chromium)
+                }
+                let fallback = dracua.core.make_unverifiable(
+                    base, ev, .Some(receipt)
+                    dracua.core.unverified_hint("Could not confirm the DOM change.", ctx.session_label)
+                )
+                return .Ok(std.json.encode(
+                    (try dracua.core.make_confirmed(base, ev, .Some(receipt), .None)).unwrap_or(fallback)
+                ))
+            }
+
+            let after2 = match dracua.core.Browser.read_page(1, budget) {
+                .Ok(t) => ctx.redact_tree(t),
+                .Err(_) => {
+                    let ev = dracua.core.Evidence {
+                        kind: .DomDiff, trustworthy: false, changed: false, surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_unverifiable(
+                        base, ev, .Some(receipt)
+                        dracua.core.unverified_hint("The second page read failed after dispatch.", ctx.session_label)
+                    )))
+                }
+            }
+            if after2.revision != before.revision {
+                let ev = dracua.core.Evidence {
+                    kind: .DomDiff
+                    trustworthy: true
+                    changed: true
+                    checked_at_ms: .Some(wall_ms())
+                    stable_samples: .Some(2)
+                    surface_kind: .Some(.Chromium)
+                }
+                let fallback = dracua.core.make_unverifiable(
+                    base, ev, .Some(receipt)
+                    dracua.core.unverified_hint("Could not confirm the DOM change.", ctx.session_label)
+                )
+                return .Ok(std.json.encode(
+                    (try dracua.core.make_confirmed(base, ev, .Some(receipt), .None)).unwrap_or(fallback)
+                ))
+            }
+            let stable_noop = after2.revision == after1.revision && !after2.truncated && !after2.elements.is_empty()
+            if stable_noop {
+                let ev = dracua.core.Evidence {
+                    kind: .DomDiff
+                    trustworthy: true
+                    changed: false
+                    checked_at_ms: .Some(wall_ms())
+                    stable_samples: .Some(2)
+                    surface_kind: .Some(.Chromium)
+                }
+                let fallback = dracua.core.make_unverifiable(
+                    base, ev, .Some(receipt)
+                    dracua.core.unverified_hint("The page did not show a change.", ctx.session_label)
+                )
+                return .Ok(std.json.encode(
+                    (try dracua.core.make_suspected_noop(
+                        base, ev, receipt
+                        dracua.core.noop_hint("The browser action was sent, and two reads show no DOM change.", ctx.session_label)
+                    )).unwrap_or(fallback)
+                ))
+            }
+            let ev = dracua.core.Evidence {
+                kind: .DomDiff
+                trustworthy: false
+                changed: false
+                checked_at_ms: .Some(wall_ms())
+                stable_samples: .Some(2)
+                surface_kind: .Some(.Chromium)
+            }
+            std.json.encode(dracua.core.make_unverifiable(
+                base, ev, .Some(receipt)
+                dracua.core.unverified_hint("The page was too sparse or truncated to confirm.", ctx.session_label)
+            ))
+        }
+    }
+    .Ok(outcome_json)
+}
