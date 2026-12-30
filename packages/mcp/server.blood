@@ -1,0 +1,629 @@
+namespace dracua.mcp
+
+// JSON-RPC 2.0 stdio MCP server. One JSON-RPC frame per line on stdin and stdout.
+// Never writes debug logs to stdout, never allows MCP callers to mint foreground or destructive grants,
+// and enforces session binding when launched with `--session <label>`.
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+pub const MCP_SERVER_NAME: str = "dracua"
+pub const MCP_SERVER_VERSION: str = "0.1.0-dev"
+pub const RESOURCE_NOT_FOUND: i64 = -32002
+
+/// Where the MCP server sends daemon requests. Production CLI uses `.Remote` over the local Unix socket;
+/// Tier 1 unit tests use `.Local` against an in-memory `SessionStore` and `FakeDesktop`.
+@derive(Eq, Show)
+pub enum McpTransport {
+    Local
+    Remote { socket_path: str }
+}
+
+/// Runtime configuration for one stdio MCP server instance.
+@derive(Eq, Show)
+pub struct McpServerConfig {
+    pub session_label: Option<str> = .None
+    pub caller_token: str = ""
+    pub transport: McpTransport = .Local
+    pub resource_root: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ServerInfo {
+    name: str
+    version: str
+}
+
+@derive(std.Json)
+priv struct ServerCapabilities {
+    @std.Json(raw) tools: str = "{}"
+    @std.Json(raw) resources: str = "{}"
+}
+
+@derive(std.Json)
+priv struct InitializeResult {
+    @std.Json(rename: "protocolVersion") protocol_version: str
+    capabilities: ServerCapabilities
+    @std.Json(rename: "serverInfo") server_info: ServerInfo
+}
+
+@derive(std.Json)
+priv struct ResourceDescriptor {
+    uri: str
+    name: str
+    description: str
+    @std.Json(rename: "mimeType") mime_type: str
+}
+
+@derive(std.Json)
+priv struct ResourceListResult {
+    resources: Vec<ResourceDescriptor>
+}
+
+@derive(std.Json)
+priv struct ResourceReadParams {
+    uri: str
+}
+
+@derive(std.Json)
+priv struct ResourceContent {
+    uri: str
+    @std.Json(rename: "mimeType") mime_type: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct ResourceReadResult {
+    contents: Vec<ResourceContent>
+}
+
+@derive(std.Json)
+priv struct ToolCallParams {
+    name: str
+    @std.Json(omit_empty, raw) arguments: str = "{}"
+}
+
+@derive(std.Json)
+priv struct ToolTextContent {
+    @std.Json(rename: "type") kind: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct ToolCallResult {
+    content: Vec<ToolTextContent>
+    @std.Json(rename: "isError") is_error: bool
+}
+
+priv const SKILL_FALLBACK: str = """
+    # dracua playbook
+
+    Use your session's label on every call and stay in the background. Take a snapshot, act on an element
+    by its token, and use the `new_view_id` from the response. Follow every `escalation` hint and never
+    look for a way around a refusal.
+    """
+
+priv const ACTION_SUPPORT_FALLBACK: str = """
+    # What each app and OS really does
+
+    Dracua uses a 4-rung ladder: (1) background accessibility action, (2) background event to one process,
+    (3) browser DevTools channel with an isolated profile, and (4) one foreground action with a one-shot
+    user grant.
+    """
+
+priv fn initialize_result_json() -> str {
+    std.json.encode(InitializeResult {
+        protocol_version: MCP_PROTOCOL_VERSION.clone()
+        capabilities: ServerCapabilities {}
+        server_info: ServerInfo { name: MCP_SERVER_NAME.clone(), version: MCP_SERVER_VERSION.clone() }
+    })
+}
+
+priv fn resource_list_json() -> str {
+    let items: Vec<ResourceDescriptor> = [
+        ResourceDescriptor {
+            uri: "skill://dracua/SKILL.md"
+            name: "dracua playbook"
+            description: "How to drive desktop apps and browsers safely with dracua."
+            mime_type: "text/markdown"
+        }
+        ResourceDescriptor {
+            uri: "skill://dracua/action-support.md"
+            name: "dracua action support matrix"
+            description: "What each app and OS really does across the 4-rung ladder."
+            mime_type: "text/markdown"
+        }
+    ]
+    std.json.encode(ResourceListResult { resources: items })
+}
+
+priv fn join_resource_path(root: Option<str>, rel: str) -> str {
+    if root is .Some(base) {
+        if !base.is_empty() {
+            let trimmed = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+            return "$trimmed/$rel"
+        }
+    }
+    rel.clone()
+}
+
+priv fn read_resource_text(root: Option<str>, rel: str, fallback: str) -> str needs { std.sys.Fs } {
+    let path = join_resource_path(root, rel)
+    let maybe: Option<str> = try std.sys.Fs.read_text(path)
+    maybe ?? fallback.clone()
+}
+
+priv fn handle_resources_read(
+    cfg: McpServerConfig,
+    params_json: str
+) -> Result<str, RpcFault> needs { std.sys.Fs } {
+    let .Ok(params) = try std.json.decode<ResourceReadParams>(params_json) else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "resources/read requires a string uri" })
+    }
+    if params.uri.is_empty() {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "resources/read requires a non-empty uri" })
+    }
+    let text = if params.uri == "skill://dracua/SKILL.md" {
+        read_resource_text(cfg.resource_root, ".agents/skills/dracua/SKILL.md", SKILL_FALLBACK)
+    } else if params.uri == "skill://dracua/action-support.md" {
+        read_resource_text(cfg.resource_root, "docs/action-support.md", ACTION_SUPPORT_FALLBACK)
+    } else {
+        return .Err(RpcFault { code: RESOURCE_NOT_FOUND, message: "unknown resource URI" })
+    }
+    let item = ResourceContent { uri: params.uri, mime_type: "text/markdown", text: text }
+    .Ok(std.json.encode(ResourceReadResult { contents: [item] }))
+}
+
+priv fn tool_text_result(text: str, is_error: bool) -> str {
+    std.json.encode(ToolCallResult {
+        content: [ToolTextContent { kind: "text", text: text.clone() }]
+        is_error: is_error
+    })
+}
+
+priv fn tool_envelope(env: dracua.core.ErrorEnvelope) -> str {
+    tool_text_result(std.json.encode(env), true)
+}
+
+priv fn tool_refusal(code: dracua.core.RefusalCode, stage: dracua.core.FailureStage, label: str) -> str {
+    tool_envelope(dracua.core.refusal_envelope(code, stage, label))
+}
+
+priv fn opt_str_field(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match try obj.get(key) {
+        .Err(_) => .Ok(.None),
+        .Ok(val) => {
+            if val.is_null() { return .Ok(.None) }
+            match val.as_str() {
+                .Some(s) => .Ok(.Some(s)),
+                .None => .Err("$key must be a string"),
+            }
+        }
+    }
+}
+
+priv fn opt_u64_field(obj: std.json.Value, key: str) -> Result<Option<u64>, str> {
+    match try obj.get(key) {
+        .Err(_) => .Ok(.None),
+        .Ok(val) => {
+            if val.is_null() { return .Ok(.None) }
+            match val.as_u64() {
+                .Some(n) => .Ok(.Some(n)),
+                .None => .Err("$key must be a whole number"),
+            }
+        }
+    }
+}
+
+priv fn opt_bool_field(obj: std.json.Value, key: str) -> Result<Option<bool>, str> {
+    match try obj.get(key) {
+        .Err(_) => .Ok(.None),
+        .Ok(val) => {
+            if val.is_null() { return .Ok(.None) }
+            match val.as_bool() {
+                .Some(b) => .Ok(.Some(b)),
+                .None => .Err("$key must be a boolean"),
+            }
+        }
+    }
+}
+
+priv fn is_grant_action(name: str) -> bool {
+    name == "grant_foreground" || name == "grant_foreground_once" ||
+        name == "grant_destructive" || name == "grant_destructive_once"
+}
+
+/// Dispatches one daemon IPC request over either the local Unix socket (production) or the
+/// in-memory `SessionStore` (Tier 1 tests). Never allows grant-minting methods.
+priv fn send_backend(
+    cfg: McpServerConfig,
+    mut store: dracua.daemon.SessionStore,
+    req: dracua.daemon.IpcRequest
+) -> Result<dracua.daemon.IpcResponse, str> needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    if is_grant_action(req.method) {
+        return .Err("grant-minting methods are forbidden over MCP")
+    }
+    match cfg.transport {
+        .Local => .Ok(dracua.daemon.dispatch_ipc(mut store, std.json.encode(req))),
+        .Remote { socket_path } => dracua.daemon.ipc_call(socket_path, req),
+    }
+}
+
+priv fn ipc_to_tool_result(
+    resp_res: Result<dracua.daemon.IpcResponse, str>,
+    is_action: bool
+) -> str {
+    match resp_res {
+        .Err(msg) => tool_text_result(msg, true),
+        .Ok(resp) => {
+            if !resp.ok {
+                if resp.error is .Some(env) { return tool_envelope(env) }
+                return tool_text_result(resp.message ?? "daemon request failed", true)
+            }
+            if is_action {
+                let is_refused = match try std.json.decode<dracua.core.ActionResponse>(resp.result) {
+                    .Ok(ans) => ans.outcome == .Refused,
+                    .Err(_) => false,
+                }
+                return tool_text_result(resp.result, is_refused)
+            }
+            tool_text_result(resp.result, false)
+        }
+    }
+}
+
+priv fn dispatch_apps(
+    cfg: McpServerConfig,
+    mut store: dracua.daemon.SessionStore,
+    label: str,
+    action: str,
+    args: std.json.Value
+) -> Result<str, RpcFault> needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    if action == "list" || action == "session_status" {
+        let req = dracua.daemon.IpcRequest {
+            id: 1, method: "ps", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "windows" || action == "inspect" {
+        let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must be a string" })
+        }
+        let .Ok(window_id) = opt_u64_field(args, "window_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "window_id must be a whole number" })
+        }
+        let .Ok(pid) = opt_u64_field(args, "pid") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "pid must be a whole number" })
+        }
+        let target = dracua.core.TargetSelector {
+            kind: .Window, pid: pid, window_id: window_id, app_bundle_id: bundle_id
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "inspect"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.InspectParams { target: target })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "capture" {
+        let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must be a string" })
+        }
+        let .Ok(window_id) = opt_u64_field(args, "window_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "window_id must be a whole number" })
+        }
+        let target = dracua.core.TargetSelector { kind: .Window, window_id: window_id, app_bundle_id: bundle_id }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "capture"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.CaptureParams { target: target, max_image_edge: 1280 })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "set_window_frame" {
+        let .Ok(frame_val) = try args.get("window_frame") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "set_window_frame requires window_frame" })
+        }
+        let .Ok(rect) = try std.json.decode<dracua.core.NormalizedRect>(frame_val.encode()) else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "window_frame is not a valid NormalizedRect" })
+        }
+        let .Ok(fg) = opt_str_field(args, "foreground_grant_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "foreground_grant_id must be a string" })
+        }
+        let step = dracua.core.ActionStep {
+            op: .SetWindowFrame, window_frame: .Some(rect), foreground_grant_id: fg
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "act"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.ActParams { steps: [step] })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
+    }
+    if action == "focus" {
+        let .Ok(activate) = opt_bool_field(args, "activate") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "activate must be a boolean" })
+        }
+        let .Ok(fg) = opt_str_field(args, "foreground_grant_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "foreground_grant_id must be a string" })
+        }
+        if activate == .Some(true) && fg.is_none() {
+            return .Ok(tool_refusal(.ForegroundGrantRequired, .Policy, label))
+        }
+        return .Ok(tool_refusal(.BackgroundOnlyViolation, .Policy, label))
+    }
+    if action == "launch" || action == "capabilities" || action == "trust" ||
+        action == "menu" || action == "close_window" {
+        return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
+    }
+    .Err(RpcFault { code: INVALID_PARAMS, message: "unknown apps action" })
+}
+
+priv fn dispatch_browser(label: str, action: str, args: std.json.Value) -> Result<str, RpcFault> {
+    let valid = action == "open" || action == "tabs" || action == "navigate" || action == "dom_snapshot" ||
+        action == "click" || action == "type" || action == "select" || action == "pointer" ||
+        action == "eval_readonly" || action == "screenshot" || action == "close"
+    if !valid {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "unknown browser action" })
+    }
+    let .Ok(strategy) = opt_str_field(args, "profile_strategy") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "profile_strategy must be a string" })
+    }
+    let .Ok(grant) = opt_str_field(args, "profile_grant_id") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "profile_grant_id must be a string" })
+    }
+    if strategy == .Some("existing_profile_granted") && grant.is_none() {
+        return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
+    }
+    .Ok(tool_refusal(.BrowserCdpUnavailable, .Dispatch, label))
+}
+
+priv fn dispatch_computer(
+    cfg: McpServerConfig,
+    mut store: dracua.daemon.SessionStore,
+    label: str,
+    action: str,
+    args: std.json.Value
+) -> Result<str, RpcFault> needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    if action == "session" {
+        let req = dracua.daemon.IpcRequest {
+            id: 1, method: "ps", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "snapshot" || action == "capture" {
+        let target = match try args.get("target") {
+            .Err(_) => dracua.core.TargetSelector { kind: .Window },
+            .Ok(tv) => match try std.json.decode<dracua.core.TargetSelector>(tv.encode()) {
+                .Ok(t) => t,
+                .Err(_) => {
+                    return .Err(RpcFault { code: INVALID_PARAMS, message: "target is not a valid TargetSelector" })
+                }
+            }
+        }
+        if action == "capture" {
+            let .Ok(edge) = opt_u64_field(args, "max_image_edge") else {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: "max_image_edge must be a whole number" })
+            }
+            let req = dracua.daemon.IpcRequest {
+                id: 1
+                method: "capture"
+                session_label: .Some(label.clone())
+                caller_token: .Some(cfg.caller_token.clone())
+                params: std.json.encode(dracua.daemon.CaptureParams {
+                    target: target, max_image_edge: edge ?? 1280
+                })
+            }
+            return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "inspect"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.InspectParams { target: target })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "step" || action == "batch" {
+        let .Ok(view_id) = opt_str_field(args, "view_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "view_id must be a string" })
+        }
+        let .Ok(capture_id) = opt_str_field(args, "capture_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "capture_id must be a string" })
+        }
+        let steps: Vec<dracua.core.ActionStep> = if action == "step" {
+            let .Ok(sv) = try args.get("step") else {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: "step action requires a step object" })
+            }
+            let .Ok(one) = try std.json.decode<dracua.core.ActionStep>(sv.encode()) else {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: "step is not a valid ActionStep" })
+            }
+            [one]
+        } else {
+            let .Ok(sv) = try args.get("steps") else {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: "batch action requires a steps array" })
+            }
+            let .Ok(many) = try std.json.decode<Vec<dracua.core.ActionStep>>(sv.encode()) else {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: "steps must be an array of ActionStep" })
+            }
+            many
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "act"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.ActParams {
+                steps: steps, view_id: view_id, capture_id: capture_id
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
+    }
+    if action == "run_script" || action == "verify" || action == "wait" {
+        return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
+    }
+    .Err(RpcFault { code: INVALID_PARAMS, message: "unknown computer action" })
+}
+
+priv fn handle_tools_call(
+    cfg: McpServerConfig,
+    mut store: dracua.daemon.SessionStore,
+    params_json: str
+) -> Result<str, RpcFault> needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    let .Ok(call) = try std.json.decode<ToolCallParams>(params_json) else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "tools/call requires name and arguments" })
+    }
+    if call.name != "apps" && call.name != "browser" && call.name != "computer" {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "unknown tool" })
+    }
+    let raw_args = if call.arguments.is_empty() { "{}" } else { call.arguments.clone() }
+    let .Ok(args) = try std.json.Value.parse(raw_args) else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "arguments must be valid JSON" })
+    }
+    if !args.is_object() {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "arguments must be a JSON object" })
+    }
+
+    let .Ok(body_label) = opt_str_field(args, "session_label") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "session_label must be a string" })
+    }
+    let label = match cfg.session_label {
+        .Some(bound) => match validate_session_binding(bound, body_label) {
+            .Ok(resolved) => resolved,
+            .Err(code) => { return .Ok(tool_refusal(code, .Policy, bound)) }
+        },
+        .None => match body_label {
+            .Some(named) => {
+                if named.is_empty() { return .Ok(tool_refusal(.UnknownSession, .Policy, "")) }
+                named
+            }
+            .None => { return .Ok(tool_refusal(.UnknownSession, .Policy, "")) }
+        },
+    }
+
+    let .Ok(maybe_action) = opt_str_field(args, "action") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "action must be a string" })
+    }
+    let .Some(action) = maybe_action else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "action is required" })
+    }
+
+    // Hard security wall: no MCP tool call may ever reach grant_foreground_once or grant_destructive_once.
+    if action == "grant_foreground" || action == "grant_foreground_once" {
+        return .Ok(tool_refusal(.ForegroundGrantRequired, .Policy, label))
+    }
+    if action == "grant_destructive" || action == "grant_destructive_once" {
+        return .Ok(tool_refusal(.DestructiveConfirmationRequired, .Policy, label))
+    }
+
+    if call.name == "apps" {
+        return dispatch_apps(cfg, mut store, label, action, args)
+    }
+    if call.name == "browser" {
+        return dispatch_browser(label, action, args)
+    }
+    dispatch_computer(cfg, mut store, label, action, args)
+}
+
+/// Processes one JSON-RPC 2.0 line and returns the framed reply line, or `.None` for notifications
+/// and blank lines.
+pub fn handle_line(
+    cfg: McpServerConfig,
+    mut store: dracua.daemon.SessionStore,
+    line: str
+) -> Option<str> needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let req = match parse_request(trimmed) {
+        .Ok(r) => r,
+        .Err(fault) => { return .Some(frame_error("", fault)) }
+    }
+    if req.is_notification() {
+        return .None
+    }
+    let m = req.method.clone()
+    if m == "initialize" {
+        return .Some(frame_result(req.id, initialize_result_json()))
+    }
+    if m == "ping" {
+        return .Some(frame_result(req.id, "{}"))
+    }
+    if m == "tools/list" {
+        return .Some(frame_result(req.id, tool_list_json()))
+    }
+    if m == "resources/list" {
+        return .Some(frame_result(req.id, resource_list_json()))
+    }
+    if m == "resources/read" {
+        return match handle_resources_read(cfg, req.params) {
+            .Ok(res) => .Some(frame_result(req.id, res)),
+            .Err(fault) => .Some(frame_error(req.id, fault)),
+        }
+    }
+    if m == "tools/call" {
+        return match handle_tools_call(cfg, mut store, req.params) {
+            .Ok(res) => .Some(frame_result(req.id, res)),
+            .Err(fault) => .Some(frame_error(req.id, fault)),
+        }
+    }
+    .Some(frame_error(req.id, RpcFault { code: METHOD_NOT_FOUND, message: "method not found" }))
+}
+
+/// Runs the newline-delimited JSON-RPC 2.0 MCP server loop over standard input and standard output.
+/// Never writes debug logs to stdout; stdout is strictly one JSON-RPC line per reply.
+pub fn serve_stdio(
+    cfg: McpServerConfig,
+    mut store: dracua.daemon.SessionStore
+) needs {
+    std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_FRAME_BYTES))
+    while true {
+        let maybe_line: Option<str> = try { reader.next_line()? } catch {
+            std.io.TooLong { .. } => {
+                std.sys.Stdio.write_out(frame_error(
+                    "", RpcFault { code: INVALID_REQUEST, message: "the message is too long" }
+                ))?
+                continue
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.write_out(frame_error(
+                    "", RpcFault { code: PARSE_ERROR, message: "the message is not valid UTF-8" }
+                ))?
+                continue
+            }
+            _ => ?,
+        }
+        let .Some(line) = maybe_line else { break }
+        if handle_line(cfg, mut store, line) is .Some(reply) {
+            std.sys.Stdio.write_out(reply)?
+        }
+    }
+}

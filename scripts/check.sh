@@ -58,6 +58,7 @@ fi
 
 run_row G2-FFI-MACOS ffi-macos.log bash scripts/gate/ffi-macos.sh
 run_row G3-SCHEMA schema.log node scripts/gate/schema-check.mjs
+run_row G3-MCP-SCHEMA mcp-schema.log node scripts/gate/mcp-schema-check.mjs
 
 if [ -n "$have" ]; then
   "$BLOOD_BIN" test > "$OUT/blood-tests.log" 2>&1

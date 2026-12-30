@@ -77,7 +77,7 @@ test "help names every command, and no command at all means help" {
         let st = test_store()
         assert run([], mut st, MINE)? == 0
         let bare = printed()
-        for verb in ["daemon", "start", "stop", "doctor", "setup", "ps", "inspect", "capture", "act", "version", "help"] {
+        for verb in ["daemon", "mcp", "start", "stop", "doctor", "setup", "ps", "inspect", "capture", "act", "version", "help"] {
             assert bare.contains(verb)
         }
         for verb in ["help", "--help"] {
@@ -334,9 +334,33 @@ test "setup JSON holds the steps and a client configuration that starts dracua m
 
 test "setup admits it when this build has no MCP server to start" {
     let report = setup_report(sample_facts())
-    assert report.mcp_server_available == serves_mcp()
+    assert serves_mcp()
+    assert report.mcp_server_available
     assert setup_text(SetupReport { mcp_server_available: false, ..report.clone() }).contains("no 'dracua mcp' command yet")
     assert !setup_text(SetupReport { mcp_server_available: true, ..report.clone() }).contains("no 'dracua mcp' command yet")
+}
+
+test "dracua mcp serves JSON-RPC 2.0 over stdio and enforces session binding" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        let lines: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"other\",\"action\":\"session\"}}}"
+        ]
+        std.sys.Stdio.Capture.feed_text("${std.text.join(lines, "\n")}\n")
+        assert run(["mcp", "--session", "qa"], mut st, MINE)? == 0
+        let out = printed()
+        let replies: Vec<str> = []
+        for l in out.lines() { if !l.is_empty() { replies.push(l.clone()) } }
+        assert replies.len() == 3
+        assert replies[0].contains("\"name\":\"dracua\"")
+        assert replies[1] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+        assert replies[2].contains("session_label_mismatch")
+        assert complained().is_empty()
+    }
 }
 
 test "setup fails like doctor when the probe fails" {

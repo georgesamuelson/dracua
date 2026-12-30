@@ -1,0 +1,34 @@
+namespace dracua.cli
+
+// `dracua mcp`: runs the newline-delimited JSON-RPC 2.0 stdio MCP server.
+// Reads the caller token from `--token` or `DRACUA_TOKEN` and resolves the daemon socket
+// uniformly via `--socket` -> `DRACUA_SOCKET` -> `dracua.daemon.default_socket_path()`.
+
+priv fn mcp_cmd(
+    o: Options,
+    mut store: dracua.daemon.SessionStore,
+    caller: str,
+    prefer_local: bool
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    let target = resolve_socket(o)
+    let transport: dracua.mcp.McpTransport = if !prefer_local || target.explicit {
+        .Remote { socket_path: target.path }
+    } else {
+        .Local
+    }
+    let cfg = dracua.mcp.McpServerConfig {
+        session_label: o.session.clone()
+        caller_token: resolve_token(o, caller)
+        transport: transport
+    }
+    try {
+        dracua.mcp.serve_stdio(cfg, mut store)?
+        EXIT_OK
+    } catch {
+        std.sys.IoError { .. } => EXIT_ERROR,
+    }
+}

@@ -23,6 +23,8 @@ priv const USAGE: str = """
     commands:
       daemon  [--socket <path>]
               Run the local Unix-socket daemon (mode 0600, local-only).
+      mcp     [--session <label>] [--socket <path>] [--token <token>]
+              Run the stdio JSON-RPC 2.0 MCP server (apps, browser, and computer).
       start   --label <label> --allow <bundle_id> [--mode background|observed|interactive]
               [--socket <path>] [--json]
               Open a labeled session in the running daemon and print its caller token once.
@@ -666,6 +668,8 @@ priv fn run_with_mode(
         []
     } else if verb == "daemon" {
         ["--socket"]
+    } else if verb == "mcp" {
+        ["--session", "--socket", "--token"]
     } else if verb == "start" {
         ["--label", "--allow", "--mode", "--socket", "--json"]
     } else if verb == "stop" {
@@ -690,6 +694,7 @@ priv fn run_with_mode(
         .Err(what) => command_error(verb, what),
         .Ok(o) => {
             if verb == "daemon" { return daemon_cmd(o, mut store) }
+            if verb == "mcp" { return mcp_cmd(o, mut store, caller, prefer_local) }
             if verb == "start" { return start_cmd(o)? }
             if verb == "stop" { return stop_cmd(o, caller)? }
             if verb == "doctor" { return print_doctor(dracua.macos.read_doctor(), o.json)? }
