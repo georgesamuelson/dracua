@@ -833,3 +833,123 @@ test "IPC blocks confirm_browser_handoff self-confirmation and dispatches browse
         assert nav_ok.ok
     }
 }
+
+test "IPC inspect, capture, and act refuse UserInterference on a paused browser PID" {
+    let chrome_world = dracua.core.FakeWorld {
+        window: .Some(dracua.core.WindowMeta {
+            pid: 62_101
+            window_id: 912
+            app_bundle_id: "com.google.Chrome"
+            window_title: "SSO Login"
+            window_bounds: dracua.core.NormalizedRect {
+                x: 0.0, y: 0.0, width: 1000.0, height: 700.0, coord_space: .LogicalScreen, display_id: "main"
+            }
+            display_id: "main"
+            surface_kind: .Chromium
+        })
+        traits_known: dracua.core.SurfaceTraits {
+            surface_kind: .Chromium, accepts_background_events: false, browser_channel: true
+        }
+        ..dracua.core.fake_textedit()
+    }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs
+        IpcHandoffBrowserLauncher
+        dracua.core.FakeDesktop.Memory(chrome_world), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = ipc_store()
+
+        let m = dracua.core.CapabilityManifest {
+            label: "ipc-ho-pid"
+            mode: .Background
+            allow_apps: ["com.google.Chrome"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let start_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 101, method: "start", params: std.json.encode(StartParams { manifest: m })
+            })
+        )
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        let tok = started.caller_token.clone()
+
+        assert dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 102, method: "browser_open", session_label: .Some("ipc-ho-pid")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/ipc-ho-pid" })
+            })
+        ).ok
+
+        let pre_insp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 103, method: "inspect", session_label: .Some("ipc-ho-pid")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(InspectParams {
+                    target: dracua.core.TargetSelector { kind: .Window, pid: .Some(62_101) }
+                })
+            })
+        )
+        assert pre_insp.ok
+        let pre_view: dracua.core.ViewSnapshot = std.json.decode(pre_insp.result)?
+
+        assert dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 104, method: "browser_handoff", session_label: .Some("ipc-ho-pid")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserHandoffParams { reason: .Login })
+            })
+        ).ok
+
+        let blocked_insp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 105, method: "inspect", session_label: .Some("ipc-ho-pid")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(InspectParams {
+                    target: dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.google.Chrome") }
+                })
+            })
+        )
+        assert !blocked_insp.ok
+        let .Some(insp_env) = blocked_insp.error else { fail std.NotFound {} }
+        assert insp_env.code == .UserInterference
+
+        let blocked_cap = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 106, method: "capture", session_label: .Some("ipc-ho-pid")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(CaptureParams {
+                    target: dracua.core.TargetSelector { kind: .Window, pid: .Some(62_101) }
+                })
+            })
+        )
+        assert !blocked_cap.ok
+        let .Some(cap_env) = blocked_cap.error else { fail std.NotFound {} }
+        assert cap_env.code == .UserInterference
+
+        let blocked_act = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 107, method: "act", session_label: .Some("ipc-ho-pid")
+                caller_token: .Some(tok)
+                params: std.json.encode(ActParams {
+                    view_id: .Some(pre_view.view_id.clone())
+                    steps: [dracua.core.ActionStep { op: .Click, element_id: .Some(1) }]
+                })
+            })
+        )
+        assert !blocked_act.ok
+        let .Some(act_env) = blocked_act.error else { fail std.NotFound {} }
+        assert act_env.code == .UserInterference
+    }
+}

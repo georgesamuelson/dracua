@@ -845,3 +845,527 @@ test "browser handoff enforces cross-session isolation, per-target scoping, secr
         assert st.live_browser_handoffs() == 0
     }
 }
+
+@derive(Eq, Show)
+priv struct MultiWindowDeskState {
+    windows: Vec<dracua.core.WindowMeta>
+    textedit_checked: bool = false
+    textedit_rev: u64 = 4
+    ax_reads: u64 = 0
+    captures: u64 = 0
+    dispatches: u64 = 0
+}
+
+priv shareable service MultiWindowDeskBus {
+    fn load() -> MultiWindowDeskState;
+    fn store(st: MultiWindowDeskState);
+}
+
+priv layer MultiWindowDeskBus.Memory(move st: MultiWindowDeskState): MultiWindowDeskBus {
+    let cell: std.sync.Mutex<MultiWindowDeskState> = std.sync.Mutex.new(move st)
+    fn load() -> MultiWindowDeskState { cell.with { mut s => s.clone() } }
+    fn store(st: MultiWindowDeskState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv fn make_multi_window_desk(pid1: u64, pid2: u64) -> MultiWindowDeskState {
+    let main_rect = dracua.core.NormalizedRect {
+        x: 0.0, y: 0.0, width: 1512.0, height: 982.0, coord_space: .LogicalScreen, display_id: "main"
+    }
+    MultiWindowDeskState {
+        windows: [
+            dracua.core.WindowMeta {
+                pid: pid1
+                window_id: 1001
+                app_bundle_id: "com.google.Chrome"
+                window_title: "Chrome Target 1"
+                window_bounds: dracua.core.NormalizedRect { x: 20.0, y: 20.0, width: 900.0, height: 640.0, ..main_rect.clone() }
+                display_id: "main"
+                surface_kind: .Chromium
+            }
+            dracua.core.WindowMeta {
+                pid: pid2
+                window_id: 1002
+                app_bundle_id: "com.google.Chrome"
+                window_title: "Chrome Target 2"
+                window_bounds: dracua.core.NormalizedRect { x: 60.0, y: 60.0, width: 900.0, height: 640.0, ..main_rect.clone() }
+                display_id: "main"
+                surface_kind: .Chromium
+            }
+            dracua.core.WindowMeta {
+                pid: dracua.core.FAKE_PID
+                window_id: dracua.core.FAKE_WINDOW
+                app_bundle_id: "com.apple.TextEdit"
+                window_title: "Scratch.txt"
+                window_bounds: dracua.core.NormalizedRect { x: 120.0, y: 120.0, width: 640.0, height: 480.0, ..main_rect }
+                display_id: "main"
+                surface_kind: .NativeAppkit
+            }
+        ]
+    }
+}
+
+priv layer MultiDeskWindows: dracua.core.Windows needs { MultiWindowDeskBus } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> {
+        let out: Vec<dracua.core.AppInfo> = []
+        for w in MultiWindowDeskBus.load().windows {
+            out.push(dracua.core.AppInfo {
+                pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind
+            })
+        }
+        out
+    }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> { MultiWindowDeskBus.load().windows }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
+        for w in MultiWindowDeskBus.load().windows {
+            if w.window_id == window_id { return .Some(w.clone()) }
+        }
+        .None
+    }
+    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
+        for w in MultiWindowDeskBus.load().windows {
+            if w.window_id == window_id {
+                if w.surface_kind == .Chromium {
+                    return dracua.core.SurfaceTraits {
+                        surface_kind: .Chromium
+                        accepts_background_events: false
+                        browser_channel: true
+                    }
+                }
+                return dracua.core.SurfaceTraits {
+                    surface_kind: .NativeAppkit
+                    accepts_background_events: true
+                    browser_channel: false
+                }
+            }
+        }
+        dracua.core.SurfaceTraits { surface_kind: .Unknown }
+    }
+    fn frontmost_pid() -> Option<u64> { .Some(1) }
+    fn set_frame(_window_id: u64, _frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        let s = MultiWindowDeskBus.load()
+        s.dispatches += 1
+        MultiWindowDeskBus.store(s)
+        dracua.core.Dispatch { route: .AxValue, delivered: .Delivered, events_sent: 1 }
+    }
+}
+
+priv layer MultiDeskAccessibility: dracua.core.Accessibility needs { MultiWindowDeskBus } {
+    fn permissions() -> dracua.core.PermissionReport {
+        dracua.core.PermissionReport {
+            accessibility_scope: .AllApps, screen_recording: .Granted, direct_capture: .NotDetermined
+        }
+    }
+    fn read_tree(
+        window_id: u64,
+        budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        let s = MultiWindowDeskBus.load()
+        s.ax_reads += 1
+        MultiWindowDeskBus.store(s)
+        if window_id == dracua.core.FAKE_WINDOW {
+            let state: dracua.core.CheckState = if s.textedit_checked { .Checked } else { .Unchecked }
+            return .Ok(dracua.core.TreeRead {
+                revision: s.textedit_rev
+                elements: [dracua.core.UIElement {
+                    checked: .Some(state)
+                    ..dracua.core.fake_element(3, "AXCheckBox", "Wrap", ["AXPress"])
+                }]
+                budget: dracua.core.SnapshotBudget { nodes_visited: 1, ..budget }
+            })
+        }
+        for w in s.windows {
+            if w.window_id == window_id {
+                return .Ok(dracua.core.TreeRead {
+                    revision: 1
+                    elements: [dracua.core.fake_element(1, "AXWebArea", w.window_title, [])]
+                    budget: dracua.core.SnapshotBudget { nodes_visited: 1, ..budget }
+                })
+            }
+        }
+        .Err(.WindowChanged)
+    }
+    fn wait_settled(_window_id: u64, _timeout_ms: u64) {}
+    fn perform(window_id: u64, element_id: u64, _action: str) -> dracua.core.Dispatch {
+        let s = MultiWindowDeskBus.load()
+        s.dispatches += 1
+        if window_id == dracua.core.FAKE_WINDOW && element_id == 3 {
+            s.textedit_checked = !s.textedit_checked
+            s.textedit_rev += 1
+        }
+        MultiWindowDeskBus.store(s)
+        dracua.core.Dispatch { route: .AxAction, delivered: .Delivered, events_sent: 1 }
+    }
+    fn set_value(_window_id: u64, _element_id: u64, _value: str) -> dracua.core.Dispatch {
+        let s = MultiWindowDeskBus.load()
+        s.dispatches += 1
+        MultiWindowDeskBus.store(s)
+        dracua.core.Dispatch { route: .AxValue, delivered: .Delivered, events_sent: 1 }
+    }
+}
+
+priv layer MultiDeskCapture: dracua.core.Capture needs { MultiWindowDeskBus } {
+    fn capture_window(window_id: u64, _max_edge: u64) -> Result<dracua.core.CaptureFrame, dracua.core.RefusalCode> {
+        let s = MultiWindowDeskBus.load()
+        s.captures += 1
+        MultiWindowDeskBus.store(s)
+        for w in s.windows {
+            if w.window_id == window_id {
+                return .Ok(dracua.core.CaptureFrame {
+                    mime_type: .ImageJpeg
+                    width: 900
+                    height: 640
+                    original_width: 900
+                    original_height: 640
+                    image_sha256: std.text.repeat("c", 64)
+                })
+            }
+        }
+        .Err(.WindowChanged)
+    }
+}
+
+priv layer MultiDeskDisplays: dracua.core.Displays {
+    fn list() -> Vec<dracua.core.DisplayInfo> {
+        let main = dracua.core.NormalizedRect {
+            x: 0.0, y: 0.0, width: 1512.0, height: 982.0, coord_space: .LogicalScreen, display_id: "main"
+        }
+        [dracua.core.DisplayInfo {
+            display_id: "main", bounds_points: main, pixel_width: 3024, pixel_height: 1964
+            scale_factor: 2.0, is_main: true
+        }]
+    }
+    fn generation() -> u64 { 1 }
+}
+
+priv layer MultiDeskInput: dracua.core.Input needs { MultiWindowDeskBus } {
+    fn post_background(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        let s = MultiWindowDeskBus.load()
+        s.dispatches += 1
+        MultiWindowDeskBus.store(s)
+        dracua.core.Dispatch { route: .MacosPidEvent, delivered: .NotDelivered, events_sent: 0 }
+    }
+    fn post_foreground(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        let s = MultiWindowDeskBus.load()
+        s.dispatches += 1
+        MultiWindowDeskBus.store(s)
+        dracua.core.Dispatch { route: .ForegroundHid, delivered: .NotDelivered, events_sent: 0 }
+    }
+    fn human_events(_window_id: u64) -> u64 { 0 }
+}
+
+test "paused browser PID blocks inspect, capture, act, and act_live without spending tokens or leaking cross-session details while allowing TextEdit and unpaused sibling targets" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+        MultiWindowDeskBus.Memory(make_multi_window_desk(61_001, 61_002))
+        MultiDeskWindows, MultiDeskAccessibility, MultiDeskCapture, MultiDeskDisplays, MultiDeskInput
+        DaemonBrowser
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+
+        let ma = dracua.core.CapabilityManifest {
+            label: "private-owner-a"
+            mode: .Background
+            allow_apps: ["com.google.Chrome", "com.apple.TextEdit"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let mb = dracua.core.CapabilityManifest {
+            label: "observer-b"
+            mode: .Background
+            allow_apps: ["com.google.Chrome", "com.apple.TextEdit"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let .Ok(sa) = st.create_session(ma, "tok-a") else { fail std.NotFound {} }
+        let .Ok(sb) = st.create_session(mb, "tok-b") else { fail std.NotFound {} }
+
+        let .Ok(bt1) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig { base_temp_dir: "/tmp/pid-bt1" }) else {
+            fail std.NotFound {}
+        }
+        let .Ok(bt2) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig { base_temp_dir: "/tmp/pid-bt2" }) else {
+            fail std.NotFound {}
+        }
+        assert bt1.pid == 61_001
+        assert bt2.pid == 61_002
+
+        // Mint pre-handoff view_id and capture_id for bt1 before pausing it.
+        let bt1_by_pid = dracua.core.TargetSelector { kind: .Window, pid: .Some(bt1.pid) }
+        let bt1_by_app = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.google.Chrome") }
+        let .Ok(pre_view) = handle_inspect(mut st, sa.session_id, "tok-a", bt1_by_pid, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        let .Ok(pre_cap) = handle_capture(mut st, sa.session_id, "tok-a", bt1_by_pid, 1280) else {
+            fail std.NotFound {}
+        }
+
+        // Pause ONLY bt1 with distinctive Session A metadata.
+        let .Ok(ho) = handle_browser_handoff(
+            mut st, sa.session_id, "tok-a"
+            BrowserHandoffParams {
+                target_id: .Some(bt1.target_id.clone())
+                reason: .Payment
+                message: .Some("Enter corporate card for invoice-991.")
+                url: .Some("https://billing.internal.example/pay/991")
+            }
+        ) else { fail std.NotFound {} }
+
+        let ax_before = MultiWindowDeskBus.load().ax_reads
+        let cap_before = MultiWindowDeskBus.load().captures
+        let disp_before = MultiWindowDeskBus.load().dispatches
+        let cdp_before = LiveBrowserTestBus.load().cdp_calls.len()
+
+        // 1. handle_inspect on bt1 by PID and by app_bundle_id refuses UserInterference with zero AX reads.
+        let i_pid = handle_inspect(mut st, sa.session_id, "tok-a", bt1_by_pid, dracua.core.SnapshotOptions {})
+        assert i_pid.is_err()
+        let .Err(e_ipid) = i_pid else { fail std.NotFound {} }
+        assert e_ipid.code == .UserInterference
+        assert e_ipid.hint.reason.contains(ho.handoff.handoff_id)
+
+        let i_app = handle_inspect(mut st, sa.session_id, "tok-a", bt1_by_app, dracua.core.SnapshotOptions {})
+        assert i_app.is_err()
+        let .Err(e_iapp) = i_app else { fail std.NotFound {} }
+        assert e_iapp.code == .UserInterference
+        assert MultiWindowDeskBus.load().ax_reads == ax_before
+
+        // 2. handle_capture on bt1 by PID and by app_bundle_id refuses UserInterference with zero captures.
+        let c_pid = handle_capture(mut st, sa.session_id, "tok-a", bt1_by_pid, 1280)
+        assert c_pid.is_err()
+        let .Err(e_cpid) = c_pid else { fail std.NotFound {} }
+        assert e_cpid.code == .UserInterference
+
+        let c_app = handle_capture(mut st, sa.session_id, "tok-a", bt1_by_app, 1280)
+        assert c_app.is_err()
+        let .Err(e_capp) = c_app else { fail std.NotFound {} }
+        assert e_capp.code == .UserInterference
+        assert MultiWindowDeskBus.load().captures == cap_before
+
+        // 3. handle_act and handle_act_live with pre-handoff view_id and capture_id refuse UserInterference without spending tokens or dispatching.
+        let view_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep { op: .Click, element_id: .Some(702) }]
+            view_id: .Some(pre_view.view_id.clone())
+        }
+        let cap_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .Click, x: .Some(100.0), y: .Some(100.0), coord_space: .Some(.CapturePixels)
+            }]
+            capture_id: .Some(pre_cap.capture_id.clone())
+        }
+        let a_view = handle_act(mut st, sa.session_id, "tok-a", view_call)
+        assert a_view.is_err()
+        let .Err(e_av) = a_view else { fail std.NotFound {} }
+        assert e_av.code == .UserInterference
+
+        let al_view = handle_act_live(mut st, sa.session_id, "tok-a", view_call)
+        assert al_view.is_err()
+        let .Err(e_alv) = al_view else { fail std.NotFound {} }
+        assert e_alv.code == .UserInterference
+
+        let a_cap = handle_act(mut st, sa.session_id, "tok-a", cap_call)
+        assert a_cap.is_err()
+        let .Err(e_ac) = a_cap else { fail std.NotFound {} }
+        assert e_ac.code == .UserInterference
+
+        let al_cap = handle_act_live(mut st, sa.session_id, "tok-a", cap_call)
+        assert al_cap.is_err()
+        let .Err(e_alc) = al_cap else { fail std.NotFound {} }
+        assert e_alc.code == .UserInterference
+
+        assert MultiWindowDeskBus.load().dispatches == disp_before
+        assert LiveBrowserTestBus.load().cdp_calls.len() == cdp_before
+        // Both pre-handoff tokens remain unspent!
+        assert st.tokens.peek_view(pre_view.view_id, sa.session_id, wall_ms()).is_ok()
+        assert st.tokens.peek_capture(pre_cap.capture_id, sa.session_id, wall_ms()).is_ok()
+
+        // 4. Unauthorized caller still gets UnauthorizedCaller (zero handoff leak).
+        for unauth_res in [
+            handle_inspect(mut st, sa.session_id, "wrong-tok", bt1_by_pid, dracua.core.SnapshotOptions {}).err()
+            handle_capture(mut st, sa.session_id, "wrong-tok", bt1_by_pid, 1280).err()
+            handle_act(mut st, sa.session_id, "wrong-tok", view_call).err()
+            handle_act_live(mut st, sa.session_id, "wrong-tok", view_call).err()
+        ] {
+            let .Some(uenv) = unauth_res else { fail std.NotFound {} }
+            assert uenv.code == .UnauthorizedCaller
+            let enc = std.json.encode(uenv)
+            assert !enc.contains(ho.handoff.handoff_id)
+            assert !enc.contains("invoice-991")
+            assert !enc.contains("billing.internal.example")
+        }
+
+        // 5. Session B calling inspect and capture on Session A's paused PID gets generic UserInterference with ZERO cross-session leak.
+        let b_insp = handle_inspect(mut st, sb.session_id, "tok-b", bt1_by_pid, dracua.core.SnapshotOptions {})
+        assert b_insp.is_err()
+        let .Err(b_ienv) = b_insp else { fail std.NotFound {} }
+        assert b_ienv.code == .UserInterference
+        let b_ijson = std.json.encode(b_ienv)
+        assert !b_ijson.contains(ho.handoff.handoff_id)
+        assert !b_ijson.contains("private-owner-a")
+        assert !b_ijson.contains("invoice-991")
+        assert !b_ijson.contains("billing.internal.example")
+
+        let b_cap = handle_capture(mut st, sb.session_id, "tok-b", bt1_by_pid, 1280)
+        assert b_cap.is_err()
+        let .Err(b_cenv) = b_cap else { fail std.NotFound {} }
+        assert b_cenv.code == .UserInterference
+        let b_cjson = std.json.encode(b_cenv)
+        assert !b_cjson.contains(ho.handoff.handoff_id)
+        assert !b_cjson.contains("private-owner-a")
+        assert !b_cjson.contains("invoice-991")
+        assert !b_cjson.contains("billing.internal.example")
+
+        // 6. Unrelated TextEdit inspect, capture, and act_live still succeed while bt1 is paused.
+        let te_sel = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+        let .Ok(te_view) = handle_inspect(mut st, sa.session_id, "tok-a", te_sel, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert handle_capture(mut st, sa.session_id, "tok-a", te_sel, 1280).is_ok()
+        let te_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .AxPress, element_token: .Some(dracua.core.element_token_for(te_view.view_id, 3))
+            }]
+        }
+        let .Ok(te_ans) = handle_act_live(mut st, sa.session_id, "tok-a", te_call) else { fail std.NotFound {} }
+        assert te_ans.outcome == .Confirmed
+
+        // 7. Multi-target: active sibling bt2 (PID 61_002) succeeds for inspect, capture, and act_live while bt1 (PID 61_001) stays blocked.
+        let bt2_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(bt2.pid) }
+        let .Ok(bt2_view) = handle_inspect(mut st, sa.session_id, "tok-a", bt2_sel, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert handle_capture(mut st, sa.session_id, "tok-a", bt2_sel, 1280).is_ok()
+        let bt2_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep { op: .Click, element_id: .Some(702) }]
+            view_id: .Some(bt2_view.view_id.clone())
+        }
+        let .Ok(bt2_ans) = handle_act_live(mut st, sa.session_id, "tok-a", bt2_call) else { fail std.NotFound {} }
+        assert bt2_ans.outcome == .Confirmed
+        assert bt2_ans.rung_used == .BrowserCdp
+    }
+}
+
+test "browser handoff redacts secrets in tab_id and late-registered secrets across status, idempotent handoff, pause refusal, and resume" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+
+        let .Ok(sess) = st.create_session(live_browser_manifest("ho-redact"), "tok-red") else {
+            fail std.NotFound {}
+        }
+        let .Ok(t1) = st.open_browser(sess.session_id, "tok-red", BrowserOpenConfig { base_temp_dir: "/tmp/ho-red-1" }) else {
+            fail std.NotFound {}
+        }
+        let .Ok(t2) = st.open_browser(sess.session_id, "tok-red", BrowserOpenConfig { base_temp_dir: "/tmp/ho-red-2" }) else {
+            fail std.NotFound {}
+        }
+
+        let initial_secret = "EarlyTabSecret91!"
+        let late_secret = "LateRegisteredSecret88!"
+
+        // Register initial secret before starting handoff.
+        assert handle_browser_act(
+            mut st, sess.session_id, "tok-red"
+            BrowserActParams {
+                target_id: .Some(t1.target_id.clone())
+                action: "type"
+                selector: .Some("#name")
+                text: .Some(initial_secret.clone())
+                secret: true
+            }
+        ).is_ok()
+
+        // Start handoff on t1 with initial_secret in tab_id and late_secret in tab_id, message, and url.
+        let .Ok(started) = handle_browser_handoff(
+            mut st, sess.session_id, "tok-red"
+            BrowserHandoffParams {
+                target_id: .Some(t1.target_id.clone())
+                tab_id: .Some("tab-$initial_secret-$late_secret")
+                reason: .Login
+                message: .Some("Verify code $late_secret on page")
+                url: .Some("https://example.com/auth?code=$late_secret")
+            }
+        ) else { fail std.NotFound {} }
+
+        // Initial secret MUST already be redacted in tab_id and prompt.
+        let start_json = std.json.encode(started)
+        assert !start_json.contains(initial_secret)
+        assert (started.handoff.tab_id ?? "").contains("[redacted]")
+
+        // Now register late_secret AFTER handoff started (via unpaused sibling target t2).
+        assert handle_browser_act(
+            mut st, sess.session_id, "tok-red"
+            BrowserActParams {
+                target_id: .Some(t2.target_id.clone())
+                action: "type"
+                selector: .Some("#name")
+                text: .Some(late_secret.clone())
+                secret: true
+            }
+        ).is_ok()
+
+        // 1. handoff_status redacts late_secret everywhere.
+        let .Ok(status_res) = handle_browser_handoff_status(
+            mut st, sess.session_id, "tok-red"
+            BrowserHandoffStatusParams { target_id: .Some(t1.target_id.clone()) }
+        ) else { fail std.NotFound {} }
+        let status_json = std.json.encode(status_res)
+        assert !status_json.contains(initial_secret)
+        assert !status_json.contains(late_secret)
+
+        // 2. Idempotent handoff redacts late_secret everywhere.
+        let .Ok(idem_res) = handle_browser_handoff(
+            mut st, sess.session_id, "tok-red"
+            BrowserHandoffParams { target_id: .Some(t1.target_id.clone()), reason: .Login }
+        ) else { fail std.NotFound {} }
+        let idem_json = std.json.encode(idem_res)
+        assert !idem_json.contains(initial_secret)
+        assert !idem_json.contains(late_secret)
+
+        // 3. handoff_pause_refusal (via blocked navigate) and early resume refusal redact late_secret.
+        let nav_err = handle_browser_navigate(
+            mut st, sess.session_id, "tok-red"
+            BrowserNavigateParams { target_id: .Some(t1.target_id.clone()), url: "https://example.com/after" }
+        )
+        assert nav_err.is_err()
+        let .Err(nav_env) = nav_err else { fail std.NotFound {} }
+        let nav_env_json = std.json.encode(nav_env)
+        assert !nav_env_json.contains(initial_secret)
+        assert !nav_env_json.contains(late_secret)
+
+        let early_err = handle_browser_handoff_resume(
+            mut st, sess.session_id, "tok-red"
+            BrowserHandoffResumeParams {
+                target_id: .Some(t1.target_id.clone())
+                handoff_id: started.handoff.handoff_id.clone()
+            }
+        )
+        assert early_err.is_err()
+        let .Err(early_env) = early_err else { fail std.NotFound {} }
+        let early_env_json = std.json.encode(early_env)
+        assert !early_env_json.contains(initial_secret)
+        assert !early_env_json.contains(late_secret)
+
+        // 4. After human confirmation, resume output also redacts late_secret.
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", wall_ms()) else {
+            fail std.NotFound {}
+        }
+        assert st.confirm_browser_handoff(sess.session_id, started.handoff.handoff_id, approval).is_ok()
+        let .Ok(resumed) = handle_browser_handoff_resume(
+            mut st, sess.session_id, "tok-red"
+            BrowserHandoffResumeParams {
+                target_id: .Some(t1.target_id.clone())
+                handoff_id: started.handoff.handoff_id.clone()
+            }
+        ) else { fail std.NotFound {} }
+        let resumed_json = std.json.encode(resumed)
+        assert !resumed_json.contains(initial_secret)
+        assert !resumed_json.contains(late_secret)
+    }
+}
