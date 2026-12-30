@@ -1,0 +1,53 @@
+# Red-first evidence for Phase 3 Wave 5C verification round 1 (B1, B2, B3, B4, and Xvfb :0 guard)
+
+## 1. ffi/linux/shim_unit_test.c (B1 password role 40u vs 26u, and Xvfb :0 guard)
+
+```
+FAIL ffi/linux/shim_unit_test.c:61 test_session_classifier_and_capabilities: dracua_linux_classify_session(NULL, ":0", "x11", 1) == DRACUA_LINUX_SESSION_X11
+FAIL ffi/linux/shim_unit_test.c:62 test_session_classifier_and_capabilities: dracua_linux_classify_session(NULL, ":0.0", "x11", 1) == DRACUA_LINUX_SESSION_X11
+FAIL ffi/linux/shim_unit_test.c:64 test_session_classifier_and_capabilities: dracua_linux_classify_session("wayland-0", ":0", "wayland", 1) == DRACUA_LINUX_SESSION_WAYLAND
+FAIL ffi/linux/shim_unit_test.c:102 test_atspi_redaction_and_gtk3_budgets: DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT == 40u
+FAIL ffi/linux/shim_unit_test.c:103 test_atspi_redaction_and_gtk3_budgets: dracua_linux_should_redact_node(40u, 0u, "PIN", 0) == 1
+FAIL ffi/linux/shim_unit_test.c:104 test_atspi_redaction_and_gtk3_budgets: dracua_linux_should_redact_node(26u, 0u, "Home", 0) == 0
+142 shim checks, 6 failed
+```
+
+## 2. ffi/linux/posix_mock_test.c under ASan and UBSan (B1, B2, B3, and B4)
+
+```
+FAIL ffi/linux/posix_mock_test.c:517 test_b1_password_role_constant: DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT == 40u
+FAIL ffi/linux/posix_mock_test.c:518 test_b1_password_role_constant: dracua_linux_should_redact_node(40u, 0u, "PIN", 0) == 1
+FAIL ffi/linux/posix_mock_test.c:519 test_b1_password_role_constant: dracua_linux_should_redact_node(26u, 0u, "Home", 0) == 0
+FAIL ffi/linux/posix_mock_test.c:527 test_b4_human_events_and_input_refusal_without_monitor: dracua_linux_human_events(g_mock.target_win, &count) == DRACUA_LINUX_ERR_DLOPEN_MISSING
+FAIL ffi/linux/posix_mock_test.c:533 test_b4_human_events_and_input_refusal_without_monitor: dracua_linux_human_events(g_mock.target_win, &count) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:549 test_b4_human_events_and_input_refusal_without_monitor: dracua_linux_foreground_event(&ev, key_c, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:550 test_b4_human_events_and_input_refusal_without_monitor: g_mock.event_count == 0
+FAIL ffi/linux/posix_mock_test.c:556 test_b4_human_events_and_input_refusal_without_monitor: dracua_linux_bg_event(&ev, key_c, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:557 test_b4_human_events_and_input_refusal_without_monitor: g_mock.event_count == 0
+FAIL ffi/linux/posix_mock_test.c:562 test_b4_human_events_and_input_refusal_without_monitor: count == 7u
+FAIL ffi/linux/posix_mock_test.c:582 test_b2_modifiers_press_release_and_fail_closed: g_mock.event_count == 4
+FAIL ffi/linux/posix_mock_test.c:609 test_b2_modifiers_press_release_and_fail_closed: g_mock.event_count == 7
+FAIL ffi/linux/posix_mock_test.c:633 test_b2_modifiers_press_release_and_fail_closed: dracua_linux_foreground_event(&super_c, key_c, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:634 test_b2_modifiers_press_release_and_fail_closed: g_mock.event_count == 0
+FAIL ffi/linux/posix_mock_test.c:657 test_b2_modifiers_press_release_and_fail_closed: ctrl_down == 1 && ctrl_up == 1
+FAIL ffi/linux/posix_mock_test.c:668 test_b3_focus_pid_format_and_root_coordinates: strstr((const char *)json_buf, "\"x\":300,\"y\":400") != NULL
+FAIL ffi/linux/posix_mock_test.c:669 test_b3_focus_pid_format_and_root_coordinates: strstr((const char *)json_buf, "\"x\":5,\"y\":25") == NULL
+FAIL ffi/linux/posix_mock_test.c:678 test_b3_focus_pid_format_and_root_coordinates: strcmp((const char *)json_buf, "[]") == 0
+==69108==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000009f0 at pc 0x0001040a9ea8 bp 0x00016bd594b0 sp 0x00016bd594a8
+READ of size 8 at 0x6020000009f0 thread T0
+    #0 0x0001040a9ea4 in dracua_linux_list_windows_json dracua_linux_posix.c:706
+    #1 0x0001040b890c in test_b3_focus_pid_format_and_root_coordinates posix_mock_test.c:684
+    #2 0x0001040b3154 in main posix_mock_test.c:779
+SUMMARY: AddressSanitizer: heap-buffer-overflow dracua_linux_posix.c:706 in dracua_linux_list_windows_json
+```
+
+## 3. ffi/linux/platform_tests.blood (B4 LinuxInput human-event monitor guard)
+
+```
+query-v2 test scope=reaching
+dracua.linux.linux platform layers fail closed cleanly on non-Linux hosts (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.linux:dracua.linux.linux platform layers fail closed cleanly on non-Linux hosts (ffi/linux/platform_tests.blood:209)
+
+  rerun: blood test 'dracua.linux.linux platform layers fail closed cleanly on non-Linux hosts' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+```

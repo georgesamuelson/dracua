@@ -37,6 +37,7 @@ catches() { # NAME EXPECTED-TEXT COMMAND...
 
 FFI="bash scripts/gate/ffi-macos.sh"
 FFI_WIN="bash scripts/gate/ffi-windows.sh"
+FFI_LINUX="bash scripts/gate/ffi-linux.sh"
 CABI="bash scripts/gate/cabi-check.sh"
 SCHEMA="node scripts/gate/schema-check.mjs"
 MCP_SCHEMA="node scripts/gate/mcp-schema-check.mjs"
@@ -49,6 +50,7 @@ SITE="node scripts/gate/site-check.mjs"
 fresh
 passes G2-FFI-MACOS $FFI
 passes G2-FFI-WINDOWS $FFI_WIN
+passes G2-FFI-LINUX $FFI_LINUX
 passes G3-SCHEMA $SCHEMA
 passes G3-MCP-SCHEMA $MCP_SCHEMA
 passes G4-CABI $CABI
@@ -82,6 +84,26 @@ fresh; sed -i '' 's/if (!separated) return 0;/if (!separated) return 1;/' ffi/wi
 catches "Windows multi-monitor overlap guard broken" "shim unit tests failed" $FFI_WIN
 fresh; sed -i '' 's|#include <algorithm>|#include <algorithm>\n#include <windows.h>|' ffi/windows/dracua_windows_worker.hpp
 catches "windows.h leak in dracua_windows_worker.hpp" "must contain zero Win32 or COM headers" $FFI_WIN
+
+# G2-FFI-LINUX
+fresh; echo 'int32_t dracua_linux_extra(void);' >> ffi/linux/dracua_linux_abi.h
+catches "Linux header symbol with no implementation" "disagree on ABI symbols" $FFI_LINUX
+fresh; sed -i '' 's|#include <stdint.h>|#include <stdint.h>\n#include <X11/Xlib.h>|' ffi/linux/dracua_linux_abi.h
+catches "X11 header leak in dracua_linux_abi.h" "may include only stddef.h and stdint.h" $FFI_LINUX
+fresh; sed -i '' 's|#include <stdint.h>|#include <stdint.h>\n#include <dbus/dbus.h>|' ffi/linux/dracua_linux_abi.h
+catches "D-Bus header leak in dracua_linux_abi.h" "may include only stddef.h and stdint.h" $FFI_LINUX
+fresh; sed -E -i '' 's/^#define DRACUA_LINUX_ABI_VERSION [0-9]+$/#define DRACUA_LINUX_ABI_VERSION 999/' ffi/linux/dracua_linux_abi.h
+catches "Linux ABI version drift" "ABI version differs" $FFI_LINUX
+fresh; sed -i '' 's/if (within_sensitive != 0)/if (0 \&\& within_sensitive != 0)/' ffi/linux/dracua_linux_core.c
+catches "Linux sensitive descendant redaction bypass" "shim unit tests failed" $FFI_LINUX
+fresh; sed -i '' 's/^#define DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT 40u$/#define DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT 26u/' ffi/linux/dracua_linux_abi.h
+catches "Linux AT-SPI2 password role drift to icon (26u)" "shim unit tests failed" $FFI_LINUX
+fresh; sed -i '' 's/if (active_win != target)/if (0 \&\& active_win != target)/' ffi/linux/dracua_linux_posix.c
+catches "Linux XTest focus verification bypass" "posix mock tests failed" $FFI_LINUX
+fresh; sed -i '' 's/if (arc == 0 && ap != NULL && af == 32 && an >= 1ul && g_x11_last_error == 0)/if (arc == 0 \&\& ap != NULL \&\& an >= 1ul \&\& g_x11_last_error == 0)/' ffi/linux/dracua_linux_posix.c
+catches "Linux _NET_ACTIVE_WINDOW 32-bit format check removal" "posix mock tests failed" $FFI_LINUX
+fresh; sed -i '' 's/if (g_dbus.loaded) {/if (0 \&\& g_dbus.loaded) {/' ffi/linux/dracua_linux_posix.c
+catches "Linux doctor D-Bus probe branch disabled" "posix mock tests failed" $FFI_LINUX
 
 # G3
 fresh; sed -i '' 's|"https://github.com/georgesamuelson/dracua/contract/schema.json"|"https://example.invalid/schema.json"|' contract/schema.json

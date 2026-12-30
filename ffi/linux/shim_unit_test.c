@@ -1,0 +1,300 @@
+/*
+ * Tier 1 C11 unit tests for ffi/linux/dracua_linux_core.c.
+ *
+ * Built and executed under AddressSanitizer and UndefinedBehaviorSanitizer by
+ * scripts/gate/ffi-linux.sh (G2-FFI-LINUX). Tests only pure C11 logic and non-Linux
+ * fail-closed stubs; touches no desktop, D-Bus service, or display server.
+ */
+#include "dracua_linux_core.c"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+#define CHECK(condition)                                                                   \
+    do {                                                                                   \
+        g_checks++;                                                                        \
+        if (!(condition)) {                                                                \
+            g_failures++;                                                                  \
+            printf("FAIL %s:%d %s: %s\n", __FILE__, __LINE__, __func__, #condition);       \
+        }                                                                                  \
+    } while (0)
+
+static void test_abi_layout_and_status_bands(void) {
+    CHECK(dracua_linux_abi_version() == DRACUA_LINUX_ABI_VERSION);
+    CHECK(sizeof(dracua_linux_doctor_t) == 32u);
+    CHECK(sizeof(dracua_linux_display_t) == 64u);
+    CHECK(sizeof(dracua_linux_ax_req_t) == 24u);
+    CHECK(sizeof(dracua_linux_ax_stats_t) == 24u);
+    CHECK(sizeof(dracua_linux_event_t) == 48u);
+    CHECK(sizeof(dracua_linux_frame_t) == 48u);
+    CHECK(sizeof(dracua_linux_capture_t) == 40u);
+    CHECK(sizeof(dracua_linux_portal_state_t) == 32u);
+
+    /* Non-colliding negative status bands. */
+    CHECK(DRACUA_LINUX_OK == 0);
+    CHECK(DRACUA_LINUX_ERR_USER_INTERFERENCE == -16);
+    CHECK(DRACUA_LINUX_ERR_SCREEN_LOCKED == -17);
+    CHECK(DRACUA_LINUX_ERR_SUBSTRATE_UNAVAILABLE == -18);
+    CHECK(DRACUA_LINUX_ERR_SUBSTRATE_LIMIT_EXCEEDED == -19);
+    CHECK(DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED == -40);
+    CHECK(DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE == -41);
+    CHECK(DRACUA_LINUX_ERR_COMPOSITOR_UNSUPPORTED == -42);
+    CHECK(DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE == -43);
+    CHECK(DRACUA_LINUX_ERR_X11_UNAVAILABLE == -44);
+    CHECK(DRACUA_LINUX_ERR_DLOPEN_MISSING == -45);
+    CHECK(DRACUA_LINUX_ERR_INTERNAL == -99);
+}
+
+static void test_session_classifier_and_capabilities(void) {
+    CHECK(dracua_linux_classify_session("wayland-0", ":0", "wayland", 0) ==
+          DRACUA_LINUX_SESSION_WAYLAND);
+    CHECK(dracua_linux_classify_session(NULL, ":0", "x11", 0) == DRACUA_LINUX_SESSION_X11);
+    CHECK(dracua_linux_classify_session("wayland-0", ":0", "x11", 0) == DRACUA_LINUX_SESSION_X11);
+    CHECK(dracua_linux_classify_session(NULL, ":99", "x11", 1) == DRACUA_LINUX_SESSION_XVFB);
+    CHECK(dracua_linux_classify_session("wayland-0", ":99", "wayland", 1) ==
+          DRACUA_LINUX_SESSION_XVFB);
+    /* Host display :0 / :0.0 must never be misclassified as an isolated Xvfb display. */
+    CHECK(dracua_linux_classify_session(NULL, ":0", "x11", 1) == DRACUA_LINUX_SESSION_X11);
+    CHECK(dracua_linux_classify_session(NULL, ":0.0", "x11", 1) == DRACUA_LINUX_SESSION_X11);
+    CHECK(dracua_linux_classify_session("wayland-0", ":0", "wayland", 1) ==
+          DRACUA_LINUX_SESSION_WAYLAND);
+    CHECK(dracua_linux_classify_session("dracua-headless-1", NULL, "wayland", 0) ==
+          DRACUA_LINUX_SESSION_HEADLESS_WAYLAND);
+    CHECK(dracua_linux_classify_session("wayland-7", NULL, "headless_wayland", 0) ==
+          DRACUA_LINUX_SESSION_HEADLESS_WAYLAND);
+    CHECK(dracua_linux_classify_session(NULL, NULL, "wayland", 0) == DRACUA_LINUX_SESSION_UNKNOWN);
+    CHECK(dracua_linux_classify_session("", "", "", 1) == DRACUA_LINUX_SESSION_UNKNOWN);
+
+    dracua_linux_session_caps_t wl = dracua_linux_session_capabilities(DRACUA_LINUX_SESSION_WAYLAND);
+    CHECK(wl.portal_grant_required == 1);
+    CHECK(wl.atspi_supported == 1);
+    CHECK(wl.x11_windowing_supported == 0);
+    CHECK(wl.isolated_headless == 0);
+    CHECK(wl.global_coords_available == 0);
+
+    dracua_linux_session_caps_t x11 = dracua_linux_session_capabilities(DRACUA_LINUX_SESSION_X11);
+    CHECK(x11.portal_grant_required == 0);
+    CHECK(x11.atspi_supported == 1);
+    CHECK(x11.x11_windowing_supported == 1);
+    CHECK(x11.isolated_headless == 0);
+    CHECK(x11.global_coords_available == 1);
+
+    dracua_linux_session_caps_t xvfb = dracua_linux_session_capabilities(DRACUA_LINUX_SESSION_XVFB);
+    CHECK(xvfb.portal_grant_required == 0);
+    CHECK(xvfb.atspi_supported == 1);
+    CHECK(xvfb.x11_windowing_supported == 1);
+    CHECK(xvfb.isolated_headless == 1);
+    CHECK(xvfb.global_coords_available == 1);
+
+    dracua_linux_session_caps_t unk = dracua_linux_session_capabilities(DRACUA_LINUX_SESSION_UNKNOWN);
+    CHECK(unk.atspi_supported == 0);
+    CHECK(unk.x11_windowing_supported == 0);
+}
+
+static void test_atspi_redaction_and_gtk3_budgets(void) {
+    /* Unconditional redaction on ROLE_PASSWORD_TEXT (AT-SPI2 literal 40u), secret/protected flags,
+       sensitive names, and any descendant inside a sensitive subtree. Literal 26u is ATSPI_ROLE_ICON
+       and must not be treated as a password role. */
+    CHECK(DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT == 40u);
+    CHECK(dracua_linux_should_redact_node(40u, 0u, "PIN", 0) == 1);
+    CHECK(dracua_linux_should_redact_node(26u, 0u, "Home", 0) == 0);
+    CHECK(dracua_linux_should_redact_node(DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT, 0u, "Entry", 0) == 1);
+    CHECK(dracua_linux_should_redact_node(0u, DRACUA_LINUX_NODE_FLAG_SECRET, "Box", 0) == 1);
+    CHECK(dracua_linux_should_redact_node(0u, DRACUA_LINUX_NODE_FLAG_PROTECTED, "Box", 0) == 1);
+    CHECK(dracua_linux_should_redact_node(0u, 0u, "Master Passphrase", 0) == 1);
+    CHECK(dracua_linux_should_redact_node(0u, 0u, "API Key Input", 0) == 1);
+    CHECK(dracua_linux_should_redact_node(0u, 0u, "Plain Child Text", 1) == 1);
+    CHECK(dracua_linux_should_redact_node(0u, DRACUA_LINUX_NODE_FLAG_ENABLED, "Save", 0) == 0);
+    CHECK(dracua_linux_should_redact_node(0u, DRACUA_LINUX_NODE_FLAG_FOCUSED, NULL, 0) == 0);
+
+    /* GTK3 chunk clamping (4..8). */
+    CHECK(dracua_linux_gtk3_chunk_count(0u, 6u) == 0u);
+    CHECK(dracua_linux_gtk3_chunk_count(2u, 6u) == 2u);
+    CHECK(dracua_linux_gtk3_chunk_count(20u, 1u) == 4u);
+    CHECK(dracua_linux_gtk3_chunk_count(20u, 6u) == 6u);
+    CHECK(dracua_linux_gtk3_chunk_count(20u, 99u) == 8u);
+
+    /* Finite node, depth, and time budget enforcement. */
+    dracua_linux_ax_req_t req = {.pid = 42, .node_budget = 2u, .depth_budget = 1u, .time_budget_ms = 50u, .window_id = 10u};
+    dracua_linux_budget_t b;
+    dracua_linux_budget_init(&b, &req, 6u);
+    CHECK(b.chunk_size == 6u);
+    CHECK(dracua_linux_budget_try_visit(&b, 0u, 5u) == 1);
+    CHECK(dracua_linux_budget_try_visit(&b, 2u, 10u) == 0); /* depth exceeded */
+    CHECK(b.truncated == 1u && b.truncation_reason == DRACUA_LINUX_TRUNCATED_DEPTH);
+    CHECK(dracua_linux_budget_try_visit(&b, 1u, 12u) == 1);
+    CHECK(dracua_linux_budget_try_visit(&b, 1u, 15u) == 0); /* node budget exceeded */
+    CHECK(b.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES);
+    CHECK(dracua_linux_budget_try_visit(&b, 1u, 50u) == 0); /* time budget exceeded */
+    CHECK(b.truncation_reason == DRACUA_LINUX_TRUNCATED_TIME);
+    CHECK(b.nodes_visited == 2u && b.nodes_pending == 3u);
+}
+
+static void test_monotonic_element_ids(void) {
+    dracua_linux_id_table_t tbl;
+    dracua_linux_id_table_init(&tbl);
+
+    uint64_t root_id = dracua_linux_id_table_intern(&tbl, ":1.42", "/org/a11y/atspi/accessible/0", 1u, 10u, 0u);
+    uint64_t btn_id = dracua_linux_id_table_intern(&tbl, ":1.42", "/org/a11y/atspi/accessible/1", 1u, 42u, root_id);
+    CHECK(root_id == 1u && btn_id == 2u);
+    CHECK(dracua_linux_id_table_intern(&tbl, ":1.42", "/org/a11y/atspi/accessible/1", 1u, 42u, root_id) == btn_id);
+    CHECK(dracua_linux_id_table_revalidate(&tbl, btn_id, 42u, root_id) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_id_table_revalidate(&tbl, btn_id, 99u, root_id) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+
+    /* Retiring an ID makes it stale forever; a new generation mints a fresh ID. */
+    dracua_linux_id_table_retire(&tbl, btn_id);
+    CHECK(dracua_linux_id_table_revalidate(&tbl, btn_id, 42u, root_id) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    uint64_t btn_v2 = dracua_linux_id_table_intern(&tbl, ":1.42", "/org/a11y/atspi/accessible/1", 2u, 42u, root_id);
+    CHECK(btn_v2 != btn_id && btn_v2 == 3u);
+}
+
+static void test_portal_state_machine_and_restore_tokens(void) {
+    dracua_linux_portal_lifecycle_t lc;
+    dracua_linux_portal_lifecycle_init(&lc, DRACUA_LINUX_SESSION_WAYLAND);
+    CHECK(lc.state.portal_grant_state == DRACUA_LINUX_PORTAL_REQUIRED);
+    CHECK(dracua_linux_portal_check_grant(&lc.state, 1, 0) == DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED);
+    CHECK(dracua_linux_portal_check_grant(&lc.state, 0, 1) == DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED);
+
+    /* Validate opaque restore token metadata without leaking raw bytes. */
+    const uint8_t sample_rt[] = "opaque-rt-sample";
+    dracua_linux_restore_meta_t rmeta;
+    CHECK(dracua_linux_validate_restore_token_meta(sample_rt, sizeof(sample_rt) - 1u, 2u, &rmeta) == DRACUA_LINUX_OK);
+    CHECK(rmeta.valid == 1 && rmeta.has_token == 1 && rmeta.persist_mode == 2u);
+    CHECK(strcmp(rmeta.redacted_label, "[redacted-portal-token]") == 0);
+    CHECK(strstr(rmeta.redacted_label, "opaque-rt") == NULL);
+
+    /* Control characters and invalid persist_mode must fail closed. */
+    const uint8_t bad_rt[] = "bad\nrt";
+    CHECK(dracua_linux_validate_restore_token_meta(bad_rt, sizeof(bad_rt) - 1u, 2u, &rmeta) == DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_validate_restore_token_meta(sample_rt, sizeof(sample_rt) - 1u, 9u, &rmeta) == DRACUA_LINUX_ERR_INVALID_ARG);
+
+    /* Activate granted portal session, verify access, then close cleanly. */
+    CHECK(dracua_linux_validate_restore_token_meta(sample_rt, sizeof(sample_rt) - 1u, 2u, &rmeta) == DRACUA_LINUX_OK);
+    uint64_t handle = 0u;
+    CHECK(dracua_linux_portal_lifecycle_activate(&lc, 1, 1, 1, &rmeta, &handle) == DRACUA_LINUX_OK);
+    CHECK(handle != 0u);
+    CHECK(lc.state.portal_grant_state == DRACUA_LINUX_PORTAL_GRANTED);
+    CHECK(lc.state.has_restore_token == 1 && lc.state.persist_mode == 2u);
+    CHECK(dracua_linux_portal_check_grant(&lc.state, 1, 1) == DRACUA_LINUX_OK);
+
+    /* Closing revokes live access and rejects double-close. */
+    CHECK(dracua_linux_portal_lifecycle_close(&lc, handle) == DRACUA_LINUX_OK);
+    CHECK(lc.state.portal_grant_state == DRACUA_LINUX_PORTAL_REQUIRED);
+    CHECK(lc.state.remote_desktop_active == 0 && lc.state.eis_connected == 0 && lc.state.screencast_active == 0);
+    CHECK(dracua_linux_portal_check_grant(&lc.state, 1, 0) == DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED);
+    CHECK(dracua_linux_portal_lifecycle_close(&lc, handle) == DRACUA_LINUX_ERR_INVALID_ARG);
+}
+
+static void test_input_route_selector(void) {
+    int32_t route = DRACUA_LINUX_ROUTE_NONE;
+    dracua_linux_portal_state_t wl_ungranted;
+    memset(&wl_ungranted, 0, sizeof(wl_ungranted));
+    wl_ungranted.session_kind = DRACUA_LINUX_SESSION_WAYLAND;
+    wl_ungranted.portal_grant_state = DRACUA_LINUX_PORTAL_REQUIRED;
+
+    dracua_linux_portal_state_t wl_granted = wl_ungranted;
+    wl_granted.portal_grant_state = DRACUA_LINUX_PORTAL_GRANTED;
+    wl_granted.remote_desktop_active = 1;
+    wl_granted.eis_connected = 1;
+
+    /* Rung 1 AT-SPI2 always wins first when available. */
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_WAYLAND, 1, 1, 0, &wl_ungranted, &route) == DRACUA_LINUX_OK);
+    CHECK(route == DRACUA_LINUX_ROUTE_ATSPI);
+
+    /* Rung 2: isolated Xvfb allows scoped dispatch under background_only; host X11 & Wayland refuse. */
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_XVFB, 1, 0, 0, NULL, &route) == DRACUA_LINUX_OK);
+    CHECK(route == DRACUA_LINUX_ROUTE_XVFB_SCOPED);
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_X11, 1, 0, 1, NULL, &route) == DRACUA_LINUX_ERR_BACKGROUND_UNAVAILABLE);
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_WAYLAND, 1, 0, 1, &wl_granted, &route) == DRACUA_LINUX_ERR_BACKGROUND_UNAVAILABLE);
+
+    /* Rung 4: requires !background_only, foreground grant, and (on Wayland) active portal grant. */
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_X11, 0, 0, 0, NULL, &route) == DRACUA_LINUX_ERR_PERMISSION_MISSING);
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_X11, 0, 0, 1, NULL, &route) == DRACUA_LINUX_OK);
+    CHECK(route == DRACUA_LINUX_ROUTE_X11_XTEST);
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_WAYLAND, 0, 0, 1, &wl_ungranted, &route) == DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED);
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_WAYLAND, 0, 0, 1, &wl_granted, &route) == DRACUA_LINUX_OK);
+    CHECK(route == DRACUA_LINUX_ROUTE_PORTAL_EIS);
+    CHECK(dracua_linux_select_input_route(DRACUA_LINUX_SESSION_UNKNOWN, 0, 0, 1, NULL, &route) == DRACUA_LINUX_ERR_COMPOSITOR_UNSUPPORTED);
+}
+
+static void test_buffer_protocol_and_nonlinux_stubs(void) {
+    const uint8_t payload[] = "hello-linux";
+    size_t plen = sizeof(payload) - 1u;
+    uint64_t needed = 0u;
+    CHECK(dracua_linux_copy_out(payload, plen, NULL, 0u, &needed) == DRACUA_LINUX_ERR_BUFFER_TOO_SMALL);
+    CHECK(needed == plen);
+
+    uint8_t small[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+    CHECK(dracua_linux_copy_out(payload, plen, small, sizeof(small), &needed) == DRACUA_LINUX_ERR_BUFFER_TOO_SMALL);
+    CHECK(needed == plen);
+    CHECK(small[0] == 0xAA && small[3] == 0xDD); /* untouched */
+
+    uint8_t exact[16];
+    CHECK(dracua_linux_copy_out(payload, plen, exact, sizeof(exact), &needed) == DRACUA_LINUX_OK);
+    CHECK(needed == plen && memcmp(exact, payload, plen) == 0);
+
+#ifndef __linux__
+    /* Verify fail-closed non-Linux ABI stubs across all 13 runtime entrypoints. */
+    dracua_linux_doctor_t doc;
+    uint8_t buf[32];
+    uint64_t out_len = 99u;
+    CHECK(dracua_linux_doctor_probe(NULL, buf, sizeof(buf), &out_len) == DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_doctor_probe(&doc, buf, sizeof(buf), &out_len) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(out_len == 0u);
+
+    dracua_linux_display_t disp[2];
+    CHECK(dracua_linux_list_displays(disp, 2u, &out_len) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf), &out_len) == DRACUA_LINUX_ERR_UNSUPPORTED);
+
+    int32_t pid = 5;
+    CHECK(dracua_linux_frontmost_pid(&pid) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(pid == 0);
+
+    dracua_linux_ax_req_t req = {.pid = 10, .node_budget = 50u, .depth_budget = 4u, .time_budget_ms = 500u, .window_id = 1u};
+    dracua_linux_ax_stats_t stats;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &stats, buf, sizeof(buf)) == DRACUA_LINUX_ERR_UNSUPPORTED);
+
+    int32_t ax_err = 9;
+    const uint8_t act[] = "click";
+    CHECK(dracua_linux_ax_perform(10, 1u, act, 5u, NULL, 0u, 7u, &ax_err) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(ax_err == 0);
+
+    dracua_linux_event_t ev = {.pid = 10, .kind = DRACUA_LINUX_EVENT_MOUSE_CLICK, .window_id = 1u, .local_x = 12.0, .local_y = 8.0, .button = 0u, .click_count = 1u, .modifiers = 0u, .flags = 0u};
+    CHECK(dracua_linux_bg_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_UNSUPPORTED);
+
+    dracua_linux_frame_t bad_frame = {.pid = 10, .flags = 0u, .window_id = 1u, .x = NAN, .y = 0.0, .width = 100.0, .height = 100.0};
+    CHECK(dracua_linux_set_window_frame(&bad_frame) == DRACUA_LINUX_ERR_INVALID_ARG);
+    dracua_linux_frame_t good_frame = {.pid = 10, .flags = 0u, .window_id = 1u, .x = 0.0, .y = 0.0, .width = 800.0, .height = 600.0};
+    CHECK(dracua_linux_set_window_frame(&good_frame) == DRACUA_LINUX_ERR_UNSUPPORTED);
+
+    uint64_t hcount = 9u;
+    CHECK(dracua_linux_human_events(0u, &hcount) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(hcount == 0u);
+
+    dracua_linux_capture_t cap_meta;
+    CHECK(dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 1000u, &cap_meta, buf, sizeof(buf)) == DRACUA_LINUX_ERR_UNSUPPORTED);
+
+    dracua_linux_portal_state_t pstate;
+    CHECK(dracua_linux_portal_query(&pstate) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_portal_close(0u) == DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_portal_close(1u) == DRACUA_LINUX_ERR_UNSUPPORTED);
+#endif
+}
+
+int main(void) {
+    test_abi_layout_and_status_bands();
+    test_session_classifier_and_capabilities();
+    test_atspi_redaction_and_gtk3_budgets();
+    test_monotonic_element_ids();
+    test_portal_state_machine_and_restore_tokens();
+    test_input_route_selector();
+    test_buffer_protocol_and_nonlinux_stubs();
+
+    printf("%d shim checks, %d failed\n", g_checks, g_failures);
+    return (g_failures == 0) ? 0 : 1;
+}

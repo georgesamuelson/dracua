@@ -1,0 +1,433 @@
+namespace dracua.linux
+
+/// ABI version this package was written against. Keep equal to
+/// `DRACUA_LINUX_ABI_VERSION` in `dracua_linux_abi.h`.
+pub const EXPECTED_ABI_VERSION: i32 = 1
+
+/// Frozen core status codes (`0..-16`).
+pub const OK: i32 = 0
+pub const ERR_INVALID_ARG: i32 = -1
+pub const ERR_BUFFER_TOO_SMALL: i32 = -2
+pub const ERR_PERMISSION_MISSING: i32 = -3
+pub const ERR_AX_NOT_AUTHORIZED_TARGET: i32 = -4
+pub const ERR_AX_UNRESPONSIVE: i32 = -5
+pub const ERR_WINDOW_NOT_FOUND: i32 = -6
+pub const ERR_BACKGROUND_UNAVAILABLE: i32 = -7
+pub const ERR_CAPTURE_UNAVAILABLE: i32 = -8
+pub const ERR_CAPTURE_TIMEOUT: i32 = -9
+pub const ERR_DISPLAY_ASLEEP: i32 = -10
+pub const ERR_DIRECT_CAPTURE_CONSENT: i32 = -11
+pub const ERR_ACTION_FAILED: i32 = -12
+pub const ERR_ELEMENT_STALE: i32 = -13
+pub const ERR_UNSUPPORTED: i32 = -14
+pub const ERR_NOT_IN_FRONT: i32 = -15
+pub const ERR_USER_INTERFERENCE: i32 = -16
+
+/// Shared extended status codes (`-17..-19`).
+pub const ERR_SCREEN_LOCKED: i32 = -17
+pub const ERR_SUBSTRATE_UNAVAILABLE: i32 = -18
+pub const ERR_SUBSTRATE_LIMIT_EXCEEDED: i32 = -19
+
+/// Linux-specific status band (`-40..-49`).
+pub const ERR_LINUX_PORTAL_GRANT_REQUIRED: i32 = -40
+pub const ERR_LINUX_ATSPI_UNAVAILABLE: i32 = -41
+pub const ERR_LINUX_COMPOSITOR_UNSUPPORTED: i32 = -42
+pub const ERR_LINUX_PIPEWIRE_UNAVAILABLE: i32 = -43
+pub const ERR_LINUX_X11_UNAVAILABLE: i32 = -44
+pub const ERR_LINUX_DLOPEN_MISSING: i32 = -45
+
+/// Internal failure status (`-99`).
+pub const ERR_INTERNAL: i32 = -99
+
+/// Session environment kinds from `dracua_linux_abi.h`.
+pub const SESSION_UNKNOWN: i32 = 0
+pub const SESSION_WAYLAND: i32 = 1
+pub const SESSION_X11: i32 = 2
+pub const SESSION_XVFB: i32 = 3
+pub const SESSION_HEADLESS_WAYLAND: i32 = 4
+
+/// Portal grant states from `dracua_linux_abi.h`.
+pub const PORTAL_NOT_APPLICABLE: i32 = 0
+pub const PORTAL_REQUIRED: i32 = 1
+pub const PORTAL_GRANTED: i32 = 2
+pub const PORTAL_DENIED: i32 = 3
+
+/// Event kinds for `send_bg_event` and `send_fg_event`.
+pub const EVENT_MOUSE_CLICK: u32 = 1
+pub const EVENT_TEXT_UNICODE: u32 = 2
+pub const EVENT_KEY_CODE: u32 = 3
+pub const EVENT_KEY_NAME: u32 = 4
+
+/// Modifiers for Linux input events.
+pub const MODIFIER_SUPER: u32 = 1
+pub const MODIFIER_SHIFT: u32 = 2
+pub const MODIFIER_ALT: u32 = 4
+pub const MODIFIER_CONTROL: u32 = 8
+
+/// Flags for `windows_json`.
+pub const WINDOWS_OFFSCREEN: u32 = 1
+pub const WINDOWS_ALL_LAYERS: u32 = 2
+
+/// AT-SPI2 role constant matching `DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT` (40; 26 is icon).
+pub const ATSPI_ROLE_PASSWORD_TEXT: u32 = 40
+
+const FIRST_TEXT_BYTES: u64 = 65536
+const FIRST_JPEG_BYTES: u64 = 1048576
+const MAX_BUFFER_BYTES: u64 = 67108864
+
+/// A shim call that did not return `OK`.
+@derive(Copy, Eq, Show)
+pub struct NativeError {
+    pub status: i32
+}
+
+/// 32-byte Linux capability probe matching `dracua_linux_doctor_t`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Doctor {
+    pub session_kind: i32
+    pub portal_desktop_owned: i32
+    pub remote_desktop_version: i32
+    pub screencast_version: i32
+    pub input_capture_version: i32
+    pub atspi_bus_reachable: i32
+    pub xtest_available: i32
+    pub xinput2_available: i32
+}
+
+/// 64-byte display entry matching `dracua_linux_display_t`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Display {
+    pub display_id: u32
+    pub is_main: u32
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub scale_factor: f64
+    pub is_virtual: u32
+    pub reserved: u32
+}
+
+/// 24-byte AT-SPI2 snapshot request matching `dracua_linux_ax_req_t`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct AxRequest {
+    pub pid: i32
+    pub node_budget: u32
+    pub depth_budget: u32
+    pub time_budget_ms: u32
+    pub window_id: u64
+}
+
+/// 24-byte AT-SPI2 snapshot stats matching `dracua_linux_ax_stats_t`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct AxStats {
+    pub nodes_visited: u32
+    pub nodes_pending: u32
+    pub truncated: u32
+    pub truncation_reason: u32
+    pub elapsed_ms: u32
+    pub bytes_written: u32
+}
+
+/// 48-byte input event matching `dracua_linux_event_t`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct InputEvent {
+    pub pid: i32
+    pub kind: u32
+    pub window_id: u64
+    pub local_x: f64
+    pub local_y: f64
+    pub button: u32
+    pub click_count: u32
+    pub modifiers: u32
+    pub flags: u32
+}
+
+/// 48-byte window frame request matching `dracua_linux_frame_t`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct WindowFrame {
+    pub pid: i32
+    pub flags: u32
+    pub window_id: u64
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// 40-byte single-window capture metadata matching `dracua_linux_capture_t`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct CaptureMeta {
+    pub width: u32
+    pub height: u32
+    pub original_width: u32
+    pub original_height: u32
+    pub pixel_to_logical_x: f64
+    pub pixel_to_logical_y: f64
+    pub bytes_written: u32
+    pub reserved: u32
+}
+
+/// 32-byte Wayland portal session state matching `dracua_linux_portal_state_t`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct PortalState {
+    pub session_kind: i32
+    pub portal_grant_state: i32
+    pub remote_desktop_active: i32
+    pub screencast_active: i32
+    pub eis_connected: i32
+    pub has_restore_token: i32
+    pub persist_mode: u32
+    pub reserved: u32
+}
+
+pub extern service Native {
+    fn abi_version() -> i32 = "dracua_linux_abi_version"
+    fn doctor_probe(mut out: Doctor, mut facts: [u8], mut facts_len: u64) -> i32 = "dracua_linux_doctor_probe"
+    fn list_displays(mut out: [Display], mut out_count: u64) -> i32 = "dracua_linux_list_displays"
+    fn list_windows_json(include_offscreen: u32, mut json: [u8], mut bytes_written: u64) -> i32 = "dracua_linux_list_windows_json"
+    fn frontmost_pid(mut out_pid: i32) -> i32 = "dracua_linux_frontmost_pid"
+    fn ax_snapshot_json(req: AxRequest, mut stats: AxStats, mut json: [u8]) -> i32 = "dracua_linux_ax_snapshot_json"
+    fn ax_perform(pid: i32, window_id: u64, action: [u8], value: [u8], element_id: u64, mut out_ax_error: i32) -> i32 = "dracua_linux_ax_perform"
+    fn bg_event(event: InputEvent, text: [u8]) -> i32 = "dracua_linux_bg_event"
+    fn foreground_event(event: InputEvent, text: [u8]) -> i32 = "dracua_linux_foreground_event"
+    fn set_window_frame(frame: WindowFrame) -> i32 = "dracua_linux_set_window_frame"
+    fn human_events(window_id: u64, mut out_count: u64) -> i32 = "dracua_linux_human_events"
+    fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_ms: u32, mut meta: CaptureMeta, mut jpeg: [u8]) -> i32 = "dracua_linux_capture_window_jpeg"
+    fn portal_query(mut out: PortalState) -> i32 = "dracua_linux_portal_query"
+    fn portal_close(session_handle: u64) -> i32 = "dracua_linux_portal_close"
+}
+
+/// `Native.doctor_probe`, plus the JSON capability facts it reported.
+pub struct DoctorReport {
+    pub probe: Doctor
+    pub facts_json: str
+}
+
+/// An AT-SPI2 snapshot as a JSON array, plus traversal stats.
+pub struct AxSnapshot {
+    pub stats: AxStats
+    pub json: str
+}
+
+/// Raw AT-SPI2 action outcome.
+@derive(Copy, Eq, Show)
+pub struct AxOutcome {
+    pub status: i32
+    pub ax_error: i32
+}
+
+pub struct Capture {
+    pub meta: CaptureMeta
+    pub jpeg: Vec<u8>
+}
+
+fn require_ok(status: i32) fails { NativeError } {
+    if status != OK { fail NativeError { status: status } }
+}
+
+fn text_of(buffer: [u8], len: u64) -> str fails { NativeError } {
+    if len > buffer.len() { fail NativeError { status: ERR_INTERNAL } }
+    try { std.text.from_utf8_slice(buffer[0..len])? } catch {
+        std.Malformed { .. } => fail NativeError { status: ERR_INTERNAL },
+    }
+}
+
+/// True when the linked shim matches `EXPECTED_ABI_VERSION`.
+pub fn abi_matches() -> bool needs { Native } {
+    Native.abi_version() == EXPECTED_ABI_VERSION
+}
+
+/// Non-prompting capability probe.
+pub fn probe_doctor() -> DoctorReport needs { Native } fails { NativeError } {
+    let probe = Doctor {
+        session_kind: 0, portal_desktop_owned: 0, remote_desktop_version: 0, screencast_version: 0
+        input_capture_version: 0, atspi_bus_reachable: 0, xtest_available: 0, xinput2_available: 0
+    }
+    let buffer = Vec.filled<u8>(2048, 0)
+    let len: u64 = 0
+    require_ok(Native.doctor_probe(mut probe, mut buffer, mut len))?
+    DoctorReport { probe: probe, facts_json: text_of(buffer, len)? }
+}
+
+/// Lists online displays, including `is_virtual` for Xvfb and headless Wayland outputs.
+pub fn displays() -> Vec<Display> needs { Native } fails { NativeError } {
+    let blank = Display {
+        display_id: 0, is_main: 0, x: 0.0, y: 0.0, width: 0.0, height: 0.0
+        pixel_width: 0, pixel_height: 0, scale_factor: 0.0, is_virtual: 0, reserved: 0
+    }
+    let found = Vec.filled<Display>(64, blank)
+    let count: u64 = 0
+    require_ok(Native.list_displays(mut found, mut count))?
+    found.truncate(count)
+    found
+}
+
+/// Windows as a JSON array.
+pub fn windows_json(flags: u32) -> str needs { Native } fails { NativeError } {
+    let size = FIRST_TEXT_BYTES
+    loop {
+        let buffer = Vec.filled<u8>(size, 0)
+        let len: u64 = 0
+        let status = Native.list_windows_json(flags, mut buffer, mut len)
+        if status == ERR_BUFFER_TOO_SMALL && len > size && len <= MAX_BUFFER_BYTES / 2 {
+            size = len * 2
+            continue
+        }
+        require_ok(status)?
+        return text_of(buffer, len)?
+    }
+}
+
+/// Frontmost process ID where exposed (X11/Xvfb).
+pub fn frontmost_pid() -> i32 needs { Native } fails { NativeError } {
+    let pid: i32 = 0
+    require_ok(Native.frontmost_pid(mut pid))?
+    pid
+}
+
+/// Walks an application or window via AT-SPI2 under explicit budgets.
+pub fn snapshot_ax_json(req: AxRequest) -> AxSnapshot needs { Native } fails { NativeError } {
+    let size = FIRST_TEXT_BYTES * 4
+    loop {
+        let buffer = Vec.filled<u8>(size, 0)
+        let stats = AxStats {
+            nodes_visited: 0, nodes_pending: 0, truncated: 0, truncation_reason: 0, elapsed_ms: 0, bytes_written: 0
+        }
+        let status = Native.ax_snapshot_json(req, mut stats, mut buffer)
+        let len = stats.bytes_written.to_u64()
+        if status == ERR_BUFFER_TOO_SMALL && len > size && len <= MAX_BUFFER_BYTES / 2 {
+            size = len * 2
+            continue
+        }
+        require_ok(status)?
+        return AxSnapshot { stats: stats, json: text_of(buffer, len)? }
+    }
+}
+
+/// Runs an AT-SPI2 action or `set_value` after revalidating `element_id`.
+pub fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome needs { Native } {
+    let ax_error: i32 = 0
+    let status = Native.ax_perform(
+        pid, window_id, std.bytes.of_str(action), std.bytes.of_str(value), element_id, mut ax_error
+    )
+    AxOutcome { status: status, ax_error: ax_error }
+}
+
+/// Sends background-scoped input (Xvfb only unless verified).
+pub fn send_bg_event(event: InputEvent, text: str) needs { Native } fails { NativeError } {
+    require_ok(Native.bg_event(event, std.bytes.of_str(text)))?
+}
+
+/// Sends foreground HID input (Wayland RemoteDesktop v2 EIS or X11 XTest).
+/// Only `LinuxInput.post_foreground` calls this after the core has spent a one-shot grant.
+priv fn send_fg_event(event: InputEvent, text: str) needs { Native } fails { NativeError } {
+    require_ok(Native.foreground_event(event, std.bytes.of_str(text)))?
+}
+
+/// Moves or resizes a window on X11/Xvfb without activating it.
+pub fn set_window_frame(frame: WindowFrame) needs { Native } fails { NativeError } {
+    require_ok(Native.set_window_frame(frame))?
+}
+
+/// Monotonic human input counter.
+pub fn count_human_events(window_id: u64) -> u64 needs { Native } fails { NativeError } {
+    let count: u64 = 0
+    require_ok(Native.human_events(window_id, mut count))?
+    count
+}
+
+/// Single-window sRGB JPEG capture via PipeWire ScreenCast or X11 XComposite.
+pub fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_ms: u32) -> Capture needs { Native } fails { NativeError } {
+    let size = FIRST_JPEG_BYTES
+    loop {
+        let buffer = Vec.filled<u8>(size, 0)
+        let meta = CaptureMeta {
+            width: 0, height: 0, original_width: 0, original_height: 0
+            pixel_to_logical_x: 0.0, pixel_to_logical_y: 0.0, bytes_written: 0, reserved: 0
+        }
+        let status = Native.capture_window_jpeg(window_id, max_edge, quality, timeout_ms, mut meta, mut buffer)
+        let len = meta.bytes_written.to_u64()
+        if status == ERR_BUFFER_TOO_SMALL && len > size && len <= MAX_BUFFER_BYTES / 2 {
+            size = len * 2
+            continue
+        }
+        require_ok(status)?
+        if len > size { fail NativeError { status: ERR_INTERNAL } }
+        buffer.truncate(len)
+        return Capture { meta: meta, jpeg: buffer }
+    }
+}
+
+/// Non-prompting query of active Wayland portal session state.
+pub fn query_portal() -> PortalState needs { Native } fails { NativeError } {
+    let state = PortalState {
+        session_kind: 0, portal_grant_state: 0, remote_desktop_active: 0, screencast_active: 0
+        eis_connected: 0, has_restore_token: 0, persist_mode: 0, reserved: 0
+    }
+    require_ok(Native.portal_query(mut state))?
+    state
+}
+
+/// Cleanly closes an active Wayland portal session handle.
+pub fn close_portal(session_handle: u64) needs { Native } fails { NativeError } {
+    require_ok(Native.portal_close(session_handle))?
+}
+
+// Tier 1 non-invasive native tests (run on macOS and Linux without prompting or sending input).
+
+test "linux shim reports expected ABI version" {
+    provide { Native } {
+        assert abi_matches()
+    }
+}
+
+test "linux shim validates bad arguments before touching any OS service" {
+    provide { Native } {
+        let bad_ev = InputEvent {
+            pid: 0, kind: EVENT_KEY_CODE, window_id: 1, local_x: 0.0, local_y: 0.0
+            button: 36, click_count: 1, modifiers: 0, flags: 0
+        }
+        assert Native.bg_event(bad_ev, []) == ERR_INVALID_ARG
+        assert Native.foreground_event(bad_ev, []) == ERR_INVALID_ARG
+
+        let bad_frame = WindowFrame {
+            pid: 0, flags: 0, window_id: 1, x: 0.0, y: 0.0, width: 100.0, height: 100.0
+        }
+        assert Native.set_window_frame(bad_frame) == ERR_INVALID_ARG
+        assert Native.portal_close(0) == ERR_INVALID_ARG
+
+        let ax_err: i32 = 0
+        assert Native.ax_perform(0, 1, std.bytes.of_str("click"), [], 1, mut ax_err) == ERR_INVALID_ARG
+    }
+}
+
+test "linux non-Linux stubs fail closed with ERR_UNSUPPORTED on valid calls" {
+    provide { Native } {
+        let probe = Doctor {
+            session_kind: 9, portal_desktop_owned: 9, remote_desktop_version: 9, screencast_version: 9
+            input_capture_version: 9, atspi_bus_reachable: 9, xtest_available: 9, xinput2_available: 9
+        }
+        let buf = Vec.filled<u8>(64, 0)
+        let len: u64 = 99
+        let rc = Native.doctor_probe(mut probe, mut buf, mut len)
+        assert rc == ERR_UNSUPPORTED || rc == OK
+        if rc == ERR_UNSUPPORTED {
+            assert probe.session_kind == 0
+            assert len == 0
+        }
+
+        let pstate = PortalState {
+            session_kind: 9, portal_grant_state: 9, remote_desktop_active: 1, screencast_active: 1
+            eis_connected: 1, has_restore_token: 1, persist_mode: 2, reserved: 0
+        }
+        let prc = Native.portal_query(mut pstate)
+        assert prc == ERR_UNSUPPORTED || prc == OK
+        if prc == ERR_UNSUPPORTED {
+            assert pstate.portal_grant_state == PORTAL_NOT_APPLICABLE
+            assert pstate.remote_desktop_active == 0
+        }
+    }
+}
