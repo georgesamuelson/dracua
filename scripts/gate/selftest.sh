@@ -36,6 +36,7 @@ catches() { # NAME EXPECTED-TEXT COMMAND...
 }
 
 FFI="bash scripts/gate/ffi-macos.sh"
+FFI_WIN="bash scripts/gate/ffi-windows.sh"
 CABI="bash scripts/gate/cabi-check.sh"
 SCHEMA="node scripts/gate/schema-check.mjs"
 MCP_SCHEMA="node scripts/gate/mcp-schema-check.mjs"
@@ -47,6 +48,7 @@ SITE="node scripts/gate/site-check.mjs"
 
 fresh
 passes G2-FFI-MACOS $FFI
+passes G2-FFI-WINDOWS $FFI_WIN
 passes G3-SCHEMA $SCHEMA
 passes G3-MCP-SCHEMA $MCP_SCHEMA
 passes G4-CABI $CABI
@@ -66,6 +68,18 @@ fresh; sed -E -i '' 's/ABI_VERSION [0-9]+$/ABI_VERSION 999/' ffi/macos/dracua_ma
 catches "ABI version drift" "ABI version differs" $FFI
 fresh; sed -i '' 's/if (slot->used) g_epoch++;//' ffi/macos/dracua_macos_shim.m
 catches "element ids that come back after a lost slot" "shim unit tests failed" $FFI
+
+# G2-FFI-WINDOWS
+fresh; echo 'int32_t dracua_windows_extra(void);' >> ffi/windows/dracua_windows_abi.h
+catches "Windows header symbol with no implementation" "disagree on ABI symbols" $FFI_WIN
+fresh; sed -i '' 's|#include <stdint.h>|#include <stdint.h>\n#include <windows.h>|' ffi/windows/dracua_windows_abi.h
+catches "windows.h leak in dracua_windows_abi.h" "may include only stddef.h and stdint.h" $FFI_WIN
+fresh; echo 'typedef HWND dracua_win_handle;' >> ffi/windows/dracua_windows_abi.h
+catches "Win32 HWND type leak in dracua_windows_abi.h" "leaks a Win32 or COM type" $FFI_WIN
+fresh; sed -E -i '' 's/DRACUA_WINDOWS_ABI_VERSION [0-9]+$/DRACUA_WINDOWS_ABI_VERSION 999/' ffi/windows/dracua_windows_abi.h
+catches "Windows ABI version drift" "ABI version differs" $FFI_WIN
+fresh; sed -i '' 's/if (!separated) return 0;/if (!separated) return 1;/' ffi/windows/dracua_windows_core.c
+catches "Windows multi-monitor overlap guard broken" "shim unit tests failed" $FFI_WIN
 
 # G3
 fresh; sed -i '' 's|"https://github.com/georgesamuelson/dracua/contract/schema.json"|"https://example.invalid/schema.json"|' contract/schema.json

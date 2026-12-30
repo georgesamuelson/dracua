@@ -136,14 +136,21 @@ launch policy, and marker-verified profile cleanup.
 
 ## Windows (Phase 3)
 
+2026-12-30, dracua 0.1.0-dev, Windows ABI v1 (`ffi/windows`). **All live Windows behavior remains
+Untested.** The pure-C11 ABI header, portable C11 core (`#49` non-overlapping Per-Monitor V2 transforms,
+UIPI RID matrix, secure-desktop and WTS session gate, `PostMessageW` surface allowlist, and UIA password
+redaction), and Blood `dracua.windows` platform decoders are built and verified in Tier 1 on macOS
+(`arm64`), and have not yet executed on a live Windows machine.
+
 | App or framework | Rung 1 UI Automation | Rung 2 background event | Rung 3 browser | Rung 4 foreground | Surface kind | Notes | Verified |
 |---|---|---|---|---|---|---|---|
-| Classic Win32 | Expected: Confirmed | Expected: mixed | N/A | Expected: Confirmed | `uia_win32` | Window messages work only for classic controls | Untested |
-| WPF | Expected: Confirmed | Expected: No-op | N/A | Untested | `uia_wpf` | A pattern call may take the foreground | Untested |
-| WinUI and packaged apps | Expected: Confirmed | Expected: No-op | N/A | Untested | `uia_xaml` | Put a time limit on every call | Untested |
-| Chrome and Edge | Expected: sparse | Expected: unreliable | Expected: Confirmed | Expected: Confirmed | `chromium` | | Untested |
-| Elevated windows | Refused | Refused | N/A | Refused | | `integrity_level_mismatch` | Untested |
-| Minimized windows | Untested | Untested | N/A | Untested | | No capture: `capture_unavailable` | Untested |
+| Classic Win32 | Expected: Confirmed | Expected: mixed | N/A | Expected: Confirmed | `uia_win32` | Window messages work only for classic controls (`[-32768, 32767]`) | Untested |
+| WPF | Expected: Confirmed | Refused (`background_unavailable`) | N/A | Untested | `uia_wpf` | `PostMessageW` refused by allowlist; UIA `AutoSetFocus = FALSE` | Untested |
+| WinUI and packaged apps | Expected: Confirmed | Refused (`background_unavailable`) | N/A | Untested | `uia_xaml` | `PostMessageW` refused by allowlist; 2,000 ms UIA watchdog | Untested |
+| Chrome and Edge | Expected: sparse | Refused (`background_unavailable`) | Expected: Confirmed | Expected: Confirmed | `chromium` | Use Rung 3 CDP for web content | Untested |
+| Elevated windows | Refused | Refused | N/A | Refused | | `integrity_level_mismatch` (`ERR_WIN_UIPI_BLOCKED`) | Untested |
+| Secure desktop or locked session | Refused | Refused | N/A | Refused | | `screen_locked` (`ERR_WIN_SECURE_DESKTOP` / `ERR_SCREEN_LOCKED`) | Untested |
+| Minimized or cloaked windows | Untested | Untested | N/A | Untested | | No capture: `capture_unavailable` | Untested |
 
 ## Linux (Phase 3)
 

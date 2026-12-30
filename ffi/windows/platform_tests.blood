@@ -1,0 +1,225 @@
+namespace dracua.windows
+
+// Tier 1 deterministic tests for the Windows backend decoders, status-code mappings,
+// surface allowlist, and `#49` Per-Monitor V2 multi-monitor coordinate transforms.
+
+priv const WIN_WINDOWS_JSON: str = r#"[{"window_id":131072,"pid":4210,"layer":0,"display_id":2,"is_on_screen":true,"x":-1920,"y":120,"width":960,"height":720,"bundle_id":"C:\\Windows\\System32\\notepad.exe","title":"Notes \"A\""},{"window_id":131073,"pid":4210,"layer":0,"display_id":1,"is_on_screen":true,"x":0,"y":0,"width":100,"height":100,"bundle_id":"C:\\Windows\\System32\\notepad.exe","title":""},{"window_id":9,"pid":90,"layer":0,"display_id":1,"is_on_screen":true,"x":0,"y":0,"width":10,"height":10,"bundle_id":"","title":""}]"#
+
+priv const WIN_TREE_JSON: str = r#"[{"index":0,"parent":null,"element_id":100,"depth":0,"role":"Window","title":"Settings","focused":false,"x":0,"y":0,"width":1200,"height":800,"actions":[]},{"index":1,"parent":0,"element_id":101,"depth":1,"role":"CheckBox","title":"Auto-save","enabled":true,"checked":"checked","expanded":false,"actions":["Toggle"]},{"index":2,"parent":0,"element_id":102,"depth":1,"role":"Edit","title":"Password","identifier":"pwd_box","focused":true,"value":"[redacted]","value_redacted":true,"actions":[]},{"index":3,"parent":0,"element_id":103,"depth":1,"role":"Text","title":"Status","value":"Ready","value_truncated":true,"actions":[]}]"#
+
+priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+
+priv fn make_display(id: u32, main: u32, x: f64, y: f64, w: f64, h: f64, scale: f64, virt: u32) -> Display {
+    Display {
+        display_id: id
+        is_main: main
+        x: x
+        y: y
+        width: w
+        height: h
+        pixel_width: w.to_u32()
+        pixel_height: h.to_u32()
+        scale_factor: scale
+        is_virtual: virt
+        reserved: 0
+    }
+}
+
+priv fn walk_stats(pending: u32, reason: u32) -> AxStats {
+    AxStats {
+        nodes_visited: 4, nodes_pending: pending, truncated: if reason == 0 { 0 } else { 1 }
+        truncation_reason: reason, elapsed_ms: 8, bytes_written: 0
+    }
+}
+
+test "windows status bands map to exact contract refusal codes" {
+    assert refusal_for(ERR_PERMISSION_MISSING, .UnsupportedAction) == .PermissionMissing
+    assert refusal_for(ERR_AX_UNRESPONSIVE, .UnsupportedAction) == .WindowUnresponsive
+    assert refusal_for(ERR_WINDOW_NOT_FOUND, .UnsupportedAction) == .WindowChanged
+    assert refusal_for(ERR_BACKGROUND_UNAVAILABLE, .UnsupportedAction) == .BackgroundUnavailable
+    assert refusal_for(ERR_CAPTURE_UNAVAILABLE, .UnsupportedAction) == .CaptureUnavailable
+    assert refusal_for(ERR_CAPTURE_TIMEOUT, .UnsupportedAction) == .CaptureTimeout
+    assert refusal_for(ERR_DISPLAY_ASLEEP, .UnsupportedAction) == .DisplayAsleep
+    assert refusal_for(ERR_ELEMENT_STALE, .UnsupportedAction) == .StaleElementToken
+    assert refusal_for(ERR_UNSUPPORTED, .UnsupportedAction) == .UnsupportedAction
+    assert refusal_for(ERR_NOT_IN_FRONT, .UnsupportedAction) == .FocusNotConfirmed
+    assert refusal_for(ERR_USER_INTERFERENCE, .UnsupportedAction) == .UserInterference
+    assert refusal_for(ERR_SCREEN_LOCKED, .UnsupportedAction) == .ScreenLocked
+    assert refusal_for(ERR_SUBSTRATE_UNAVAILABLE, .UnsupportedAction) == .SubstrateUnavailable
+    assert refusal_for(ERR_SUBSTRATE_LIMIT_EXCEEDED, .UnsupportedAction) == .SubstrateLimitExceeded
+    assert refusal_for(ERR_WIN_UIPI_BLOCKED, .UnsupportedAction) == .IntegrityLevelMismatch
+    assert refusal_for(ERR_WIN_SECURE_DESKTOP, .UnsupportedAction) == .ScreenLocked
+    assert refusal_for(ERR_WIN_UIA_TIMEOUT, .UnsupportedAction) == .WindowUnresponsive
+    assert refusal_for(ERR_WIN_WGC_UNAVAILABLE, .UnsupportedAction) == .CaptureUnavailable
+    assert refusal_for(ERR_WIN_SURFACE_UNSUPPORTED, .UnsupportedAction) == .BackgroundUnavailable
+}
+
+test "windows JSON decoder preserves negative physical origins, quotes, and deduplicated apps" {
+    let wins = decode_windows(WIN_WINDOWS_JSON)
+    assert wins.len() == 3
+    assert wins[0].window_id == 131072
+    assert wins[0].pid == 4210
+    assert wins[0].window_bounds.coord_space == .PhysicalPixels
+    assert wins[0].window_bounds.x == -1920.0
+    assert wins[0].window_bounds.y == 120.0
+    assert wins[0].window_title == "Notes \"A\""
+    assert wins[0].display_id == "2"
+
+    let apps = apps_of(wins)
+    assert apps.len() == 1
+    assert apps[0].pid == 4210
+    assert decode_windows("").is_empty()
+    assert decode_windows("{}").is_empty()
+}
+
+test "windows display info carries is_virtual and physical bounds" {
+    let raw = make_display(5, 0, 3840.0, 0.0, 1920.0, 1080.0, 1.0, 1)
+    let info = display_info(raw)
+    assert info.display_id == "5"
+    assert info.native_id == .Some(5)
+    assert info.bounds_points.coord_space == .PhysicalPixels
+    assert info.bounds_points.x == 3840.0
+    assert !info.is_main
+    assert info.is_virtual
+}
+
+test "windows UIA3 tree decoder preserves checked, expanded, focus, and password redaction" {
+    let .Ok(t) = decode_tree(WIN_TREE_JSON, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1") else {
+        fail std.NotFound {}
+    }
+    assert t.elements.len() == 4
+    assert t.elements[1].checked == .Some(.Checked)
+    assert t.elements[1].expanded == .Some(false)
+    assert t.elements[2].value_redacted == .Some(true)
+    assert t.elements[2].value == .Some("[redacted]")
+    assert t.elements[3].value_truncated == .Some(true)
+    assert t.focus_element_id == .Some(102)
+    assert !t.truncated
+
+    // Duplicate or zero element_id refuses the whole tree.
+    let dup = WIN_TREE_JSON.replace("\"element_id\":103", "\"element_id\":102")
+    assert decode_tree(dup, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1") == .Err(.AxTreeUnavailable)
+}
+
+test "windows surface allowlist maps only UiaWin32 to classic PostMessageW" {
+    assert surface_code(.UiaWin32) == SURFACE_UIA_WIN32
+    assert surface_code(.UiaXaml) == SURFACE_UIA_XAML
+    assert surface_code(.UiaWpf) == SURFACE_UIA_WPF
+    assert surface_code(.Chromium) == SURFACE_CHROMIUM
+    assert surface_code(.Electron) == SURFACE_CHROMIUM
+    assert surface_code(.Unknown) == SURFACE_UNKNOWN
+}
+
+test "windows event planner maps window-local clicks, rejects out-of-range int16, and blocks Alt+F4" {
+    let w = physical_rect(-1920.0, 120.0, 960.0, 720.0, "2")
+    let .Ok(bg) = plan_event(dracua.core.InputAction { op: .Click, at: .Some((-1900.0, 150.0)) }, w, false) else {
+        fail std.NotFound {}
+    }
+    assert bg.event.kind == EVENT_MOUSE_CLICK
+    assert bg.event.local_x == 20.0 && bg.event.local_y == 30.0
+
+    let huge = dracua.core.InputAction { op: .Click, at: .Some((50000.0, 150.0)) }
+    assert plan_event(huge, w, false) == .Err(.InvalidCoordinates)
+
+    let alt_f4 = dracua.core.InputAction { op: .KeyCombo, text: "f4", modifiers: [.Option] }
+    assert plan_event(alt_f4, w, true) == .Err(.UnsupportedAction)
+}
+
+test "#49 fixed multi-monitor layout has zero overlap and exact round-trip" {
+    // 150% primary (0..3840), 100% left (-1920..0), two 100% right (3840..5760, 5760..7680).
+    let primary = make_display(1, 1, 0.0, 0.0, 3840.0, 2160.0, 1.5, 0)
+    let left = make_display(2, 0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, 0)
+    let right1 = make_display(3, 0, 3840.0, 0.0, 1920.0, 1080.0, 1.0, 0)
+    let right2 = make_display(4, 0, 5760.0, 0.0, 1920.0, 1080.0, 1.0, 0)
+    let desk = [primary, left, right1, right2]
+    assert displays_are_disjoint(desk)
+
+    // Seam points map to exactly one display.
+    let .Some(d_left) = find_display_for_phys_point(desk, -1.0, 500.0) else { fail std.NotFound {} }
+    assert d_left.display_id == 2
+    let .Some(d_prim) = find_display_for_phys_point(desk, 0.0, 500.0) else { fail std.NotFound {} }
+    assert d_prim.display_id == 1
+    let .Some(d_r1) = find_display_for_phys_point(desk, 3840.0, 500.0) else { fail std.NotFound {} }
+    assert d_r1.display_id == 3
+    let .Some(d_r2) = find_display_for_phys_point(desk, 5760.0, 500.0) else { fail std.NotFound {} }
+    assert d_r2.display_id == 4
+
+    // Primary 150%: physical (1920, 1080) -> local DIP (1280, 720) -> physical (1920, 1080).
+    let .Ok(dip_p) = phys_to_local_dip(primary, 1920.0, 1080.0) else { fail std.NotFound {} }
+    assert dip_p.display_id == "1" && close_to(dip_p.x, 1280.0) && close_to(dip_p.y, 720.0)
+    let .Ok(back_p) = local_dip_to_phys(primary, dip_p.x, dip_p.y) else { fail std.NotFound {} }
+    assert close_to(back_p.x, 1920.0) && close_to(back_p.y, 1080.0)
+
+    // Left 100%: physical (-960, 540) -> local DIP (960, 540) -> physical (-960, 540).
+    let .Ok(dip_l) = phys_to_local_dip(left, -960.0, 540.0) else { fail std.NotFound {} }
+    assert dip_l.display_id == "2" && close_to(dip_l.x, 960.0) && close_to(dip_l.y, 540.0)
+    let .Ok(back_l) = local_dip_to_phys(left, dip_l.x, dip_l.y) else { fail std.NotFound {} }
+    assert close_to(back_l.x, -960.0) && close_to(back_l.y, 540.0)
+
+    // Virtual desktop SendInput normalization spans -1920..7680 (width 9600).
+    let .Ok(abs_min) = phys_to_virtual_desk_abs(-1920.0, 0.0, -1920.0, 0.0, 9600.0, 2160.0) else {
+        fail std.NotFound {}
+    }
+    assert abs_min.0 == 0 && abs_min.1 == 0
+    let .Ok(abs_max) = phys_to_virtual_desk_abs(7679.0, 2159.0, -1920.0, 0.0, 9600.0, 2160.0) else {
+        fail std.NotFound {}
+    }
+    assert abs_max.0 == 65535 && abs_max.1 == 65535
+}
+
+test "#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip" (seed: u64, mut t: std.Tape) {
+    let scales: Vec<f64> = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+    let count = (t.pick(4) + 2)
+    let desk: Vec<Display> = []
+    let cursor_x = -t.int_span(0, 3840).to_f64()
+    let min_x = cursor_x
+    let min_y = 0.0
+    let max_x = cursor_x
+    let max_y = 0.0
+
+    for i in 0..count {
+        let w = (t.int_span(800, 3840)).to_f64()
+        let h = (t.int_span(600, 2160)).to_f64()
+        let y = (t.int_span(-1080, 1080)).to_f64()
+        let s = scales[t.pick(scales.len())]
+        let d = make_display(i.to_u32() + 1, if i == 0 { 1 } else { 0 }, cursor_x, y, w, h, s, 0)
+        desk.push(d)
+        if i == 0 || y < min_y { min_y = y }
+        if i == 0 || y + h > max_y { max_y = y + h }
+        cursor_x = cursor_x + w
+        max_x = cursor_x
+    }
+
+    assert displays_are_disjoint(desk)
+
+    // Pick a point strictly inside one random display and verify unambiguous lookup + round-trip.
+    let chosen = desk[t.pick(desk.len())]
+    let off_x = t.int_span(0, chosen.width.to_i64() - 1).to_f64()
+    let off_y = t.int_span(0, chosen.height.to_i64() - 1).to_f64()
+    let px = chosen.x + off_x
+    let py = chosen.y + off_y
+
+    let .Some(hit) = find_display_for_phys_point(desk, px, py) else { fail std.NotFound {} }
+    assert hit.display_id == chosen.display_id
+
+    let .Ok(dip) = phys_to_local_dip(hit, px, py) else { fail std.NotFound {} }
+    assert dip.x >= 0.0 && dip.y >= 0.0
+    let .Ok(back) = local_dip_to_phys(hit, dip.x, dip.y) else { fail std.NotFound {} }
+    assert close_to(back.x, px) && close_to(back.y, py)
+
+    let .Ok(abs) = phys_to_virtual_desk_abs(px, py, min_x, min_y, max_x - min_x, max_y - min_y) else {
+        fail std.NotFound {}
+    }
+    assert abs.0 >= 0 && abs.0 <= 65535 && abs.1 >= 0 && abs.1 <= 65535
+    assert seed <= std.u64.MAX
+}
+
+test "WinAccessibility permissions and wait_settled degrade safely on non-Windows host" {
+    provide { std.sys.Clock.Fixed, Native, WinAccessibility } {
+        let perms = dracua.core.Accessibility.permissions()
+        assert perms.accessibility_scope == .NotApplicable
+        assert perms.screen_recording == .NotApplicable
+        assert perms.direct_capture == .NotApplicable
+        dracua.core.Accessibility.wait_settled(12345, 50)
+    }
+}
