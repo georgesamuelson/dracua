@@ -206,9 +206,10 @@ private func exchange(_ line: Data, path: String, deadline: UInt64) throws -> Da
             if errno == EAGAIN || errno == EINTR { continue }
             throw DaemonError.noAnswer
         }
-        if let end = chunk[..<n].firstIndex(of: 0x0A) { return reply + chunk[..<end] }
-        reply.append(contentsOf: chunk[..<n])
-        guard reply.count <= DaemonClient.maxReplyBytes else { throw DaemonError.badReply("The daemon's answer is too large.") }
+        let end = chunk[..<n].firstIndex(of: 0x0A)
+        guard reply.count + (end ?? n) <= DaemonClient.maxReplyBytes else { throw DaemonError.badReply("The daemon's answer is too large.") }
+        reply.append(contentsOf: chunk[..<(end ?? n)])
+        if end != nil { return reply }
     }
 }
 

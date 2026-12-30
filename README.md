@@ -11,8 +11,8 @@ window, while you keep your mouse and keyboard. It works with any model because 
 
 > **Honest status (Phase 3 foundation verified in Tier 1).**
 > Blood `0.0.26` · MIT License · Protocol `1` (`contract/schema.json` `0.2.0-draft`) · macOS ABI `v4` ·
-> Windows ABI `v1` · Linux ABI `v1` · C embedding ABI `v1` · **`398` Tier 1 Blood tests** · **`16` blocking
-> gate rows (`FAILS: 0`)** · **`77` gate selftest cases (`0` wrong)**.
+> Windows ABI `v1` · Linux ABI `v1` · C embedding ABI `v1` · **`398` Tier 1 Blood tests** · **`17` blocking
+> gate rows (`FAILS: 0`)** · **`84` gate selftest cases (`0` wrong)**.
 >
 > All deterministic Tier 1 tests, sanitizer checks, schema checks, and C11 smoke tests pass locally on macOS.
 > Live OS app rows in [docs/action-support.md](docs/action-support.md) remain **`Untested`** pending
@@ -56,8 +56,8 @@ blood build dracua.cli.main -o ./dracua
 ./scripts/check.sh
 ```
 
-`./scripts/check.sh` is the single blocking gate across all `16` rows and exits `0` only at `FAILS: 0`.
-Run `bash scripts/gate/selftest.sh` (`77` break-and-verify cases) after any gate change.
+`./scripts/check.sh` is the single blocking gate across all `17` rows and exits `0` only at `FAILS: 0`.
+Run `bash scripts/gate/selftest.sh` (`84` break-and-verify cases) after any gate change.
 
 ## Shipped commands
 

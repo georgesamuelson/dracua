@@ -42,6 +42,8 @@ public enum BadgeState: Equatable, Sendable {
     public let overlay = OverlayController()
     public let peekIn = PeekInController()
     public private(set) var selectedSessionId: String?
+    /// Why the app's own daemon is not running. It is shown only while no daemon answers.
+    public var hostProblem: String? { didSet { changed() } }
 
     private var item: NSStatusItem?
     private let popover = Lazy { NSPopover() }
@@ -68,7 +70,7 @@ public enum BadgeState: Equatable, Sendable {
         switch monitor.link {
         case .unknown: "Checking the daemon"
         case .connected: monitor.reconnects == 0 ? "Daemon connected" : "Daemon connected again"
-        case .offline(let why): why
+        case .offline(let why): hostProblem.map { "\(why) \($0)" } ?? why
         }
     }
 

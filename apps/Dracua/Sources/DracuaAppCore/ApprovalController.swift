@@ -71,7 +71,7 @@ public struct ClickOrigin: Equatable, Sendable {
     }
 }
 
-@MainActor public final class ApprovalController {
+@MainActor public final class ApprovalController: NSObject, NSWindowDelegate {
     /// The same as the daemon's `DEFAULT_GRANT_TTL_MS`.
     public static let grantTtlMs: UInt64 = 30_000
     public static let panelStyle = PanelStyle(hiddenFromScreenSharing: true, ignoresMouse: false, allSpacesAndFullScreen: true)
@@ -96,9 +96,14 @@ public struct ClickOrigin: Equatable, Sendable {
     public init(channel: any ApprovalChannel = NoApprovalChannel(), clock: @escaping MillisecondClock = monotonicMs) {
         self.channel = channel
         self.clock = clock
+        super.init()
     }
 
-    public var pending: [Ticket] { tickets.filter { $0.state == .pending } }
+    /// Requests that can still be answered. One past its deadline is left out, even when no countdown is running.
+    public var pending: [Ticket] {
+        let now = clock()
+        return tickets.filter { $0.state == .pending && now < $0.deadlineMs }
+    }
 
     /// Queues a request. An id is good for one request, ever.
     @discardableResult public func receive(_ request: ApprovalRequest) -> Bool {
@@ -157,9 +162,8 @@ public struct ClickOrigin: Equatable, Sendable {
 
     /// Shows the oldest open request. Neither button is the default, so Return cannot approve by accident.
     func present() {
-        countdown?.invalidate()
         panel?.close()
-        panel = nil
+        stopCountdown()
         guard let ticket = pending.first else { return }
         let id = ticket.request.id
         let clockLine = textLine("")
@@ -179,18 +183,37 @@ public struct ClickOrigin: Equatable, Sendable {
         let content = column([textLine("Dracua needs your answer", bold: true)] + Self.lines(for: ticket.request).map { textLine($0) } + [clockLine, row(buttons)])
         let made = Self.panelStyle.makePanel(title: "Approval", content: content)
         panel = made
+        made.delegate = self
+        startCountdown(id) { clockLine.stringValue = $0 }
         made.center()
         made.orderFrontRegardless()
+    }
+
+    var isCountingDown: Bool { countdown != nil }
+
+    /// Shows the time left at once, and then four times a second.
+    func startCountdown(_ id: String, show: @escaping @MainActor (String) -> Void) {
+        countdown?.invalidate()
+        show("Expires in \(secondsLeft(id)) s")
         countdown = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.tick()
                 switch self.tickets.first(where: { $0.request.id == id })?.state {
-                case .pending: clockLine.stringValue = "Expires in \(self.secondsLeft(id)) s"
+                case .pending: show("Expires in \(self.secondsLeft(id)) s")
                 case .expired: self.present()
                 default: break
                 }
             }
         }
     }
+
+    private func stopCountdown() {
+        countdown?.invalidate()
+        countdown = nil
+        panel = nil
+    }
+
+    /// Closing the panel answers nothing, so the request expires and the action stays refused.
+    public func windowWillClose(_ notification: Notification) { stopCountdown() }
 }

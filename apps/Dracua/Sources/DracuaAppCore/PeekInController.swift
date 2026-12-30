@@ -47,6 +47,7 @@ struct RedactionMask: Equatable {
     }
 
     private static func black(_ frame: inout PeekInFrame, _ region: MaskRegion?) {
+        guard frame.width > 0, frame.height > 0 else { return }
         var columns = 0..<frame.width, rows = 0..<frame.height
         if let r = region, [r.x, r.y, r.width, r.height].allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) {
             // Round outward, so an edge pixel is never left showing.
@@ -60,6 +61,8 @@ struct RedactionMask: Equatable {
         for y in rows {
             for x in columns {
                 let at = y * frame.bytesPerRow + x * 4
+                // A malformed frame can hold fewer bytes than its size says.
+                guard at >= 0, at + 3 < frame.pixels.count else { continue }
                 frame.pixels[at] = 0
                 frame.pixels[at + 1] = 0
                 frame.pixels[at + 2] = 0
