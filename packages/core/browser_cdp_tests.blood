@@ -1,0 +1,363 @@
+namespace dracua.core
+
+// Tier 1 deterministic tests for Rung 3 CDP policy, framing, ARIA snapshot redaction, and `CdpBrowserLayer`.
+
+priv fn cdp_test_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"cdp-browser-seed"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+priv fn cdp_manifest(label: str) -> CapabilityManifest {
+    CapabilityManifest {
+        label: label.clone()
+        mode: .Background
+        allow_apps: ["com.google.Chrome"]
+        background_only: true
+        rung_ceiling: .BrowserCdp
+    }
+}
+
+test "loopback host and ws url checks reject non-loopback endpoints" {
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("::1")
+    assert is_loopback_host("[::1]")
+    assert !is_loopback_host("0.0.0.0")
+    assert !is_loopback_host("::")
+    assert !is_loopback_host("192.168.1.5")
+    assert !is_loopback_host("example.com")
+    assert !is_loopback_host("localhost")
+    assert !is_loopback_host("")
+
+    assert validate_cdp_ws_url("ws://127.0.0.1:9222/devtools/page/1")
+        == .Ok(("127.0.0.1", 9222, "/devtools/page/1"))
+    assert validate_cdp_ws_url("ws://[::1]:9223/devtools/browser/abc")
+        == .Ok(("::1", 9223, "/devtools/browser/abc"))
+    assert validate_cdp_ws_url("ws://0.0.0.0:9222/devtools/page/1") == .Err(.BrowserEndpointMismatch)
+    assert validate_cdp_ws_url("ws://192.168.1.10:9222/devtools/page/1") == .Err(.BrowserEndpointMismatch)
+    assert validate_cdp_ws_url("wss://127.0.0.1:9222/devtools/page/1") == .Err(.BrowserEndpointMismatch)
+    assert validate_cdp_ws_url("http://127.0.0.1:9222/json") == .Err(.BrowserEndpointMismatch)
+    assert validate_cdp_ws_url("ws://127.0.0.1:0/devtools/page/1") == .Err(.BrowserEndpointMismatch)
+    assert validate_cdp_ws_url("ws://127.0.0.1:9222") == .Err(.BrowserEndpointMismatch)
+}
+
+test "isolated browser launch requires temp user_data_dir and loopback host" {
+    let m = cdp_manifest("web")
+    let now: u64 = 1_798_560_000_000
+    let ok_spec = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-chrome-test" }
+    assert ok_spec.headless
+    assert ok_spec.mute_audio
+    assert ok_spec.use_mock_keychain
+    assert ok_spec.password_store_basic
+    assert ok_spec.remote_debugging_host == "127.0.0.1"
+    assert validate_browser_launch(m, "s1", ok_spec, .None, now) == .Ok(())
+
+    let ipv6_spec = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-chrome-v6", remote_debugging_host: "::1" }
+    assert validate_browser_launch(m, "s1", ipv6_spec, .None, now) == .Ok(())
+
+    let bad_host = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-chrome-test", remote_debugging_host: "0.0.0.0" }
+    assert validate_browser_launch(m, "s1", bad_host, .None, now) == .Err(.BrowserEndpointMismatch)
+
+    let empty_dir = BrowserLaunchSpec { user_data_dir: "" }
+    assert validate_browser_launch(m, "s1", empty_dir, .None, now) == .Err(.BrowserEndpointMismatch)
+
+    let traversal_dir = BrowserLaunchSpec { user_data_dir: "/tmp/../etc/chrome" }
+    assert validate_browser_launch(m, "s1", traversal_dir, .None, now) == .Err(.BrowserEndpointMismatch)
+}
+
+test "existing signed-in browser profile requires matching, unexpired, human-approved grant" {
+    let now: u64 = 1_798_560_000_000
+    let profile = "/Users/example/Library/Application Support/Google/Chrome/Default"
+    let base_manifest = cdp_manifest("web")
+    let granted_manifest = CapabilityManifest {
+        grant_existing_browser_profile: true
+        profile_grant_expires_at_ms: .Some(now + 60_000)
+        ..base_manifest.clone()
+    }
+    let valid_grant = ProfileGrant {
+        grant_id: "pg-1"
+        profile_dir: profile.clone()
+        session_id: "s1"
+        expires_at_ms: now + 30_000
+        human_approved: true
+    }
+    let spec = BrowserLaunchSpec {
+        profile_mode: .ExistingSignedIn
+        user_data_dir: profile.clone()
+        profile_grant_id: .Some("pg-1")
+    }
+
+    // Missing manifest flag is refused even with a valid grant.
+    assert validate_browser_launch(base_manifest, "s1", spec, .Some(valid_grant.clone()), now)
+        == .Err(.ProfileGrantRequired)
+    // Missing grant object is refused.
+    assert validate_browser_launch(granted_manifest, "s1", spec, .None, now)
+        == .Err(.ProfileGrantRequired)
+    // Missing profile_grant_id on spec is refused.
+    let no_id_spec = BrowserLaunchSpec { profile_grant_id: .None, ..spec.clone() }
+    assert validate_browser_launch(granted_manifest, "s1", no_id_spec, .Some(valid_grant.clone()), now)
+        == .Err(.ProfileGrantRequired)
+    // Unapproved grant is refused.
+    let unapproved = ProfileGrant { human_approved: false, ..valid_grant.clone() }
+    assert validate_browser_launch(granted_manifest, "s1", spec, .Some(unapproved), now)
+        == .Err(.ProfileGrantRequired)
+    // Wrong session is refused.
+    let wrong_session = ProfileGrant { session_id: "s2", ..valid_grant.clone() }
+    assert validate_browser_launch(granted_manifest, "s1", spec, .Some(wrong_session), now)
+        == .Err(.ProfileGrantRequired)
+    // Wrong profile directory is refused.
+    let wrong_dir = ProfileGrant { profile_dir: "/tmp/other-profile", ..valid_grant.clone() }
+    assert validate_browser_launch(granted_manifest, "s1", spec, .Some(wrong_dir), now)
+        == .Err(.ProfileGrantRequired)
+    // Expired grant is refused.
+    assert validate_browser_launch(granted_manifest, "s1", spec, .Some(valid_grant.clone()), now + 30_000)
+        == .Err(.ProfileGrantRequired)
+    // Valid matching grant within expiry passes.
+    assert validate_browser_launch(granted_manifest, "s1", spec, .Some(valid_grant), now) == .Ok(())
+}
+
+test "CDP command builders and reply parser produce valid JSON-RPC frames" {
+    let nav = encode_cdp_command(cdp_page_navigate(1, "https://example.com"))
+    assert nav.contains("\"id\":1")
+    assert nav.contains("\"method\":\"Page.navigate\"")
+    assert nav.contains("https://example.com")
+
+    let ax = encode_cdp_command(cdp_get_full_ax_tree(2, .Some(6)))
+    assert ax.contains("\"method\":\"Accessibility.getFullAXTree\"")
+    assert ax.contains("\"depth\":6")
+
+    let doc = encode_cdp_command(cdp_dom_get_document(3, 2))
+    assert doc.contains("\"method\":\"DOM.getDocument\"")
+
+    let box_cmd = encode_cdp_command(cdp_dom_get_box_model(4, 42))
+    assert box_cmd.contains("\"method\":\"DOM.getBoxModel\"")
+    assert box_cmd.contains("\"backendNodeId\":42")
+
+    let mods = cdp_modifier_bits([.Cmd, .Shift])
+    assert mods == 12
+    let click = encode_cdp_command(cdp_dispatch_mouse_event(5, "mousePressed", 100.0, 200.0, .Left, 1, mods, 0.0, 0.0))
+    assert click.contains("\"method\":\"Input.dispatchMouseEvent\"")
+    assert click.contains("\"modifiers\":12")
+
+    let key = encode_cdp_command(cdp_dispatch_key_event(6, "keyDown", "Enter", 0))
+    assert key.contains("\"method\":\"Input.dispatchKeyEvent\"")
+    assert key.contains("\"key\":\"Enter\"")
+
+    let ins = encode_cdp_command(cdp_insert_text(7, "hello"))
+    assert ins.contains("\"method\":\"Input.insertText\"")
+
+    let eval = encode_cdp_command(cdp_runtime_evaluate_readonly(8, "document.title"))
+    assert eval.contains("\"method\":\"Runtime.evaluate\"")
+    assert eval.contains("\"returnByValue\":true")
+    assert eval.contains("\"userGesture\":false")
+
+    let .Ok(reply) = decode_cdp_reply("{\"id\":1,\"result\":{\"frameId\":\"f1\"}}") else { fail std.NotFound {} }
+    assert reply.id == 1
+    assert reply.error.is_none()
+    assert reply.result.contains("f1")
+
+    let .Ok(err_reply) = decode_cdp_reply("{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"No node\"}}") else {
+        fail std.NotFound {}
+    }
+    assert err_reply.error is .Some(e) && e.code == -32000
+}
+
+test "parse_cdp_ax_tree maps backendDOMNodeId, redacts passwords, and enforces snapshot budgets" {
+    let raw = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Login\"},\"backendDOMNodeId\":100},"
+        "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Email\"},\"value\":{\"type\":\"string\",\"value\":\"user@example.com\"},\"properties\":[{\"name\":\"focused\",\"value\":{\"type\":\"boolean\",\"value\":true}}],\"backendDOMNodeId\":101},"
+        "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Password\"},\"value\":{\"type\":\"string\",\"value\":\"super-secret-pass\"},\"properties\":[{\"name\":\"type\",\"value\":{\"type\":\"string\",\"value\":\"password\"}}],\"backendDOMNodeId\":102},"
+        "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Sign in\"},\"backendDOMNodeId\":103},"
+        "{\"nodeId\":\"5\",\"parentId\":\"1\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":104}"
+        "]}"
+    ], "")
+    let budget = SnapshotOptions {}.budget()
+    let .Ok(tree) = parse_cdp_ax_tree(raw, budget, ["super-secret-pass"]) else { fail std.NotFound {} }
+    assert !tree.truncated
+    assert tree.elements.len() == 4
+    assert tree.focus_element_id == .Some(101)
+    assert tree.elements[1].element_id == 101
+    assert tree.elements[1].value == .Some("user@example.com")
+    // Password field value is replaced with [redacted] and flagged value_redacted.
+    assert tree.elements[2].element_id == 102
+    assert tree.elements[2].value == .Some(REDACTED)
+    assert tree.elements[2].value_redacted == .Some(true)
+    assert tree.elements[3].element_id == 103
+    assert tree.elements[3].actions == ["AXPress"]
+
+    // Tight node budget truncates cleanly.
+    let small = SnapshotBudget { node_budget: 2, ..budget }
+    let .Ok(cut) = parse_cdp_ax_tree(raw, small, []) else { fail std.NotFound {} }
+    assert cut.truncated
+    assert cut.truncation_reason == .Some(.NodeBudget)
+    assert cut.elements.len() == 2
+}
+
+// ---------------------------------------------------------------- End-to-end Rung 3 CdpBrowserLayer
+
+@derive(Eq, Show)
+priv struct FakeCdpState {
+    ax_json: str
+    next_ax_json: Option<str> = .None
+    calls: Vec<str> = []
+}
+
+priv shareable service FakeCdpBus {
+    fn load() -> FakeCdpState;
+    fn store(st: FakeCdpState);
+}
+
+priv layer FakeCdpBus.Memory(move st: FakeCdpState): FakeCdpBus {
+    let cell: std.sync.Mutex<FakeCdpState> = std.sync.Mutex.new(move st)
+    fn load() -> FakeCdpState { cell.with { mut s => s.clone() } }
+    fn store(st: FakeCdpState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv layer CdpTransport.Fake: CdpTransport needs { FakeCdpBus } {
+    fn send_cdp(target_id: str, method: str, params_json: str) -> Result<str, RefusalCode> {
+        let st = FakeCdpBus.load()
+        st.calls.push("$target_id:$method:$params_json")
+        if method == "Accessibility.getFullAXTree" {
+            let out = st.ax_json.clone()
+            FakeCdpBus.store(st)
+            return .Ok(out)
+        }
+        if method == "DOM.getBoxModel" {
+            FakeCdpBus.store(st)
+            return .Ok("{\"model\":{\"content\":[100,200,200,200,200,240,100,240]}}")
+        }
+        if method == "Input.dispatchMouseEvent" || method == "Input.insertText"
+            || method == "Input.dispatchKeyEvent" {
+            if st.next_ax_json is .Some(updated) {
+                st.ax_json = updated.clone()
+                st.next_ax_json = .None
+            }
+            FakeCdpBus.store(st)
+            return .Ok("{}")
+        }
+        FakeCdpBus.store(st)
+        .Ok("{}")
+    }
+}
+
+priv fn cdp_world() -> FakeWorld {
+    let base = fake_textedit()
+    let chrome_traits = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+    let w = FakeWorld { traits_known: chrome_traits, ..base }
+    if w.window is .Some(old) {
+        w.window = .Some(WindowMeta {
+            app_bundle_id: "com.google.Chrome", window_title: "Example", surface_kind: .Chromium, ..old.clone()
+        })
+    }
+    w.tree = TreeRead {
+        revision: 1
+        elements: [
+            fake_element(101, "textbox", "Search", [])
+            fake_element(103, "button", "Go", ["AXPress"])
+        ]
+        budget: SnapshotOptions {}.budget()
+    }
+    w
+}
+
+test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLayer with single-use view tokens" {
+    let before_ax = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"\"},\"backendDOMNodeId\":101},"
+        "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":103}"
+        "]}"
+    ], "")
+    let after_click_ax = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"clicked\"},\"backendDOMNodeId\":101},"
+        "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Done\"},\"backendDOMNodeId\":103}"
+        "]}"
+    ], "")
+    let bus = FakeCdpState { ax_json: before_ax.clone(), next_ax_json: .Some(after_click_ax.clone()) }
+    provide {
+        FakeDesktop.Memory(cdp_world())
+        FakeCdpBus.Memory(bus)
+        Ticker.Fake
+        Accessibility.Fake
+        Windows.Fake
+        Input.Fake
+        Capture.Fake
+        Displays.Fake
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1")
+    } {
+        let r = TokenRegistry.new(cdp_test_key())
+        let ctx = SessionContext {
+            session_label: "web", session_id: "s1", manifest: cdp_manifest("web"), last_activity_mono_ms: 5_000
+        }
+        let target = TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }
+        let .Ok(snap) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let click = execute_step(
+            mut r, mut ctx, .Some(snap.view_id.clone()), ActionStep { op: .Click, element_id: .Some(103) }
+        )
+        assert click.outcome == .Confirmed
+        assert click.rung_used == .BrowserCdp
+        assert click.route == .Some(.CdpInput)
+        assert click.evidence.kind == .DomDiff
+        assert click.new_view_id.is_some()
+
+        // Single-use view_id is spent and cannot be reused.
+        let reuse = execute_step(
+            mut r, mut ctx, .Some(snap.view_id.clone()), ActionStep { op: .Click, element_id: .Some(103) }
+        )
+        assert reuse.outcome == .Refused
+        assert reuse.refusal_code == .Some(.StaleViewId)
+
+        // Type through Rung 3 using the fresh view_id.
+        let after_type_ax = std.text.join([
+            "{\"nodes\":["
+            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"blood\"},\"backendDOMNodeId\":101},"
+            "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":103}"
+            "]}"
+        ], "")
+        let st = FakeCdpBus.load()
+        st.next_ax_json = .Some(after_type_ax)
+        FakeCdpBus.store(st)
+        let typed = execute_step(
+            mut r
+            mut ctx
+            click.new_view_id
+            ActionStep { op: .Type, element_id: .Some(101), text: .Some("blood") }
+        )
+        assert typed.outcome == .Confirmed
+        assert typed.rung_used == .BrowserCdp
+        assert typed.route == .Some(.CdpInput)
+
+        // Key press through Rung 3.
+        let after_key_ax = std.text.join([
+            "{\"nodes\":["
+            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"blood!\"},\"backendDOMNodeId\":101},"
+            "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":103}"
+            "]}"
+        ], "")
+        st = FakeCdpBus.load()
+        st.next_ax_json = .Some(after_key_ax)
+        FakeCdpBus.store(st)
+        let pressed = execute_step(
+            mut r
+            mut ctx
+            typed.new_view_id
+            ActionStep { op: .Key, key: .Some("Enter") }
+        )
+        assert pressed.outcome == .Confirmed
+        assert pressed.rung_used == .BrowserCdp
+
+        let calls = FakeCdpBus.load().calls
+        let saw_box = false
+        let saw_mouse = false
+        let saw_insert = false
+        let saw_key = false
+        for c in calls {
+            if c.contains("DOM.getBoxModel") { saw_box = true }
+            if c.contains("Input.dispatchMouseEvent") { saw_mouse = true }
+            if c.contains("Input.insertText") { saw_insert = true }
+            if c.contains("Input.dispatchKeyEvent") { saw_key = true }
+        }
+        assert saw_box && saw_mouse && saw_insert && saw_key
+    }
+}

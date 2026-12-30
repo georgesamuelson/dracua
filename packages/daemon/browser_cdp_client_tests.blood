@@ -1,0 +1,168 @@
+namespace dracua.daemon
+
+// Tier 1 deterministic tests for loopback RFC 6455 CDP WebSocket framing, HTTP 101 handshake,
+// isolated Chrome launch arguments, and temporary profile cleanup. Zero live browser launches.
+
+priv fn browser_test_manifest() -> dracua.core.CapabilityManifest {
+    dracua.core.CapabilityManifest {
+        label: "browser-qa"
+        mode: .Background
+        allow_apps: ["com.google.Chrome"]
+        background_only: true
+        rung_ceiling: .BrowserCdp
+    }
+}
+
+test "RFC 6455 frame encode and decode handle client masking, 16-bit lengths, control frames, and errors" {
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let wire = encode_ws_client_text("{\"id\":1,\"method\":\"DOM.getDocument\"}", mask)
+    // Client frames must set FIN (0x80) + Text (0x01) and MASK bit (0x80).
+    assert wire[0] == 0x81u8
+    assert (wire[1] & 0x80u8) == 0x80u8
+
+    let .Ok(dec) = decode_ws_frame(wire.view_of()) else { fail std.NotFound {} }
+    assert dec.consumed == wire.len()
+    assert dec.frame.fin
+    assert dec.frame.opcode == .Text
+    assert dec.frame.masked
+    let .Ok(text) = try std.text.from_utf8(dec.frame.payload) else { fail std.NotFound {} }
+    assert text == "{\"id\":1,\"method\":\"DOM.getDocument\"}"
+
+    // 16-bit extended payload length (> 125 bytes).
+    let long_msg = std.text.repeat("x", 300)
+    let long_wire = encode_ws_client_text(long_msg, mask)
+    assert (long_wire[1] & 0x7Fu8) == 126u8
+    let .Ok(long_dec) = decode_ws_frame(long_wire.view_of()) else { fail std.NotFound {} }
+    assert long_dec.consumed == long_wire.len()
+    assert long_dec.frame.payload.len() == 300
+
+    // Pong and Close control frames round-trip.
+    let pong_wire = encode_ws_client_pong(std.bytes.of_str("hi"), mask)
+    let .Ok(pong_dec) = decode_ws_frame(pong_wire.view_of()) else { fail std.NotFound {} }
+    assert pong_dec.frame.opcode == .Pong
+    assert pong_dec.frame.payload == std.bytes.of_str("hi")
+
+    let close_wire = encode_ws_client_close(mask)
+    let .Ok(close_dec) = decode_ws_frame(close_wire.view_of()) else { fail std.NotFound {} }
+    assert close_dec.frame.opcode == .Close
+    assert close_dec.frame.payload.is_empty()
+
+    // Truncated and invalid-opcode frames fail cleanly.
+    assert decode_ws_frame(wire.view_of()[0..3]) == .Err(.Incomplete)
+    let bad_opcode: [u8; 2] = [0x83u8, 0x00u8]
+    assert decode_ws_frame(bad_opcode) == .Err(.InvalidOpcode)
+}
+
+test "RFC 6455 handshake matches standard SHA-1 accept vector and enforces loopback host" {
+    // Official RFC 6455 section 1.3 test vector ("the sample nonce" in Base64).
+    let sample_nonce = base64_encode(std.bytes.of_str("the sample nonce"))
+    assert ws_compute_accept_key(sample_nonce) == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let .Ok(req) = ws_handshake_request("127.0.0.1", 9222, "/devtools/page/1", sample_nonce) else {
+        fail std.NotFound {}
+    }
+    assert req.starts_with("GET /devtools/page/1 HTTP/1.1\r\n")
+    assert req.contains("Host: 127.0.0.1:9222\r\n")
+    assert req.contains("Upgrade: websocket\r\n")
+    assert req.contains("Sec-WebSocket-Key: $sample_nonce\r\n")
+    assert req.contains("Sec-WebSocket-Version: 13\r\n")
+
+    // IPv6 loopback is allowed; non-loopback is refused.
+    assert ws_handshake_request("::1", 9222, "/devtools/page/1", sample_nonce).is_ok()
+    assert ws_handshake_request("0.0.0.0", 9222, "/devtools/page/1", sample_nonce)
+        == .Err(.BrowserEndpointMismatch)
+    assert ws_handshake_request("example.com", 9222, "/devtools/page/1", sample_nonce)
+        == .Err(.BrowserEndpointMismatch)
+
+    // Loopback socket address builder refuses non-loopback hosts.
+    assert loopback_socket_addr("127.0.0.1", 9222).is_ok()
+    assert loopback_socket_addr("::1", 9222).is_ok()
+    assert loopback_socket_addr("192.168.1.5", 9222) == .Err(.BrowserEndpointMismatch)
+
+    // Valid HTTP 101 response passes; bad status or wrong accept key fails.
+    let good_resp = std.text.join([
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+        "\r\n"
+    ], "")
+    assert validate_ws_handshake_response(good_resp, sample_nonce) == .Ok(())
+
+    let bad_accept = good_resp.replace("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "wrong-accept-value")
+    assert validate_ws_handshake_response(bad_accept, sample_nonce) == .Err(.BrowserCdpUnavailable)
+
+    let bad_status = good_resp.replace("HTTP/1.1 101", "HTTP/1.1 403")
+    assert validate_ws_handshake_response(bad_status, sample_nonce) == .Err(.BrowserCdpUnavailable)
+}
+
+test "chrome_launch_args enforces isolated hidden Chrome defaults and profile grants" {
+    let m = browser_test_manifest()
+    let now: u64 = 1_798_560_000_000
+    let spec = dracua.core.BrowserLaunchSpec { user_data_dir: "/tmp/dracua-chrome-iso-1" }
+    let .Ok(args) = chrome_launch_args(m, "s1", spec, .None, now) else { fail std.NotFound {} }
+    assert args.contains("--headless=new")
+    assert args.contains("--mute-audio")
+    assert args.contains("--use-mock-keychain")
+    assert args.contains("--password-store=basic")
+    assert args.contains("--remote-debugging-address=127.0.0.1")
+    assert args.contains("--remote-debugging-port=0")
+    assert args.contains("--user-data-dir=/tmp/dracua-chrome-iso-1")
+    assert args.contains("--no-first-run")
+    assert args.contains("--no-default-browser-check")
+
+    // Non-loopback remote debugging host is refused.
+    let bad_host = dracua.core.BrowserLaunchSpec {
+        user_data_dir: "/tmp/dracua-chrome-iso-1", remote_debugging_host: "0.0.0.0"
+    }
+    assert chrome_launch_args(m, "s1", bad_host, .None, now) == .Err(.BrowserEndpointMismatch)
+
+    // Existing signed-in profile is refused without grant and allowed with valid matching grant.
+    let existing = dracua.core.BrowserLaunchSpec {
+        profile_mode: .ExistingSignedIn
+        user_data_dir: "/tmp/dracua-signed-in"
+        profile_grant_id: .Some("pg-99")
+    }
+    assert chrome_launch_args(m, "s1", existing, .None, now) == .Err(.ProfileGrantRequired)
+
+    let granted_manifest = dracua.core.CapabilityManifest {
+        grant_existing_browser_profile: true
+        profile_grant_expires_at_ms: .Some(now + 60_000)
+        ..m
+    }
+    let grant = dracua.core.ProfileGrant {
+        grant_id: "pg-99"
+        profile_dir: "/tmp/dracua-signed-in"
+        session_id: "s1"
+        expires_at_ms: now + 30_000
+        human_approved: true
+    }
+    let .Ok(existing_args) = chrome_launch_args(granted_manifest, "s1", existing, .Some(grant), now) else {
+        fail std.NotFound {}
+    }
+    assert existing_args.contains("--user-data-dir=/tmp/dracua-signed-in")
+}
+
+test "cleanup_isolated_profile removes temp profile and Chrome temp folders while keeping unrelated files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/job1/profile/Default")?
+        std.sys.write_text("/tmp/job1/profile/Default/Preferences", "{}")?
+        std.sys.Fs.make_dir_all("/tmp/job1/com.google.Chrome.abc123")?
+        std.sys.write_text("/tmp/job1/com.google.Chrome.abc123/SingletonLock", "1")?
+        std.sys.Fs.make_dir_all("/tmp/job1/scoped_dir4567")?
+        std.sys.write_text("/tmp/job1/scoped_dir4567/tmp", "2")?
+        std.sys.write_text("/tmp/job1/keep-me.txt", "safe")?
+
+        let report = cleanup_isolated_profile("/tmp/job1/profile", .Some("/tmp/job1"))?
+        assert report.removed_profile
+        assert report.removed_temp_entries == 2
+        assert !(try std.sys.Fs.exists("/tmp/job1/profile")).unwrap_or(true)
+        assert !(try std.sys.Fs.exists("/tmp/job1/com.google.Chrome.abc123")).unwrap_or(true)
+        assert !(try std.sys.Fs.exists("/tmp/job1/scoped_dir4567")).unwrap_or(true)
+        assert (try std.sys.Fs.exists("/tmp/job1/keep-me.txt")).unwrap_or(false)
+
+        // Unsafe root or traversal paths are refused.
+        assert (try cleanup_isolated_profile("/", .None)).is_err()
+        assert (try cleanup_isolated_profile("/tmp/../etc", .None)).is_err()
+    }
+}
