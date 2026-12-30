@@ -1043,3 +1043,141 @@ test "MCP browser form fill confirms type and click by element_ref and selector 
         assert McpFakeBrowserBus.load().click_count == clicks_before_dest
     }
 }
+
+test "MCP browser open persistent works end-to-end with daemon-minted ProfileGrant, enforces allowed_domains and visible gate, and preserves profile on close" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState {})
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+
+        let st = mcp_test_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let profile_dir = "$root/work-acct"
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = dracua.daemon.wall_ms()
+
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..browser_mcp_manifest("pers-mcp")
+        }
+        let .Ok(sess) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("pers-mcp"))
+
+        // Hard wall blocks grant_persistent_browser_profile over MCP.
+        let wall_req = "{\"jsonrpc\":\"2.0\",\"id\":140,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"grant_persistent_browser_profile\"}}}"
+        let .Some(r_wall) = handle_line(cfg, mut st, wall_req) else { fail std.NotFound {} }
+        assert r_wall.contains("\"isError\":true") && r_wall.contains("profile_grant_required")
+
+        // Missing profile_grant_id is refused.
+        let no_grant = "{\"jsonrpc\":\"2.0\",\"id\":141,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"open\",\"profile_strategy\":\"persistent\",\"profile_name\":\"work-acct\"}}}"
+        let .Some(r_no_grant) = handle_line(cfg, mut st, no_grant) else { fail std.NotFound {} }
+        assert r_no_grant.contains("\"isError\":true") && r_no_grant.contains("profile_grant_required")
+
+        // Missing profile_name is refused.
+        let no_name = "{\"jsonrpc\":\"2.0\",\"id\":142,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"open\",\"profile_strategy\":\"persistent\",\"profile_grant_id\":\"pg-1\"}}}"
+        let .Some(r_no_name) = handle_line(cfg, mut st, no_name) else { fail std.NotFound {} }
+        assert r_no_name.contains("\"isError\":true") && r_no_name.contains("profile_grant_required")
+
+        // Non-array allowed_domains returns JSON-RPC INVALID_PARAMS.
+        let bad_domains = "{\"jsonrpc\":\"2.0\",\"id\":143,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"open\",\"profile_strategy\":\"persistent\",\"profile_name\":\"work-acct\",\"profile_grant_id\":\"pg-1\",\"allowed_domains\":\"example.com\"}}}"
+        let .Some(r_bad_dom) = handle_line(cfg, mut st, bad_domains) else { fail std.NotFound {} }
+        assert r_bad_dom.contains("-32602")
+
+        // isolated_new still refuses headless: false.
+        let iso_vis = "{\"jsonrpc\":\"2.0\",\"id\":144,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"open\",\"profile_strategy\":\"isolated_new\",\"headless\":false}}}"
+        let .Some(r_iso_vis) = handle_line(cfg, mut st, iso_vis) else { fail std.NotFound {} }
+        assert r_iso_vis.contains("\"isError\":true") && r_iso_vis.contains("profile_grant_required")
+
+        // Mint real daemon-side persistent ProfileGrant (allow_visible: true).
+        let .Some(approval) = dracua.daemon.HumanApproval.record(.LocalTty, "george", now) else {
+            fail std.NotFound {}
+        }
+        let .Ok(gid) = st.grant_persistent_browser_profile(
+            sess.session_id, profile_dir, ["example.com", "*.example.com"], true, 60_000, approval
+        ) else { fail std.NotFound {} }
+
+        // Disallowed initial URL is refused before launching Chrome.
+        let bad_url = "{\"jsonrpc\":\"2.0\",\"id\":145,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"open\",\"profile_strategy\":\"persistent\",\"profile_name\":\"work-acct\",\"profile_grant_id\":\"$gid\",\"url\":\"https://evil.com/\"}}}"
+        let .Some(r_bad_url) = handle_line(cfg, mut st, bad_url) else { fail std.NotFound {} }
+        assert r_bad_url.contains("\"isError\":true") && r_bad_url.contains("profile_grant_required")
+        assert st.browsers.count() == 0
+
+        // Valid persistent open with narrowed allowed_domains, headless: false, and allowed URL succeeds.
+        let ok_open = "{\"jsonrpc\":\"2.0\",\"id\":146,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"open\",\"profile_strategy\":\"persistent\",\"profile_name\":\"work-acct\",\"profile_grant_id\":\"$gid\",\"headless\":false,\"allowed_domains\":[\"app.example.com\"],\"url\":\"https://app.example.com/home\"}}}"
+        let .Some(r_ok) = handle_line(cfg, mut st, ok_open) else { fail std.NotFound {} }
+        assert r_ok.contains("\"isError\":false")
+        let opened: dracua.daemon.BrowserTarget = std.json.decode(extract_tool_text(r_ok)?)?
+        assert opened.profile_mode == .Persistent
+        assert opened.profile_dir == profile_dir
+        assert !opened.headless
+        assert opened.allowed_domains == ["app.example.com"]
+        std.sys.write_text("$profile_dir/Preferences", "{\"ok\":true}")?
+
+        // MCP navigate enforces narrowed allowed_domains: about:blank works, evil.com refused without CDP call.
+        let nav_blank = "{\"jsonrpc\":\"2.0\",\"id\":147,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"navigate\",\"url\":\"about:blank\"}}}"
+        let .Some(r_blank) = handle_line(cfg, mut st, nav_blank) else { fail std.NotFound {} }
+        assert r_blank.contains("\"isError\":false")
+
+        let calls_before = McpFakeBrowserBus.load().cdp_calls.len()
+        let nav_evil = "{\"jsonrpc\":\"2.0\",\"id\":148,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"navigate\",\"url\":\"https://evil.com/\"}}}"
+        let .Some(r_evil) = handle_line(cfg, mut st, nav_evil) else { fail std.NotFound {} }
+        assert r_evil.contains("\"isError\":true") && r_evil.contains("profile_grant_required")
+        assert McpFakeBrowserBus.load().cdp_calls.len() == calls_before
+
+        // Closing persistent browser preserves the profile directory and files on disk.
+        let close_req = "{\"jsonrpc\":\"2.0\",\"id\":149,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"close\"}}}"
+        let .Some(r_close) = handle_line(cfg, mut st, close_req) else { fail std.NotFound {} }
+        assert r_close.contains("\"isError\":false")
+        assert (try std.sys.Fs.exists(profile_dir)).unwrap_or(false)
+        let prefs: Option<str> = try std.sys.Fs.read_text("$profile_dir/Preferences")
+        assert prefs == .Some("{\"ok\":true}")
+    }
+}
+
+test "MCP browser open refuses downgrading a Persistent ProfileGrant to existing_profile_granted" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState {})
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+
+        let st = mcp_test_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let profile_dir = "$root/work-downgrade"
+        std.sys.Fs.make_dir_all(profile_dir)?
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = dracua.daemon.wall_ms()
+
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..browser_mcp_manifest("downgrade-mcp")
+        }
+        let .Ok(sess) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("downgrade-mcp"))
+
+        let .Some(approval) = dracua.daemon.HumanApproval.record(.LocalTty, "george", now) else {
+            fail std.NotFound {}
+        }
+        let .Ok(gid) = st.grant_persistent_browser_profile(
+            sess.session_id, profile_dir, ["example.com"], false, 60_000, approval
+        ) else { fail std.NotFound {} }
+
+        // Attempting to reuse the Persistent grant under existing_profile_granted MUST be refused.
+        let downgrade_req = "{\"jsonrpc\":\"2.0\",\"id\":150,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"downgrade-mcp\",\"action\":\"open\",\"profile_strategy\":\"existing_profile_granted\",\"profile_name\":\"$profile_dir\",\"profile_grant_id\":\"$gid\"}}}"
+        let .Some(r_down) = handle_line(cfg, mut st, downgrade_req) else { fail std.NotFound {} }
+        assert r_down.contains("\"isError\":true")
+        assert r_down.contains("profile_grant_required")
+        assert st.browsers.count() == 0
+    }
+}

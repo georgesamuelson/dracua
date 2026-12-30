@@ -192,7 +192,7 @@ pub fn dispatch_ipc(
             id, dracua.core.refusal_envelope(.DestructiveConfirmationRequired, .Policy, req.session_label ?? "")
         )
     }
-    if m.starts_with("grant_browser_profile") {
+    if m.starts_with("grant_browser_profile") || m.starts_with("grant_persistent_browser_profile") {
         return env_err(
             id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, req.session_label ?? "")
         )

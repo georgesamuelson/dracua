@@ -389,6 +389,20 @@ pub fn handle_browser_navigate(
     let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
         return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
     }
+    if !target.allowed_domains.is_empty() {
+        if !dracua.core.url_matches_allowed_domains(url, target.allowed_domains) {
+            let base_env = refused(.ProfileGrantRequired, .Policy, ctx.session_label, session_id)
+            let hint = dracua.core.EscalationHint {
+                reason: "URL host is outside the browser target's allowed_domains allowlist."
+                ..base_env.hint
+            }
+            return .Err(dracua.core.ErrorEnvelope {
+                message: "Navigation URL host is not in allowed_domains."
+                hint: hint
+                ..base_env
+            })
+        }
+    }
     let cmd = dracua.core.cdp_page_navigate(1, url)
     let reply_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
         dracua.core.CdpTransport.send_cdp(target.target_id, cmd.method, cmd.params)

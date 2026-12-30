@@ -989,3 +989,219 @@ test "SessionStore.profile_grants are revoked on session close, idle expiry, and
         }).is_err()
     }
 }
+
+test "SessionStore mixes Isolated and Persistent sessions side by side, enforces domain and visible gates, and preserves persistent profiles on close" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = launcher_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let persistent_dir = "$root/work"
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = wall_ms()
+
+        // Session 1: isolated background session.
+        let .Ok(s_iso) = st.create_session(launcher_manifest("iso-sess"), "tok-iso") else {
+            fail std.NotFound {}
+        }
+        // Session 2: persistent session with manifest grant window.
+        let m_pers = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 300_000)
+            ..launcher_manifest("pers-sess")
+        }
+        let .Ok(s_pers) = st.create_session(m_pers, "tok-pers") else { fail std.NotFound {} }
+
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+
+        // Default Chrome dir and empty allowed_domains are refused at mint time.
+        assert st.grant_persistent_browser_profile(
+            s_pers.session_id, "/Users/alice/Library/Application Support/Google/Chrome"
+            ["example.com"], true, 60_000, approval
+        ) == .Err(.BrowserEndpointMismatch)
+        assert st.grant_persistent_browser_profile(
+            s_pers.session_id, persistent_dir, [], false, 60_000, approval
+        ) == .Err(.ProfileGrantRequired)
+
+        // Mint a persistent grant with allow_visible: true for example.com and *.example.com.
+        let .Ok(gid_vis) = st.grant_persistent_browser_profile(
+            s_pers.session_id, persistent_dir, ["example.com", "*.example.com"], true, 60_000, approval
+        ) else { fail std.NotFound {} }
+        // Mint a headless-only persistent grant (allow_visible: false) to verify refusal.
+        let .Ok(gid_hl) = st.grant_persistent_browser_profile(
+            s_pers.session_id, persistent_dir, ["example.com"], false, 60_000, approval
+        ) else { fail std.NotFound {} }
+
+        // Visible Chrome is refused on Isolated and refused on Persistent when allow_visible == false.
+        let bad_iso_vis = st.open_browser(s_iso.session_id, "tok-iso", BrowserOpenConfig {
+            base_temp_dir: "/tmp/iso-vis", headless: false
+        })
+        assert bad_iso_vis.is_err()
+        let bad_pers_vis = st.open_browser(s_pers.session_id, "tok-pers", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work")
+            profile_grant_id: .Some(gid_hl)
+            headless: false
+        })
+        assert bad_pers_vis.is_err()
+        assert FakeLauncherBus.load().launches.is_empty()
+
+        // Disallowed initial URL on open_browser refuses BEFORE launching Chrome.
+        let bad_url_open = st.open_browser(s_pers.session_id, "tok-pers", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work")
+            profile_grant_id: .Some(gid_vis.clone())
+            headless: false
+            url: .Some("https://evil.com/phish")
+        })
+        assert bad_url_open.is_err()
+        let .Err(bad_url_env) = bad_url_open else { fail std.NotFound {} }
+        assert bad_url_env.code == .ProfileGrantRequired
+        assert FakeLauncherBus.load().launches.is_empty()
+
+        // Open Isolated target in s_iso AND Persistent visible target in s_pers side by side.
+        let .Ok(t_iso) = st.open_browser(s_iso.session_id, "tok-iso", BrowserOpenConfig {
+            base_temp_dir: "/tmp/mix-iso"
+        }) else { fail std.NotFound {} }
+        let .Some(iso_jr) = t_iso.job_root.clone() else { fail std.NotFound {} }
+
+        let .Ok(t_pers) = st.open_browser(s_pers.session_id, "tok-pers", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work")
+            profile_grant_id: .Some(gid_vis.clone())
+            headless: false
+            allowed_domains: ["app.example.com"]
+            url: .Some("https://app.example.com/dashboard")
+        }) else { fail std.NotFound {} }
+
+        // Plant a persistent session file inside the persistent profile dir to prove preservation.
+        std.sys.write_text("$persistent_dir/Preferences", "{\"signed_in\":true}")?
+
+        assert t_iso.target_id != t_pers.target_id
+        assert t_iso.profile_dir != t_pers.profile_dir
+        assert t_iso.profile_mode == .Isolated && t_iso.headless
+        assert t_pers.profile_mode == .Persistent && !t_pers.headless
+        assert t_pers.profile_dir == persistent_dir
+        assert t_pers.job_root.is_none()
+        assert t_pers.allowed_domains == ["app.example.com"]
+
+        // Launch args for persistent visible target omitted --headless=new and mock keychain flags.
+        let launches = FakeLauncherBus.load().launches
+        assert launches.len() == 2
+        assert launches[0].args.contains("--headless=new")
+        assert launches[0].args.contains("--use-mock-keychain")
+        assert !launches[1].args.contains("--headless=new")
+        assert !launches[1].args.contains("--use-mock-keychain")
+        assert !launches[1].args.contains("--password-store=basic")
+
+        // Zero cross-session access: each session lists only its own target and cannot close the other's.
+        let .Ok(list_iso) = st.list_browsers(s_iso.session_id, "tok-iso") else { fail std.NotFound {} }
+        let .Ok(list_pers) = st.list_browsers(s_pers.session_id, "tok-pers") else { fail std.NotFound {} }
+        assert list_iso.len() == 1 && list_iso[0].target_id == t_iso.target_id
+        assert list_pers.len() == 1 && list_pers[0].target_id == t_pers.target_id
+        assert st.close_browser_target(s_iso.session_id, "tok-iso", .Some(t_pers.target_id.clone())).is_err()
+
+        // Closing Isolated deletes its temp dracua-cdp-job-* dir (grace 0); Persistent stays alive.
+        let .Ok(close_iso) = st.close_browser_target(s_iso.session_id, "tok-iso", .Some(t_iso.target_id)) else {
+            fail std.NotFound {}
+        }
+        assert close_iso.job_roots_cleaned == 1
+        assert !(try std.sys.Fs.exists(iso_jr)).unwrap_or(true)
+        assert FakeLauncherBus.load().killed_graces[0] == 0
+
+        // Closing Persistent sends SIGTERM grace (500ms), job_roots_cleaned == 0, and preserves profile files.
+        let .Ok(close_pers) = st.close_browser_target(s_pers.session_id, "tok-pers", .Some(t_pers.target_id)) else {
+            fail std.NotFound {}
+        }
+        assert close_pers.pids_killed == 1
+        assert close_pers.job_roots_cleaned == 0
+        assert FakeLauncherBus.load().killed_graces[1] == SIGNED_IN_SIGTERM_GRACE_MS
+        assert (try std.sys.Fs.exists(persistent_dir)).unwrap_or(false)
+        let prefs1: Option<str> = try std.sys.Fs.read_text("$persistent_dir/Preferences")
+        assert prefs1 == .Some("{\"signed_in\":true}")
+
+        // Re-opening and calling panic_stop_and_reap also preserves the persistent profile directory.
+        assert st.open_browser(s_pers.session_id, "tok-pers", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work")
+            profile_grant_id: .Some(gid_vis)
+        }).is_ok()
+        let _ = st.panic_stop_and_reap()
+        assert st.live_profile_grants() == 0
+        assert (try std.sys.Fs.exists(persistent_dir)).unwrap_or(false)
+        let prefs2: Option<str> = try std.sys.Fs.read_text("$persistent_dir/Preferences")
+        assert prefs2 == .Some("{\"signed_in\":true}")
+    }
+}
+
+test "clear_stale_devtools_active_port removes regular stale file and refuses symlinks and directories" {
+    provide { std.sys.MemFs } {
+        let profile_dir = "/Users/alice/Library/Application Support/dracua/profiles/work"
+        std.sys.Fs.make_dir_all(profile_dir)?
+
+        // 1. Missing DevToolsActivePort succeeds cleanly.
+        assert clear_stale_devtools_active_port(profile_dir) == .Ok(())
+
+        // 2. Regular stale DevToolsActivePort file is removed.
+        let port_file = "$profile_dir/DevToolsActivePort"
+        std.sys.write_text(port_file, "11111\n/devtools/browser/stale\n")?
+        assert (try std.sys.Fs.lstat(port_file)).is_ok()
+        assert clear_stale_devtools_active_port(profile_dir) == .Ok(())
+        assert (try std.sys.Fs.lstat(port_file)).is_err()
+
+        // 3. Symlinked DevToolsActivePort is refused with BrowserEndpointMismatch and target stays intact.
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/victim-port.txt", "keep-me")?
+        std.sys.Fs.symlink("/tmp/victim-port.txt", port_file)?
+        assert clear_stale_devtools_active_port(profile_dir) == .Err(.BrowserEndpointMismatch)
+        let victim: Option<str> = try std.sys.Fs.read_text("/tmp/victim-port.txt")
+        assert victim == .Some("keep-me")
+        std.sys.Fs.remove(port_file)?
+
+        // 4. Directory at DevToolsActivePort is refused with BrowserEndpointMismatch.
+        std.sys.Fs.make_dir_all(port_file)?
+        assert clear_stale_devtools_active_port(profile_dir) == .Err(.BrowserEndpointMismatch)
+    }
+}
+
+test "LiveBrowserLauncher.launch clears stale DevToolsActivePort before spawning and returns fresh endpoint" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live
+        LiveBrowserLauncher
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-stale-port")
+        let base = "/tmp/dracua-stale-port-$pid-$seq"
+        let profile_dir = "$base/dracua/profiles/work"
+        std.sys.Fs.make_dir_all(profile_dir)?
+
+        let port_file = "$profile_dir/DevToolsActivePort"
+        std.sys.write_text(port_file, "11111\n/devtools/browser/stale\n")?
+
+        let standin = "$base/standin.sh"
+        std.sys.write_text(
+            standin
+            "#!/bin/sh\nsleep 0.12\nprintf 'DevTools listening on ws://127.0.0.1:45678/devtools/browser/fresh\\n' >&2\n"
+        )?
+
+        let launch_res = BrowserLauncher.launch(
+            "/bin/sh", [standin], profile_dir, "127.0.0.1", 5_000
+        )
+        let stale_still_exists = (try std.sys.Fs.lstat(port_file)).is_ok()
+        if launch_res is .Ok(sp) {
+            if sp.ws_url != "ws://127.0.0.1:45678/devtools/browser/fresh" && sp.pid > 0 {
+                let _ = BrowserLauncher.terminate(sp.pid, 0)
+            }
+        }
+        let _ = try std.sys.Fs.remove_tree(base)
+
+        let .Ok(spawned) = launch_res else { fail std.NotFound {} }
+        assert !stale_still_exists
+        assert spawned.ws_url == "ws://127.0.0.1:45678/devtools/browser/fresh"
+        assert spawned.ws_url != "ws://127.0.0.1:11111/devtools/browser/stale"
+    }
+}

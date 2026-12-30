@@ -2090,6 +2090,7 @@
           "enum": [
             "isolated_new",
             "isolated_named",
+            "persistent",
             "existing_profile_granted"
           ],
           "default": "isolated_new"
@@ -2101,6 +2102,15 @@
         "profile_grant_id": {
           "type": "string",
           "minLength": 1
+        },
+        "allowed_domains": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          }
         },
         "allow_launch": {
           "type": "boolean",
@@ -2192,6 +2202,24 @@
           },
           "then": {
             "required": [
+              "profile_grant_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "profile_strategy"
+            ],
+            "properties": {
+              "profile_strategy": {
+                "const": "persistent"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "profile_name",
               "profile_grant_id"
             ]
           }

@@ -1,0 +1,48 @@
+query-v2 test scope=workspace
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.validate_browser_launch enforces allowed_domains on Isolated and ExistingSignedIn modes (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.validate_browser_launch enforces allowed_domains on Isolated and ExistingSignedIn modes (packages/core/browser_cdp_tests.blood:1239)
+
+  rerun: blood test 'dracua.core.validate_browser_launch enforces allowed_domains on Isolated and ExistingSignedIn modes' --engine native
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.LiveBrowserLauncher.launch clears stale DevToolsActivePort before spawning and returns fresh endpoint (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.LiveBrowserLauncher.launch clears stale DevToolsActivePort before spawning and returns fresh endpoint (packages/daemon/browser_launcher_tests.blood:1173)
+
+  rerun: blood test 'dracua.daemon.LiveBrowserLauncher.launch clears stale DevToolsActivePort before spawning and returns fresh endpoint' --engine native
+dracua.daemon.SessionStore and handle_browser_navigate honor caller-supplied allowed_domains on Isolated mode (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.SessionStore and handle_browser_navigate honor caller-supplied allowed_domains on Isolated mode (packages/daemon/browser_live_tests.blood:484)
+
+  rerun: blood test 'dracua.daemon.SessionStore and handle_browser_navigate honor caller-supplied allowed_domains on Isolated mode' --engine native
+dracua.daemon.SessionStore refuses cross-mode ProfileGrant downgrade between Persistent and ExistingSignedIn (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.SessionStore refuses cross-mode ProfileGrant downgrade between Persistent and ExistingSignedIn (packages/daemon/browser_live_tests.blood:447)
+
+  rerun: blood test 'dracua.daemon.SessionStore refuses cross-mode ProfileGrant downgrade between Persistent and ExistingSignedIn' --engine native
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.mcp.MCP browser open refuses downgrading a Persistent ProfileGrant to existing_profile_granted (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.MCP browser open refuses downgrading a Persistent ProfileGrant to existing_profile_granted (packages/mcp/server_tests.blood:1179)
+
+  rerun: blood test 'dracua.mcp.MCP browser open refuses downgrading a Persistent ProfileGrant to existing_profile_granted' --engine native
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=434 executed=227 passed=429 failed=5 skipped=0 refused=0 cached=207

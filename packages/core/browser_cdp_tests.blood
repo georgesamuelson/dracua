@@ -70,7 +70,7 @@ test "isolated browser launch requires temp user_data_dir and loopback host" {
 
 test "existing signed-in browser profile requires matching, unexpired, human-approved grant" {
     let now: u64 = 1_798_560_000_000
-    let profile = "/Users/example/Library/Application Support/Google/Chrome/Default"
+    let profile = "/Users/example/ChromeSignedIn"
     let base_manifest = cdp_manifest("web")
     let granted_manifest = CapabilityManifest {
         grant_existing_browser_profile: true
@@ -89,6 +89,13 @@ test "existing signed-in browser profile requires matching, unexpired, human-app
         user_data_dir: profile.clone()
         profile_grant_id: .Some("pg-1")
     }
+
+    // Default personal Chrome profile dir is always refused with BrowserEndpointMismatch.
+    let default_chrome = "/Users/example/Library/Application Support/Google/Chrome/Default"
+    let default_grant = ProfileGrant { profile_dir: default_chrome.clone(), ..valid_grant.clone() }
+    let default_spec = BrowserLaunchSpec { user_data_dir: default_chrome, ..spec.clone() }
+    assert validate_browser_launch(granted_manifest, "s1", default_spec, .Some(default_grant), now)
+        == .Err(.BrowserEndpointMismatch)
 
     // Missing manifest flag is refused even with a valid grant.
     assert validate_browser_launch(base_manifest, "s1", spec, .Some(valid_grant.clone()), now)
@@ -1050,4 +1057,246 @@ test "CDP DOM command builders, empty-quad fallback, and selector resolver behav
         // Invalid or empty selector is refused before sending any CDP command.
         assert cdp_resolve_selector("page-1", "   ") == .Err(.InvalidCoordinates)
     }
+}
+
+test "persistent profile path validators reject default browser profiles and traversal" {
+    assert is_valid_persistent_profile_name("work")
+    assert is_valid_persistent_profile_name("QA_Profile-2026")
+    assert !is_valid_persistent_profile_name("")
+    assert !is_valid_persistent_profile_name(".")
+    assert !is_valid_persistent_profile_name("..")
+    assert !is_valid_persistent_profile_name("a/b")
+    assert !is_valid_persistent_profile_name("a\\b")
+    assert !is_valid_persistent_profile_name("work space")
+    assert !is_valid_persistent_profile_name("bad\0name")
+    assert !is_valid_persistent_profile_name(std.text.repeat("a", 65))
+
+    assert persistent_profiles_root("/Users/alice")
+        == .Ok("/Users/alice/Library/Application Support/dracua/profiles")
+    assert persistent_profile_dir("/Users/alice", "work")
+        == .Ok("/Users/alice/Library/Application Support/dracua/profiles/work")
+    assert persistent_profiles_root("relative/home") == .Err(.BrowserEndpointMismatch)
+    assert persistent_profiles_root("/Users/../etc") == .Err(.BrowserEndpointMismatch)
+    assert persistent_profile_dir("/Users/alice", "../escape") == .Err(.BrowserEndpointMismatch)
+
+    // Default personal browser directories must always be rejected (case-insensitive).
+    assert is_forbidden_default_chrome_profile_dir("/Users/alice/Library/Application Support/Google/Chrome")
+    assert is_forbidden_default_chrome_profile_dir(
+        "/Users/alice/library/application support/google/chrome/default"
+    )
+    assert is_forbidden_default_chrome_profile_dir("/Users/alice/Library/Application Support/Chromium/Default")
+    assert is_forbidden_default_chrome_profile_dir(
+        "/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser"
+    )
+    assert is_forbidden_default_chrome_profile_dir(
+        "/Users/alice/Library/Application Support/Microsoft Edge/Default"
+    )
+    assert is_forbidden_default_chrome_profile_dir("/home/alice/.config/google-chrome/Default")
+    assert is_forbidden_default_chrome_profile_dir("/home/alice/.config/chromium")
+    assert is_forbidden_default_chrome_profile_dir("C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data")
+    assert !is_forbidden_default_chrome_profile_dir(
+        "/Users/alice/Library/Application Support/dracua/profiles/work"
+    )
+
+    assert is_valid_persistent_profile_path("/Users/alice/Library/Application Support/dracua/profiles/work")
+    assert is_valid_persistent_profile_path("/tmp/dracua/profiles/qa-1")
+    assert !is_valid_persistent_profile_path("/Users/alice/Library/Application Support/Google/Chrome/Default")
+    assert !is_valid_persistent_profile_path(
+        "/Users/alice/Library/Application Support/Google/Chrome/dracua/profiles/work"
+    )
+    assert !is_valid_persistent_profile_path("/Users/alice/dracua/profiles/work/extra")
+    assert !is_valid_persistent_profile_path("/Users/alice/other/work")
+    assert !is_valid_persistent_profile_path("/tmp/dracua/profiles/work/")
+    assert !is_valid_persistent_profile_path("/tmp/dracua/profiles/../work")
+}
+
+test "domain allowlist patterns, host extraction, userinfo bypass rejection, and narrowing coverage" {
+    assert normalize_domain_pattern("  Example.COM ") == .Ok("example.com")
+    assert normalize_domain_pattern("*.Example.COM") == .Ok("*.example.com")
+    assert normalize_domain_pattern("*").is_err()
+    assert normalize_domain_pattern("*.com").is_err()
+    assert normalize_domain_pattern("*.").is_err()
+    assert normalize_domain_pattern("https://example.com").is_err()
+    assert normalize_domain_pattern("example.com:443").is_err()
+    assert normalize_domain_pattern("example.com/path").is_err()
+    assert normalize_domain_pattern("allowed.com@evil.com").is_err()
+    assert normalize_domain_pattern("a..b.com").is_err()
+    assert normalize_domain_pattern("-bad.example.com").is_err()
+    assert normalize_domain_pattern("bad-.example.com").is_err()
+    assert normalize_domain_pattern("bad host.com").is_err()
+    assert normalize_domain_pattern("bad\n.example.com").is_err()
+
+    assert extract_url_host("https://Example.COM:8443/path?x=1") == .Some("example.com")
+    assert extract_url_host("http://127.0.0.1:4173/index.html") == .Some("127.0.0.1")
+    assert extract_url_host("http://[::1]:9222/status") == .Some("[::1]")
+    assert extract_url_host("http://[::1]/status") == .Some("[::1]")
+    assert extract_url_host("https://allowed.com@evil.com/").is_none()
+    assert extract_url_host("https://user:pass@example.com/").is_none()
+    assert extract_url_host("https://allowed.com\\@evil.com/").is_none()
+    assert extract_url_host("javascript:alert(1)").is_none()
+    assert extract_url_host("file:///etc/passwd").is_none()
+    assert extract_url_host("about:blank").is_none()
+
+    let domains: Vec<str> = ["example.com", "*.app.example.com"]
+    assert url_matches_allowed_domains("https://example.com/home", domains)
+    assert url_matches_allowed_domains("https://v2.app.example.com:8443/x", domains)
+    assert url_matches_allowed_domains("about:blank", domains)
+    assert url_matches_allowed_domains("ABOUT:BLANK", domains)
+    assert !url_matches_allowed_domains("https://app.example.com/", domains)
+    assert !url_matches_allowed_domains("https://evil-example.com/", domains)
+    assert !url_matches_allowed_domains("https://example.com@evil.com/", domains)
+    assert !url_matches_allowed_domains("https://evil.com/", domains)
+    assert !url_matches_allowed_domains("https://example.com/", [])
+
+    // Narrowing is allowed; widening is refused.
+    assert domain_pattern_covered_by("example.com", ["example.com"])
+    assert domain_pattern_covered_by("sub.example.com", ["*.example.com"])
+    assert domain_pattern_covered_by("*.deep.example.com", ["*.example.com"])
+    assert !domain_pattern_covered_by("*.example.com", ["example.com"])
+    assert !domain_pattern_covered_by("example.com", ["*.example.com"])
+    assert !domain_pattern_covered_by("evil-example.com", ["*.example.com"])
+    assert !domain_pattern_covered_by("*.com", ["*.example.com"])
+    assert !domain_pattern_covered_by("*", ["*.example.com"])
+}
+
+test "validate_browser_launch gates persistent profiles, domain narrowing, and visible Chrome" {
+    let now: u64 = 1_798_560_000_000
+    let profile = "/Users/alice/Library/Application Support/dracua/profiles/work"
+    let base_m = cdp_manifest("work-web")
+    let granted_m = CapabilityManifest {
+        grant_existing_browser_profile: true
+        profile_grant_expires_at_ms: .Some(now + 120_000)
+        ..base_m.clone()
+    }
+    let grant = ProfileGrant {
+        grant_id: "pg-p1"
+        profile_mode: .Persistent
+        profile_dir: profile.clone()
+        session_id: "s1"
+        expires_at_ms: now + 60_000
+        human_approved: true
+        allowed_domains: ["example.com", "*.example.com"]
+        allow_visible: false
+    }
+    let spec = BrowserLaunchSpec {
+        profile_mode: .Persistent
+        user_data_dir: profile.clone()
+        headless: true
+        mute_audio: true
+        use_mock_keychain: false
+        password_store_basic: false
+        profile_grant_id: .Some("pg-p1")
+        allowed_domains: ["app.example.com"]
+    }
+
+    // Valid persistent launch with narrowed allowed_domains succeeds.
+    assert validate_browser_launch(granted_m, "s1", spec, .Some(grant.clone()), now) == .Ok(())
+
+    // Widening allowed_domains beyond grant is refused.
+    let wider = BrowserLaunchSpec { allowed_domains: ["evil.com"], ..spec.clone() }
+    assert validate_browser_launch(granted_m, "s1", wider, .Some(grant.clone()), now)
+        == .Err(.ProfileGrantRequired)
+
+    // Empty grant allowed_domains is refused.
+    let empty_grant = ProfileGrant { allowed_domains: [], ..grant.clone() }
+    assert validate_browser_launch(granted_m, "s1", spec, .Some(empty_grant), now)
+        == .Err(.ProfileGrantRequired)
+
+    // Visible Chrome (headless: false) is refused when allow_visible == false, and allowed when true.
+    let visible_spec = BrowserLaunchSpec { headless: false, ..spec.clone() }
+    assert validate_browser_launch(granted_m, "s1", visible_spec, .Some(grant.clone()), now)
+        == .Err(.ProfileGrantRequired)
+    let visible_grant = ProfileGrant { allow_visible: true, ..grant.clone() }
+    assert validate_browser_launch(granted_m, "s1", visible_spec, .Some(visible_grant), now) == .Ok(())
+
+    // Default Chrome profile dir is always refused with BrowserEndpointMismatch.
+    let default_chrome = "/Users/alice/Library/Application Support/Google/Chrome"
+    let bad_dir_spec = BrowserLaunchSpec { user_data_dir: default_chrome.clone(), ..spec.clone() }
+    let bad_dir_grant = ProfileGrant { profile_dir: default_chrome, ..grant.clone() }
+    assert validate_browser_launch(granted_m, "s1", bad_dir_spec, .Some(bad_dir_grant), now)
+        == .Err(.BrowserEndpointMismatch)
+
+    // Arbitrary non-persistent path is refused with BrowserEndpointMismatch.
+    let arbitrary_spec = BrowserLaunchSpec { user_data_dir: "/tmp/not-persistent", ..spec.clone() }
+    let arbitrary_grant = ProfileGrant { profile_dir: "/tmp/not-persistent", ..grant }
+    assert validate_browser_launch(granted_m, "s1", arbitrary_spec, .Some(arbitrary_grant), now)
+        == .Err(.BrowserEndpointMismatch)
+}
+
+test "validate_browser_launch enforces allowed_domains on Isolated and ExistingSignedIn modes" {
+    let now: u64 = 1_798_560_000_000
+    let base_m = cdp_manifest("web-domains")
+    let granted_m = CapabilityManifest {
+        grant_existing_browser_profile: true
+        profile_grant_expires_at_ms: .Some(now + 120_000)
+        ..base_m.clone()
+    }
+
+    // Isolated mode must validate non-empty allowed_domains and refuse invalid wildcard patterns.
+    let iso_bad = BrowserLaunchSpec {
+        user_data_dir: "/tmp/dracua-cdp-job-dom/profile"
+        allowed_domains: ["*.com"]
+    }
+    assert validate_browser_launch(base_m, "s1", iso_bad, .None, now) == .Err(.ProfileGrantRequired)
+
+    let iso_ok = BrowserLaunchSpec {
+        user_data_dir: "/tmp/dracua-cdp-job-dom/profile"
+        allowed_domains: ["example.com"]
+    }
+    assert validate_browser_launch(base_m, "s1", iso_ok, .None, now) == .Ok(())
+
+    // ExistingSignedIn mode with grant allowed_domains must refuse widening caller allowed_domains.
+    let signed_dir = "/Users/alice/CustomSignedIn"
+    let signed_grant = ProfileGrant {
+        grant_id: "pg-s-dom"
+        profile_dir: signed_dir.clone()
+        session_id: "s1"
+        expires_at_ms: now + 60_000
+        human_approved: true
+        allowed_domains: ["example.com"]
+    }
+    let signed_wider = BrowserLaunchSpec {
+        profile_mode: .ExistingSignedIn
+        user_data_dir: signed_dir
+        profile_grant_id: .Some("pg-s-dom")
+        allowed_domains: ["evil.com"]
+    }
+    assert validate_browser_launch(granted_m, "s1", signed_wider, .Some(signed_grant), now)
+        == .Err(.ProfileGrantRequired)
+
+    // ExistingSignedIn grant cannot be used in Persistent mode, and Persistent grant cannot be downgraded to ExistingSignedIn.
+    let pers_dir = "/Users/alice/Library/Application Support/dracua/profiles/cross"
+    let pers_grant = ProfileGrant {
+        grant_id: "pg-pers-only"
+        profile_mode: .Persistent
+        profile_dir: pers_dir.clone()
+        session_id: "s1"
+        expires_at_ms: now + 60_000
+        human_approved: true
+        allowed_domains: ["example.com"]
+    }
+    let downgrade_spec = BrowserLaunchSpec {
+        profile_mode: .ExistingSignedIn
+        user_data_dir: pers_dir.clone()
+        profile_grant_id: .Some("pg-pers-only")
+    }
+    assert validate_browser_launch(granted_m, "s1", downgrade_spec, .Some(pers_grant), now)
+        == .Err(.ProfileGrantRequired)
+
+    let existing_grant = ProfileGrant {
+        grant_id: "pg-exist-only"
+        profile_mode: .ExistingSignedIn
+        profile_dir: pers_dir.clone()
+        session_id: "s1"
+        expires_at_ms: now + 60_000
+        human_approved: true
+        allowed_domains: ["example.com"]
+    }
+    let upgrade_spec = BrowserLaunchSpec {
+        profile_mode: .Persistent
+        user_data_dir: pers_dir
+        profile_grant_id: .Some("pg-exist-only")
+    }
+    assert validate_browser_launch(granted_m, "s1", upgrade_spec, .Some(existing_grant), now)
+        == .Err(.ProfileGrantRequired)
 }
