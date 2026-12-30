@@ -36,6 +36,7 @@ catches() { # NAME EXPECTED-TEXT COMMAND...
 }
 
 FFI="bash scripts/gate/ffi-macos.sh"
+CABI="bash scripts/gate/cabi-check.sh"
 SCHEMA="node scripts/gate/schema-check.mjs"
 MCP_SCHEMA="node scripts/gate/mcp-schema-check.mjs"
 TALLY="bash scripts/gate/tally-blood-tests.sh"
@@ -48,6 +49,7 @@ fresh
 passes G2-FFI-MACOS $FFI
 passes G3-SCHEMA $SCHEMA
 passes G3-MCP-SCHEMA $MCP_SCHEMA
+passes G4-CABI $CABI
 passes X1-LICENSES $LIC
 passes X2-KEYS $SCAN
 for mode in us-english oxford hygiene stale; do passes "doc-hygiene $mode" $DOC $mode; done
@@ -84,6 +86,16 @@ fresh; sed -i '' 's/"session_status"/"session_status","drifted_action"/' package
 catches "drifted enum in MCP catalog" "length mismatch" $MCP_SCHEMA
 fresh; node -e 'const fs = require("node:fs"); const f = "packages/mcp/catalog.blood"; const s = fs.readFileSync(f, "utf8"); fs.writeFileSync(f, s.replace("List, launch, and inspect", "x".repeat(2000) + " List, launch, and inspect"));'
 catches "over-budget description in MCP catalog" "exceeds description budget" $MCP_SCHEMA
+
+# G4-CABI
+fresh; echo 'int32_t dracua_missing_export(void);' >> include/dracua_abi.h
+catches "C ABI header symbol with no export" "disagree on ABI symbols" $CABI
+fresh; sed -E -i '' 's/^#define DRACUA_ABI_VERSION [0-9]+$/#define DRACUA_ABI_VERSION 999/' include/dracua_abi.h
+catches "C ABI version drift" "ABI version differs" $CABI
+fresh; sed -i '' 's|#include <stdint.h>|#include <stdint.h>\n#include <stdio.h>|' include/dracua_abi.h
+catches "disallowed header include in dracua_abi.h" "may include only stddef.h and stdint.h" $CABI
+fresh; sed -i '' 's/@export("dracua_redact_json")/@export("dracua_redact_json_renamed")/' packages/cabi/cabi.blood
+catches "C ABI export symbol mismatch" "disagree on ABI symbols" $CABI
 
 # BLOOD-TESTS
 printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n' > "$TMP/good.log"

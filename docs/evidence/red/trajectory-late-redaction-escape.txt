@@ -1,0 +1,64 @@
+query-v2 test scope=workspace
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  fail cases=5 seed=4: assertion_failed
+  original: bt1_97_dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes_4_4_4_977247_679582_1_1_0_2_10_7_2_9_7_4_3_8_2_2_z2
+  shrink: 151/192 probes
+  reduced: bt1_97_dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes_4_z5_2_z6
+  rerun: blood test --replay 'bt1_97_dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes_4_z5_2_z6' --engine vm
+  stack:
+  dracua.core:dracua.core.assert_secret_absent_all_forms
+    local0 = str(len=1174)
+    local1 = str(len=16)
+    local3 = 3
+  dracua.core:dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes
+    local0 = 4
+    local1 = {14 fields}
+    local4 = str(len=2)
+    local5 = str(len=2)
+    local7 = str(len=16)
+    local9 = str(len=16)
+    local11 = true
+    local13 = 1
+    local14 = 0
+    local16 = 1
+    local17 = 0
+    local18 = 1
+    local19 = 1
+    local20 = 0
+    local22 = 0
+    ... (more locals omitted)
+  entry.report
+    idx = 0
+    w0 = 4
+    case0 a1 = {0 fields}
+dracua.core.trajectory doubly-escaped on-screen log text redacts late secret at all depths (depth 0, Direct) native
+  fail cases=1: blood trap: assertion_failed in dracua.core:dracua.core.assert_secret_absent_all_forms at packages/core/trajectory_tests.blood:499
+backtrace:
+  #0 dracua.core_dracua.core.assert_secret_absent_all_forms (0x104c7ea04)
+  #1 dracua.core_dracua.core.trajectory_doubly_escaped_on_screen_log_ (0x104c9baac)
+  #2 0x104df8a2c
+  #3 0x104df8d24
+  #4 0x1978d8d78
+
+  rerun: blood test 'dracua.core.trajectory doubly-escaped on-screen log text redacts late secret at all depths' --engine native
+dracua.core.trajectory non-secret SetValue containing JSON-escaped text redacts late secret at all depths (depth 0, Direct) native
+  fail cases=1: blood trap: assertion_failed in dracua.core:dracua.core.assert_secret_absent_all_forms at packages/core/trajectory_tests.blood:499
+backtrace:
+  #0 dracua.core_dracua.core.assert_secret_absent_all_forms (0x1005e2a04)
+  #1 dracua.core_dracua.core.trajectory_non_secret_SetValue_containin (0x10060a370)
+  #2 0x10075ca8c
+  #3 0x10075cd24
+  #4 0x1978d8d78
+
+  rerun: blood test 'dracua.core.trajectory non-secret SetValue containing JSON-escaped text redacts late secret at all depths' --engine native
+dracua.core.trajectory snapshot with already-JSON-escaped on-screen value redacts late secret at all depths (depth 0, Direct) native
+  fail cases=1: blood trap: assertion_failed in dracua.core:dracua.core.assert_secret_absent_all_forms at packages/core/trajectory_tests.blood:499
+backtrace:
+  #0 dracua.core_dracua.core.assert_secret_absent_all_forms (0x104ffaa04)
+  #1 dracua.core_dracua.core.trajectory_snapshot_with_already_JSON_es (0x10502ff94)
+  #2 0x105174878
+  #3 0x105174d24
+  #4 0x1978d8d78
+
+  rerun: blood test 'dracua.core.trajectory snapshot with already-JSON-escaped on-screen value redacts late secret at all depths' --engine native
+listed=0 picked=13 executed=11 passed=9 failed=4 skipped=0 refused=0 cached=2
