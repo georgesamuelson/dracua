@@ -154,6 +154,7 @@ pub struct CapabilityManifest {
     pub allow_apps: Vec<str>
     @std.Json(omit_empty) pub deny_apps: Vec<str> = []
     pub background_only: bool
+    pub guest_hid: bool = false
     @std.Json(omit_empty) pub foreground_grant: Option<ForegroundGrantPolicy> = .None
     pub rung_ceiling: Rung = .BrowserCdp
     pub allow_virtual_display: bool = true

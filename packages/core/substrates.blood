@@ -1,0 +1,442 @@
+namespace dracua.core
+
+// Pure execution-substrate model, capabilities, Option 3 `guest_hid` validation, and deterministic test
+// service (`Substrates` / `FakeSubstrates`). Zero host `needs` and zero `ffi:` live here.
+
+/// Maximum concurrent macOS/headless VMs enforced across the host.
+pub const MAX_CONCURRENT_VMS: u64 = 2
+
+/// Honest isolation properties of one execution substrate.
+@derive(Copy, Eq, Show)
+pub struct SubstrateCapabilities {
+    pub visuals_isolated: bool
+    pub capture_isolated: bool
+    pub host_input_isolated: bool
+    pub shares_host_hid: bool
+    pub guest_hid_supported: bool
+}
+
+/// Returns the verified isolation guarantees for `kind`.
+///
+/// Only `HeadlessVm` supports creation-time `guest_hid: true`. `VirtualDisplay` shares the host HID queue
+/// and pointer, `SecondAquaSession` takes over the host console on switch, and Linux `Xvfb`/`HeadlessWayland`
+/// never loosen host `background_only` under the Option 3 ruling.
+pub fn substrate_capabilities(kind: ExecutionSubstrate) -> SubstrateCapabilities {
+    match kind {
+        .HostDesktop => SubstrateCapabilities {
+            visuals_isolated: false
+            capture_isolated: false
+            host_input_isolated: false
+            shares_host_hid: true
+            guest_hid_supported: false
+        },
+        .VirtualDisplay => SubstrateCapabilities {
+            visuals_isolated: true
+            capture_isolated: true
+            host_input_isolated: false
+            shares_host_hid: true
+            guest_hid_supported: false
+        },
+        .SecondAquaSession => SubstrateCapabilities {
+            visuals_isolated: false
+            capture_isolated: false
+            host_input_isolated: false
+            shares_host_hid: true
+            guest_hid_supported: false
+        },
+        .HeadlessVm => SubstrateCapabilities {
+            visuals_isolated: true
+            capture_isolated: true
+            host_input_isolated: true
+            shares_host_hid: false
+            guest_hid_supported: true
+        },
+        .Xvfb => SubstrateCapabilities {
+            visuals_isolated: true
+            capture_isolated: true
+            host_input_isolated: true
+            shares_host_hid: false
+            guest_hid_supported: false
+        },
+        .HeadlessWayland => SubstrateCapabilities {
+            visuals_isolated: true
+            capture_isolated: true
+            host_input_isolated: true
+            shares_host_hid: false
+            guest_hid_supported: false
+        },
+    }
+}
+
+/// Lifecycle state of a leased execution substrate.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SubstrateState {
+    Provisioning
+    Active
+    Paused
+    Releasing
+    Released
+    Orphaned
+    Failed
+}
+
+/// Read-only health snapshot for one substrate kind.
+@derive(Eq, Show, std.Json)
+pub struct SubstrateHealth {
+    pub kind: ExecutionSubstrate
+    pub available: bool
+    pub active_leases: u64 = 0
+    pub orphaned_leases: u64 = 0
+    pub detail: str = ""
+}
+
+/// Failure modes for substrate acquisition, renewal, takeover control, and reaping.
+@derive(Eq, Show)
+pub enum SubstrateError {
+    ManifestRejected { code: RefusalCode, reason: str }
+    Unavailable { kind: ExecutionSubstrate, detail: str }
+    LimitExceeded { kind: ExecutionSubstrate, active: u64, limit: u64 }
+    LeaseNotFound { lease_id: u64 }
+    OrphanedState { kind: ExecutionSubstrate, count: u64 }
+    GuestHidForbidden { kind: ExecutionSubstrate }
+    GuestHidPaused { lease_id: u64 }
+    InvalidSpec { field: str }
+}
+
+/// Maps a substrate failure to the closest contract `RefusalCode`.
+pub fn substrate_error_code(err: SubstrateError) -> RefusalCode {
+    match err {
+        .ManifestRejected { code, .. } => code,
+        .Unavailable { .. } | .OrphanedState { .. } => .SubstrateUnavailable,
+        .LimitExceeded { .. } => .SubstrateLimitExceeded,
+        .GuestHidForbidden { .. } => .BackgroundOnlyViolation,
+        .GuestHidPaused { .. } => .UserInterference,
+        .LeaseNotFound { .. } => .WindowChanged,
+        .InvalidSpec { .. } => .UnsupportedAction,
+    }
+}
+
+/// Creation-time specification for acquiring one substrate lease.
+/// Deliberately omits `Copy` because it owns `str` fields.
+@derive(Eq, Show)
+pub struct SubstrateSpec {
+    pub lease_id: u64 = 0
+    pub session_id: str
+    pub session_label: str
+    pub kind: ExecutionSubstrate
+    pub width_points: u64 = 1920
+    pub height_points: u64 = 1080
+    pub scale: f64 = 1.0
+    pub guest_hid: bool = false
+    pub guest_image: Option<str> = .None
+    pub ttl_ms: u64 = 900_000
+}
+
+/// Active or archived lease record for one execution substrate.
+@derive(Eq, Show, std.Json)
+pub struct SubstrateLease {
+    pub lease_id: u64
+    pub session_id: str
+    pub session_label: str
+    pub kind: ExecutionSubstrate
+    pub state: SubstrateState = .Active
+    pub display_ids: Vec<str> = []
+    pub display_generation: u64 = 0
+    pub guest_hid: bool = false
+    pub guest_hid_paused: bool = false
+    pub shares_host_hid: bool = true
+    pub configure_display_origin_forbidden: bool = false
+    pub created_mono_ms: u64 = 0
+    pub expires_mono_ms: u64 = 0
+    @std.Json(omit_empty) pub vsock_endpoint: Option<str> = .None
+    @std.Json(omit_empty) pub clone_path: Option<str> = .None
+}
+
+/// Policy evaluation result for a manifest's execution substrate and `guest_hid` settings.
+@derive(Eq, Show)
+pub struct SubstratePolicyCheck {
+    pub allowed: bool
+    pub substrate: ExecutionSubstrate
+    pub capabilities: SubstrateCapabilities
+    pub guest_hid_enabled: bool
+    pub refusal_code: Option<RefusalCode> = .None
+    pub reason: str = ""
+}
+
+/// Validates a manifest's substrate and Option 3 `guest_hid` configuration without host I/O.
+pub fn validate_substrate_manifest(m: CapabilityManifest) -> SubstratePolicyCheck {
+    let caps = substrate_capabilities(m.execution_substrate)
+    if m.guest_hid && !caps.guest_hid_supported {
+        return SubstratePolicyCheck {
+            allowed: false
+            substrate: m.execution_substrate
+            capabilities: caps
+            guest_hid_enabled: false
+            refusal_code: .Some(.BackgroundOnlyViolation)
+            reason: "guest_hid: true is valid only on headless_vm and never loosens host background_only."
+        }
+    }
+    if m.execution_substrate == .VirtualDisplay && !m.allow_virtual_display {
+        return SubstratePolicyCheck {
+            allowed: false
+            substrate: m.execution_substrate
+            capabilities: caps
+            guest_hid_enabled: false
+            refusal_code: .Some(.SubstrateUnavailable)
+            reason: "virtual_display requires allow_virtual_display: true in the session manifest."
+        }
+    }
+    if m.background_only && m.rung_ceiling == .ForegroundHid {
+        return SubstratePolicyCheck {
+            allowed: false
+            substrate: m.execution_substrate
+            capabilities: caps
+            guest_hid_enabled: false
+            refusal_code: .Some(.BackgroundOnlyViolation)
+            reason: "background_only: true forbids raising rung_ceiling to rung4_foreground_hid."
+        }
+    }
+    SubstratePolicyCheck {
+        allowed: true
+        substrate: m.execution_substrate
+        capabilities: caps
+        guest_hid_enabled: m.execution_substrate == .HeadlessVm && m.guest_hid
+    }
+}
+
+/// True once a substrate lease's monotonic deadline has elapsed.
+pub fn substrate_lease_expired(lease: SubstrateLease, now_mono_ms: u64) -> bool {
+    now_mono_ms >= lease.expires_mono_ms
+}
+
+/// Pure substrate service interface implemented by daemon managers or deterministic test fakes.
+pub service Substrates {
+    fn acquire(spec: SubstrateSpec, now_mono_ms: u64) -> Result<SubstrateLease, SubstrateError>;
+    fn release(lease_id: u64) -> Result<bool, SubstrateError>;
+    fn renew(lease_id: u64, new_expires_mono_ms: u64) -> Result<SubstrateLease, SubstrateError>;
+    fn pause_guest_hid(lease_id: u64) -> Result<SubstrateLease, SubstrateError>;
+    fn resume_guest_hid(lease_id: u64) -> Result<SubstrateLease, SubstrateError>;
+    fn health(kind: ExecutionSubstrate) -> SubstrateHealth;
+    fn reap_orphans(now_mono_ms: u64) -> u64;
+    fn capabilities(kind: ExecutionSubstrate) -> SubstrateCapabilities;
+}
+
+/// Mutable in-memory state backing `FakeSubstrates` for deterministic Tier 1 tests.
+@derive(Eq, Show)
+pub struct FakeSubstratesState {
+    pub unavailable_kinds: Vec<ExecutionSubstrate> = []
+    pub max_concurrent_vms: u64 = MAX_CONCURRENT_VMS
+    pub leases: Vec<SubstrateLease> = []
+    pub next_lease_id: u64 = 1
+    pub display_generation: u64 = 1
+    pub orphaned_kinds: Vec<ExecutionSubstrate> = []
+    pub reaped_total: u64 = 0
+}
+
+pub shareable service FakeSubstratesStore {
+    fn load() -> FakeSubstratesState;
+    fn store(state: FakeSubstratesState);
+}
+
+pub layer FakeSubstratesStore.Memory(move initial: FakeSubstratesState): FakeSubstratesStore {
+    let cell: std.sync.Mutex<FakeSubstratesState> = std.sync.Mutex.new(move initial)
+    fn load() -> FakeSubstratesState { cell.with { mut s => s.clone() } }
+    fn store(state: FakeSubstratesState) { cell.with { mut s => s = state.clone() } }
+}
+
+priv fn count_active_kind(leases: Vec<SubstrateLease>, kind: ExecutionSubstrate) -> u64 {
+    let total: u64 = 0
+    for l in leases {
+        if l.kind == kind && (l.state == .Active || l.state == .Paused) { total += 1 }
+    }
+    total
+}
+
+priv fn count_orphaned_kind(kinds: Vec<ExecutionSubstrate>, kind: ExecutionSubstrate) -> u64 {
+    let total: u64 = 0
+    for k in kinds { if k == kind { total += 1 } }
+    total
+}
+
+/// Deterministic, host-free `Substrates` layer for Tier 1 unit and property tests.
+pub layer FakeSubstrates: Substrates needs { FakeSubstratesStore } {
+    fn acquire(spec: SubstrateSpec, now_mono_ms: u64) -> Result<SubstrateLease, SubstrateError> {
+        if spec.session_id.trim().is_empty() { return .Err(.InvalidSpec { field: "session_id" }) }
+        if spec.session_label.trim().is_empty() { return .Err(.InvalidSpec { field: "session_label" }) }
+        if spec.width_points == 0 || spec.height_points == 0 || spec.scale <= 0.0 || !spec.scale.is_finite() {
+            return .Err(.InvalidSpec { field: "geometry" })
+        }
+        if spec.ttl_ms == 0 { return .Err(.InvalidSpec { field: "ttl_ms" }) }
+
+        let caps = substrate_capabilities(spec.kind)
+        if spec.guest_hid && !caps.guest_hid_supported {
+            return .Err(.GuestHidForbidden { kind: spec.kind })
+        }
+
+        let st = FakeSubstratesStore.load()
+        if st.unavailable_kinds.contains(spec.kind) {
+            return .Err(.Unavailable {
+                kind: spec.kind
+                detail: "substrate ${substrate_name(spec.kind)} is unavailable"
+            })
+        }
+        let orphans = count_orphaned_kind(st.orphaned_kinds, spec.kind)
+        if orphans > 0 {
+            return .Err(.OrphanedState { kind: spec.kind, count: orphans })
+        }
+        if spec.kind == .HeadlessVm {
+            let active_vms = count_active_kind(st.leases, .HeadlessVm)
+            if active_vms >= st.max_concurrent_vms {
+                return .Err(.LimitExceeded {
+                    kind: .HeadlessVm
+                    active: active_vms
+                    limit: st.max_concurrent_vms
+                })
+            }
+        }
+
+        let id = if spec.lease_id > 0 { spec.lease_id } else { st.next_lease_id }
+        st.next_lease_id = std.num.max(st.next_lease_id, id) + 1
+        if spec.kind != .HostDesktop { st.display_generation += 1 }
+
+        let display_id = match spec.kind {
+            .HostDesktop => "main",
+            .VirtualDisplay => "vdisp-$id",
+            .SecondAquaSession => "aqua-$id",
+            .HeadlessVm => "vm$id:display-0",
+            .Xvfb => "xvfb-$id",
+            .HeadlessWayland => "wayland-$id",
+        }
+        let vsock: Option<str> = if spec.kind == .HeadlessVm { .Some("vsock://vm-$id:5000") } else { .None }
+        let clone: Option<str> = if spec.kind == .HeadlessVm {
+            .Some("/var/tmp/dracua-vm-clones/lease-$id")
+        } else {
+            .None
+        }
+
+        let lease = SubstrateLease {
+            lease_id: id
+            session_id: spec.session_id.clone()
+            session_label: spec.session_label.clone()
+            kind: spec.kind
+            state: .Active
+            display_ids: [display_id]
+            display_generation: st.display_generation
+            guest_hid: spec.guest_hid
+            guest_hid_paused: false
+            shares_host_hid: caps.shares_host_hid
+            configure_display_origin_forbidden: spec.kind == .VirtualDisplay
+            created_mono_ms: now_mono_ms
+            expires_mono_ms: now_mono_ms.saturating_add(spec.ttl_ms)
+            vsock_endpoint: vsock
+            clone_path: clone
+        }
+        st.leases.push(lease.clone())
+        FakeSubstratesStore.store(st)
+        .Ok(lease)
+    }
+
+    fn release(lease_id: u64) -> Result<bool, SubstrateError> {
+        let st = FakeSubstratesStore.load()
+        let found = for i in 0..st.leases.len() {
+            if st.leases[i].lease_id == lease_id && (st.leases[i].state == .Active || st.leases[i].state == .Paused) {
+                st.leases[i].state = .Released
+                if st.leases[i].kind != .HostDesktop { st.display_generation += 1 }
+                break true
+            }
+        } else {
+            false
+        }
+        FakeSubstratesStore.store(st)
+        .Ok(found)
+    }
+
+    fn renew(lease_id: u64, new_expires_mono_ms: u64) -> Result<SubstrateLease, SubstrateError> {
+        let st = FakeSubstratesStore.load()
+        for i in 0..st.leases.len() {
+            if st.leases[i].lease_id == lease_id && (st.leases[i].state == .Active || st.leases[i].state == .Paused) {
+                st.leases[i].expires_mono_ms = new_expires_mono_ms
+                let updated = st.leases[i].clone()
+                FakeSubstratesStore.store(st)
+                return .Ok(updated)
+            }
+        }
+        .Err(.LeaseNotFound { lease_id: lease_id })
+    }
+
+    fn pause_guest_hid(lease_id: u64) -> Result<SubstrateLease, SubstrateError> {
+        let st = FakeSubstratesStore.load()
+        for i in 0..st.leases.len() {
+            if st.leases[i].lease_id == lease_id && (st.leases[i].state == .Active || st.leases[i].state == .Paused) {
+                if !st.leases[i].guest_hid {
+                    return .Err(.GuestHidForbidden { kind: st.leases[i].kind })
+                }
+                st.leases[i].guest_hid_paused = true
+                st.leases[i].state = .Paused
+                let updated = st.leases[i].clone()
+                FakeSubstratesStore.store(st)
+                return .Ok(updated)
+            }
+        }
+        .Err(.LeaseNotFound { lease_id: lease_id })
+    }
+
+    fn resume_guest_hid(lease_id: u64) -> Result<SubstrateLease, SubstrateError> {
+        let st = FakeSubstratesStore.load()
+        for i in 0..st.leases.len() {
+            if st.leases[i].lease_id == lease_id && (st.leases[i].state == .Active || st.leases[i].state == .Paused) {
+                if !st.leases[i].guest_hid {
+                    return .Err(.GuestHidForbidden { kind: st.leases[i].kind })
+                }
+                st.leases[i].guest_hid_paused = false
+                st.leases[i].state = .Active
+                let updated = st.leases[i].clone()
+                FakeSubstratesStore.store(st)
+                return .Ok(updated)
+            }
+        }
+        .Err(.LeaseNotFound { lease_id: lease_id })
+    }
+
+    fn health(kind: ExecutionSubstrate) -> SubstrateHealth {
+        let st = FakeSubstratesStore.load()
+        let orphans = count_orphaned_kind(st.orphaned_kinds, kind)
+        let active = count_active_kind(st.leases, kind)
+        let blocked = st.unavailable_kinds.contains(kind) || orphans > 0
+        SubstrateHealth {
+            kind: kind
+            available: !blocked
+            active_leases: active
+            orphaned_leases: orphans
+            detail: if orphans > 0 {
+                "orphaned leases require reaping"
+            } else if st.unavailable_kinds.contains(kind) {
+                "unavailable"
+            } else {
+                "ready"
+            }
+        }
+    }
+
+    fn reap_orphans(now_mono_ms: u64) -> u64 {
+        let st = FakeSubstratesStore.load()
+        let reaped: u64 = st.orphaned_kinds.len()
+        st.orphaned_kinds = []
+        for i in 0..st.leases.len() {
+            let live = st.leases[i].state == .Active || st.leases[i].state == .Paused
+            if live && substrate_lease_expired(st.leases[i], now_mono_ms) {
+                st.leases[i].state = .Released
+                if st.leases[i].kind != .HostDesktop { st.display_generation += 1 }
+                reaped += 1
+            }
+        }
+        st.reaped_total += reaped
+        FakeSubstratesStore.store(st)
+        reaped
+    }
+
+    fn capabilities(kind: ExecutionSubstrate) -> SubstrateCapabilities {
+        substrate_capabilities(kind)
+    }
+}

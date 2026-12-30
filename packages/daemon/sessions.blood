@@ -14,6 +14,8 @@ pub enum OpenError {
     BadManifest { field: str }
     MissingCallerToken
     LabelInUse
+    /// The requested execution substrate has no live daemon-bound backend available on this host.
+    SubstrateUnavailable { substrate: dracua.core.ExecutionSubstrate }
 }
 
 /// One line of `dracua ps`. It carries no token and no app content. The contract has no definition for it
@@ -120,6 +122,10 @@ pub fn SessionStore.create_session(
     caller_token: str
 ) -> Result<SessionSummary, OpenError> needs { std.sys.Clock } {
     if dracua.core.manifest_problem(manifest) is .Some(field) { return .Err(.BadManifest { field: field.clone() }) }
+    // Fail closed until a live leased substrate and guest-routed platform layers are explicitly bound.
+    if manifest.execution_substrate != .HostDesktop {
+        return .Err(.SubstrateUnavailable { substrate: manifest.execution_substrate })
+    }
     if caller_token.is_empty() { return .Err(.MissingCallerToken) }
     expire_idle(mut st)
     for s in st.sessions.values_view() {

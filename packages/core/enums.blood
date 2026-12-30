@@ -31,6 +31,8 @@ pub enum ExecutionSubstrate {
     VirtualDisplay
     SecondAquaSession
     HeadlessVm
+    Xvfb
+    HeadlessWayland
 }
 
 /// The contract name for this value.
@@ -40,6 +42,8 @@ pub fn substrate_name(v: ExecutionSubstrate) -> str {
         .VirtualDisplay => "virtual_display",
         .SecondAquaSession => "second_aqua_session",
         .HeadlessVm => "headless_vm",
+        .Xvfb => "xvfb",
+        .HeadlessWayland => "headless_wayland",
     }
 }
 
@@ -391,6 +395,8 @@ pub enum RefusalCode {
     IntegrityLevelMismatch
     DestructiveConfirmationRequired
     RedactionFailed
+    SubstrateUnavailable
+    SubstrateLimitExceeded
 }
 
 /// The contract name for this value.
@@ -446,6 +452,8 @@ pub fn refusal_code_name(v: RefusalCode) -> str {
         .IntegrityLevelMismatch => "integrity_level_mismatch",
         .DestructiveConfirmationRequired => "destructive_confirmation_required",
         .RedactionFailed => "redaction_failed",
+        .SubstrateUnavailable => "substrate_unavailable",
+        .SubstrateLimitExceeded => "substrate_limit_exceeded",
     }
 }
 

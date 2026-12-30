@@ -1,0 +1,722 @@
+namespace dracua.daemon
+
+// Leased, crash-reaped execution-substrate lifecycle manager (`SubstrateManager`).
+// Zero `ffi:` lives here; VM lifecycle and liveness checks go through the `VmRunner` service, and the
+// `0600` write-ahead lease journal persists through `std.sys.Fs` (`MemFs`-testable in Tier 1).
+
+/// Default monotonic lease lifetime for an execution substrate (15 minutes).
+pub const DEFAULT_SUBSTRATE_LEASE_MS: u64 = 900_000
+
+/// Owner-only permissions for the WAL lease journal (`0600`).
+pub const SUBSTRATE_WAL_MODE: u32 = 384u32
+
+/// Owner-only permissions for the WAL parent directory (`0700`).
+pub const SUBSTRATE_DIR_MODE: u32 = 448u32
+
+/// Hard host-wide concurrency cap for `HeadlessVm` leases (Apple EULA / macOS 2-VM cap).
+pub const MAX_CONCURRENT_VMS: u64 = dracua.core.MAX_CONCURRENT_VMS
+
+/// One active lease entry persisted in the `0600` WAL journal.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WalLeaseRecord {
+    pub lease_id: u64
+    pub session_id: str
+    pub session_label: str
+    pub substrate: dracua.core.ExecutionSubstrate
+    pub state: dracua.core.SubstrateState
+    pub owner_pid: u64
+    pub created_ms: u64
+    pub expires_at_ms: u64
+    pub guest_hid: bool = false
+    pub guest_hid_paused: bool = false
+    pub shares_host_hid: bool = true
+    pub configure_display_origin_forbidden: bool = false
+    pub display_ids: Vec<str> = []
+    pub display_generation: u64 = 0
+    @std.Json(omit_empty) pub vsock_endpoint: Option<str> = .None
+    @std.Json(omit_empty) pub clone_path: Option<str> = .None
+    @std.Json(omit_empty) pub socket_path: Option<str> = .None
+    @std.Json(omit_empty) pub server_pid: Option<u64> = .None
+}
+
+/// Projects a daemon WAL record into a pure `dracua.core.SubstrateLease`.
+pub fn WalLeaseRecord.to_core_lease(rec: WalLeaseRecord) -> dracua.core.SubstrateLease {
+    dracua.core.SubstrateLease {
+        lease_id: rec.lease_id
+        session_id: rec.session_id.clone()
+        session_label: rec.session_label.clone()
+        kind: rec.substrate
+        state: rec.state
+        display_ids: rec.display_ids.clone()
+        display_generation: rec.display_generation
+        guest_hid: rec.guest_hid
+        guest_hid_paused: rec.guest_hid_paused
+        shares_host_hid: rec.shares_host_hid
+        configure_display_origin_forbidden: rec.configure_display_origin_forbidden
+        created_mono_ms: rec.created_ms
+        expires_mono_ms: rec.expires_at_ms
+        vsock_endpoint: rec.vsock_endpoint.clone()
+        clone_path: rec.clone_path.clone()
+    }
+}
+
+/// Launch parameters passed from `SubstrateManager` to `VmRunner`.
+@derive(Eq, Show)
+pub struct VmLaunchSpec {
+    pub lease_id: u64
+    pub session_id: str
+    pub clone_path: str
+    pub golden_image: str
+    pub guest_hid: bool
+}
+
+/// Running headless VM metadata returned by `VmRunner.start_vm`.
+@derive(Eq, Show)
+pub struct VmInstance {
+    pub lease_id: u64
+    pub vm_pid: u64
+    pub clone_path: str
+    pub vsock_endpoint: str
+    pub display_id: str
+}
+
+/// Abstract runner for headless VMs and owner-PID liveness checks.
+/// Production layers talk to the VM helper; Tier 1 tests provide `FakeVmRunner`.
+pub service VmRunner {
+    fn start_vm(spec: VmLaunchSpec) -> Result<VmInstance, dracua.core.SubstrateError>;
+    fn stop_vm(lease_id: u64, clone_path: str) -> Result<bool, dracua.core.SubstrateError>;
+    fn pause_guest_hid(lease_id: u64) -> Result<(), dracua.core.SubstrateError>;
+    fn resume_guest_hid(lease_id: u64) -> Result<(), dracua.core.SubstrateError>;
+    fn is_owner_alive(owner_pid: u64) -> bool;
+    fn reap_clone_dir(clone_path: str) -> bool;
+}
+
+/// Configuration for one daemon `SubstrateManager`.
+@derive(Eq, Show)
+pub struct SubstrateManagerConfig {
+    pub wal_path: str
+    pub vm_clone_root: str = "/var/tmp/dracua-vm-clones"
+    pub default_golden_image: str = "/var/lib/dracua/images/macos-15-golden.img"
+    pub owner_pid: u64 = 1
+    pub default_lease_ms: u64 = DEFAULT_SUBSTRATE_LEASE_MS
+    pub max_concurrent_vms: u64 = MAX_CONCURRENT_VMS
+    pub virtual_display_available: bool = true
+}
+
+/// Summary of leases cleaned up by a reap, expiry sweep, session close, or panic stop.
+@derive(Copy, Eq, Show)
+pub struct SubstrateReapReport {
+    pub reaped_total: u64 = 0
+    pub reaped_vms: u64 = 0
+    pub reaped_virtual_displays: u64 = 0
+    pub reaped_linux_headless: u64 = 0
+    pub preserved_live: u64 = 0
+}
+
+/// Daemon-side manager for execution substrate leases with `0600` WAL journaling and crash reaping.
+pub struct SubstrateManager {
+    priv config: SubstrateManagerConfig
+    priv leases: std.SecureMap<str, WalLeaseRecord>
+    priv serial: u64
+    priv display_gen: u64
+}
+
+pub fn SubstrateManager.new(
+    hash_key: std.crypto.SipKey,
+    config: SubstrateManagerConfig
+) -> SubstrateManager {
+    SubstrateManager {
+        config: config.clone()
+        leases: std.SecureMap.with_key(hash_key)
+        serial: 0
+        display_gen: 1
+    }
+}
+
+priv fn lease_key(lease_id: u64) -> str { "$lease_id" }
+
+priv fn has_parent_traversal(path: str) -> bool {
+    if path == ".." || path.starts_with("../") || path.ends_with("/..") || path.contains("/../") {
+        return true
+    }
+    false
+}
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let slice: view str = path[0..end]
+    slice.to_owned()
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    let .Some(idx) = last_slash else { return "" }
+    if idx == 0 { return "/" }
+    let head: view str = path[0..idx]
+    head.to_owned()
+}
+
+/// Validates and builds the isolated copy-on-write clone directory path for one `HeadlessVm` lease.
+pub fn validate_cow_clone_path(
+    clone_root: str,
+    lease_id: u64
+) -> Result<str, dracua.core.SubstrateError> {
+    let trimmed = clone_root.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || has_parent_traversal(trimmed) {
+        return .Err(.InvalidSpec { field: "vm_clone_root" })
+    }
+    let clean = strip_trailing_slashes(trimmed)
+    if clean == "/" || clean == "/tmp" || clean == "/var/tmp" {
+        return .Err(.InvalidSpec { field: "vm_clone_root" })
+    }
+    if lease_id == 0 { return .Err(.InvalidSpec { field: "lease_id" }) }
+    .Ok("$clean/dracua-vm-lease-$lease_id")
+}
+
+/// True only when `clone_path` sits directly inside the configured `clone_root` with no traversal.
+pub fn is_safe_clone_path(clone_root: str, clone_path: str) -> bool {
+    let root = strip_trailing_slashes(clone_root.trim())
+    if root.is_empty() || !root.starts_with("/") || root == "/" || has_parent_traversal(root) {
+        return false
+    }
+    if clone_path.is_empty() || has_parent_traversal(clone_path) { return false }
+    let prefix = "$root/dracua-vm-lease-"
+    if !clone_path.starts_with(prefix) { return false }
+    let suffix: view str = clone_path[prefix.len()..clone_path.len()]
+    !suffix.is_empty() && !suffix.contains("/")
+}
+
+priv fn effective_vm_cap(cfg: SubstrateManagerConfig) -> u64 {
+    std.num.min(cfg.max_concurrent_vms, MAX_CONCURRENT_VMS)
+}
+
+priv fn count_active_substrate(
+    leases: std.SecureMap<str, WalLeaseRecord>,
+    kind: dracua.core.ExecutionSubstrate
+) -> u64 {
+    let count: u64 = 0
+    for rec in leases.values_view() {
+        if rec.substrate == kind && (rec.state == .Active || rec.state == .Paused) { count += 1 }
+    }
+    count
+}
+
+priv fn encode_wal_jsonl(leases: std.SecureMap<str, WalLeaseRecord>) -> str {
+    let rows: Vec<WalLeaseRecord> = []
+    for rec in leases.values_view() { rows.push(rec.clone()) }
+    rows.sort_by { a, b => a.lease_id.cmp(b.lease_id) }
+    let out = ""
+    for row in rows {
+        out.push(std.json.encode(row))
+        out.push("\n")
+    }
+    out
+}
+
+/// Decodes persisted WAL JSONL lines, ignoring blank lines.
+pub fn decode_wal_jsonl(raw: str) -> Result<Vec<WalLeaseRecord>, dracua.core.SubstrateError> {
+    let rows: Vec<WalLeaseRecord> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        match try std.json.decode<WalLeaseRecord>(trimmed) {
+            .Ok(rec) => { rows.push(rec) }
+            .Err(_) => { return .Err(.InvalidSpec { field: "wal_record" }) }
+        }
+    }
+    .Ok(rows)
+}
+
+priv fn ensure_wal_parent_dir(wal_path: str) -> Result<(), dracua.core.SubstrateError> needs { std.sys.Fs } {
+    let dir = parent_dir_of(wal_path)
+    if dir.is_empty() || dir == "/" { return .Ok(()) }
+    if (try std.sys.Fs.exists(dir)).unwrap_or(false) { return .Ok(()) }
+    let ancestor = parent_dir_of(dir)
+    if !ancestor.is_empty() && ancestor != "/" {
+        if (try std.sys.Fs.make_dir_all(ancestor)).is_err() {
+            return .Err(.Unavailable { kind: .HostDesktop, detail: "failed to create WAL ancestor dir" })
+        }
+    }
+    if (try std.sys.Fs.create_dir_mode(dir, SUBSTRATE_DIR_MODE)).is_err() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+            return .Err(.Unavailable { kind: .HostDesktop, detail: "failed to create WAL directory" })
+        }
+    }
+    .Ok(())
+}
+
+/// Writes the WAL lease journal atomically with owner-only `0600` permissions.
+priv fn persist_wal(m: SubstrateManager) -> Result<(), dracua.core.SubstrateError> needs { std.sys.Fs } {
+    let path = m.config.wal_path.trim()
+    if path.is_empty() || !path.starts_with("/") || has_parent_traversal(path) {
+        return .Err(.InvalidSpec { field: "wal_path" })
+    }
+    ensure_wal_parent_dir(path)?
+    let payload = encode_wal_jsonl(m.leases)
+    let tmp = "$path.tmp"
+    let os_tmp = std.path.OsPath.from_str(tmp)
+    let fd = match try std.sys.Fs.open_mode_os(os_tmp, .ReadWriteCreateTrunc, SUBSTRATE_WAL_MODE) {
+        .Ok(handle) => handle,
+        .Err(_) => {
+            return .Err(.Unavailable { kind: .HostDesktop, detail: "failed to open 0600 WAL temp file" })
+        }
+    }
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(payload).view_of())
+    let close_res = try std.sys.Fs.close(move fd)
+    if write_res.is_err() || close_res.is_err() {
+        let cleaned = (try std.sys.Fs.remove(tmp)).is_ok()
+        let note = if cleaned { "cleaned temp file" } else { "temp file cleanup failed" }
+        return .Err(.Unavailable { kind: .HostDesktop, detail: "failed to write 0600 WAL journal ($note)" })
+    }
+    if (try std.sys.Fs.rename(tmp, path)).is_err() {
+        let cleaned = (try std.sys.Fs.remove(tmp)).is_ok()
+        let note = if cleaned { "cleaned temp file" } else { "temp file cleanup failed" }
+        return .Err(.Unavailable { kind: .HostDesktop, detail: "failed to replace WAL journal ($note)" })
+    }
+    .Ok(())
+}
+
+priv fn bump_reap_counter(mut report: SubstrateReapReport, kind: dracua.core.ExecutionSubstrate) {
+    report.reaped_total += 1
+    match kind {
+        .HeadlessVm => { report.reaped_vms += 1 }
+        .VirtualDisplay => { report.reaped_virtual_displays += 1 }
+        .Xvfb | .HeadlessWayland => { report.reaped_linux_headless += 1 }
+        _ => {}
+    }
+}
+
+priv fn teardown_record(
+    cfg: SubstrateManagerConfig,
+    rec: WalLeaseRecord
+) needs { VmRunner } {
+    if rec.substrate == .HeadlessVm {
+        let clone = rec.clone_path ?? ""
+        let _ = VmRunner.stop_vm(rec.lease_id, clone)
+        if !clone.is_empty() && is_safe_clone_path(cfg.vm_clone_root, clone) {
+            let _ = VmRunner.reap_clone_dir(clone)
+        }
+    }
+}
+
+/// Acquires and journals a substrate lease for `session_id` after enforcing manifest policy.
+pub fn SubstrateManager.acquire_for_session(
+    mut m: SubstrateManager,
+    manifest: dracua.core.CapabilityManifest,
+    session_id: str,
+    guest_image: Option<str>,
+    lease_ms: u64
+) -> Result<WalLeaseRecord, dracua.core.SubstrateError> needs { std.sys.Clock, std.sys.Fs, VmRunner } {
+    if session_id.trim().is_empty() { return .Err(.InvalidSpec { field: "session_id" }) }
+    let policy = dracua.core.validate_substrate_manifest(manifest)
+    if !policy.allowed {
+        if manifest.guest_hid && manifest.execution_substrate != .HeadlessVm {
+            return .Err(.GuestHidForbidden { kind: manifest.execution_substrate })
+        }
+        return .Err(.ManifestRejected {
+            code: policy.refusal_code ?? .BackgroundOnlyViolation
+            reason: policy.reason
+        })
+    }
+
+    let kind = manifest.execution_substrate
+    let caps = dracua.core.substrate_capabilities(kind)
+    let ttl = if lease_ms > 0 { lease_ms } else { m.config.default_lease_ms }
+    let now = mono_ms()
+
+    if kind == .VirtualDisplay && !m.config.virtual_display_available {
+        return .Err(.Unavailable {
+            kind: .VirtualDisplay
+            detail: "virtual display SPI is unavailable on this host"
+        })
+    }
+
+    if kind == .HeadlessVm {
+        let cap = effective_vm_cap(m.config)
+        let active_vms = count_active_substrate(m.leases, .HeadlessVm)
+        if active_vms >= cap {
+            return .Err(.LimitExceeded { kind: .HeadlessVm, active: active_vms, limit: cap })
+        }
+    }
+
+    m.serial += 1
+    let id = m.serial
+    if kind != .HostDesktop { m.display_gen += 1 }
+
+    let display_ids: Vec<str> = []
+    let vsock: Option<str> = .None
+    let clone_path: Option<str> = .None
+    let socket_path: Option<str> = .None
+    let server_pid: Option<u64> = .None
+
+    match kind {
+        .HostDesktop => {
+            display_ids = ["main"]
+        }
+        .VirtualDisplay => {
+            display_ids = ["vdisp-$id"]
+        }
+        .SecondAquaSession => {
+            display_ids = ["aqua-$id"]
+        }
+        .HeadlessVm => {
+            let cow = validate_cow_clone_path(m.config.vm_clone_root, id)?
+            let image = guest_image ?? m.config.default_golden_image
+            if image.trim().is_empty() { return .Err(.InvalidSpec { field: "guest_image" }) }
+            let vm = VmRunner.start_vm(VmLaunchSpec {
+                lease_id: id
+                session_id: session_id.clone()
+                clone_path: cow.clone()
+                golden_image: image.clone()
+                guest_hid: manifest.guest_hid
+            })?
+            display_ids = [vm.display_id]
+            vsock = .Some(vm.vsock_endpoint)
+            clone_path = .Some(vm.clone_path)
+            server_pid = .Some(vm.vm_pid)
+        }
+        .Xvfb => {
+            let display_num = 100 + id
+            display_ids = ["xvfb-:$display_num"]
+            socket_path = .Some("/tmp/.X11-unix/X$display_num")
+        }
+        .HeadlessWayland => {
+            display_ids = ["wayland-dracua-$id"]
+            socket_path = .Some("/tmp/dracua-wl-$id/wayland-0")
+        }
+    }
+
+    let rec = WalLeaseRecord {
+        lease_id: id
+        session_id: session_id.clone()
+        session_label: manifest.label.clone()
+        substrate: kind
+        state: .Active
+        owner_pid: m.config.owner_pid
+        created_ms: now
+        expires_at_ms: now.saturating_add(ttl)
+        guest_hid: kind == .HeadlessVm && manifest.guest_hid
+        guest_hid_paused: false
+        shares_host_hid: caps.shares_host_hid
+        configure_display_origin_forbidden: kind == .VirtualDisplay
+        display_ids: display_ids
+        display_generation: m.display_gen
+        vsock_endpoint: vsock
+        clone_path: clone_path
+        socket_path: socket_path
+        server_pid: server_pid
+    }
+    m.leases.insert(lease_key(id), rec.clone())
+    if persist_wal(m) is .Err(e) {
+        let _ = m.leases.remove(lease_key(id))
+        teardown_record(m.config, rec)
+        return .Err(e)
+    }
+    .Ok(rec)
+}
+
+/// Extends an active or paused lease on the monotonic clock and updates the WAL.
+pub fn SubstrateManager.renew_lease(
+    mut m: SubstrateManager,
+    lease_id: u64,
+    extend_ms: u64
+) -> Result<WalLeaseRecord, dracua.core.SubstrateError> needs { std.sys.Clock, std.sys.Fs } {
+    if extend_ms == 0 { return .Err(.InvalidSpec { field: "extend_ms" }) }
+    let key = lease_key(lease_id)
+    let .Some(existing) = m.leases.get_cloned_str(key) else {
+        return .Err(.LeaseNotFound { lease_id: lease_id })
+    }
+    let now = mono_ms()
+    if now >= existing.expires_at_ms {
+        return .Err(.LeaseNotFound { lease_id: lease_id })
+    }
+    let updated = WalLeaseRecord {
+        expires_at_ms: now.saturating_add(extend_ms)
+        ..existing
+    }
+    m.leases.insert(key, updated.clone())
+    persist_wal(m)?
+    .Ok(updated)
+}
+
+/// Immediately pauses `guest_hid` on a `HeadlessVm` lease (e.g. after human takeover) and persists the state.
+pub fn SubstrateManager.pause_guest_hid(
+    mut m: SubstrateManager,
+    lease_id: u64
+) -> Result<WalLeaseRecord, dracua.core.SubstrateError> needs { std.sys.Fs, VmRunner } {
+    let key = lease_key(lease_id)
+    let .Some(existing) = m.leases.get_cloned_str(key) else {
+        return .Err(.LeaseNotFound { lease_id: lease_id })
+    }
+    if existing.substrate != .HeadlessVm || !existing.guest_hid {
+        return .Err(.GuestHidForbidden { kind: existing.substrate })
+    }
+    VmRunner.pause_guest_hid(lease_id)?
+    let updated = WalLeaseRecord {
+        state: .Paused
+        guest_hid_paused: true
+        ..existing
+    }
+    m.leases.insert(key, updated.clone())
+    persist_wal(m)?
+    .Ok(updated)
+}
+
+/// Resumes `guest_hid` on a paused `HeadlessVm` lease after an explicit operator resume signal.
+pub fn SubstrateManager.resume_guest_hid(
+    mut m: SubstrateManager,
+    lease_id: u64
+) -> Result<WalLeaseRecord, dracua.core.SubstrateError> needs { std.sys.Fs, VmRunner } {
+    let key = lease_key(lease_id)
+    let .Some(existing) = m.leases.get_cloned_str(key) else {
+        return .Err(.LeaseNotFound { lease_id: lease_id })
+    }
+    if existing.substrate != .HeadlessVm || !existing.guest_hid {
+        return .Err(.GuestHidForbidden { kind: existing.substrate })
+    }
+    VmRunner.resume_guest_hid(lease_id)?
+    let updated = WalLeaseRecord {
+        state: .Active
+        guest_hid_paused: false
+        ..existing
+    }
+    m.leases.insert(key, updated.clone())
+    persist_wal(m)?
+    .Ok(updated)
+}
+
+/// Releases one lease, tears down its substrate resources, and rewrites the WAL.
+pub fn SubstrateManager.release_lease(
+    mut m: SubstrateManager,
+    lease_id: u64
+) -> Result<bool, dracua.core.SubstrateError> needs { std.sys.Fs, VmRunner } {
+    let .Some(removed) = m.leases.remove(lease_key(lease_id)) else { return .Ok(false) }
+    if removed.substrate != .HostDesktop { m.display_gen += 1 }
+    teardown_record(m.config, removed)
+    persist_wal(m)?
+    .Ok(true)
+}
+
+/// Releases every lease belonging to `session_id` (used on session close or idle expiry).
+pub fn SubstrateManager.release_session(
+    mut m: SubstrateManager,
+    session_id: str
+) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Fs, VmRunner } {
+    let report = SubstrateReapReport {}
+    let doomed: Vec<WalLeaseRecord> = []
+    for rec in m.leases.values_view() {
+        if rec.session_id == session_id { doomed.push(rec.clone()) }
+    }
+    for rec in doomed {
+        let _ = m.leases.remove(lease_key(rec.lease_id))
+        if rec.substrate != .HostDesktop { m.display_gen += 1 }
+        teardown_record(m.config, rec)
+        bump_reap_counter(mut report, rec.substrate)
+    }
+    report.preserved_live = m.leases.len()
+    persist_wal(m)?
+    .Ok(report)
+}
+
+/// Monotonic watchdog sweep: reaps all leases whose `expires_at_ms` has elapsed.
+pub fn SubstrateManager.reap_expired(
+    mut m: SubstrateManager
+) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Clock, std.sys.Fs, VmRunner } {
+    let now = mono_ms()
+    let report = SubstrateReapReport {}
+    let expired: Vec<WalLeaseRecord> = []
+    for rec in m.leases.values_view() {
+        if now >= rec.expires_at_ms { expired.push(rec.clone()) }
+    }
+    for rec in expired {
+        let _ = m.leases.remove(lease_key(rec.lease_id))
+        if rec.substrate != .HostDesktop { m.display_gen += 1 }
+        teardown_record(m.config, rec)
+        bump_reap_counter(mut report, rec.substrate)
+    }
+    report.preserved_live = m.leases.len()
+    if report.reaped_total > 0 { persist_wal(m)? }
+    .Ok(report)
+}
+
+/// Startup crash-reaper: reads the WAL journal, cleans up stale or dead-owner leases, and keeps live
+/// leases untouched.
+pub fn SubstrateManager.reap_orphaned_leases(
+    mut m: SubstrateManager
+) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Clock, std.sys.Fs, VmRunner } {
+    let path = m.config.wal_path.trim()
+    if path.is_empty() || !path.starts_with("/") || has_parent_traversal(path) {
+        return .Err(.InvalidSpec { field: "wal_path" })
+    }
+    let report = SubstrateReapReport {}
+    if !(try std.sys.Fs.exists(path)).unwrap_or(false) {
+        return .Ok(report)
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return .Err(.Unavailable { kind: .HostDesktop, detail: "failed to read WAL journal" })
+    }
+    let persisted = decode_wal_jsonl(raw)?
+    let now = mono_ms()
+    let max_id = m.serial
+    let kept: Vec<WalLeaseRecord> = []
+
+    for rec in persisted {
+        max_id = std.num.max(max_id, rec.lease_id)
+        let owner_live = VmRunner.is_owner_alive(rec.owner_pid)
+        let expired = now >= rec.expires_at_ms
+        if !owner_live || expired {
+            teardown_record(m.config, rec)
+            if rec.substrate != .HostDesktop { m.display_gen += 1 }
+            bump_reap_counter(mut report, rec.substrate)
+        } else {
+            kept.push(rec.clone())
+        }
+    }
+
+    m.serial = max_id
+    m.leases.clear()
+    for rec in kept {
+        m.leases.insert(lease_key(rec.lease_id), rec.clone())
+        report.preserved_live += 1
+    }
+    persist_wal(m)?
+    .Ok(report)
+}
+
+/// Panic teardown: immediately reaps every active and paused substrate lease and truncates the WAL.
+pub fn SubstrateManager.panic_reap_all(
+    mut m: SubstrateManager
+) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Fs, VmRunner } {
+    let report = SubstrateReapReport {}
+    let all: Vec<WalLeaseRecord> = []
+    for rec in m.leases.values_view() { all.push(rec.clone()) }
+    m.leases.clear()
+    for rec in all {
+        if rec.substrate != .HostDesktop { m.display_gen += 1 }
+        teardown_record(m.config, rec)
+        bump_reap_counter(mut report, rec.substrate)
+    }
+    persist_wal(m)?
+    .Ok(report)
+}
+
+/// Returns all currently active or paused lease records, ordered by `lease_id`.
+pub fn SubstrateManager.active_leases(m: SubstrateManager) -> Vec<WalLeaseRecord> {
+    let rows: Vec<WalLeaseRecord> = []
+    for rec in m.leases.values_view() { rows.push(rec.clone()) }
+    rows.sort_by { a, b => a.lease_id.cmp(b.lease_id) }
+    rows
+}
+
+/// Looks up one lease record by `lease_id`.
+pub fn SubstrateManager.get_lease(m: SubstrateManager, lease_id: u64) -> Option<WalLeaseRecord> {
+    m.leases.get_cloned_str(lease_key(lease_id))
+}
+
+/// Current global display generation tracked by this manager.
+pub fn SubstrateManager.display_generation(m: SubstrateManager) -> u64 { m.display_gen }
+
+/// Reports read-only health for `kind`.
+pub fn SubstrateManager.health(
+    m: SubstrateManager,
+    kind: dracua.core.ExecutionSubstrate
+) -> dracua.core.SubstrateHealth {
+    let active = count_active_substrate(m.leases, kind)
+    let avail = match kind {
+        .VirtualDisplay => m.config.virtual_display_available,
+        .HeadlessVm => active < effective_vm_cap(m.config),
+        _ => true,
+    }
+    dracua.core.SubstrateHealth {
+        kind: kind
+        available: avail
+        active_leases: active
+        orphaned_leases: 0
+        detail: if avail { "ready" } else { "unavailable or at concurrency cap" }
+    }
+}
+
+/// Deterministic in-memory state backing `FakeVmRunner` for Tier 1 daemon tests.
+@derive(Eq, Show)
+pub struct FakeVmRunnerState {
+    pub live_owner_pids: Vec<u64> = [1]
+    pub started_vms: Vec<VmInstance> = []
+    pub stopped_leases: Vec<u64> = []
+    pub paused_leases: Vec<u64> = []
+    pub resumed_leases: Vec<u64> = []
+    pub reaped_clones: Vec<str> = []
+    pub fail_start: bool = false
+    pub next_vm_pid: u64 = 70_000
+}
+
+pub shareable service FakeVmRunnerStore {
+    fn load() -> FakeVmRunnerState;
+    fn store(state: FakeVmRunnerState);
+}
+
+pub layer FakeVmRunnerStore.Memory(move initial: FakeVmRunnerState): FakeVmRunnerStore {
+    let cell: std.sync.Mutex<FakeVmRunnerState> = std.sync.Mutex.new(move initial)
+    fn load() -> FakeVmRunnerState { cell.with { mut s => s.clone() } }
+    fn store(state: FakeVmRunnerState) { cell.with { mut s => s = state.clone() } }
+}
+
+/// Deterministic Tier 1 `VmRunner` layer. Never boots real VMs or touches host displays.
+pub layer FakeVmRunner: VmRunner needs { FakeVmRunnerStore } {
+    fn start_vm(spec: VmLaunchSpec) -> Result<VmInstance, dracua.core.SubstrateError> {
+        let st = FakeVmRunnerStore.load()
+        if st.fail_start {
+            return .Err(.Unavailable { kind: .HeadlessVm, detail: "fake VM runner unavailable" })
+        }
+        let pid = st.next_vm_pid
+        st.next_vm_pid += 1
+        let inst = VmInstance {
+            lease_id: spec.lease_id
+            vm_pid: pid
+            clone_path: spec.clone_path.clone()
+            vsock_endpoint: "vsock://cid-${10 + spec.lease_id}:5000"
+            display_id: "vm${spec.lease_id}:display-0"
+        }
+        st.started_vms.push(inst.clone())
+        FakeVmRunnerStore.store(st)
+        .Ok(inst)
+    }
+
+    fn stop_vm(lease_id: u64, clone_path: str) -> Result<bool, dracua.core.SubstrateError> {
+        let st = FakeVmRunnerStore.load()
+        let _ = clone_path
+        st.stopped_leases.push(lease_id)
+        FakeVmRunnerStore.store(st)
+        .Ok(true)
+    }
+
+    fn pause_guest_hid(lease_id: u64) -> Result<(), dracua.core.SubstrateError> {
+        let st = FakeVmRunnerStore.load()
+        st.paused_leases.push(lease_id)
+        FakeVmRunnerStore.store(st)
+        .Ok(())
+    }
+
+    fn resume_guest_hid(lease_id: u64) -> Result<(), dracua.core.SubstrateError> {
+        let st = FakeVmRunnerStore.load()
+        st.resumed_leases.push(lease_id)
+        FakeVmRunnerStore.store(st)
+        .Ok(())
+    }
+
+    fn is_owner_alive(owner_pid: u64) -> bool {
+        FakeVmRunnerStore.load().live_owner_pids.contains(owner_pid)
+    }
+
+    fn reap_clone_dir(clone_path: str) -> bool {
+        let st = FakeVmRunnerStore.load()
+        st.reaped_clones.push(clone_path.clone())
+        FakeVmRunnerStore.store(st)
+        true
+    }
+}

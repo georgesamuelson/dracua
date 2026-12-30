@@ -36,6 +36,8 @@ pub fn refusal_reason(code: RefusalCode) -> str {
         .UserInterference => "A person is using this window. Dracua stopped and left them where they are.",
         .DestructiveConfirmationRequired => "This looks destructive and needs the user's confirmation.",
         .RedactionFailed => "The result could not be redacted safely, so it was withheld.",
+        .SubstrateUnavailable => "The requested execution substrate is not available on this host.",
+        .SubstrateLimitExceeded => "The host reached its active execution substrate concurrency limit.",
         _ => "The action was refused: ${refusal_code_name(code)}.",
     }
 }
@@ -57,6 +59,7 @@ pub fn refusal_action(code: RefusalCode) -> EscalationAction {
         .UserInterference | .LiveCursorLocked | .RateLimitExceeded => .WaitForUser,
         .ScreenLocked | .DisplayAsleep | .WindowUnresponsive => .WaitForUser,
         .DestructiveConfirmationRequired => .RequestHumanTakeover,
+        .SubstrateUnavailable | .SubstrateLimitExceeded => .Abort,
         _ => .Abort,
     }
 }

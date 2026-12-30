@@ -74,5 +74,24 @@ test "the other invalid fixtures are refused at decode" {
 
 test "an unknown field is refused at decode" {
     assert (try std.json.decode<ActionStep>("{\"op\":\"click\",\"allow_foreground\":true}")).is_err()
+    assert (try std.json.decode<ActionStep>("{\"op\":\"click\",\"guest_hid\":true}")).is_err()
     assert (try std.json.decode<ActionStep>("{\"op\":\"click\"}")).is_ok()
+}
+
+priv const VALID_CAPABILITY_MANIFEST_HEADLESS_VM_GUEST_HID: str = r#"{"label":"vm-canvas-qa","mode":"headless","execution_substrate":"headless_vm","allow_apps":["com.example.CanvasApp"],"deny_apps":["com.apple.keychainaccess"],"background_only":true,"guest_hid":true,"rung_ceiling":"rung3_browser_cdp","allow_virtual_display":false,"allow_nested_helpers":false,"allow_clipboard":false,"allow_destructive":false,"grant_existing_browser_profile":false,"max_actions_per_minute":60,"max_steps_per_batch":32,"max_script_calls":100,"max_snapshot_chars":8000,"max_image_edge":1280,"idle_timeout_seconds":900,"record_trajectory":false,"record_images":"none","redact_secrets":true}"#
+
+priv const VALID_CAPABILITY_MANIFEST_LINUX_XVFB: str = r#"{"label":"linux-xvfb-ci","mode":"headless","execution_substrate":"xvfb","allow_apps":["/usr/bin/gtk4-demo"],"background_only":true,"guest_hid":false,"rung_ceiling":"rung3_browser_cdp","allow_virtual_display":false,"allow_nested_helpers":false,"allow_clipboard":false,"allow_destructive":false,"grant_existing_browser_profile":false,"max_actions_per_minute":60,"max_steps_per_batch":32,"max_script_calls":100,"max_snapshot_chars":8000,"max_image_edge":1280,"idle_timeout_seconds":900,"record_trajectory":false,"record_images":"none","redact_secrets":true}"#
+
+test "substrate manifest fixtures survive a round trip" {
+    let vm: CapabilityManifest = std.json.decode(VALID_CAPABILITY_MANIFEST_HEADLESS_VM_GUEST_HID)?
+    assert vm.execution_substrate == .HeadlessVm
+    assert vm.guest_hid
+    let vm2: CapabilityManifest = std.json.decode(std.json.encode(vm))?
+    assert vm == vm2
+
+    let xvfb: CapabilityManifest = std.json.decode(VALID_CAPABILITY_MANIFEST_LINUX_XVFB)?
+    assert xvfb.execution_substrate == .Xvfb
+    assert !xvfb.guest_hid
+    let xvfb2: CapabilityManifest = std.json.decode(std.json.encode(xvfb))?
+    assert xvfb == xvfb2
 }

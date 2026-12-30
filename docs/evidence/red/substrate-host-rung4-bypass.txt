@@ -1,0 +1,18 @@
+query-v2 test scope=workspace
+dracua.core.HeadlessVm manifest without a verified VM lease cannot unlock Rung 4 (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.HeadlessVm manifest without a verified VM lease cannot unlock Rung 4 (packages/core/substrates_tests.blood:390)
+
+  rerun: blood test 'dracua.core.HeadlessVm manifest without a verified VM lease cannot unlock Rung 4' --engine native
+dracua.core.WaitForSettle human takeover pauses guest_hid and refuses subsequent Rung 4 clicks (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.WaitForSettle human takeover pauses guest_hid and refuses subsequent Rung 4 clicks (packages/core/substrates_tests.blood:414)
+
+  rerun: blood test 'dracua.core.WaitForSettle human takeover pauses guest_hid and refuses subsequent Rung 4 clicks' --engine native
+dracua.core.execute_script human takeover pauses guest_hid and refuses subsequent Rung 4 clicks (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.execute_script human takeover pauses guest_hid and refuses subsequent Rung 4 clicks (packages/core/substrates_tests.blood:454)
+
+  rerun: blood test 'dracua.core.execute_script human takeover pauses guest_hid and refuses subsequent Rung 4 clicks' --engine native
+dracua.daemon.dispatch_ipc start fails closed with substrate_unavailable for unbacked non-host_desktop substrates (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.dispatch_ipc start fails closed with substrate_unavailable for unbacked non-host_desktop substrates (packages/daemon/substrates_tests.blood:290)
+
+  rerun: blood test 'dracua.daemon.dispatch_ipc start fails closed with substrate_unavailable for unbacked non-host_desktop substrates' --engine native
+listed=0 picked=4 executed=4 passed=0 failed=4 skipped=0 refused=0

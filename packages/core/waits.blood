@@ -33,6 +33,15 @@ priv fn predicates_check_absence(preds: [VerifyPredicate]) -> bool {
 /// Runs `wait_for_element` or `wait_for_settle` using `Accessibility.wait_settled` and fresh reads until
 /// the predicate or settle criteria hold, a person intervenes, the window changes, or the deadline passes.
 priv fn run_wait_step(
+    mut ctx: SessionContext,
+    scope: StepScope,
+    step: ActionStep,
+    touched: u64
+) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays } {
+    finalize_step_run(mut ctx, run_wait_step_inner(ctx, scope, step, touched))
+}
+
+priv fn run_wait_step_inner(
     ctx: SessionContext,
     scope: StepScope,
     step: ActionStep,
@@ -107,6 +116,9 @@ priv fn run_wait_step(
         let tree = match Accessibility.read_tree(window_id, bound.budget) {
             .Ok(t) => t.clone(),
             .Err(code) => { return refuse(code, .WindowWatch, .Accessibility, surface, label) }
+        }
+        if Input.human_events(window_id) != touched {
+            return refuse(.UserInterference, .WindowWatch, .Accessibility, surface, label)
         }
         let now = Ticker.now()
         polls += 1

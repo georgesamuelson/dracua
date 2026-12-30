@@ -1,0 +1,16 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/execution_substrate",
+    "reason": "guest_hid: true requires an explicit execution_substrate of headless_vm and cannot be combined with the host_desktop default."
+  },
+  "data": {
+    "label": "bad-default-hid",
+    "mode": "background",
+    "allow_apps": [
+      "com.apple.TextEdit"
+    ],
+    "background_only": true,
+    "guest_hid": true
+  }
+}

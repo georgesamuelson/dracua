@@ -157,6 +157,8 @@ priv fn open_error_message(e: OpenError) -> str {
         .BadManifest { field } => "invalid manifest field: $field",
         .MissingCallerToken => "missing caller token",
         .LabelInUse => "session label is already active",
+        .SubstrateUnavailable { substrate } =>
+            "execution substrate unavailable: ${dracua.core.substrate_name(substrate)}",
     }
 }
 
@@ -326,7 +328,11 @@ pub fn dispatch_ipc(
         }
         let token = std.enc.hex_str(rand_bytes)
         return match st.create_session(params.manifest, token) {
-            .Ok(summary) => ok_resp(id, std.json.encode(StartResult { session: summary, caller_token: token })),
+            .Ok(summary) => ok_resp(id, std.json.encode(StartResult { session: summary.clone(), caller_token: token })),
+            .Err(.SubstrateUnavailable { .. }) => env_err(
+                id,
+                dracua.core.refusal_envelope(.SubstrateUnavailable, .Policy, params.manifest.label)
+            ),
             .Err(err) => msg_err(id, open_error_message(err)),
         }
     }
