@@ -449,6 +449,19 @@ priv fn perform_on(
     ax_dispatch(route, done.status, came_forward(before, front_pid_shim(), w.pid))
 }
 
+/// Settled means two reads in a row are equal. Each read has its own time limit, so nothing here sleeps.
+/// Both accessibility layers call this one loop, so the tested path and the live path cannot drift apart.
+/// `now_ns` is the caller's monotonic clock: this package has no `Clock` cap, so its tests cannot provide one.
+priv fn wait_settled_on_shim(window_id: u64, timeout_ms: u64, now_ns: () -> u64) needs { MacShim } {
+    let deadline = now_ns().saturating_add(timeout_ms.saturating_mul(1_000_000))
+    let last: Option<u64> = .None
+    while now_ns() < deadline {
+        let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }
+        if last == .Some(tree.revision) { return }
+        last = .Some(tree.revision)
+    }
+}
+
 priv fn permission_report(r: DoctorReport) -> dracua.core.PermissionReport {
     let p = r.probe
     dracua.core.PermissionReport {
@@ -481,15 +494,8 @@ priv layer MacAccessibilityOnShim: dracua.core.Accessibility needs { MacShim, dr
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
         read_ax(window_id, budget)
     }
-    /// Settled means two reads in a row are equal. Each read has its own time limit, so nothing here sleeps.
     fn wait_settled(window_id: u64, timeout_ms: u64) {
-        let deadline = dracua.core.Ticker.now().mono_ms.saturating_add(timeout_ms)
-        let last: Option<u64> = .None
-        while dracua.core.Ticker.now().mono_ms < deadline {
-            let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }
-            if last == .Some(tree.revision) { return }
-            last = .Some(tree.revision)
-        }
+        wait_settled_on_shim(window_id, timeout_ms) { => dracua.core.Ticker.now().mono_ms.saturating_mul(1_000_000) }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         perform_on(.AxAction, window_id, element_id, action, "")
@@ -513,15 +519,8 @@ pub layer MacAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
         provide { LiveMacShim } { read_ax(window_id, budget) }
     }
-    /// Settled means two reads in a row are equal. Each read has its own time limit, so nothing here sleeps.
     fn wait_settled(window_id: u64, timeout_ms: u64) {
-        let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
-        let last: Option<u64> = .None
-        while std.sys.Clock.now() < deadline {
-            let .Ok(tree) = provide { LiveMacShim } { read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) } else { return }
-            if last == .Some(tree.revision) { return }
-            last = .Some(tree.revision)
-        }
+        provide { LiveMacShim } { wait_settled_on_shim(window_id, timeout_ms) { => std.sys.Clock.now() } }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         provide { LiveMacShim } { perform_on(.AxAction, window_id, element_id, action, "") }
