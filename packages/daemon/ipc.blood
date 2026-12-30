@@ -383,6 +383,55 @@ priv fn parent_dir(path: str) -> Option<str> {
     .Some(path[0..slash].clone())
 }
 
+/// POSIX file-type bitmask (`S_IFMT`) and Unix domain socket type (`S_IFSOCK`).
+priv const S_IFMT: u16 = 0xF000u16
+priv const S_IFSOCK: u16 = 0xC000u16
+
+/// Returns `true` only when `st` describes a Unix domain socket.
+priv fn is_unix_socket(st: std.sys.Stat) -> bool {
+    if st.kind != .Other { return false }
+    let file_type = st.mode & S_IFMT
+    if file_type != 0u16 && file_type != S_IFSOCK { return false }
+    true
+}
+
+/// Prepares `path` for binding a local Unix domain socket.
+/// Refuses without removing anything if `path` is a regular file, directory, symlink, non-socket,
+/// or a live listening Unix socket. Unlinks only a stale dead Unix socket after `connect` fails.
+pub fn prepare_socket_path(path: str) needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    if parent_dir(path) is .Some(dir) {
+        if !(try std.sys.Fs.exists(dir)).unwrap_or(false) {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Err(e) => match e.kind {
+            .NotFound => {}
+            _ => { fail e }
+        }
+        .Ok(st) => {
+            if !is_unix_socket(st) {
+                fail std.sys.IoError { kind: .Exists, path: path.clone() }
+            }
+            match try std.sys.Unix.connect(path) {
+                .Ok(probe) => {
+                    let _ = close_quiet(move probe)
+                    fail std.sys.IoError { kind: .Exists, path: path.clone() }
+                }
+                .Err(_) => {
+                    std.sys.Fs.remove(path)?
+                }
+            }
+        }
+    }
+}
+
+/// Prepares `path` and binds a local-only Unix domain socket with mode `0600`.
+pub fn bind_unix_socket(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    prepare_socket_path(path)?
+    std.sys.Unix.listen_with_mode(path, 16, SOCKET_MODE)?
+}
+
 /// Binds a local-only Unix domain socket at `path` with mode `0600` (owner-only), verifies peer
 /// UIDs on every accepted connection, and serves requests until a `shutdown` message arrives.
 pub fn serve_unix_socket(
@@ -393,15 +442,7 @@ pub fn serve_unix_socket(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
-    if parent_dir(path) is .Some(dir) {
-        if !(try std.sys.Fs.exists(dir)).unwrap_or(false) {
-            std.sys.Fs.make_dir_all(dir)?
-        }
-    }
-    if (try std.sys.Fs.exists(path)).unwrap_or(false) {
-        let _ = remove_quiet(path)
-    }
-    let listener = std.sys.Unix.listen_with_mode(path, 16, SOCKET_MODE)?
+    let listener = bind_unix_socket(path)?
     let expected_uid = std.os.current_euid()
     while true {
         let conn = match try std.sys.Unix.accept(listener) {
@@ -413,7 +454,7 @@ pub fn serve_unix_socket(
                 .Ok(p) => p.uid() == uid,
                 .Err(_) => false,
             },
-            .None => true,
+            .None => false,
         }
         if !allowed {
             let _ = close_quiet(move conn)

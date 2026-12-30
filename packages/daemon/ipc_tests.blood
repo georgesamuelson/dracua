@@ -234,3 +234,75 @@ test "Unix socket pair round-trip serves pipelined start, ps, and shutdown frame
         assert listed[0].session_label == "pair-qa"
     }
 }
+
+test "bind_unix_socket refuses regular files, directories, symlinks, and live sockets, and cleans stale sockets" {
+    provide { std.sys.Unix.Live, std.sys.SystemFs } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-sock-test")
+        let base = "/tmp/dracua-sock-test-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+
+        // 1. Regular file at socket path is refused AND remains intact with original content.
+        let regular = "$base/notes.txt"
+        std.sys.write_text(regular, "keep-my-notes")?
+        let reg_res = try prepare_socket_path(regular)
+        assert reg_res.is_err()
+        assert std.sys.Fs.read_text(regular)? == "keep-my-notes"
+
+        // 2. Directory at socket path is refused AND remains intact.
+        let dir_path = "$base/existing-dir"
+        std.sys.Fs.create_dir(dir_path)?
+        let dir_res = try prepare_socket_path(dir_path)
+        assert dir_res.is_err()
+        assert std.sys.Fs.lstat(dir_path)?.kind == .Dir
+
+        // 3. Symlinks (both dangling and pointing to a real file) are refused AND remain intact.
+        let link_path = "$base/dangling.sock"
+        std.sys.Fs.symlink("$base/does-not-exist", link_path)?
+        let link_res = try prepare_socket_path(link_path)
+        assert link_res.is_err()
+        assert std.sys.Fs.lstat(link_path)?.kind == .Symlink
+
+        let live_link = "$base/notes-link.sock"
+        std.sys.Fs.symlink(regular, live_link)?
+        let live_link_res = try prepare_socket_path(live_link)
+        assert live_link_res.is_err()
+        assert std.sys.Fs.lstat(live_link)?.kind == .Symlink
+        assert std.sys.Fs.read_text(regular)? == "keep-my-notes"
+
+        // 4. Live listening socket is refused AND the existing listener stays reachable.
+        let sock_path = "$base/live.sock"
+        let listener = bind_unix_socket(sock_path)?
+        let sock_stat_res = try std.sys.Fs.lstat(sock_path)
+        let second_res = try prepare_socket_path(sock_path)
+        let probe_res = try std.sys.Unix.connect(sock_path)
+        let probe_ok = match probe_res {
+            .Ok(probe) => {
+                let _ = close_quiet(move probe)
+                true
+            }
+            .Err(_) => false,
+        }
+        let _ = close_quiet(move listener)
+        let sock_stat = sock_stat_res?
+        assert sock_stat.kind == .Other
+        let file_type = sock_stat.mode & 0xF000u16
+        assert file_type == 0u16 || file_type == 0xC000u16
+        assert second_res.is_err()
+        assert probe_ok
+
+        // 5. Stale dead socket file (after listener closes without unlinking) IS safely removed and rebound.
+        let rebound = bind_unix_socket(sock_path)?
+        let probe2_res = try std.sys.Unix.connect(sock_path)
+        let probe2_ok = match probe2_res {
+            .Ok(probe2) => {
+                let _ = close_quiet(move probe2)
+                true
+            }
+            .Err(_) => false,
+        }
+        let _ = close_quiet(move rebound)
+        assert probe2_ok
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}

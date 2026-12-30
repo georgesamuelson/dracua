@@ -477,3 +477,55 @@ test "each outcome has its own exit status, apart from the command error" {
     assert dracua.core.outcome_exit_code(.SuspectedNoop) == 5
     assert EXIT_ERROR == 1
 }
+
+test "ps, inspect, capture, and act honor DRACUA_SOCKET without --socket" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        let missing = "/tmp/dracua-env-nonexistent-99998.sock"
+        std.sys.Env.TestControl.set("DRACUA_SOCKET", missing)
+
+        assert run(["ps", "--json"], mut st, MINE)? == 1
+        assert complained().contains("daemon is not running")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run(["inspect", "--session", "qa", "--app", APP], mut st, MINE)? == 1
+        assert complained().contains("daemon is not running")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run(["capture", "--session", "qa", "--app", APP], mut st, MINE)? == 1
+        assert complained().contains("daemon is not running")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run(["act", "--session", "qa", "{\"op\":\"ax_press\"}"], mut st, MINE)? == 1
+        assert complained().contains("daemon is not running")
+    }
+}
+
+test "production run_cli resolves the default socket for ps, inspect, capture, and act without --socket" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        // Point default_socket_path() at an empty directory with no daemon running.
+        std.sys.Env.TestControl.set("TMPDIR", "/tmp/dracua-no-daemon-dir-99997")
+
+        assert run_cli(["ps", "--json"], mut st, MINE)? == 0
+        assert printed() == "[]\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["ps"], mut st, MINE)? == 0
+        assert printed() == "no sessions\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["inspect", "--session", "qa", "--app", APP], mut st, MINE)? == 1
+        assert complained().contains("daemon is not running")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["capture", "--session", "qa", "--app", APP], mut st, MINE)? == 1
+        assert complained().contains("daemon is not running")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["act", "--session", "qa", "{\"op\":\"ax_press\"}"], mut st, MINE)? == 1
+        assert complained().contains("daemon is not running")
+    }
+}
