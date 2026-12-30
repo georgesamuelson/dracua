@@ -1,0 +1,77 @@
+# Red-first evidence for Phase 3 Wave 5C re-plan (D-Bus probe mocks and `_NET_ACTIVE_WINDOW` format guard)
+
+## 1. Before adding `libdbus-1.so.3` to `dracua_mock_dlopen` (`ffi/linux/posix_mock_test.c`)
+
+When `dracua_mock_dlopen` returns `NULL` for `libdbus-1.so.3`, the new D-Bus probe call-counter,
+portal version propagation, and non-activating `NameHasOwner` assertions fail immediately (30 of 145
+checks fail, exit code 1):
+
+```
+FAIL posix_mock_test.c:933 test_dbus_non_activating_probes_and_doctor: strstr((const char *)facts, "\"dbus_loaded\":true") != NULL
+FAIL posix_mock_test.c:934 test_dbus_non_activating_probes_and_doctor: doc.atspi_bus_reachable == 1
+FAIL posix_mock_test.c:935 test_dbus_non_activating_probes_and_doctor: doc.portal_desktop_owned == 1
+FAIL posix_mock_test.c:936 test_dbus_non_activating_probes_and_doctor: doc.remote_desktop_version == 2
+FAIL posix_mock_test.c:937 test_dbus_non_activating_probes_and_doctor: doc.screencast_version == 5
+FAIL posix_mock_test.c:938 test_dbus_non_activating_probes_and_doctor: doc.input_capture_version == 1
+FAIL posix_mock_test.c:941 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_bus_get_calls == 1
+FAIL posix_mock_test.c:942 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_conn_set_exit_calls == 1
+FAIL posix_mock_test.c:943 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_conn_close_calls == 1
+FAIL posix_mock_test.c:944 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_conn_unref_calls == 1
+FAIL posix_mock_test.c:945 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_name_has_owner_calls == 2
+FAIL posix_mock_test.c:946 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_name_has_owner_a11y_calls == 1
+FAIL posix_mock_test.c:947 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_name_has_owner_portal_calls == 1
+FAIL posix_mock_test.c:948 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_portal_get_version_calls == 3
+FAIL posix_mock_test.c:949 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_portal_get_rd_calls == 1
+FAIL posix_mock_test.c:950 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_portal_get_sc_calls == 1
+FAIL posix_mock_test.c:951 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_portal_get_ic_calls == 1
+FAIL posix_mock_test.c:972 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_bus_get_calls == 1
+FAIL posix_mock_test.c:973 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_name_has_owner_calls == 2
+FAIL posix_mock_test.c:974 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_name_has_owner_a11y_calls == 1
+FAIL posix_mock_test.c:975 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_name_has_owner_portal_calls == 1
+FAIL posix_mock_test.c:991 test_dbus_non_activating_probes_and_doctor: doc.portal_desktop_owned == 1
+FAIL posix_mock_test.c:992 test_dbus_non_activating_probes_and_doctor: doc.remote_desktop_version == 2
+FAIL posix_mock_test.c:993 test_dbus_non_activating_probes_and_doctor: doc.screencast_version == 4
+FAIL posix_mock_test.c:995 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_error_free_calls >= 1
+FAIL posix_mock_test.c:1007 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_bus_get_calls == 1
+FAIL posix_mock_test.c:1008 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_error_free_calls == 1
+FAIL posix_mock_test.c:1037 test_dbus_non_activating_probes_and_doctor: dracua_linux_ax_snapshot_json(&ax_req, &ax_stats, ax_buf, sizeof(ax_buf)) == DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE
+FAIL posix_mock_test.c:1038 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_name_has_owner_a11y_calls == 1
+FAIL posix_mock_test.c:1039 test_dbus_non_activating_probes_and_doctor: g_mock.dbus_open_private_calls == 1
+145 posix mock checks, 30 failed
+```
+
+Placing `abort()` inside `dracua_dbus_name_has_owner`, `dracua_dbus_portal_version`, or the
+`if (g_dbus.loaded)` branch of `dracua_linux_doctor_probe` crashes the harness immediately (`SIGABRT`,
+exit code 134) in all three cases:
+
+```
+CAUGHT_ABORT (134): dracua_dbus_name_has_owner(DBusConnection *conn, const char *bus_name) {
+CAUGHT_ABORT (134): dracua_dbus_portal_version(DBusConnection *conn, const char *iface_name) {
+CAUGHT_ABORT (134): if (g_dbus.loaded) {
+```
+
+## 2. Removing `af == 32` from `_NET_ACTIVE_WINDOW` in `ffi/linux/dracua_linux_posix.c` under ASan
+
+Removing `&& af == 32` from the `_NET_ACTIVE_WINDOW` property read in `dracua_x11_dispatch_xtest` is
+immediately caught by AddressSanitizer as an 8-byte out-of-bounds read on the 1-byte (`active_fmt = 8`)
+backing buffer (`SIGABRT`, exit code 134):
+
+```
+==36189==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000c70 at pc 0x000104e8b710 bp 0x00016af7c6f0 sp 0x00016af7c6e8
+READ of size 8 at 0x602000000c70 thread T0
+    #0 0x000104e8b70c in dracua_x11_dispatch_xtest dracua_linux_posix.c:996
+    #1 0x000104e8d4ec in dracua_linux_foreground_event dracua_linux_posix.c:1138
+    #2 0x000104e9b164 in test_b3_focus_pid_format_and_root_coordinates posix_mock_test.c:1257
+    #3 0x000104e90200 in main posix_mock_test.c:1388
+
+0x602000000c71 is located 0 bytes after 1-byte region [0x602000000c70,0x602000000c71)
+allocated by thread T0 here:
+    #0 0x000105691274 in malloc+0x78 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x41274)
+    #1 0x000104ea50f0 in mock_XGetWindowProperty posix_mock_test.c:619
+    #2 0x000104e8b658 in dracua_x11_dispatch_xtest dracua_linux_posix.c:992
+    #3 0x000104e8d4ec in dracua_linux_foreground_event dracua_linux_posix.c:1138
+    #4 0x000104e9b164 in test_b3_focus_pid_format_and_root_coordinates posix_mock_test.c:1257
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow dracua_linux_posix.c:996 in dracua_x11_dispatch_xtest
+==36189==ABORTING
+```

@@ -100,6 +100,10 @@ fresh; sed -i '' 's/^#define DRACUA_LINUX_ATSPI_ROLE_PASSWORD_TEXT 40u$/#define 
 catches "Linux AT-SPI2 password role drift to icon (26u)" "shim unit tests failed" $FFI_LINUX
 fresh; sed -i '' 's/if (active_win != target)/if (0 \&\& active_win != target)/' ffi/linux/dracua_linux_posix.c
 catches "Linux XTest focus verification bypass" "posix mock tests failed" $FFI_LINUX
+fresh; sed -i '' 's/if (arc == 0 && ap != NULL && af == 32 && an >= 1ul && g_x11_last_error == 0)/if (arc == 0 \&\& ap != NULL \&\& an >= 1ul \&\& g_x11_last_error == 0)/' ffi/linux/dracua_linux_posix.c
+catches "Linux _NET_ACTIVE_WINDOW 32-bit format check removal" "posix mock tests failed" $FFI_LINUX
+fresh; sed -i '' 's/if (g_dbus.loaded) {/if (0 \&\& g_dbus.loaded) {/' ffi/linux/dracua_linux_posix.c
+catches "Linux doctor D-Bus probe branch disabled" "posix mock tests failed" $FFI_LINUX
 
 # G3
 fresh; sed -i '' 's|"https://github.com/georgesamuelson/dracua/contract/schema.json"|"https://example.invalid/schema.json"|' contract/schema.json
