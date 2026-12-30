@@ -26,7 +26,7 @@ test "IPC framing keeps every message on one line and rejects malformed or overs
     assert SOCKET_MODE == 384
 
     provide {
-        std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
     } {
         let st = ipc_store()
@@ -48,7 +48,7 @@ test "IPC framing keeps every message on one line and rejects malformed or overs
 
 test "IPC refuses any unguarded RPC attempt to self-grant foreground or destructive approval" {
     provide {
-        std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
     } {
         let st = ipc_store()
@@ -77,7 +77,7 @@ test "IPC refuses any unguarded RPC attempt to self-grant foreground or destruct
 
 test "IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop" {
     provide {
-        std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
         dracua.core.FakeDesktop.Memory(ipc_desk([.SetChecked { element_id: 3, state: .Checked }]))
         dracua.core.FakePlatform
     } {
@@ -192,7 +192,7 @@ test "default socket path respects DRACUA_SOCKET, TMPDIR, and HOME" {
 
 test "Unix socket pair round-trip serves pipelined start, ps, and shutdown frames" {
     provide {
-        std.sys.Unix.Live, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, NoopBrowserLauncher
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
     } {
         let (server_fd, client_fd) = std.sys.Unix.pair()?

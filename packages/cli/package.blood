@@ -1,7 +1,7 @@
 Package {
     name: "dracua.cli"
     entry: "dracua.cli.main"
-    caps: [.Env, .Stdio, .Clock, .Random, .Fs, .Net]
+    caps: [.Env, .Stdio, .Clock, .Random, .Fs, .Net, .Process]
     deps: [
         Dep { name: "dracua.core", caps: [] }
         Dep { name: "dracua.daemon", caps: [.Clock] }

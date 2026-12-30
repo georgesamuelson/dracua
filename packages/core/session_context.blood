@@ -40,9 +40,43 @@ pub fn SessionContext.remember_secret(mut c: SessionContext, value: str) {
     c.secrets.push(std.Redacted.new(move value.clone()))
 }
 
-/// Hides what this session must not show. Registered secrets are hidden even when `redact_secrets` is off.
-pub fn SessionContext.redact(c: SessionContext, text: str) -> str {
+/// Extracts the session's registered secret strings in memory for redaction filters.
+pub fn SessionContext.secret_values(c: SessionContext) -> Vec<str> {
     let raw: Vec<str> = []
     for s in c.secrets { raw.push(s.expose().to_owned()) }
+    raw
+}
+
+/// Hides what this session must not show. Registered secrets are hidden even when `redact_secrets` is off.
+pub fn SessionContext.redact(c: SessionContext, text: str) -> str {
+    let raw = c.secret_values()
     if c.manifest.redact_secrets { redact_text(text, raw) } else { redact_registered(text, raw) }
+}
+
+priv fn redact_opt_str(c: SessionContext, text: Option<str>) -> Option<str> {
+    if text is .Some(t) { .Some(c.redact(t)) } else { .None }
+}
+
+/// Redacts every user-visible text and value field in a `TreeRead` using the session's secrets.
+pub fn SessionContext.redact_tree(c: SessionContext, tree: TreeRead) -> TreeRead {
+    let cleaned: Vec<UIElement> = []
+    for e in tree.elements {
+        let next_val: Option<str> = .None
+        let next_redacted = e.value_redacted
+        if e.value is .Some(v) {
+            let safe = c.redact(v)
+            if safe != v { next_redacted = .Some(true) }
+            next_val = .Some(safe)
+        }
+        cleaned.push(UIElement {
+            title: redact_opt_str(c, e.title)
+            description: redact_opt_str(c, e.description)
+            help: redact_opt_str(c, e.help)
+            placeholder: redact_opt_str(c, e.placeholder)
+            value: next_val
+            value_redacted: next_redacted
+            ..e.clone()
+        })
+    }
+    TreeRead { elements: cleaned, ..tree }
 }

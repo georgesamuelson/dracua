@@ -1,0 +1,7 @@
+query-v2 test scope=reaching
+dracua.core.Rung 3 separates CDP backendDOMNodeId from macOS AX element_id and refuses synthetic nodes (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.Rung 3 separates CDP backendDOMNodeId from macOS AX element_id and refuses synthetic nodes (packages/core/browser_cdp_tests.blood:479)
+42 < 900000000
+
+  rerun: blood test 'dracua.core.Rung 3 separates CDP backendDOMNodeId from macOS AX element_id and refuses synthetic nodes' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

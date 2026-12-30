@@ -256,8 +256,11 @@ priv fn cdp_world() -> FakeWorld {
     w.tree = TreeRead {
         revision: 1
         elements: [
-            fake_element(101, "textbox", "Search", [])
-            fake_element(103, "button", "Go", ["AXPress"])
+            fake_element(1, "AXToolbar", "Toolbar", [])
+            fake_element(2, "AXTextField", "Address bar", [])
+            fake_element(3, "AXButton", "Back", ["AXPress"])
+            fake_element(4, "AXButton", "Reload", ["AXPress"])
+            fake_element(5, "AXWebArea", "Example", [])
         ]
         budget: SnapshotOptions {}.budget()
     }
@@ -267,14 +270,14 @@ priv fn cdp_world() -> FakeWorld {
 test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLayer with single-use view tokens" {
     let before_ax = std.text.join([
         "{\"nodes\":["
-        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"\"},\"backendDOMNodeId\":101},"
-        "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":103}"
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"\"},\"backendDOMNodeId\":501},"
+        "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":503}"
         "]}"
     ], "")
     let after_click_ax = std.text.join([
         "{\"nodes\":["
-        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"clicked\"},\"backendDOMNodeId\":101},"
-        "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Done\"},\"backendDOMNodeId\":103}"
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"clicked\"},\"backendDOMNodeId\":501},"
+        "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Done\"},\"backendDOMNodeId\":503}"
         "]}"
     ], "")
     let bus = FakeCdpState { ax_json: before_ax.clone(), next_ax_json: .Some(after_click_ax.clone()) }
@@ -288,7 +291,7 @@ test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLaye
         Capture.Fake
         Displays.Fake
         CdpTransport.Fake
-        CdpBrowserLayer("page-1")
+        CdpBrowserLayer("page-1", [])
     } {
         let r = TokenRegistry.new(cdp_test_key())
         let ctx = SessionContext {
@@ -297,7 +300,7 @@ test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLaye
         let target = TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }
         let .Ok(snap) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
         let click = execute_step(
-            mut r, mut ctx, .Some(snap.view_id.clone()), ActionStep { op: .Click, element_id: .Some(103) }
+            mut r, mut ctx, .Some(snap.view_id.clone()), ActionStep { op: .Click, element_id: .Some(503) }
         )
         assert click.outcome == .Confirmed
         assert click.rung_used == .BrowserCdp
@@ -307,7 +310,7 @@ test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLaye
 
         // Single-use view_id is spent and cannot be reused.
         let reuse = execute_step(
-            mut r, mut ctx, .Some(snap.view_id.clone()), ActionStep { op: .Click, element_id: .Some(103) }
+            mut r, mut ctx, .Some(snap.view_id.clone()), ActionStep { op: .Click, element_id: .Some(503) }
         )
         assert reuse.outcome == .Refused
         assert reuse.refusal_code == .Some(.StaleViewId)
@@ -315,8 +318,8 @@ test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLaye
         // Type through Rung 3 using the fresh view_id.
         let after_type_ax = std.text.join([
             "{\"nodes\":["
-            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"blood\"},\"backendDOMNodeId\":101},"
-            "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":103}"
+            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"blood\"},\"backendDOMNodeId\":501},"
+            "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":503}"
             "]}"
         ], "")
         let st = FakeCdpBus.load()
@@ -326,7 +329,7 @@ test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLaye
             mut r
             mut ctx
             click.new_view_id
-            ActionStep { op: .Type, element_id: .Some(101), text: .Some("blood") }
+            ActionStep { op: .Type, element_id: .Some(501), text: .Some("blood") }
         )
         assert typed.outcome == .Confirmed
         assert typed.rung_used == .BrowserCdp
@@ -335,8 +338,8 @@ test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLaye
         // Key press through Rung 3.
         let after_key_ax = std.text.join([
             "{\"nodes\":["
-            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"blood!\"},\"backendDOMNodeId\":101},"
-            "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":103}"
+            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"blood!\"},\"backendDOMNodeId\":501},"
+            "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":503}"
             "]}"
         ], "")
         st = FakeCdpBus.load()
@@ -357,10 +360,10 @@ test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLaye
         let saw_insert = false
         let saw_key = false
         for c in calls {
-            if c.contains("DOM.getBoxModel") { saw_box = true }
+            if c.contains("DOM.getBoxModel") && c.contains("503") { saw_box = true }
             if c.contains("Input.dispatchMouseEvent") { saw_mouse = true }
             if c.contains("Input.insertText") { saw_insert = true }
-            if c.contains("Input.dispatchKeyEvent") { saw_key = true }
+            if c.contains("Input.dispatchKeyEvent") && c.contains("\"windowsVirtualKeyCode\":13") { saw_key = true }
         }
         assert saw_box && saw_mouse && saw_insert && saw_key
     }
@@ -400,7 +403,7 @@ test "CdpBrowserLayer refuses unmapped screen-point coordinates without sending 
     provide {
         FakeCdpBus.Memory(bus)
         CdpTransport.Fake
-        CdpBrowserLayer("page-1")
+        CdpBrowserLayer("page-1", [])
     } {
         let click_disp = Browser.send(
             FAKE_WINDOW
@@ -430,5 +433,285 @@ test "CdpBrowserLayer refuses unmapped screen-point coordinates without sending 
         assert elem_drag.events_sent == 0
 
         assert FakeCdpBus.load().calls.is_empty()
+    }
+}
+
+priv fn cdp_distinct_world() -> FakeWorld {
+    let base = fake_textedit()
+    let chrome_traits = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+    let w = FakeWorld { traits_known: chrome_traits, ..base }
+    if w.window is .Some(old) {
+        w.window = .Some(WindowMeta {
+            app_bundle_id: "com.google.Chrome", window_title: "Example", surface_kind: .Chromium, ..old.clone()
+        })
+    }
+    // Distinct macOS AX element IDs 1..5 (window chrome), separate from CDP backendDOMNodeId 501..504.
+    w.tree = TreeRead {
+        revision: 1
+        elements: [
+            fake_element(1, "AXToolbar", "Toolbar", [])
+            fake_element(2, "AXTextField", "Address and search bar", [])
+            fake_element(3, "AXButton", "Back", ["AXPress"])
+            fake_element(4, "AXButton", "Reload", ["AXPress"])
+            fake_element(5, "AXWebArea", "Example", [])
+        ]
+        budget: SnapshotOptions {}.budget()
+    }
+    w
+}
+
+test "Rung 3 separates CDP backendDOMNodeId from macOS AX element_id and refuses synthetic nodes" {
+    let before_ax = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Example\"},\"backendDOMNodeId\":500},"
+        "{\"nodeId\":\"n2\",\"parentId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"old\"},\"backendDOMNodeId\":501},"
+        "{\"nodeId\":\"n3\",\"parentId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Password\"},\"value\":{\"type\":\"string\",\"value\":\"pw\"},\"properties\":[{\"name\":\"type\",\"value\":{\"type\":\"string\",\"value\":\"password\"}}],\"backendDOMNodeId\":502},"
+        "{\"nodeId\":\"n4\",\"parentId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Go\"},\"backendDOMNodeId\":503},"
+        "{\"nodeId\":\"n5\",\"parentId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete account\"},\"backendDOMNodeId\":504},"
+        "{\"nodeId\":\"42\",\"parentId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Synthetic no DOM\"}}"
+        "]}"
+    ], "")
+    let after_click_ax = before_ax.replace("\"value\":\"Go\"", "\"value\":\"Done\"")
+
+    // Synthetic node lacking backendDOMNodeId must be non-actionable with synthetic id >= 900_000_000.
+    let .Ok(parsed) = parse_cdp_ax_tree(before_ax, SnapshotOptions {}.budget(), []) else { fail std.NotFound {} }
+    let synthetic_id: u64 = 0
+    for e in parsed.elements {
+        if e.title == .Some("Synthetic no DOM") {
+            synthetic_id = e.element_id
+            assert e.element_id >= 900_000_000
+            assert e.actions.is_empty()
+            assert e.interactive == .Some(false)
+        }
+    }
+    assert synthetic_id >= 900_000_000
+
+    let bus = FakeCdpState { ax_json: before_ax.clone(), next_ax_json: .Some(after_click_ax.clone()) }
+    provide {
+        FakeDesktop.Memory(cdp_distinct_world())
+        FakeCdpBus.Memory(bus)
+        Ticker.Fake
+        Accessibility.Fake
+        Windows.Fake
+        Input.Fake
+        Capture.Fake
+        Displays.Fake
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1", [])
+    } {
+        let r = TokenRegistry.new(cdp_test_key())
+        let ctx = SessionContext {
+            session_label: "web", session_id: "s1", manifest: cdp_manifest("web"), last_activity_mono_ms: 5_000
+        }
+        let target = TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }
+
+        // 1. Passing macOS AX element_id 3 ("Back") must NOT be sent as a CDP backendNodeId.
+        let .Ok(snap1) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let ax_id_attempt = execute_step(
+            mut r, mut ctx, .Some(snap1.view_id.clone()), ActionStep { op: .Click, element_id: .Some(3) }
+        )
+        assert ax_id_attempt.outcome == .Refused
+        assert ax_id_attempt.refusal_code == .Some(.StaleElementToken)
+        for c in FakeCdpBus.load().calls {
+            assert !c.contains("DOM.getBoxModel")
+            assert !c.contains("Input.")
+        }
+
+        // 2. Passing a distinct CDP backendDOMNodeId 503 ("Go") resolves against CDP tree and confirms.
+        let .Ok(snap2) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let dom_click = execute_step(
+            mut r, mut ctx, .Some(snap2.view_id.clone()), ActionStep { op: .Click, element_id: .Some(503) }
+        )
+        assert dom_click.outcome == .Confirmed
+        assert dom_click.rung_used == .BrowserCdp
+        let saw_503 = false
+        for c in FakeCdpBus.load().calls {
+            if c.contains("DOM.getBoxModel") && c.contains("503") { saw_503 = true }
+        }
+        assert saw_503
+
+        // 3. Passing the synthetic CDP id must be refused without calling DOM.getBoxModel / Input.*.
+        let .Ok(snap3) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let synth_attempt = execute_step(
+            mut r, mut ctx, .Some(snap3.view_id.clone()), ActionStep { op: .Click, element_id: .Some(synthetic_id) }
+        )
+        assert synth_attempt.outcome == .Refused
+        assert synth_attempt.refusal_code == .Some(.UnsupportedAction)
+
+        // 4. Direct Browser.send with synthetic id or unknown id must return NotDelivered / UnsupportedAction.
+        let calls_before = FakeCdpBus.load().calls.len()
+        let direct_synth = Browser.send(FAKE_WINDOW, .Some(synthetic_id), InputAction { op: .Click })
+        assert direct_synth.delivered == .NotDelivered
+        assert direct_synth.refusal == .Some(.UnsupportedAction)
+        assert direct_synth.events_sent == 0
+        let direct_unknown = Browser.send(FAKE_WINDOW, .Some(3), InputAction { op: .Click })
+        assert direct_unknown.delivered == .NotDelivered
+        assert direct_unknown.refusal == .Some(.UnsupportedAction)
+        assert FakeCdpBus.load().calls.len() == calls_before
+
+        // 5. Destructive CDP DOM button 504 ("Delete account") is refused without a confirmation grant.
+        let .Ok(snap4) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let del_attempt = execute_step(
+            mut r, mut ctx, .Some(snap4.view_id.clone()), ActionStep { op: .Click, element_id: .Some(504) }
+        )
+        assert del_attempt.outcome == .Refused
+        assert del_attempt.refusal_code == .Some(.DestructiveConfirmationRequired)
+    }
+}
+
+test "Rung 3 refuses numeric ID collision between macOS AX element and distinct CDP DOM node" {
+    // Desktop AX element 3 is AXButton "Back"; CDP DOM node 3 is button "Checkout" (cdp_dom:3).
+    let colliding_ax = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Checkout\"},\"backendDOMNodeId\":3}"
+        "]}"
+    ], "")
+    let bus = FakeCdpState { ax_json: colliding_ax }
+    provide {
+        FakeDesktop.Memory(cdp_distinct_world())
+        FakeCdpBus.Memory(bus)
+        Ticker.Fake
+        Accessibility.Fake
+        Windows.Fake
+        Input.Fake
+        Capture.Fake
+        Displays.Fake
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1", [])
+    } {
+        let r = TokenRegistry.new(cdp_test_key())
+        let ctx = SessionContext {
+            session_label: "web", session_id: "s1", manifest: cdp_manifest("web"), last_activity_mono_ms: 5_000
+        }
+        let target = TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }
+        let .Ok(snap) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let ax_token = element_token_for(snap.view_id, 3)
+        let attempt = execute_step(
+            mut r
+            mut ctx
+            .Some(snap.view_id.clone())
+            ActionStep { op: .Click, element_token: .Some(ax_token) }
+        )
+        assert attempt.outcome == .Refused
+        assert attempt.refusal_code == .Some(.StaleElementToken)
+        for c in FakeCdpBus.load().calls {
+            assert !c.contains("DOM.getBoxModel")
+            assert !c.contains("Input.")
+        }
+    }
+}
+
+test "CDP SetValue clears existing text, Enter sets vk 13 and CR, and DoubleClick sends two click pairs" {
+    let ax = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Search\"},\"value\":{\"type\":\"string\",\"value\":\"existing\"},\"backendDOMNodeId\":501},"
+        "{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Open\"},\"backendDOMNodeId\":503}"
+        "]}"
+    ], "")
+    let bus = FakeCdpState { ax_json: ax }
+    provide {
+        FakeCdpBus.Memory(bus)
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1", [])
+    } {
+        let _ = Browser.read_page(FAKE_WINDOW, SnapshotOptions {}.budget())
+
+        // 1. SetValue focuses, selects all, backspaces, then inserts replacement text.
+        let set_disp = Browser.send(FAKE_WINDOW, .Some(501), InputAction { op: .SetValue, text: "fresh" })
+        assert set_disp.delivered == .Delivered
+        let calls = FakeCdpBus.load().calls
+        let idx_focus: Option<u64> = .None
+        let idx_sel: Option<u64> = .None
+        let idx_bs: Option<u64> = .None
+        let idx_ins: Option<u64> = .None
+        for i in 0..calls.len() {
+            if calls[i].contains("DOM.focus") && idx_focus.is_none() { idx_focus = .Some(i) }
+            if calls[i].contains("selectAll") && idx_sel.is_none() { idx_sel = .Some(i) }
+            if calls[i].contains("\"key\":\"Backspace\"") && idx_bs.is_none() { idx_bs = .Some(i) }
+            if calls[i].contains("Input.insertText") && calls[i].contains("fresh") && idx_ins.is_none() {
+                idx_ins = .Some(i)
+            }
+        }
+        let .Some(f_i) = idx_focus else { fail std.NotFound {} }
+        let .Some(s_i) = idx_sel else { fail std.NotFound {} }
+        let .Some(b_i) = idx_bs else { fail std.NotFound {} }
+        let .Some(n_i) = idx_ins else { fail std.NotFound {} }
+        assert f_i < s_i && s_i < b_i && b_i < n_i
+
+        // 2. Enter sends windowsVirtualKeyCode: 13 and text: "\r" on keyDown.
+        let st = FakeCdpBus.load()
+        st.calls = []
+        FakeCdpBus.store(st)
+        let enter_disp = Browser.send(FAKE_WINDOW, .None, InputAction { op: .Key, text: "Enter" })
+        assert enter_disp.delivered == .Delivered
+        let key_calls = FakeCdpBus.load().calls
+        assert key_calls.len() == 2
+        assert key_calls[0].contains("\"type\":\"keyDown\"")
+        assert key_calls[0].contains("\"windowsVirtualKeyCode\":13")
+        assert key_calls[0].contains("\"text\":\"\\r\"")
+        assert key_calls[1].contains("\"type\":\"keyUp\"")
+        assert key_calls[1].contains("\"windowsVirtualKeyCode\":13")
+
+        // 3. DoubleClick sends two press/release pairs with clickCount 1 then 2.
+        st = FakeCdpBus.load()
+        st.calls = []
+        FakeCdpBus.store(st)
+        let dbl_disp = Browser.send(FAKE_WINDOW, .Some(503), InputAction { op: .DoubleClick, count: 2 })
+        assert dbl_disp.delivered == .Delivered
+        assert dbl_disp.events_sent == 4
+        let dbl_calls = FakeCdpBus.load().calls
+        // Calls: DOM.getBoxModel, mousePressed(1), mouseReleased(1), mousePressed(2), mouseReleased(2)
+        assert dbl_calls.len() == 5
+        assert dbl_calls[1].contains("\"type\":\"mousePressed\"") && dbl_calls[1].contains("\"clickCount\":1")
+        assert dbl_calls[2].contains("\"type\":\"mouseReleased\"") && dbl_calls[2].contains("\"clickCount\":1")
+        assert dbl_calls[3].contains("\"type\":\"mousePressed\"") && dbl_calls[3].contains("\"clickCount\":2")
+        assert dbl_calls[4].contains("\"type\":\"mouseReleased\"") && dbl_calls[4].contains("\"clickCount\":2")
+    }
+}
+
+test "CDP AX tree redacts sensitive fields, session secrets, and reports depth truncation honestly" {
+    let raw = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Verify\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"],\"backendDOMNodeId\":600},"
+        "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Enter PIN\"},\"value\":{\"type\":\"string\",\"value\":\"1234\"},\"backendDOMNodeId\":601},"
+        "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"SMS OTP\"},\"value\":{\"type\":\"string\",\"value\":\"998877\"},\"backendDOMNodeId\":602},"
+        "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Card CVV\"},\"value\":{\"type\":\"string\",\"value\":\"321\"},\"backendDOMNodeId\":603},"
+        "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"SSN\"},\"value\":{\"type\":\"string\",\"value\":\"000-11-2222\"},\"backendDOMNodeId\":604},"
+        "{\"nodeId\":\"6\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Client Secret\"},\"value\":{\"type\":\"string\",\"value\":\"alpha-bravo\"},\"backendDOMNodeId\":605},"
+        "{\"nodeId\":\"7\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Shipping address\"},\"value\":{\"type\":\"string\",\"value\":\"123 Main St\"},\"childIds\":[\"99\"],\"backendDOMNodeId\":606},"
+        "{\"nodeId\":\"8\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Notes\"},\"value\":{\"type\":\"string\",\"value\":\"contains custom-session-val here\"},\"backendDOMNodeId\":607}"
+        "]}"
+    ], "")
+
+    // 1. CdpBrowserLayer passes registered session secrets into parse_cdp_ax_tree.
+    let session_secrets: Vec<std.Redacted<str>> = [std.Redacted.new("custom-session-val")]
+    let bus = FakeCdpState { ax_json: raw.clone() }
+    provide {
+        FakeCdpBus.Memory(bus)
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1", session_secrets)
+    } {
+        // Request depth_budget == 1; node "7" at depth 1 has omitted childId "99" -> must report DepthBudget!
+        let tight = SnapshotBudget { depth_budget: 1, ..SnapshotOptions {}.budget() }
+        let .Ok(tree) = Browser.read_page(FAKE_WINDOW, tight) else { fail std.NotFound {} }
+        assert tree.truncated
+        assert tree.truncation_reason == .Some(.DepthBudget)
+
+        // All sensitive fields (PIN, OTP, CVV, SSN, Secret) are redacted; Shipping address is NOT!
+        for e in tree.elements {
+            if e.element_id == 601 || e.element_id == 602 || e.element_id == 603
+                || e.element_id == 604 || e.element_id == 605 {
+                assert e.value == .Some(REDACTED)
+                assert e.value_redacted == .Some(true)
+            }
+            if e.element_id == 606 {
+                assert e.value == .Some("123 Main St")
+                assert e.value_redacted.is_none()
+            }
+            if e.element_id == 607 {
+                assert e.value == .Some("contains [redacted] here")
+                assert e.value_redacted == .Some(true)
+            }
+        }
     }
 }

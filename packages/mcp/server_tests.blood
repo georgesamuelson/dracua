@@ -17,7 +17,7 @@ priv fn open_test_session(mut st: dracua.daemon.SessionStore, label: str) needs 
 
 priv bundle McpTestDesk = {
     std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
-    std.sys.Unix.Live, std.sys.SystemFs, dracua.core.FakePlatform
+    std.sys.Unix.Live, std.sys.SystemFs, dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform
 }
 
 priv fn local_cfg(session: Option<str>) -> McpServerConfig {

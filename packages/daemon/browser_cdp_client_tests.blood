@@ -141,6 +141,9 @@ test "chrome_launch_args enforces isolated hidden Chrome defaults and profile gr
         fail std.NotFound {}
     }
     assert existing_args.contains("--user-data-dir=/tmp/dracua-signed-in")
+    // Existing signed-in profiles must NOT force mock keychain or basic password store.
+    assert !existing_args.contains("--use-mock-keychain")
+    assert !existing_args.contains("--password-store=basic")
 }
 
 test "cleanup_isolated_profile removes temp profile and Chrome temp folders while keeping unrelated files" {
@@ -249,5 +252,254 @@ test "verify_isolated_launch_dir allows real job profile and refuses symlinks es
         )?
         assert verify_isolated_launch_dir("/tmp/dracua-cdp-job-verify1/evil-parent/Default", job_root)
             == .Err(.BrowserEndpointMismatch)
+    }
+}
+
+test "RFC 6455 hardening rejects RSV bits, bad control frames, and reassembles fragmented text with interleaved ping" {
+    // Non-zero RSV1/RSV2/RSV3 bits (0x70) must be rejected.
+    let rsv1: [u8; 2] = [0xC1u8, 0x00u8]
+    let rsv2: [u8; 2] = [0xA1u8, 0x00u8]
+    let rsv3: [u8; 2] = [0x91u8, 0x00u8]
+    assert decode_ws_frame(rsv1) == .Err(.InvalidRsvBits)
+    assert decode_ws_frame(rsv2) == .Err(.InvalidRsvBits)
+    assert decode_ws_frame(rsv3) == .Err(.InvalidRsvBits)
+
+    // Fragmented control frames (FIN=0) must be rejected.
+    let frag_ping: [u8; 2] = [0x09u8, 0x00u8]
+    let frag_close: [u8; 2] = [0x08u8, 0x00u8]
+    let frag_pong: [u8; 2] = [0x0Au8, 0x00u8]
+    assert decode_ws_frame(frag_ping) == .Err(.InvalidControlFrame)
+    assert decode_ws_frame(frag_close) == .Err(.InvalidControlFrame)
+    assert decode_ws_frame(frag_pong) == .Err(.InvalidControlFrame)
+
+    // Control frames with payload length > 125 (len_code == 126) must be rejected.
+    let big_ping = std.bytes.Bytes.with_capacity(130)
+    big_ping.push_byte(0x89u8)
+    big_ping.push_byte(126u8)
+    big_ping.push_u16_be(126u16)
+    for _ in 0..126 { big_ping.push_byte('a') }
+    assert decode_ws_frame(big_ping.view_of()) == .Err(.InvalidControlFrame)
+
+    // Multi-frame fragmented text with an interleaved Ping reassembles cleanly.
+    let assembler = WsTextAssembler.new()
+    let f1 = WsFrame { fin: false, opcode: .Text, payload: std.bytes.of_str("{\"id\":7,") }
+    let ping = WsFrame { fin: true, opcode: .Ping, payload: std.bytes.of_str("hb") }
+    let f2 = WsFrame { fin: false, opcode: .Continuation, payload: std.bytes.of_str("\"result\":") }
+    let f3 = WsFrame { fin: true, opcode: .Continuation, payload: std.bytes.of_str("{\"ok\":true}}") }
+
+    assert assembler.push(f1) == .Ok(.Pending)
+    assert assembler.push(ping) == .Ok(.Ping { payload: std.bytes.of_str("hb") })
+    assert assembler.push(f2) == .Ok(.Pending)
+    assert assembler.push(f3) == .Ok(.TextMessage { text: "{\"id\":7,\"result\":{\"ok\":true}}" })
+
+    // Unexpected continuation frame without a preceding FIN=0 frame is refused.
+    assert assembler.push(WsFrame { fin: true, opcode: .Continuation, payload: std.bytes.of_str("bad") })
+        == .Err(.BrowserCdpUnavailable)
+
+    // Starting a new Text frame before finishing an active fragment is refused.
+    let a2 = WsTextAssembler.new()
+    assert a2.push(WsFrame { fin: false, opcode: .Text, payload: std.bytes.of_str("part1") }) == .Ok(.Pending)
+    assert a2.push(WsFrame { fin: true, opcode: .Text, payload: std.bytes.of_str("nested") })
+        == .Err(.BrowserCdpUnavailable)
+}
+
+test "create_isolated_job_root refuses pre-existing dirs, generate_job_id is valid, and cleanup removes empty job_root" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let .Ok(jid) = generate_job_id() else { fail std.NotFound {} }
+        assert jid.len() == 32
+
+        // Pre-existing directory must be refused so no marker is ever planted into it.
+        std.sys.Fs.make_dir_all("/tmp/dracua-cdp-job-existing")?
+        std.sys.write_text("/tmp/dracua-cdp-job-existing/user.txt", "keep")?
+        let dup = create_isolated_job_root("/tmp", "existing")
+        assert dup.is_err()
+        assert !(try std.sys.Fs.exists("/tmp/dracua-cdp-job-existing/.dracua-isolated-job")).unwrap_or(true)
+        assert (try std.sys.Fs.exists("/tmp/dracua-cdp-job-existing/user.txt")).unwrap_or(false)
+
+        // Fresh job root creation + full cleanup removes profile, temp artifacts, marker, and now-empty job_root.
+        let .Ok(job_root) = create_fresh_isolated_job_root("/tmp") else { fail std.NotFound {} }
+        let profile = "$job_root/profile"
+        std.sys.Fs.make_dir_all("$profile/Default")?
+        std.sys.Fs.make_dir_all("$job_root/com.google.Chrome.tmp1")?
+        std.sys.Fs.make_dir_all("$job_root/scoped_dir99")?
+
+        let report = cleanup_isolated_job_root(profile, job_root)?
+        assert report.removed_profile
+        assert report.removed_temp_entries == 2
+        assert report.removed_job_root
+        assert !(try std.sys.Fs.exists(job_root)).unwrap_or(true)
+    }
+}
+
+test "prepare_chrome_launch enforces verify_isolated_launch_dir before spawning Chrome" {
+    let m = browser_test_manifest()
+    let now: u64 = 1_798_560_000_000
+    provide { std.sys.MemFs } {
+        let .Ok(job_root) = create_isolated_job_root("/tmp", "prep1") else { fail std.NotFound {} }
+        let good_spec = dracua.core.BrowserLaunchSpec { user_data_dir: "$job_root/profile" }
+        let .Ok(prep) = prepare_chrome_launch(m, "s1", good_spec, .None, now) else { fail std.NotFound {} }
+        assert prep.job_root == .Some(job_root.clone())
+        assert prep.args.contains("--use-mock-keychain")
+        assert prep.args.contains("--password-store=basic")
+
+        // Symlinked profile inside job_root escaping to real Chrome dir is refused at launch preparation.
+        std.sys.Fs.make_dir_all("/Users/me/Library/Application Support/Google/Chrome/Default")?
+        std.sys.Fs.symlink(
+            "/Users/me/Library/Application Support/Google/Chrome/Default"
+            "$job_root/escape-profile"
+        )?
+        let evil_spec = dracua.core.BrowserLaunchSpec { user_data_dir: "$job_root/escape-profile" }
+        assert prepare_chrome_launch(m, "s1", evil_spec, .None, now) == .Err(.BrowserEndpointMismatch)
+
+        // Job root missing the marker is also refused at launch preparation.
+        std.sys.Fs.make_dir_all("/tmp/dracua-cdp-job-unmarked/profile")?
+        let unmarked_spec = dracua.core.BrowserLaunchSpec {
+            user_data_dir: "/tmp/dracua-cdp-job-unmarked/profile"
+        }
+        assert prepare_chrome_launch(m, "s1", unmarked_spec, .None, now) == .Err(.BrowserEndpointMismatch)
+    }
+}
+
+test "cdp_call_loopback_with_timeout times out promptly against a stalled local TCP listener" {
+    provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let bind_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+            port: 0u16
+        }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        let port_res = try std.sys.Net.local_port(listener)
+        let started = mono_ms()
+        let res: Result<dracua.core.CdpReply, dracua.core.RefusalCode> = match port_res {
+            .Ok(p) => {
+                let ws_url = "ws://127.0.0.1:${p.to_u64()}/devtools/page/stalled"
+                let cmd = dracua.core.cdp_dom_get_document(1, 1)
+                cdp_call_loopback_with_timeout(ws_url, cmd, 60)
+            }
+            .Err(_) => .Err(.BrowserEndpointMismatch),
+        }
+        let elapsed = mono_ms().saturating_sub(started)
+        std.sys.Net.close_quiet(move listener)
+        let _ = port_res?
+
+        assert res == .Err(.BrowserCdpUnavailable)
+        assert elapsed < 2_000
+    }
+}
+
+priv layer SequenceRandom: std.sys.Random {
+    let counter: std.sync.Mutex<u8> = std.sync.Mutex.new(1u8)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let base = counter.with { mut c =>
+            let cur = c
+            c = c.wrapping_add(16u8)
+            cur
+        }
+        let out: Vec<u8> = []
+        for i in 0..n { out.push(base.wrapping_add(i.to_u8())) }
+        out
+    }
+}
+
+priv fn extract_frame_mask(bytes: [u8]) -> Option<[u8; 4]> {
+    if bytes.len() < 6 { return .None }
+    let len_code = (bytes[1] & 0x7Fu8).to_u64()
+    let pos: u64 = if len_code <= 125 { 2 } else if len_code == 126 { 4 } else { 10 }
+    if bytes.len() < pos + 4 { return .None }
+    .Some([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+}
+
+test "cdp_exchange_over_fd_with_deadline handles fragmented replies, interleaved ping, and fresh per-frame masks" {
+    provide { std.sys.Net.Live, SequenceRandom, std.sys.Clock.Live } {
+        let bind_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+            port: 0u16
+        }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        let port_res = try std.sys.Net.local_port(listener)
+        let port: u16 = match port_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port }
+        let client_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))
+        let client_fd = match client_res {
+            .Ok(fd) => move fd,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let accept_res = try std.sys.Net.accept(listener)
+        std.sys.Net.close_quiet(move listener)
+        let server_fd = match accept_res {
+            .Ok(fd) => move fd,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move client_fd)
+                fail e
+            }
+        }
+
+        // Pre-queue HTTP 101 + fragmented CDP reply with an interleaved Ping frame.
+        let sec_key = base64_encode(std.bytes.of_str("the sample nonce"))
+        let accept_hdr = ws_compute_accept_key(sec_key)
+        let wire = std.bytes.Bytes.new()
+        wire.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+        wire.push_str("Sec-WebSocket-Accept: $accept_hdr\r\n\r\n")
+        wire.push_bytes(encode_ws_frame(
+            WsFrame { fin: false, opcode: .Text, payload: std.bytes.of_str("{\"id\":7,") }, .None
+        ).view_of())
+        wire.push_bytes(encode_ws_frame(
+            WsFrame { fin: true, opcode: .Ping, payload: std.bytes.of_str("hb") }, .None
+        ).view_of())
+        wire.push_bytes(encode_ws_frame(
+            WsFrame { fin: true, opcode: .Continuation, payload: std.bytes.of_str("\"result\":{\"ok\":true}}") }
+            .None
+        ).view_of())
+        let send_ok = (try std.sys.Net.send(server_fd, wire.view_of())).is_ok()
+
+        let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+        let cmd = dracua.core.CdpCommand { id: 7, method: "DOM.getDocument", params: "{\"depth\":1}" }
+        let deadline = mono_ms().saturating_add(1_000)
+        let reply_res = cdp_exchange_over_fd_with_deadline(
+            client_fd, "127.0.0.1", port.to_u64(), "/devtools/page/1", sec_key, cmd, deadline
+        )
+        std.sys.Net.close_quiet(move client_fd)
+
+        // Drain all client bytes received by server_fd and verify distinct per-frame masks.
+        let _ = try std.sys.Net.set_nonblocking(server_fd, true)
+        let received = std.bytes.Bytes.new()
+        for _ in 0..16 {
+            let chunk = std.bytes.Bytes.new()
+            match try std.sys.Net.recv(server_fd, mut chunk) {
+                .Ok(n) => {
+                    if n == 0 { break }
+                    received.push_bytes(chunk.view_of())
+                }
+                .Err(_) => { break }
+            }
+        }
+        std.sys.Net.close_quiet(move server_fd)
+
+        assert send_ok
+        let .Ok(reply) = reply_res else { fail std.NotFound {} }
+        assert reply.id == 7
+        assert reply.result.contains("\"ok\":true")
+
+        let .Some(hend) = find_header_end(received.view_of()) else { fail std.NotFound {} }
+        let frames_buf = received.view_of()[hend..received.len()]
+        let .Some(mask1) = extract_frame_mask(frames_buf) else { fail std.NotFound {} }
+        let .Ok(dec1) = decode_ws_frame(frames_buf) else { fail std.NotFound {} }
+        assert dec1.frame.opcode == .Text && dec1.frame.masked
+
+        let rem_buf = frames_buf[dec1.consumed..frames_buf.len()]
+        let .Some(mask2) = extract_frame_mask(rem_buf) else { fail std.NotFound {} }
+        let .Ok(dec2) = decode_ws_frame(rem_buf) else { fail std.NotFound {} }
+        assert dec2.frame.opcode == .Pong && dec2.frame.masked
+        assert dec2.frame.payload == std.bytes.of_str("hb")
+        // Command frame and Pong reply MUST use distinct fresh random 4-byte masks.
+        assert mask1 != mask2
     }
 }

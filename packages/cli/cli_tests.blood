@@ -51,7 +51,8 @@ priv fn sample_facts() -> dracua.macos.DoctorFacts {
 
 priv bundle TestDesk = {
     std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
-    std.sys.Unix.Live, std.sys.SystemFs, dracua.core.FakePlatform, dracua.macos.Native
+    std.sys.Unix.Live, std.sys.SystemFs, dracua.daemon.NoopBrowserLauncher
+    dracua.core.FakePlatform, dracua.macos.Native
 }
 
 // ---------------------------------------------------------------- version and help
@@ -101,7 +102,7 @@ test "an unknown command is a command error that prints nothing to standard outp
 /// Opens "qa", inspects the editor, and returns the address of one element in that view.
 priv fn address_of(mut st: dracua.daemon.SessionStore, element_id: u64) -> str needs {
     std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random
-    std.sys.Unix, std.sys.Fs, dracua.macos.Native
+    std.sys.Unix, std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError, std.json.Bad } {

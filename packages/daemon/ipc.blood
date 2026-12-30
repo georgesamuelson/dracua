@@ -57,6 +57,7 @@ pub struct StopResult {
     pub sessions: u64 = 0
     pub tokens: u64 = 0
     pub leases: u64 = 0
+    pub browsers: u64 = 0
 }
 
 /// Parameters for the `inspect` method.
@@ -140,15 +141,16 @@ priv fn open_error_message(e: OpenError) -> str {
 }
 
 /// Handles one newline-delimited JSON IPC request against `st`.
-/// Never allows RPC callers to self-grant foreground or destructive approval.
+/// Never allows RPC callers to self-grant foreground, destructive, or browser profile approval.
 pub fn dispatch_ipc(
     mut st: SessionStore,
     line: str
 ) -> IpcResponse needs {
-    std.sys.Clock, std.sys.Random
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
+    let _ = st.reap_pending_browsers()
     if line.len() > MAX_IPC_FRAME_BYTES {
         return msg_err(0, "IPC frame exceeds maximum size")
     }
@@ -158,7 +160,7 @@ pub fn dispatch_ipc(
     let id = req.id
     let m = req.method.clone()
 
-    // Hard security barrier: no RPC caller may self-grant foreground or destructive approval.
+    // Hard security barrier: no RPC caller may self-grant foreground, destructive, or browser profile approval.
     if m == "grant_foreground" || m == "grant_foreground_once" {
         return env_err(id, dracua.core.refusal_envelope(.ForegroundGrantRequired, .Policy, req.session_label ?? ""))
     }
@@ -167,16 +169,63 @@ pub fn dispatch_ipc(
             id, dracua.core.refusal_envelope(.DestructiveConfirmationRequired, .Policy, req.session_label ?? "")
         )
     }
+    if m.starts_with("grant_browser_profile") {
+        return env_err(
+            id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, req.session_label ?? "")
+        )
+    }
 
     if m == "ping" {
         return ok_resp(id, "{\"protocol\":${protocol()},\"status\":\"ok\"}")
     }
     if m == "shutdown" {
+        let _ = st.panic_stop_and_reap()
         return ok_resp(id, "{\"shutdown\":true}")
     }
     if m == "ps" {
         let lines = handle_ps(mut st)
+        let _ = st.reap_pending_browsers()
         return ok_resp(id, std.json.encode(lines))
+    }
+    if m == "browser_list" {
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let res = st.list_browsers(sid, req.caller_token ?? "")
+        let _ = st.reap_pending_browsers()
+        return match res {
+            .Ok(targets) => ok_resp(id, std.json.encode(targets)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_open" {
+        let cfg = if req.params.is_empty() {
+            BrowserOpenConfig {}
+        } else {
+            let .Ok(parsed) = try std.json.decode<BrowserOpenConfig>(req.params) else {
+                return msg_err(id, "invalid browser_open parameters")
+            }
+            parsed
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match st.open_browser(sid, req.caller_token ?? "", cfg) {
+            .Ok(target) => ok_resp(id, std.json.encode(target)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_close" {
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match st.close_browser(sid, req.caller_token ?? "") {
+            .Ok(report) => ok_resp(id, std.json.encode(report)),
+            .Err(env) => env_err(id, env),
+        }
     }
     if m == "start" {
         let .Ok(params) = try std.json.decode<StartParams>(req.params) else {
@@ -201,9 +250,13 @@ pub fn dispatch_ipc(
             p.panic
         }
         if panic {
-            let report = st.panic_stop()
+            let report = st.panic_stop_and_reap()
             let res = StopResult {
-                stopped: true, sessions: report.sessions, tokens: report.tokens, leases: report.leases
+                stopped: true
+                sessions: report.sessions
+                tokens: report.tokens
+                leases: report.leases
+                browsers: report.browsers
             }
             return ok_resp(id, std.json.encode(res))
         }
@@ -212,8 +265,10 @@ pub fn dispatch_ipc(
             .Err(env) => { return env_err(id, env) }
         }
         let token = req.caller_token ?? ""
-        return match st.end_session(sid, token) {
-            .Ok(()) => ok_resp(id, std.json.encode(StopResult { stopped: true, sessions: 1 })),
+        return match st.end_session_and_reap(sid, token) {
+            .Ok(reaped) => ok_resp(
+                id, std.json.encode(StopResult { stopped: true, sessions: 1, browsers: reaped.targets_closed })
+            ),
             .Err(code) => env_err(
                 id,
                 dracua.core.ErrorEnvelope {
@@ -347,7 +402,7 @@ pub fn serve_connection(
     mut st: SessionStore,
     move fd: std.os.Fd
 ) -> bool needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -438,7 +493,7 @@ pub fn serve_unix_socket(
     mut st: SessionStore,
     path: str
 ) needs {
-    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
