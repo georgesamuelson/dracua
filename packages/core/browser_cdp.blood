@@ -96,6 +96,36 @@ pub fn validate_cdp_ws_url(url: str) -> Result<(str, u64, str), RefusalCode> {
     .Ok((normalized_host, port, path))
 }
 
+/// Validates a browser navigation URL, allowing ONLY `http://`, `https://`, and exact `about:blank`
+/// (case-insensitive). Refuses `file://`, `javascript:`, `chrome://`, `data:`, control characters,
+/// empty authorities, and every other scheme.
+pub fn validate_browser_navigation_url(url: str) -> Result<str, RefusalCode> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return .Err(.UnsupportedAction) }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err(.UnsupportedAction) }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "about:blank" {
+        return .Ok(trimmed)
+    }
+    let rest: Option<str> = if lower.starts_with("https://") {
+        .Some(trimmed[8..trimmed.len()].clone())
+    } else if lower.starts_with("http://") {
+        .Some(trimmed[7..trimmed.len()].clone())
+    } else {
+        .None
+    }
+    let .Some(after_scheme) = rest else { return .Err(.UnsupportedAction) }
+    if after_scheme.is_empty() { return .Err(.UnsupportedAction) }
+    let first = after_scheme.byte(0)
+    if first == '/' || first == '?' || first == '#' || first == ' ' {
+        return .Err(.UnsupportedAction)
+    }
+    .Ok(trimmed)
+}
+
 /// Required directory name prefix for isolated Rung 3 browser job roots.
 pub const ISOLATED_JOB_PREFIX: str = "dracua-cdp-job-"
 
@@ -289,6 +319,7 @@ priv struct RuntimeEvaluateParams {
     awaitPromise: bool = false
     userGesture: bool = false
     silent: bool = true
+    throwOnSideEffect: bool = true
 }
 
 /// Builds a `Page.navigate` command.
@@ -448,13 +479,106 @@ pub fn cdp_insert_text(id: u64, text: str) -> CdpCommand {
     CdpCommand { id: id, method: "Input.insertText", params: std.json.encode(InsertTextParams { text: text.clone() }) }
 }
 
-/// Builds a strictly read-only, non-user-gesture `Runtime.evaluate` command.
+/// Builds a strictly read-only, side-effect-guarded, non-user-gesture `Runtime.evaluate` command
+/// (`throwOnSideEffect: true`, `returnByValue: true`, `awaitPromise: false`).
 pub fn cdp_runtime_evaluate_readonly(id: u64, expression: str) -> CdpCommand {
     CdpCommand {
         id: id
         method: "Runtime.evaluate"
         params: std.json.encode(RuntimeEvaluateParams { expression: expression.clone() })
     }
+}
+
+/// Successful, redacted output of a strictly read-only CDP `Runtime.evaluate` call.
+@derive(Eq, Show)
+pub struct CdpEvalOutcome {
+    pub value_json: str
+    pub redacted: bool = false
+}
+
+/// Structured refusal returned when a read-only CDP `Runtime.evaluate` call fails, throws an
+/// exception, or attempts a side effect (`exceptionDetails` present).
+@derive(Eq, Show)
+pub struct CdpEvalError {
+    pub code: RefusalCode
+    pub stage: FailureStage
+    pub detail: str
+    pub redacted: bool = false
+}
+
+/// Parses and validates a CDP `Runtime.evaluate` result JSON payload for `eval_readonly`.
+/// Refuses any reply with a non-null `exceptionDetails` field (including `throwOnSideEffect`
+/// violations) or malformed JSON, and redacts all registered `secrets` from both values and error details.
+pub fn parse_cdp_eval_readonly_result(
+    result_json: str,
+    secrets: [str]
+) -> Result<CdpEvalOutcome, CdpEvalError> {
+    let .Ok(val) = try std.json.Value.parse(result_json) else {
+        return .Err(CdpEvalError {
+            code: .BrowserCdpUnavailable
+            stage: .Readback
+            detail: "Malformed Runtime.evaluate reply."
+        })
+    }
+    if !val.is_object() {
+        return .Err(CdpEvalError {
+            code: .BrowserCdpUnavailable
+            stage: .Readback
+            detail: "Malformed Runtime.evaluate reply."
+        })
+    }
+    if (try val.get("exceptionDetails")) is .Ok(ex) {
+        if !ex.is_null() {
+            let raw_detail = ""
+            if (try ex.get("exception")) is .Ok(ex_obj) {
+                if (try ex_obj.get("description")) is .Ok(desc_v) {
+                    if desc_v.as_str() is .Some(desc) {
+                        if !desc.trim().is_empty() { raw_detail = desc }
+                    }
+                }
+            }
+            if raw_detail.is_empty() {
+                if (try ex.get("text")) is .Ok(txt_v) {
+                    if txt_v.as_str() is .Some(txt) {
+                        if !txt.trim().is_empty() { raw_detail = txt }
+                    }
+                }
+            }
+            if raw_detail.is_empty() {
+                raw_detail = "Runtime.evaluate threw an exception or attempted a side effect."
+            }
+            let clean_detail = redact_text(raw_detail, secrets)
+            return .Err(CdpEvalError {
+                code: .UnsupportedAction
+                stage: .Policy
+                detail: clean_detail.clone()
+                redacted: clean_detail != raw_detail
+            })
+        }
+    }
+    let clean = redact_text(result_json, secrets)
+    .Ok(CdpEvalOutcome { value_json: clean.clone(), redacted: clean != result_json })
+}
+
+/// Runs a strictly read-only `Runtime.evaluate` (`throwOnSideEffect: true`) over `CdpTransport`,
+/// refusing non-null `exceptionDetails` and redacting all `secrets` before returning.
+pub fn cdp_eval_readonly(
+    target_id: str,
+    expression: str,
+    secrets: [str]
+) -> Result<CdpEvalOutcome, CdpEvalError> needs { CdpTransport } {
+    let cmd = cdp_runtime_evaluate_readonly(1, expression)
+    let raw = match cdp_send_cmd(target_id, cmd) {
+        .Ok(r) => r,
+        .Err(code) => {
+            return .Err(CdpEvalError {
+                code: code
+                stage: .Dispatch
+                detail: refusal_reason(code)
+            })
+        }
+    }
+    parse_cdp_eval_readonly_result(raw, secrets)
 }
 
 // ---------------------------------------------------------------- DOM box model parsing

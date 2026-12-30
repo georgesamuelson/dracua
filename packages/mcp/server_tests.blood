@@ -216,6 +216,7 @@ priv struct McpFakeBrowserState {
     clicked: bool = false
     typed_val: str = ""
     current_url: str = "https://example.com"
+    eval_reply: Option<str> = .None
     cdp_calls: Vec<str> = []
     killed_pids: Vec<u64> = []
 }
@@ -321,8 +322,9 @@ priv layer McpFakeBrowserLauncher: dracua.daemon.BrowserLauncher needs { McpFake
             return .Ok("{}")
         }
         if method == "Runtime.evaluate" {
+            let reply = (st.eval_reply ?? "{\"result\":{\"type\":\"string\",\"value\":\"ready\"}}").clone()
             McpFakeBrowserBus.store(st)
-            return .Ok("{\"result\":{\"type\":\"string\",\"value\":\"ready\"}}")
+            return .Ok(reply)
         }
         McpFakeBrowserBus.store(st)
         .Ok("{}")
@@ -550,5 +552,149 @@ test "Rung 3 computer step via daemon IPC executes through attached live CDP tar
         assert ans.outcome == .Confirmed
         assert ans.rung_used == .BrowserCdp
         assert ans.route == .Some(.CdpInput)
+    }
+}
+
+test "MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionDetails with redaction" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState {})
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        let .Ok(s_qa) = st.create_session(browser_mcp_manifest("eval-qa"), TEST_CALLER) else {
+            fail std.NotFound {}
+        }
+        let cfg = local_cfg(.Some("eval-qa"))
+
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"open\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+
+        // Register a session-scoped sensitive value via secret: true.
+        let type_req = "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"type\",\"element_ref\":\"cdp_dom:502\",\"text\":\"eval-sensitive-xyz-42\",\"secret\":true}}}"
+        let .Some(r_type) = handle_line(cfg, mut st, type_req) else { fail std.NotFound {} }
+        assert r_type.contains("\"isError\":false")
+
+        // Simulate Chrome throwing EvalError due to throwOnSideEffect with the registered sensitive value in the description.
+        let bus = McpFakeBrowserBus.load()
+        bus.eval_reply = .Some(
+            "{\"result\":{\"type\":\"object\",\"subtype\":\"error\"},\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"EvalError: Possible side-effect in debug-evaluate near eval-sensitive-xyz-42\"}}}"
+        )
+        McpFakeBrowserBus.store(bus)
+
+        // 1. Daemon handle_browser_act MUST refuse cleanly (never .Ok) and redact the registered value.
+        let daemon_res = dracua.daemon.handle_browser_act(
+            mut st
+            s_qa.session_id
+            TEST_CALLER
+            dracua.daemon.BrowserActParams {
+                action: "eval_readonly"
+                expression: .Some("document.querySelector('#delete').click()")
+            }
+        )
+        assert daemon_res.is_err()
+        let .Err(env) = daemon_res else { fail std.NotFound {} }
+        assert env.code == .UnsupportedAction
+        assert !env.message.contains("eval-sensitive-xyz-42")
+        assert !env.details.contains("eval-sensitive-xyz-42")
+        assert env.details.contains("[redacted]")
+
+        // 2. MCP browser eval_readonly MUST return isError:true refusal with redacted details.
+        let eval_req = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"eval_readonly\",\"expression\":\"document.querySelector('#delete').click()\"}}}"
+        let .Some(r_eval) = handle_line(cfg, mut st, eval_req) else { fail std.NotFound {} }
+        assert r_eval.contains("\"isError\":true")
+        assert r_eval.contains("unsupported_action")
+        assert !r_eval.contains("eval-sensitive-xyz-42")
+        assert r_eval.contains("[redacted]")
+
+        // 3. Outbound Runtime.evaluate CDP call MUST include throwOnSideEffect:true and returnByValue:true.
+        let saw_throw_on_side_effect = false
+        for call in McpFakeBrowserBus.load().cdp_calls {
+            if call.starts_with("Runtime.evaluate ") {
+                assert call.contains("\"returnByValue\":true")
+                assert call.contains("\"awaitPromise\":false")
+                assert call.contains("\"throwOnSideEffect\":true")
+                saw_throw_on_side_effect = true
+            }
+        }
+        assert saw_throw_on_side_effect
+    }
+}
+
+test "MCP and daemon browser navigate and open refuse disallowed URL schemes while allowing https and about:blank" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState {})
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        let .Ok(s_url) = st.create_session(browser_mcp_manifest("url-qa"), TEST_CALLER) else {
+            fail std.NotFound {}
+        }
+        let cfg = local_cfg(.Some("url-qa"))
+
+        // 1. open with file:// or javascript: is refused BEFORE launching any browser.
+        let bad_open_file = "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"url-qa\",\"action\":\"open\",\"url\":\"file:///etc/passwd\"}}}"
+        let .Some(r_bad_file) = handle_line(cfg, mut st, bad_open_file) else { fail std.NotFound {} }
+        assert r_bad_file.contains("\"isError\":true")
+        assert r_bad_file.contains("unsupported_action")
+        assert st.browsers.count() == 0
+
+        let bad_open_js = "{\"jsonrpc\":\"2.0\",\"id\":111,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"url-qa\",\"action\":\"open\",\"url\":\"javascript:alert(1)\"}}}"
+        let .Some(r_bad_js) = handle_line(cfg, mut st, bad_open_js) else { fail std.NotFound {} }
+        assert r_bad_js.contains("\"isError\":true")
+        assert r_bad_js.contains("unsupported_action")
+        assert st.browsers.count() == 0
+
+        // Direct daemon open_browser with disallowed url is also refused before launch.
+        let direct_bad_open = st.open_browser(
+            s_url.session_id
+            TEST_CALLER
+            dracua.daemon.BrowserOpenConfig { url: .Some("file:///etc/passwd") }
+        )
+        assert direct_bad_open.is_err()
+        assert st.browsers.count() == 0
+
+        // 2. open with about:blank succeeds.
+        let ok_open = "{\"jsonrpc\":\"2.0\",\"id\":112,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"url-qa\",\"action\":\"open\",\"url\":\"about:blank\"}}}"
+        let .Some(r_ok_open) = handle_line(cfg, mut st, ok_open) else { fail std.NotFound {} }
+        assert r_ok_open.contains("\"isError\":false")
+        assert st.browsers.count() == 1
+
+        // 3. navigate refuses file://, javascript:, chrome://, and data: without dispatching Page.navigate.
+        let calls_before = McpFakeBrowserBus.load().cdp_calls.len()
+        let disallowed: Vec<str> = [
+            "file:///etc/passwd"
+            "javascript:alert(1)"
+            "chrome://settings"
+            "data:text/html,<script>alert(1)</script>"
+        ]
+        for bad_url in disallowed {
+            let nav_req = "{\"jsonrpc\":\"2.0\",\"id\":113,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"url-qa\",\"action\":\"navigate\",\"url\":\"$bad_url\"}}}"
+            let .Some(r_bad_nav) = handle_line(cfg, mut st, nav_req) else { fail std.NotFound {} }
+            assert r_bad_nav.contains("\"isError\":true")
+            assert r_bad_nav.contains("unsupported_action")
+        }
+        assert McpFakeBrowserBus.load().cdp_calls.len() == calls_before
+
+        // 4. navigate allows https://example.com and about:blank.
+        let ok_https = "{\"jsonrpc\":\"2.0\",\"id\":114,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"url-qa\",\"action\":\"navigate\",\"url\":\"https://example.com\"}}}"
+        let .Some(r_https) = handle_line(cfg, mut st, ok_https) else { fail std.NotFound {} }
+        assert r_https.contains("\"isError\":false")
+        assert r_https.contains("https://example.com")
+
+        let ok_blank = "{\"jsonrpc\":\"2.0\",\"id\":115,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"url-qa\",\"action\":\"navigate\",\"url\":\"about:blank\"}}}"
+        let .Some(r_blank) = handle_line(cfg, mut st, ok_blank) else { fail std.NotFound {} }
+        assert r_blank.contains("\"isError\":false")
+        assert r_blank.contains("about:blank")
     }
 }

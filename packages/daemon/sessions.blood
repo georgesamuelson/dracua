@@ -456,6 +456,20 @@ pub fn SessionStore.open_browser(
     }
     let label = s.context.session_label.clone()
     let manifest = s.context.manifest.clone()
+    if cfg.url is .Some(nav_url) {
+        if dracua.core.validate_browser_navigation_url(nav_url) is .Err(code) {
+            let base_env = refused(code, .Policy, label, session_id)
+            let hint = dracua.core.EscalationHint {
+                reason: "Only http://, https://, and about:blank URLs are allowed for browser navigation."
+                ..base_env.hint
+            }
+            return .Err(dracua.core.ErrorEnvelope {
+                message: "Navigation URL scheme is not allowed."
+                hint: hint
+                ..base_env
+            })
+        }
+    }
     let now = wall_ms()
     let grant: Option<dracua.core.ProfileGrant> = match cfg.profile_mode {
         .Isolated => .None,

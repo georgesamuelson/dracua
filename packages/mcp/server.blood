@@ -428,6 +428,20 @@ priv fn dispatch_browser(
         if !is_existing && (headless == .Some(false) || mute_audio == .Some(false)) {
             return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
         }
+        if url is .Some(nav_url) {
+            if dracua.core.validate_browser_navigation_url(nav_url) is .Err(code) {
+                let base_env = dracua.core.refusal_envelope(code, .Policy, label)
+                let hint = dracua.core.EscalationHint {
+                    reason: "Only http://, https://, and about:blank URLs are allowed for browser navigation."
+                    ..base_env.hint
+                }
+                return .Ok(tool_envelope(dracua.core.ErrorEnvelope {
+                    message: "Navigation URL scheme is not allowed."
+                    hint: hint
+                    ..base_env
+                }))
+            }
+        }
         if allow_launch == .Some(false) {
             let list_req = dracua.daemon.IpcRequest {
                 id: 1
@@ -441,6 +455,7 @@ priv fn dispatch_browser(
             profile_mode: if is_existing { .ExistingSignedIn } else { .Isolated }
             user_data_dir: if is_existing { profile_name } else { .None }
             profile_grant_id: grant
+            url: url.clone()
         }
         let req = dracua.daemon.IpcRequest {
             id: 1
@@ -451,21 +466,26 @@ priv fn dispatch_browser(
         }
         let open_res = send_backend(cfg, mut store, req)
         if url is .Some(nav_url) {
-            if !nav_url.trim().is_empty() {
-                if open_res is .Ok(resp) {
-                    if resp.ok {
-                        if (try std.json.decode<dracua.daemon.BrowserTarget>(resp.result)) is .Ok(opened) {
-                            let nav_req = dracua.daemon.IpcRequest {
-                                id: 2
-                                method: "browser_navigate"
-                                session_label: .Some(label.clone())
-                                caller_token: .Some(cfg.caller_token.clone())
-                                params: std.json.encode(dracua.daemon.BrowserNavigateParams {
-                                    target_id: .Some(opened.target_id)
-                                    url: nav_url
-                                })
-                            }
-                            let _ = send_backend(cfg, mut store, nav_req)
+            if open_res is .Ok(resp) {
+                if resp.ok {
+                    if (try std.json.decode<dracua.daemon.BrowserTarget>(resp.result)) is .Ok(opened) {
+                        let nav_req = dracua.daemon.IpcRequest {
+                            id: 2
+                            method: "browser_navigate"
+                            session_label: .Some(label.clone())
+                            caller_token: .Some(cfg.caller_token.clone())
+                            params: std.json.encode(dracua.daemon.BrowserNavigateParams {
+                                target_id: .Some(opened.target_id.clone())
+                                url: nav_url
+                            })
+                        }
+                        let nav_res = send_backend(cfg, mut store, nav_req)
+                        let nav_failed = match nav_res {
+                            .Err(_) => true,
+                            .Ok(nr) => !nr.ok,
+                        }
+                        if nav_failed {
+                            return .Ok(ipc_to_tool_result(nav_res, false))
                         }
                     }
                 }

@@ -264,6 +264,12 @@ priv struct CaptureScreenshotReply {
     data: str = ""
 }
 
+@derive(Eq, Show, std.Json)
+priv struct EvalRefusalDetails {
+    exception: str
+    redacted: bool
+}
+
 /// Parses a caller-supplied `element_ref` (`"cdp_dom:<id>"` or `"<id>"`) into a valid non-synthetic
 /// CDP `backendDOMNodeId`.
 pub fn parse_browser_element_ref(ref_str: str) -> Result<u64, dracua.core.RefusalCode> {
@@ -357,9 +363,20 @@ pub fn handle_browser_navigate(
     let .Some(ctx) = session_context_of(st, session_id) else {
         return .Err(refused_anonymous(.UnknownSession, .Policy))
     }
-    let url = params.url.trim()
-    if url.is_empty() {
-        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    let url = match dracua.core.validate_browser_navigation_url(params.url) {
+        .Ok(valid) => valid,
+        .Err(code) => {
+            let base_env = refused(code, .Policy, ctx.session_label, session_id)
+            let hint = dracua.core.EscalationHint {
+                reason: "Only http://, https://, and about:blank URLs are allowed for browser navigation."
+                ..base_env.hint
+            }
+            return .Err(dracua.core.ErrorEnvelope {
+                message: "Navigation URL scheme is not allowed."
+                hint: hint
+                ..base_env
+            })
+        }
     }
     if dracua.core.rung_number(ctx.manifest.rung_ceiling) < 3 {
         return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
@@ -478,22 +495,39 @@ pub fn handle_browser_act(
         if expr.trim().is_empty() || expr.len() > 4_096 {
             return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
         }
-        let cmd = dracua.core.cdp_runtime_evaluate_readonly(1, expr)
+        let raw_secrets: Vec<str> = []
+        for s in ctx.secrets { raw_secrets.push(s.expose().to_owned()) }
         let eval_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
-            dracua.core.CdpTransport.send_cdp(target.target_id, cmd.method, cmd.params)
+            dracua.core.cdp_eval_readonly(target.target_id, expr, raw_secrets)
         }
-        let raw = match eval_res {
-            .Ok(r) => r,
-            .Err(code) => { return .Err(refused(code, .Dispatch, ctx.session_label, session_id)) }
+        return match eval_res {
+            .Ok(outcome) => .Ok(std.json.encode(BrowserEvalResult {
+                session_label: ctx.session_label.clone()
+                session_id: session_id.clone()
+                target_id: target.target_id.clone()
+                value: outcome.value_json
+                redacted: outcome.redacted
+            })),
+            .Err(err) => {
+                let base_env = refused(err.code, err.stage, ctx.session_label, session_id)
+                let clean_detail = ctx.redact(err.detail)
+                let was_redacted = err.redacted || clean_detail != err.detail
+                let details_json = std.json.encode(EvalRefusalDetails {
+                    exception: clean_detail
+                    redacted: was_redacted
+                })
+                let hint = dracua.core.EscalationHint {
+                    reason: "eval_readonly refused because the expression threw an exception or attempted a side effect; use an explicit browser action instead."
+                    ..base_env.hint
+                }
+                .Err(dracua.core.ErrorEnvelope {
+                    message: "Read-only evaluation failed or attempted a side effect."
+                    hint: hint
+                    details: details_json
+                    ..base_env
+                })
+            }
         }
-        let clean = ctx.redact(raw)
-        return .Ok(std.json.encode(BrowserEvalResult {
-            session_label: ctx.session_label.clone()
-            session_id: session_id.clone()
-            target_id: target.target_id.clone()
-            value: clean.clone()
-            redacted: clean != raw
-        }))
     }
 
     if params.action == "screenshot" {

@@ -97,6 +97,7 @@ pub struct BrowserOpenConfig {
     pub remote_debugging_host: str = "127.0.0.1"
     pub remote_debugging_port: u64 = 0
     @std.Json(omit_empty) pub profile_grant_id: Option<str> = .None
+    @std.Json(omit_empty) pub url: Option<str> = .None
     pub startup_timeout_ms: u64 = DEFAULT_CHROME_STARTUP_TIMEOUT_MS
 }
 

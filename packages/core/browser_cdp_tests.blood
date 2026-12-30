@@ -203,6 +203,7 @@ test "parse_cdp_ax_tree maps backendDOMNodeId, redacts passwords, and enforces s
 priv struct FakeCdpState {
     ax_json: str
     next_ax_json: Option<str> = .None
+    eval_reply: Option<str> = .None
     calls: Vec<str> = []
 }
 
@@ -238,6 +239,11 @@ priv layer CdpTransport.Fake: CdpTransport needs { FakeCdpBus } {
             }
             FakeCdpBus.store(st)
             return .Ok("{}")
+        }
+        if method == "Runtime.evaluate" {
+            let reply = (st.eval_reply ?? "{\"result\":{\"type\":\"string\",\"value\":\"ok\"}}").clone()
+            FakeCdpBus.store(st)
+            return .Ok(reply)
         }
         FakeCdpBus.store(st)
         .Ok("{}")
@@ -821,4 +827,71 @@ test "Rung 3 allows valid raw CDP backendDOMNodeId overlapping desktop AX ID whi
         assert synth.outcome == .Refused
         assert synth.refusal_code == .Some(.UnsupportedAction)
     }
+}
+
+test "eval_readonly sets throwOnSideEffect true on Runtime.evaluate" {
+    let cmd = cdp_runtime_evaluate_readonly(8, "document.querySelector('#delete').click()")
+    let encoded = encode_cdp_command(cmd)
+    assert encoded.contains("\"method\":\"Runtime.evaluate\"")
+    assert encoded.contains("\"returnByValue\":true")
+    assert encoded.contains("\"awaitPromise\":false")
+    assert encoded.contains("\"userGesture\":false")
+    assert encoded.contains("\"throwOnSideEffect\":true")
+
+    // Direct parser refuses non-null exceptionDetails and redacts registered values.
+    let ex_reply = "{\"result\":{\"type\":\"object\",\"subtype\":\"error\"},\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"EvalError: Possible side-effect in debug-evaluate near tok-991\"}}}"
+    let parsed_err = parse_cdp_eval_readonly_result(ex_reply, ["tok-991"])
+    assert parsed_err.is_err()
+    let .Err(e) = parsed_err else { fail std.NotFound {} }
+    assert e.code == .UnsupportedAction
+    assert e.stage == .Policy
+    assert e.redacted
+    assert !e.detail.contains("tok-991")
+    assert e.detail.contains(REDACTED)
+
+    // Null exceptionDetails succeeds cleanly and redacts value payloads.
+    let ok_reply = "{\"result\":{\"type\":\"string\",\"value\":\"hello tok-991\"},\"exceptionDetails\":null}"
+    let .Ok(ok_out) = parse_cdp_eval_readonly_result(ok_reply, ["tok-991"]) else { fail std.NotFound {} }
+    assert ok_out.redacted
+    assert !ok_out.value_json.contains("tok-991")
+    assert ok_out.value_json.contains(REDACTED)
+
+    // Malformed reply is refused.
+    assert parse_cdp_eval_readonly_result("not-json", []).is_err()
+
+    // Pure cdp_eval_readonly over CdpTransport sends throwOnSideEffect:true and refuses exceptionDetails.
+    let bus = FakeCdpState { ax_json: "{\"nodes\":[]}", eval_reply: .Some(ex_reply) }
+    provide { FakeCdpBus.Memory(bus), CdpTransport.Fake } {
+        let res = cdp_eval_readonly("page-1", "document.querySelector('#delete').click()", ["tok-991"])
+        assert res.is_err()
+        let .Err(err) = res else { fail std.NotFound {} }
+        assert err.code == .UnsupportedAction
+        assert !err.detail.contains("tok-991")
+        let calls = FakeCdpBus.load().calls
+        assert calls.len() == 1
+        assert calls[0].contains("Runtime.evaluate")
+        assert calls[0].contains("\"throwOnSideEffect\":true")
+        assert calls[0].contains("\"returnByValue\":true")
+    }
+}
+
+test "validate_browser_navigation_url allows only http, https, and exact about:blank" {
+    assert validate_browser_navigation_url("https://example.com") == .Ok("https://example.com")
+    assert validate_browser_navigation_url("http://127.0.0.1:8080/app") == .Ok("http://127.0.0.1:8080/app")
+    assert validate_browser_navigation_url("HTTPS://EXAMPLE.COM/path") == .Ok("HTTPS://EXAMPLE.COM/path")
+    assert validate_browser_navigation_url("about:blank") == .Ok("about:blank")
+    assert validate_browser_navigation_url("ABOUT:BLANK") == .Ok("ABOUT:BLANK")
+
+    assert validate_browser_navigation_url("file:///etc/passwd") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("FILE:///etc/passwd") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("javascript:alert(1)") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("JavaScript:alert(1)") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("chrome://settings") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("data:text/html,<h1>x</h1>") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("about:srcdoc") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("about:blank#frag") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("ftp://example.com/file") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("http:///no-host") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("https://example.com\nheader:bad") == .Err(.UnsupportedAction)
 }
