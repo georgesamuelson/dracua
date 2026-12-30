@@ -1186,3 +1186,262 @@ test "a value read back from an echoing app is never confirmed" (seed: u64, mut 
         assert !a.evidence.trustworthy
     }
 }
+
+// ---------------------------------------------------------------- multi-window diff evidence (#96)
+
+priv struct SpawnedWindowSpec {
+    min_sent: u64 = 1
+    min_reads: u64 = 3
+    window: WindowMeta
+}
+
+priv shareable service ExtraWindows {
+    fn specs() -> Vec<SpawnedWindowSpec>;
+}
+
+priv layer ExtraWindows.Fixed(move list: Vec<SpawnedWindowSpec>): ExtraWindows {
+    let cell: std.sync.Mutex<Vec<SpawnedWindowSpec>> = std.sync.Mutex.new(move list)
+    fn specs() -> Vec<SpawnedWindowSpec> { cell.with { items => items.clone() } }
+}
+
+priv fn collect_windows_with_spawns() -> Vec<WindowMeta> needs { FakeDesktop, ExtraWindows } {
+    let state = FakeDesktop.load()
+    let out: Vec<WindowMeta> = []
+    if state.window is .Some(w) { out.push(w.clone()) }
+    for s in ExtraWindows.specs() {
+        if state.sent.len() >= s.min_sent && state.reads >= s.min_reads {
+            out.push(s.window.clone())
+        }
+    }
+    out
+}
+
+priv layer Windows.WithSpawns: Windows needs { FakeDesktop, ExtraWindows } {
+    fn list_apps() -> Vec<AppInfo> {
+        let out: Vec<AppInfo> = []
+        for w in collect_windows_with_spawns() {
+            out.push(AppInfo { pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind })
+        }
+        out
+    }
+    fn list_windows() -> Vec<WindowMeta> { collect_windows_with_spawns() }
+    fn find(window_id: u64) -> Option<WindowMeta> {
+        for w in collect_windows_with_spawns() {
+            if w.window_id == window_id { return .Some(w.clone()) }
+        }
+        .None
+    }
+    fn traits_of(window_id: u64) -> SurfaceTraits {
+        let w = FakeDesktop.load()
+        assert window_id > 0
+        w.traits_known
+    }
+    fn frontmost_pid() -> Option<u64> { FakeDesktop.load().frontmost_pid }
+    fn set_frame(window_id: u64, frame: NormalizedRect) -> Dispatch {
+        assert window_id > 0 && frame.width >= 0.0
+        Dispatch { route: .AxValue, delivered: .NotDelivered }
+    }
+}
+
+priv fn fake_spawned_window(window_id: u64, pid: u64, bundle_id: str, title: str) -> WindowMeta {
+    WindowMeta {
+        pid: pid
+        window_id: window_id
+        app_bundle_id: bundle_id.clone()
+        window_title: title.clone()
+        window_bounds: NormalizedRect {
+            x: -1100.0, y: 120.0, width: 640.0, height: 480.0
+            coord_space: .LogicalScreen, display_id: "left"
+        }
+        display_id: "left"
+        surface_kind: .NativeAppkit
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DecodedSpawnedDiff {
+    added: u64
+    removed: u64
+    updated: u64
+    spawned_window_id: u64
+    spawned_window_title: str
+}
+
+test "ax_press spawning a same-PID same-bundle window confirms with WindowGeometry and redacted diff" {
+    // 1. Spawning on sample 1 with unchanged original window confirms promptly and redacts registered secret.
+    let secret_phrase = "plum orchard code"
+    let spawns: Vec<SpawnedWindowSpec> = [
+        // Pre-existing sibling window must not be treated as newly spawned.
+        SpawnedWindowSpec {
+            min_sent: 0, min_reads: 0
+            window: fake_spawned_window(900, FAKE_PID, "com.apple.TextEdit", "Existing sibling")
+        }
+        // Two newly spawned windows: lowest window_id (950) must be chosen deterministically.
+        SpawnedWindowSpec {
+            min_sent: 1, min_reads: 3
+            window: fake_spawned_window(999, FAKE_PID, "com.apple.TextEdit", "Later Sheet")
+        }
+        SpawnedWindowSpec {
+            min_sent: 1, min_reads: 3
+            window: fake_spawned_window(950, FAKE_PID, "com.apple.TextEdit", "Draft: $secret_phrase")
+        }
+    ]
+    provide {
+        FakeDesktop.Memory(fake_textedit())
+        ExtraWindows.Fixed(move spawns)
+        Ticker.Fake, Accessibility.Fake, Windows.WithSpawns, Input.Fake, Capture.Fake, Displays.Fake, Browser.Fake
+    } {
+        let r = registry()
+        let ctx = context()
+        ctx.remember_secret(secret_phrase)
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.evidence.kind == .WindowGeometry
+        assert a.evidence.trustworthy
+        assert a.evidence.changed
+        assert a.evidence.stable_samples == .Some(1)
+        assert !a.evidence.diff.contains(secret_phrase)
+        assert a.evidence.diff.contains(REDACTED)
+        let decoded = try std.json.decode<DecodedSpawnedDiff>(a.evidence.diff)
+        let .Ok(diff) = decoded else { fail std.NotFound {} }
+        assert diff.added == 0 && diff.removed == 0 && diff.updated == 0
+        assert diff.spawned_window_id == 950
+        assert diff.spawned_window_title == "Draft: $REDACTED"
+        assert FakeDesktop.load().reads == 3
+    }
+
+    // 2. Spawning on sample 2 with an echo-risk original window still confirms with stable_samples == 2.
+    let echo_traits = SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: true, accepts_background_events: true }
+    let w_echo = world_on(echo_traits, [])
+    let spawns_s2: Vec<SpawnedWindowSpec> = [
+        SpawnedWindowSpec {
+            min_sent: 1, min_reads: 4
+            window: fake_spawned_window(960, FAKE_PID, "com.apple.TextEdit", "Compose Window")
+        }
+    ]
+    provide {
+        FakeDesktop.Memory(w_echo)
+        ExtraWindows.Fixed(move spawns_s2)
+        Ticker.Fake, Accessibility.Fake, Windows.WithSpawns, Input.Fake, Capture.Fake, Displays.Fake, Browser.Fake
+    } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.evidence.kind == .WindowGeometry
+        assert a.evidence.trustworthy
+        assert a.evidence.changed
+        assert a.evidence.stable_samples == .Some(2)
+        let decoded = try std.json.decode<DecodedSpawnedDiff>(a.evidence.diff)
+        let .Ok(diff) = decoded else { fail std.NotFound {} }
+        assert diff.spawned_window_id == 960
+        assert diff.spawned_window_title == "Compose Window"
+    }
+}
+
+test "unrelated window spawning in another app or pid never confirms ax_press" {
+    let unrelated: Vec<WindowMeta> = [
+        fake_spawned_window(951, FAKE_PID, "com.apple.Notes", "Notes Window")
+        fake_spawned_window(952, FAKE_PID + 1, "com.apple.TextEdit", "Other PID TextEdit")
+        fake_spawned_window(953, 9999, "com.apple.Safari", "Safari Window")
+    ]
+    for other_win in unrelated {
+        let spawns: Vec<SpawnedWindowSpec> = [
+            SpawnedWindowSpec { min_sent: 1, min_reads: 3, window: other_win.clone() }
+        ]
+        provide {
+            FakeDesktop.Memory(fake_textedit())
+            ExtraWindows.Fixed(move spawns)
+            Ticker.Fake, Accessibility.Fake, Windows.WithSpawns, Input.Fake, Capture.Fake, Displays.Fake, Browser.Fake
+        } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+            assert_honest(a)
+            assert a.outcome == .SuspectedNoop
+            assert a.evidence.kind == .AxDiff
+        }
+    }
+}
+
+test "ax_press with NotDelivered or Unknown delivery never confirms from a spawned window" {
+    let cases: Vec<(FakeStep, OutcomeStatus)> = [
+        (FakeStep { delivered: .NotDelivered, refusal: .Some(.WindowUnresponsive) }, .Refused)
+        (FakeStep { delivered: .Unknown }, .Unverifiable)
+    ]
+    for c in cases {
+        let spawns: Vec<SpawnedWindowSpec> = [
+            SpawnedWindowSpec {
+                min_sent: 1, min_reads: 3
+                window: fake_spawned_window(970, FAKE_PID, "com.apple.TextEdit", "Spurious Window")
+            }
+        ]
+        provide {
+            FakeDesktop.Memory(world_with([c.0.clone()]))
+            ExtraWindows.Fixed(move spawns)
+            Ticker.Fake, Accessibility.Fake, Windows.WithSpawns, Input.Fake, Capture.Fake, Displays.Fake, Browser.Fake
+        } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+            assert_honest(a)
+            assert a.outcome == c.1
+            assert a.evidence.kind != .WindowGeometry
+        }
+    }
+}
+
+test "ax_press with an unsatisfied explicit expect predicate does not confirm from a spawned window" {
+    let spawns: Vec<SpawnedWindowSpec> = [
+        SpawnedWindowSpec {
+            min_sent: 1, min_reads: 3
+            window: fake_spawned_window(980, FAKE_PID, "com.apple.TextEdit", "New Sheet")
+        }
+    ]
+    provide {
+        FakeDesktop.Memory(fake_textedit())
+        ExtraWindows.Fixed(move spawns)
+        Ticker.Fake, Accessibility.Fake, Windows.WithSpawns, Input.Fake, Capture.Fake, Displays.Fake, Browser.Fake
+    } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let step = ActionStep {
+            expect: [VerifyPredicate { role: .Some("AXDialog"), exists: .Some(true) }]
+            ..on(.AxPress, 1)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.evidence.kind != .WindowGeometry
+    }
+}
+
+test "ax_set_value does not confirm from a spawned window" {
+    let spawns: Vec<SpawnedWindowSpec> = [
+        SpawnedWindowSpec {
+            min_sent: 1, min_reads: 3
+            window: fake_spawned_window(990, FAKE_PID, "com.apple.TextEdit", "Unrelated Sheet")
+        }
+    ]
+    provide {
+        FakeDesktop.Memory(fake_textedit())
+        ExtraWindows.Fixed(move spawns)
+        Ticker.Fake, Accessibility.Fake, Windows.WithSpawns, Input.Fake, Capture.Fake, Displays.Fake, Browser.Fake
+    } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let step = ActionStep { value: .Some("hello"), ..on(.AxSetValue, 2) }
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert a.evidence.kind == .ValueReadback
+    }
+}

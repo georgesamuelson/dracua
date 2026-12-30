@@ -384,4 +384,203 @@ private func summary(_ id: String, state: String = "active") -> SessionSummary {
             }
         }
     }
+
+    private func allViews(in root: NSView) -> [NSView] {
+        var result: [NSView] = [root]
+        for child in root.subviews { result.append(contentsOf: allViews(in: child)) }
+        return result
+    }
+
+    private func isDescendant(_ view: NSView, of ancestor: NSView) -> Bool {
+        var current = view.superview
+        while let parent = current {
+            if parent === ancestor { return true }
+            current = parent.superview
+        }
+        return false
+    }
+
+    private func sessionJSON(
+        id: String,
+        label: String,
+        state: String,
+        createdAtMs: UInt64,
+        lastActivityMs: UInt64
+    ) -> String {
+        let escapedLabel = label.replacingOccurrences(of: "\"", with: "\\\"")
+        return "{\"session_label\":\"\(escapedLabel)\",\"session_id\":\"\(id)\",\"mode\":\"background\",\"state\":\"\(state)\",\"background_only\":true,\"created_at_ms\":\(createdAtMs),\"last_activity_ms\":\(lastActivityMs)}"
+    }
+
+    @Test func popoverBoundsMoreThanTwentySessionsOrdersActiveFirstAndTruncatesLongLabels() async throws {
+        let longLabel = "long-label-" + String(repeating: "segment-", count: 14) + "tail"
+        #expect(longLabel.count >= 120)
+
+        // Mix 22 inactive sessions (ended / idle_expired / panic_stopped) BEFORE and AFTER 3 active sessions
+        // so the test proves active-first ordering and most-recent-5 capping are not accidental.
+        var entries: [String] = []
+        let inactiveStates = ["ended", "idle_expired", "panic_stopped"]
+        for idx in 1...11 {
+            let state = inactiveStates[(idx - 1) % inactiveStates.count]
+            entries.append(sessionJSON(
+                id: "ended-\(idx)",
+                label: idx == 11 ? longLabel : "ended-session-\(idx)",
+                state: state,
+                createdAtMs: UInt64(idx * 10),
+                lastActivityMs: UInt64(idx * 100)
+            ))
+        }
+        for idx in 1...3 {
+            entries.append(sessionJSON(
+                id: "active-\(idx)",
+                label: idx == 2 ? longLabel : "active-session-\(idx)",
+                state: "active",
+                createdAtMs: UInt64(500 + idx),
+                lastActivityMs: UInt64(5_000 + idx)
+            ))
+        }
+        for idx in 12...22 {
+            let state = inactiveStates[(idx - 1) % inactiveStates.count]
+            entries.append(sessionJSON(
+                id: "ended-\(idx)",
+                label: "ended-session-\(idx)",
+                state: state,
+                createdAtMs: UInt64(idx * 10),
+                lastActivityMs: UInt64(idx * 100)
+            ))
+        }
+        let psArray = "[\(entries.joined(separator: ","))]"
+
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path) { request in
+                if request["method"] as? String == "ps" { return ok(request, psArray) }
+                return answerLikeTheDaemon(request)
+            }
+            defer { daemon.stop() }
+
+            let status = StatusItemController(
+                client: client(path),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer }
+            )
+            await status.monitor.refresh()
+            #expect(status.monitor.sessions.count == 25)
+            #expect(status.orderedSessions.prefix(3).map(\.sessionId) == ["active-1", "active-2", "active-3"])
+            #expect(status.orderedSessions.dropFirst(3).allSatisfy { !$0.isActive })
+            #expect(status.orderedSessions.dropFirst(3).prefix(5).map(\.sessionId) == ["ended-22", "ended-21", "ended-20", "ended-19", "ended-18"])
+
+            // 1. Collapsed default view: 3 active + 5 most recent ended = 8 visible rows + disclosure toggle.
+            let collapsedRoot = status.makePopoverContentView()
+            let collapsedViews = allViews(in: collapsedRoot)
+            let collapsedScroll = try #require(collapsedViews.compactMap { $0 as? NSScrollView }.first)
+            let collapsedDoc = try #require(collapsedScroll.documentView)
+            #expect(collapsedDoc.isFlipped)
+            #expect(collapsedScroll.frame.height > 0 && collapsedScroll.frame.height <= StatusItemController.maxSessionsListHeight)
+            #expect(collapsedRoot.frame.width <= StatusItemController.popoverWidth)
+
+            let collapsedRowButtons = allViews(in: collapsedDoc).compactMap { $0 as? NSButton }
+            #expect(collapsedRowButtons.count == 8)
+            #expect(collapsedRowButtons[0].title.hasPrefix("active-session-1"))
+            #expect(collapsedRowButtons[1].title.hasPrefix(longLabel))
+            #expect(collapsedRowButtons[2].title.hasPrefix("active-session-3"))
+            #expect(collapsedRowButtons[3].title.hasPrefix("ended-session-22"))
+
+            let showAllButton = try #require(
+                collapsedViews.compactMap { $0 as? NSButton }.first { $0.title == "Show all 22 ended" }
+            )
+            #expect(!isDescendant(showAllButton, of: collapsedScroll))
+
+            // Panic stop and Quit must sit outside the scroll view and stay reachable.
+            let collapsedPanic = try #require(
+                collapsedViews.compactMap { $0 as? NSButton }.first { $0.title.hasPrefix("Panic stop") }
+            )
+            let collapsedQuit = try #require(
+                collapsedViews.compactMap { $0 as? NSButton }.first { $0.title == "Quit" }
+            )
+            #expect(!isDescendant(collapsedPanic, of: collapsedScroll))
+            #expect(!isDescendant(collapsedQuit, of: collapsedScroll))
+
+            // 2. Toggle showAllEnded via disclosure button: all 25 rows appear inside bounded NSScrollView.
+            showAllButton.performClick(nil)
+            #expect(status.showAllEnded)
+            let expandedRoot = status.makePopoverContentView()
+            let expandedViews = allViews(in: expandedRoot)
+            let expandedScroll = try #require(expandedViews.compactMap { $0 as? NSScrollView }.first)
+            let expandedDoc = try #require(expandedScroll.documentView)
+            #expect(expandedDoc.isFlipped)
+            #expect(expandedScroll.frame.height <= StatusItemController.maxSessionsListHeight)
+            #expect(expandedDoc.frame.height > StatusItemController.maxSessionsListHeight)
+            #expect(expandedRoot.frame.width <= StatusItemController.popoverWidth)
+            #expect(expandedRoot.frame.height < 800, "total popover height must stay bounded even with 25 sessions")
+
+            let expandedRowButtons = allViews(in: expandedDoc).compactMap { $0 as? NSButton }
+            #expect(expandedRowButtons.count == 25)
+            #expect(expandedRowButtons.prefix(3).allSatisfy { $0.title.contains("  active  ") })
+            #expect(expandedRowButtons.dropFirst(3).allSatisfy { !$0.title.contains("  active  ") })
+
+            let expectedLines = status.visibleSessions.map(StatusItemController.sessionLine)
+            for (button, expectedLine) in zip(expandedRowButtons, expectedLines) {
+                #expect(button.lineBreakMode == .byTruncatingMiddle)
+                #expect(button.usesSingleLineMode)
+                #expect(button.toolTip == expectedLine)
+                #expect(button.frame.width <= StatusItemController.popoverWidth)
+            }
+
+            let hideOlderButton = try #require(
+                expandedViews.compactMap { $0 as? NSButton }.first { $0.title == "Hide older ended" }
+            )
+            #expect(!isDescendant(hideOlderButton, of: expandedScroll))
+
+            let expandedPanic = try #require(
+                expandedViews.compactMap { $0 as? NSButton }.first { $0.title.hasPrefix("Panic stop") }
+            )
+            let expandedQuit = try #require(
+                expandedViews.compactMap { $0 as? NSButton }.first { $0.title == "Quit" }
+            )
+            #expect(!isDescendant(expandedPanic, of: expandedScroll))
+            #expect(!isDescendant(expandedQuit, of: expandedScroll))
+
+            // Verify top-to-bottom stack placement: Panic stop above scroll view, Quit below it.
+            let rootStack = try #require(expandedRoot as? NSStackView)
+            let scrollIdx = try #require(rootStack.arrangedSubviews.firstIndex { $0 === expandedScroll })
+            let panicIdx = try #require(rootStack.arrangedSubviews.firstIndex { $0 === expandedPanic })
+            let quitIdx = try #require(rootStack.arrangedSubviews.firstIndex { isDescendant(expandedQuit, of: $0) || $0 === expandedQuit })
+            #expect(panicIdx < scrollIdx && scrollIdx < quitIdx)
+
+            // 3. Selection stays intact across expanded and collapsed states.
+            status.select(sessionId: "ended-1")
+            #expect(status.selected?.sessionId == "ended-1")
+            hideOlderButton.performClick(nil)
+            #expect(!status.showAllEnded)
+            #expect(status.selected?.sessionId == "ended-1")
+            status.select(sessionId: "active-2")
+            #expect(status.selected?.sessionId == "active-2")
+        }
+    }
+
+    @Test func popoverClampsScrollHeightToContentAndOmitsDisclosureWhenFewEndedSessions() async throws {
+        let entries = [
+            sessionJSON(id: "active-1", label: "active-only", state: "active", createdAtMs: 1, lastActivityMs: 20),
+            sessionJSON(id: "ended-1", label: "ended-one", state: "ended", createdAtMs: 1, lastActivityMs: 10),
+        ]
+        let psArray = "[\(entries.joined(separator: ","))]"
+
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path) { request in
+                if request["method"] as? String == "ps" { return ok(request, psArray) }
+                return answerLikeTheDaemon(request)
+            }
+            defer { daemon.stop() }
+
+            let status = StatusItemController(
+                client: client(path),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer }
+            )
+            await status.monitor.refresh()
+            let root = status.makePopoverContentView()
+            let views = allViews(in: root)
+            let scroll = try #require(views.compactMap { $0 as? NSScrollView }.first)
+            #expect(scroll.frame.height > 0 && scroll.frame.height < StatusItemController.maxSessionsListHeight)
+            let disclosure = views.compactMap { $0 as? NSButton }.first { $0.title.contains("ended") && ($0.title.hasPrefix("Show all") || $0.title.hasPrefix("Hide older")) }
+            #expect(disclosure == nil)
+        }
+    }
 }

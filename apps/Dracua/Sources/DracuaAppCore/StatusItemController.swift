@@ -159,8 +159,13 @@ public enum BadgeState: Equatable, Sendable {
     public let overlay = OverlayController()
     public let peekIn = PeekInController()
     public private(set) var selectedSessionId: String?
+    public private(set) var showAllEnded = false
     /// Why the app's own daemon is not running. It is shown only while no daemon answers.
     public var hostProblem: String? { didSet { changed() } }
+
+    public static let popoverWidth: CGFloat = 360
+    public static let maxSessionsListHeight: CGFloat = 240
+    public static let defaultEndedLimit = 5
 
     private var item: NSStatusItem?
     private let popover = Lazy { NSPopover() }
@@ -191,12 +196,47 @@ public enum BadgeState: Equatable, Sendable {
         }
     }
 
-    /// The chosen session, or the first one when the choice has gone.
-    public var selected: SessionSummary? { monitor.sessions.first { $0.sessionId == selectedSessionId } ?? monitor.sessions.first }
+    /// Active sessions first, followed by inactive sessions ordered from most recent to oldest.
+    public var orderedSessions: [SessionSummary] {
+        let indexed = monitor.sessions.enumerated()
+        let active = indexed.filter { $0.element.isActive }.map(\.element)
+        let inactive = indexed
+            .filter { !$0.element.isActive }
+            .sorted { lhs, rhs in
+                if lhs.element.lastActivityMs != rhs.element.lastActivityMs {
+                    return lhs.element.lastActivityMs > rhs.element.lastActivityMs
+                }
+                if lhs.element.createdAtMs != rhs.element.createdAtMs {
+                    return lhs.element.createdAtMs > rhs.element.createdAtMs
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        return active + inactive
+    }
+
+    /// Sessions shown in the popover: all active sessions plus either all or the most recent `defaultEndedLimit` inactive sessions.
+    public var visibleSessions: [SessionSummary] {
+        let ordered = orderedSessions
+        let active = ordered.filter(\.isActive)
+        let inactive = ordered.filter { !$0.isActive }
+        let shownInactive = showAllEnded ? inactive : Array(inactive.prefix(Self.defaultEndedLimit))
+        return active + shownInactive
+    }
+
+    /// The chosen session, or the first ordered one when the choice has gone.
+    public var selected: SessionSummary? {
+        monitor.sessions.first { $0.sessionId == selectedSessionId } ?? orderedSessions.first
+    }
 
     public func select(sessionId: String) {
         guard monitor.sessions.contains(where: { $0.sessionId == sessionId }) else { return }
         selectedSessionId = sessionId
+        changed()
+    }
+
+    public func toggleShowAllEnded() {
+        showAllEnded.toggle()
         changed()
     }
 
@@ -246,22 +286,31 @@ public enum BadgeState: Equatable, Sendable {
     }
 
     private var summary: [String] {
-        [healthText, panic.text, selected?.sessionId ?? ""] + monitor.sessions.map(Self.sessionLine) + permissionLines + schedules.lines
+        [healthText, panic.text, selected?.sessionId ?? "", showAllEnded ? "all" : "capped"]
+            + visibleSessions.map(Self.sessionLine)
+            + permissionLines
+            + schedules.lines
     }
 
-    private func draw() {
-        drawn = summary
+    /// Builds the popover view hierarchy without touching `NSStatusBar` or presenting a live window.
+    public func makePopoverContentView() -> NSView {
+        let innerWidth = Self.popoverWidth - 24
         var views: [NSView] = [textLine("Dracua", bold: true), textLine(healthText)]
         views.append(ActionButton("Panic stop  \(panic.shortcutActive ? GlobalPanicController.shortcutText : "")") { [weak self] in Task { await self?.panic.panic() } })
         if panic.phase != .ready {
             views += [textLine(panic.text), ActionButton("Clear") { [weak self] in self?.panic.acknowledge() }]
         }
         views.append(textLine("Sessions", bold: true))
-        views += monitor.sessions.isEmpty ? [textLine("No sessions")] : monitor.sessions.map { s in
-            let button = ActionButton(Self.sessionLine(s)) { [weak self] in self?.select(sessionId: s.sessionId) }
-            button.setButtonType(.radio)
-            button.state = s.sessionId == selected?.sessionId ? .on : .off
-            return button
+        let shown = visibleSessions
+        let inactiveCount = monitor.sessions.filter { !$0.isActive }.count
+        if shown.isEmpty {
+            views.append(textLine("No sessions"))
+        } else {
+            views.append(makeSessionsScrollView(sessions: shown, innerWidth: innerWidth))
+            if inactiveCount > Self.defaultEndedLimit {
+                let title = showAllEnded ? "Hide older ended" : "Show all \(inactiveCount) ended"
+                views.append(ActionButton(title) { [weak self] in self?.toggleShowAllEnded() })
+            }
         }
         if let session = selected {
             views.append(ActionButton("Limits…") { [weak self] in self?.allowlist.show(session: session, missingApps: self?.permissions.report?.authorizedTargetsMissing) })
@@ -272,10 +321,80 @@ public enum BadgeState: Equatable, Sendable {
         views += schedules.lines.map { textLine($0) }
         views.append(textLine(Self.missingNote))
         views.append(row([ActionButton("Replay…") { [weak self] in self?.replay.chooseAndShow() }, ActionButton("Quit") { NSApp.terminate(nil) }]))
+        let root = column(views, width: Self.popoverWidth)
+        root.layoutSubtreeIfNeeded()
+        root.frame = NSRect(origin: .zero, size: root.fittingSize)
+        root.layoutSubtreeIfNeeded()
+        return root
+    }
+
+    private func makeSessionsScrollView(sessions: [SessionSummary], innerWidth: CGFloat) -> NSScrollView {
+        let rowWidth = innerWidth - 16
+        let rowButtons: [NSView] = sessions.map { s in
+            let line = Self.sessionLine(s)
+            let button = ActionButton(line) { [weak self] in self?.select(sessionId: s.sessionId) }
+            button.setButtonType(.radio)
+            button.state = s.sessionId == selected?.sessionId ? .on : .off
+            button.lineBreakMode = .byTruncatingMiddle
+            button.usesSingleLineMode = true
+            button.toolTip = line
+            button.translatesAutoresizingMaskIntoConstraints = false
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            button.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+            return button
+        }
+
+        let rowsStack = NSStackView(views: rowButtons)
+        rowsStack.orientation = .vertical
+        rowsStack.alignment = .leading
+        rowsStack.spacing = 6
+        rowsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let documentView = FlippedDocumentView(frame: .zero)
+        documentView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.addSubview(rowsStack)
+        NSLayoutConstraint.activate([
+            rowsStack.topAnchor.constraint(equalTo: documentView.topAnchor),
+            rowsStack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
+            rowsStack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor),
+            rowsStack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
+            documentView.widthAnchor.constraint(equalToConstant: rowWidth),
+        ])
+        documentView.layoutSubtreeIfNeeded()
+        let contentHeight = max(documentView.fittingSize.height, rowsStack.fittingSize.height)
+        documentView.translatesAutoresizingMaskIntoConstraints = true
+        documentView.frame = NSRect(x: 0, y: 0, width: rowWidth, height: contentHeight)
+        documentView.layoutSubtreeIfNeeded()
+
+        let clampedHeight = min(contentHeight, Self.maxSessionsListHeight)
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: innerWidth, height: clampedHeight))
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = contentHeight > Self.maxSessionsListHeight
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.documentView = documentView
+        documentView.scroll(.zero)
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            scrollView.widthAnchor.constraint(equalToConstant: innerWidth),
+            scrollView.heightAnchor.constraint(equalToConstant: clampedHeight),
+        ])
+        return scrollView
+    }
+
+    private func draw() {
+        drawn = summary
         let holder = NSViewController()
-        holder.view = column(views)
+        holder.view = makePopoverContentView()
         popover.value.contentViewController = holder
     }
+}
+
+/// Top-to-bottom document container for the bounded sessions `NSScrollView`.
+@MainActor private final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 /// Builds its value on first use, so creating a controller in a test makes no window.

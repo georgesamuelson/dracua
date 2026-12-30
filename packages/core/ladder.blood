@@ -377,6 +377,36 @@ priv fn evidence_from(
     }
 }
 
+/// Structured diff emitted when a background accessibility press spawns a new window in the same app.
+@derive(Eq, Show, std.Json)
+priv struct SpawnedWindowDiff {
+    added: u64
+    removed: u64
+    updated: u64
+    spawned_window_id: u64
+    spawned_window_title: str
+}
+
+/// Finds the lowest-ID newly spawned window belonging to the same process and bundle as `origin`.
+priv fn find_spawned_window(
+    windows: Vec<WindowMeta>,
+    origin: WindowMeta,
+    pre_window_ids: Vec<u64>
+) -> Option<WindowMeta> {
+    let picked: Option<WindowMeta> = .None
+    for nw in windows {
+        let already_known = nw.window_id == origin.window_id || pre_window_ids.contains(nw.window_id)
+        if !already_known && nw.pid == origin.pid && nw.app_bundle_id == origin.app_bundle_id {
+            if picked is .Some(best) {
+                if nw.window_id < best.window_id { picked = .Some(nw.clone()) }
+            } else {
+                picked = .Some(nw.clone())
+            }
+        }
+    }
+    picked
+}
+
 /// What a step works against. `bound` moves forward only when the driver's own confirmed step was read back.
 priv struct StepScope {
     bound: ViewBinding
@@ -681,6 +711,16 @@ priv fn run_step_inner(
     }
 
     let base_read = page_before ?? before
+    let watch_spawned_window = rung == .Accessibility && semantic.is_some()
+        && !sets_value(step.op) && step.op != .SetWindowFrame
+    let pre_window_ids: Vec<u64> = []
+    if watch_spawned_window {
+        for w in Windows.list_windows() {
+            if w.pid == window.pid && w.app_bundle_id == window.app_bundle_id {
+                pre_window_ids.push(w.window_id)
+            }
+        }
+    }
     let front = Windows.frontmost_pid()
     let sent_at = Ticker.now()
     ctx.record_action(sent_at.mono_ms)
@@ -767,6 +807,7 @@ priv fn run_step_inner(
     let last_verdict: PredicateVerdict = .Satisfied
     let last: Option<TreeRead> = .None
     let seen = Observation { changed: false, trustworthy: false }
+    let spawned_window: Option<WindowMeta> = .None
     let done_reading = false
     let budget_exceeded = false
     if scope.deadline_mono_ms is .Some(cap) {
@@ -836,6 +877,11 @@ priv fn run_step_inner(
                         done_reading = true
                     }
                 }
+                if !done_reading && watch_spawned_window && !has_expect && sent.delivered == .Delivered
+                    && !nothing_sent && !(seen.changed && seen.trustworthy)
+                {
+                    spawned_window = find_spawned_window(Windows.list_windows(), window, pre_window_ids)
+                }
                 if !done_reading && has_expect {
                     last_verdict = evaluate_predicates(step.expect, t, live_after, target, ctx)
                     if last_verdict == .Satisfied && seen.changed && seen.trustworthy {
@@ -847,7 +893,7 @@ priv fn run_step_inner(
                     let timed_out = now_after >= readback_deadline && samples >= 2
                     let max_reads = samples >= 32
                     if satisfied_enough || timed_out || max_reads { done_reading = true }
-                } else if !done_reading && (samples >= 2 || (seen.changed && seen.trustworthy)) {
+                } else if !done_reading && (samples >= 2 || (seen.changed && seen.trustworthy) || spawned_window.is_some()) {
                     done_reading = true
                 }
             }
@@ -901,6 +947,30 @@ priv fn run_step_inner(
         if nothing_sent { run.warnings.push("The app reported an error, but the change was read back.") }
         run.outcome = .Confirmed
         return run
+    }
+    if spawned_window is .Some(nw) {
+        if watch_spawned_window && sent.delivered == .Delivered && !nothing_sent
+            && !interfered && !budget_exceeded && !has_expect
+        {
+            let diff_json = std.json.encode(SpawnedWindowDiff {
+                added: 0
+                removed: 0
+                updated: 0
+                spawned_window_id: nw.window_id
+                spawned_window_title: ctx.redact(nw.window_title)
+            })
+            run.outcome = .Confirmed
+            run.evidence = Evidence {
+                kind: .WindowGeometry
+                trustworthy: true
+                changed: true
+                checked_at_ms: .Some(Ticker.now().wall_ms)
+                stable_samples: .Some(samples)
+                surface_kind: .Some(surface)
+                diff: diff_json
+            }
+            return run
+        }
     }
     if nothing_sent {
         let code = sent.refusal ?? .UnsupportedAction
