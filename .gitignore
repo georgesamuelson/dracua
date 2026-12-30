@@ -18,6 +18,12 @@ node_modules/
 /dracua
 /Dracua.app/
 
+# Swift build output and app bundles
+apps/Dracua/.build/
+apps/Dracua/.swiftpm/
+apps/Dracua/Package.resolved
+*.app/
+
 # Gate and test output
 test-output/
 scratch/
