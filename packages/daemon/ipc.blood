@@ -1,0 +1,453 @@
+namespace dracua.daemon
+
+// Local-only Unix domain socket IPC server and client framing.
+// Never listens on TCP or any network interface. The socket file is created with owner-only
+// mode 0600, and every accepted peer is checked against the current effective UID.
+
+/// Owner-only permissions (0600) for the local Unix socket file.
+pub const SOCKET_MODE: u32 = 384
+
+/// Maximum newline-delimited JSON frame size (4 MiB).
+pub const MAX_IPC_FRAME_BYTES: u64 = 4_194_304
+
+/// One newline-delimited IPC request from a local client to the daemon.
+@derive(Eq, Show, std.Json)
+pub struct IpcRequest {
+    pub id: u64 = 1
+    pub method: str
+    @std.Json(omit_empty) pub session_label: Option<str> = .None
+    @std.Json(omit_empty) pub session_id: Option<str> = .None
+    @std.Json(omit_empty) pub caller_token: Option<str> = .None
+    @std.Json(omit_empty, raw) pub params: str = ""
+}
+
+/// One newline-delimited IPC response from the daemon to a local client.
+@derive(Eq, Show, std.Json)
+pub struct IpcResponse {
+    pub id: u64
+    pub ok: bool
+    @std.Json(omit_empty, raw) pub result: str = ""
+    @std.Json(omit_empty) pub error: Option<dracua.core.ErrorEnvelope> = .None
+    @std.Json(omit_empty) pub message: Option<str> = .None
+}
+
+/// Parameters for the `start` method.
+@derive(Eq, Show, std.Json)
+pub struct StartParams {
+    pub manifest: dracua.core.CapabilityManifest
+}
+
+/// Returned once when a session is created. The caller token is never shown again.
+@derive(Eq, Show, std.Json)
+pub struct StartResult {
+    pub session: SessionSummary
+    pub caller_token: str
+}
+
+/// Parameters for the `stop` method.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StopParams {
+    pub panic: bool = false
+}
+
+/// Result of a `stop` call.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StopResult {
+    pub stopped: bool
+    pub sessions: u64 = 0
+    pub tokens: u64 = 0
+    pub leases: u64 = 0
+}
+
+/// Parameters for the `inspect` method.
+@derive(Eq, Show, std.Json)
+pub struct InspectParams {
+    pub target: dracua.core.TargetSelector
+}
+
+/// Parameters for the `capture` method.
+@derive(Eq, Show, std.Json)
+pub struct CaptureParams {
+    pub target: dracua.core.TargetSelector
+    pub max_image_edge: u64 = 1280
+}
+
+/// Parameters for the `act` method.
+@derive(Eq, Show, std.Json)
+pub struct ActParams {
+    pub steps: Vec<dracua.core.ActionStep>
+    @std.Json(omit_empty) pub view_id: Option<str> = .None
+    @std.Json(omit_empty) pub capture_id: Option<str> = .None
+}
+
+/// Resolves the default local Unix socket path from `DRACUA_SOCKET`, `TMPDIR`, or `HOME`.
+pub fn default_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("DRACUA_SOCKET") is .Some(explicit) {
+        if !explicit.is_empty() { return explicit }
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(tmp) {
+        if !tmp.is_empty() {
+            let trimmed = if tmp.ends_with("/") { tmp[0..tmp.len() - 1].clone() } else { tmp.clone() }
+            return "$trimmed/dracua.sock"
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let trimmed = if home.ends_with("/") { home[0..home.len() - 1].clone() } else { home.clone() }
+            return "$trimmed/Library/Caches/dracua/dracua.sock"
+        }
+    }
+    "/tmp/dracua.sock"
+}
+
+/// Encodes one message as a single newline-terminated line.
+pub fn encode_frame(json: str) -> str {
+    "${json.replace("\r", " ").replace("\n", " ")}\n"
+}
+
+priv fn ok_resp(id: u64, result: str) -> IpcResponse {
+    IpcResponse { id: id, ok: true, result: result.clone() }
+}
+
+priv fn msg_err(id: u64, message: str) -> IpcResponse {
+    IpcResponse { id: id, ok: false, message: .Some(message.clone()) }
+}
+
+priv fn env_err(id: u64, envelope: dracua.core.ErrorEnvelope) -> IpcResponse {
+    IpcResponse { id: id, ok: false, error: .Some(envelope.clone()) }
+}
+
+priv fn resolve_session_id(
+    st: SessionStore,
+    req: IpcRequest
+) -> Result<str, dracua.core.ErrorEnvelope> {
+    if req.session_id is .Some(id) {
+        if !id.is_empty() { return .Ok(id.clone()) }
+    }
+    if req.session_label is .Some(label) {
+        if st.find_by_label(label) is .Some(id) { return .Ok(id) }
+        return .Err(dracua.core.refusal_envelope(.UnknownSession, .Policy, label))
+    }
+    .Err(dracua.core.refusal_envelope(.UnknownSession, .Policy, ""))
+}
+
+priv fn open_error_message(e: OpenError) -> str {
+    match e {
+        .BadManifest { field } => "invalid manifest field: $field",
+        .MissingCallerToken => "missing caller token",
+        .LabelInUse => "session label is already active",
+    }
+}
+
+/// Handles one newline-delimited JSON IPC request against `st`.
+/// Never allows RPC callers to self-grant foreground or destructive approval.
+pub fn dispatch_ipc(
+    mut st: SessionStore,
+    line: str
+) -> IpcResponse needs {
+    std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    if line.len() > MAX_IPC_FRAME_BYTES {
+        return msg_err(0, "IPC frame exceeds maximum size")
+    }
+    let .Ok(req) = try std.json.decode<IpcRequest>(line) else {
+        return msg_err(0, "invalid IPC request JSON")
+    }
+    let id = req.id
+    let m = req.method.clone()
+
+    // Hard security barrier: no RPC caller may self-grant foreground or destructive approval.
+    if m == "grant_foreground" || m == "grant_foreground_once" {
+        return env_err(id, dracua.core.refusal_envelope(.ForegroundGrantRequired, .Policy, req.session_label ?? ""))
+    }
+    if m == "grant_destructive" || m == "grant_destructive_once" {
+        return env_err(
+            id, dracua.core.refusal_envelope(.DestructiveConfirmationRequired, .Policy, req.session_label ?? "")
+        )
+    }
+
+    if m == "ping" {
+        return ok_resp(id, "{\"protocol\":${protocol()},\"status\":\"ok\"}")
+    }
+    if m == "shutdown" {
+        return ok_resp(id, "{\"shutdown\":true}")
+    }
+    if m == "ps" {
+        let lines = handle_ps(mut st)
+        return ok_resp(id, std.json.encode(lines))
+    }
+    if m == "start" {
+        let .Ok(params) = try std.json.decode<StartParams>(req.params) else {
+            return msg_err(id, "invalid start parameters")
+        }
+        let .Ok(rand_bytes) = try std.sys.Random.bytes(32) else {
+            return msg_err(id, "could not generate caller token")
+        }
+        let token = std.enc.hex_str(rand_bytes)
+        return match st.create_session(params.manifest, token) {
+            .Ok(summary) => ok_resp(id, std.json.encode(StartResult { session: summary, caller_token: token })),
+            .Err(err) => msg_err(id, open_error_message(err)),
+        }
+    }
+    if m == "stop" {
+        let panic = if req.params.is_empty() {
+            false
+        } else {
+            let .Ok(p) = try std.json.decode<StopParams>(req.params) else {
+                return msg_err(id, "invalid stop parameters")
+            }
+            p.panic
+        }
+        if panic {
+            let report = st.panic_stop()
+            let res = StopResult {
+                stopped: true, sessions: report.sessions, tokens: report.tokens, leases: report.leases
+            }
+            return ok_resp(id, std.json.encode(res))
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let token = req.caller_token ?? ""
+        return match st.end_session(sid, token) {
+            .Ok(()) => ok_resp(id, std.json.encode(StopResult { stopped: true, sessions: 1 })),
+            .Err(code) => env_err(
+                id,
+                dracua.core.ErrorEnvelope {
+                    session_id: .Some(sid), ..dracua.core.refusal_envelope(code, .Policy, "")
+                }
+            ),
+        }
+    }
+    if m == "inspect" {
+        let .Ok(params) = try std.json.decode<InspectParams>(req.params) else {
+            return msg_err(id, "invalid inspect parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_inspect(
+            mut st, sid, req.caller_token ?? "", params.target, dracua.core.SnapshotOptions {}
+        ) {
+            .Ok(view) => ok_resp(id, std.json.encode(view)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "capture" {
+        let .Ok(params) = try std.json.decode<CaptureParams>(req.params) else {
+            return msg_err(id, "invalid capture parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_capture(mut st, sid, req.caller_token ?? "", params.target, params.max_image_edge) {
+            .Ok(info) => ok_resp(id, std.json.encode(info)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "act" {
+        let .Ok(params) = try std.json.decode<ActParams>(req.params) else {
+            return msg_err(id, "invalid act parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let call = dracua.core.ActionCall {
+            steps: params.steps, view_id: params.view_id, capture_id: params.capture_id
+        }
+        return match handle_act(mut st, sid, req.caller_token ?? "", call) {
+            .Ok(ans) => ok_resp(id, std.json.encode(ans)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    msg_err(id, "unknown daemon method")
+}
+
+/// Reads one newline-terminated UTF-8 frame from `fd`, preserving any trailing bytes in `pending`
+/// for the next call.
+pub fn read_frame_buffered(
+    fd: std.os.Fd,
+    mut pending: std.bytes.Bytes
+) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    while true {
+        let cur = pending.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..cur.len() {
+            if cur[i] == '\n' {
+                nl = .Some(i)
+                break
+            }
+        }
+        if nl is .Some(pos) {
+            let end = if pos > 0 && cur[pos - 1] == '\r' { pos - 1 } else { pos }
+            let out = std.bytes.Bytes.with_capacity(end)
+            out.push_bytes(cur[0..end])
+            let rest = std.bytes.Bytes.with_capacity(cur.len() - pos - 1)
+            rest.push_bytes(cur[pos + 1..cur.len()])
+            pending = rest
+            return .Some(out.to_str()?)
+        }
+        if cur.len() > MAX_IPC_FRAME_BYTES {
+            let out = pending.to_str()?
+            pending = std.bytes.Bytes.new()
+            return .Some(out)
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_some(fd, mut chunk)?
+        if n == 0 {
+            if pending.len() == 0 { return .None }
+            let out = pending.to_str()?
+            pending = std.bytes.Bytes.new()
+            return .Some(out)
+        }
+        pending.push_bytes(chunk.view_of())
+    }
+    .None
+}
+
+/// Reads one newline-terminated UTF-8 frame from `fd`, up to `MAX_IPC_FRAME_BYTES`.
+pub fn read_frame(fd: std.os.Fd) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pending = std.bytes.Bytes.new()
+    read_frame_buffered(fd, mut pending)?
+}
+
+/// Writes one newline-terminated frame to `fd`.
+pub fn write_frame(fd: std.os.Fd, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let framed = encode_frame(json)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(framed))?
+}
+
+priv fn close_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Serves one connected local Unix stream until EOF or a `shutdown` request. Returns `true` if
+/// the client requested daemon shutdown.
+pub fn serve_connection(
+    mut st: SessionStore,
+    move fd: std.os.Fd
+) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    let should_stop = false
+    let pending = std.bytes.Bytes.new()
+    while true {
+        let maybe_line = try { read_frame_buffered(fd, mut pending)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { break }
+        }
+        let .Some(line) = maybe_line else { break }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let resp = dispatch_ipc(mut st, trimmed)
+        let is_shutdown = match try std.json.decode<IpcRequest>(trimmed) {
+            .Ok(req) => req.method == "shutdown",
+            .Err(_) => false,
+        }
+        try { write_frame(fd, std.json.encode(resp))? } catch { std.sys.IoError { .. } => { break } }
+        if is_shutdown {
+            should_stop = true
+            break
+        }
+    }
+    let _ = close_quiet(move fd)
+    should_stop
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let idx: Option<u64> = .None
+    for i in 0..path.len() { if path.byte(i) == '/' { idx = .Some(i) } }
+    let .Some(slash) = idx else { return .None }
+    if slash == 0 { return .None }
+    .Some(path[0..slash].clone())
+}
+
+/// Binds a local-only Unix domain socket at `path` with mode `0600` (owner-only), verifies peer
+/// UIDs on every accepted connection, and serves requests until a `shutdown` message arrives.
+pub fn serve_unix_socket(
+    mut st: SessionStore,
+    path: str
+) needs {
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    if parent_dir(path) is .Some(dir) {
+        if !(try std.sys.Fs.exists(dir)).unwrap_or(false) {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    if (try std.sys.Fs.exists(path)).unwrap_or(false) {
+        let _ = remove_quiet(path)
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 16, SOCKET_MODE)?
+    let expected_uid = std.os.current_euid()
+    while true {
+        let conn = match try std.sys.Unix.accept(listener) {
+            .Ok(c) => move c,
+            .Err(_) => { break }
+        }
+        let allowed = match expected_uid {
+            .Some(uid) => match try std.sys.Unix.peer(conn) {
+                .Ok(p) => p.uid() == uid,
+                .Err(_) => false,
+            },
+            .None => true,
+        }
+        if !allowed {
+            let _ = close_quiet(move conn)
+            continue
+        }
+        if serve_connection(mut st, move conn) { break }
+    }
+    let _ = close_quiet(move listener)
+    let _ = remove_quiet(path)
+}
+
+/// Sends one IPC request to a running local daemon over its Unix domain socket and decodes the reply.
+pub fn ipc_call(
+    socket_path: str,
+    req: IpcRequest
+) -> Result<IpcResponse, str> needs { std.sys.Unix, std.sys.Fs } {
+    let conn = match try std.sys.Unix.connect(socket_path) {
+        .Ok(c) => move c,
+        .Err(_) => { return .Err("daemon is not running at $socket_path") }
+    }
+    if (try write_frame(conn, std.json.encode(req))).is_err() {
+        let _ = close_quiet(move conn)
+        return .Err("failed to write request to daemon at $socket_path")
+    }
+    let reply = try { read_frame(conn)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            let _ = close_quiet(move conn)
+            return .Err("failed to read response from daemon at $socket_path")
+        }
+    }
+    let _ = close_quiet(move conn)
+    let .Some(line) = reply else { return .Err("daemon closed the connection without a response") }
+    let .Ok(resp) = try std.json.decode<IpcResponse>(line) else {
+        return .Err("daemon returned malformed JSON")
+    }
+    .Ok(resp)
+}

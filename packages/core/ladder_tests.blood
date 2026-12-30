@@ -496,6 +496,48 @@ test "a destructive press is refused without confirmation, confirmed once with a
     }
 }
 
+test "sending Return or Enter while a destructive button is focused requires destructive confirmation" {
+    let allow_del = CapabilityManifest { allow_destructive: true, ..fake_manifest("qa") }
+    for key_name in ["Return", "Enter", "return"] {
+        let w = world_with([FakeStep { effect: .RemoveElement { element_id: 2 } }])
+        w.tree.focus_element_id = .Some(4)
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry()
+            let ctx = context_for(allow_del)
+            let view = look(mut r, ctx)
+            let step = ActionStep { op: .Key, key: .Some(key_name.clone()) }
+            let refused = execute_step(mut r, mut ctx, view, step.clone())
+            assert_honest(refused)
+            assert refused.outcome == .Refused
+            assert refused.refusal_code == .Some(.DestructiveConfirmationRequired)
+            assert FakeDesktop.load().sent.is_empty()
+
+            let now = FakeDesktop.load().now.wall_ms
+            let scope = destructive_scope(.Key, FAKE_WINDOW, .Some(4))
+            let confirm = r.issue_grant("s1", .Destructive, scope, true, now + 10_000)
+            let fresh = look(mut r, ctx)
+            let confirmed = execute_step(
+                mut r, mut ctx, fresh, ActionStep { confirm_token: .Some(confirm), ..step }
+            )
+            assert_honest(confirmed)
+            assert confirmed.outcome == .Confirmed
+            assert FakeDesktop.load().sent.len() == 1
+        }
+    }
+
+    // Focusing a non-destructive element does not trigger the destructive guard on Return.
+    let safe_w = world_with([FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }])
+    safe_w.tree.focus_element_id = .Some(1)
+    provide { FakeDesktop.Memory(safe_w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let ok = execute_step(mut r, mut ctx, view, ActionStep { op: .Key, key: .Some("Return") })
+        assert_honest(ok)
+        assert ok.outcome == .Confirmed
+    }
+}
+
 test "a batch counts every step against the limits, and a refused one keeps its view" {
     provide { FakeDesktop.Memory(world_with([check_wrap()])), FakePlatform } {
         let r = registry()
@@ -521,7 +563,7 @@ test "another session cannot spend a view, and an old view has expired" {
         let other = SessionContext { session_id: "s2", ..context() }
         let .Ok(view) = take_snapshot(mut r, ctx, the_window(), SnapshotOptions {}) else { fail std.NotFound {} }
         let id: Option<str> = .Some(view.view_id.clone())
-        assert execute_step(mut r, mut other, id, on(.AxPress, 3)).refusal_code == .Some(.UnauthorizedCaller)
+        assert execute_step(mut r, mut other, id, on(.AxPress, 3)).refusal_code == .Some(.StaleViewId)
         let w = FakeDesktop.load()
         w.now = Now { wall_ms: view.expires_at_ms ?? 0, ..w.now }
         FakeDesktop.store(w)

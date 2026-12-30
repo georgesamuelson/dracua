@@ -177,13 +177,44 @@ priv fn touch(mut st: SessionStore, session_id: str) needs { std.sys.Clock } {
 /// Default lifetime for a one-shot foreground or destructive confirmation grant.
 pub const DEFAULT_GRANT_TTL_MS: u64 = 30_000
 
+/// Where a person confirmed a one-shot grant. Daemon RPC and MCP requests never construct this.
+@derive(Copy, Eq, Show)
+pub enum ApprovalSource { LocalTty, MenuBar, SystemDialog }
+
+/// Typed proof that a person approved a one-shot grant. Intentionally does not implement `std.Json` so
+/// it cannot be deserialized from an RPC or MCP request.
+@derive(Eq, Show)
+pub struct HumanApproval {
+    priv source: ApprovalSource
+    priv approved_by: str
+    priv approved_at_ms: u64
+}
+
+/// Records a person's approval. Returns `.None` when the approver identity is blank.
+pub fn HumanApproval.record(
+    source: ApprovalSource,
+    approved_by: str,
+    approved_at_ms: u64
+) -> Option<HumanApproval> {
+    if approved_by.trim().is_empty() { return .None }
+    .Some(HumanApproval { source: source, approved_by: approved_by.clone(), approved_at_ms: approved_at_ms })
+}
+
+pub fn HumanApproval.source(a: HumanApproval) -> ApprovalSource { a.source }
+
+pub fn HumanApproval.approved_by(a: HumanApproval) -> str { a.approved_by.clone() }
+
+pub fn HumanApproval.approved_at_ms(a: HumanApproval) -> u64 { a.approved_at_ms }
+
 /// Mints a single-use, expiring foreground grant for an active session. Only the human-facing side of the
-/// daemon calls this; agents never reach it.
+/// daemon calls this with a `HumanApproval` receipt; agents and RPC callers never reach it.
 pub fn SessionStore.grant_foreground_once(
     mut st: SessionStore,
     session_id: str,
-    ttl_ms: u64
+    ttl_ms: u64,
+    approval: HumanApproval
 ) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    if approval.approved_by.trim().is_empty() { return .Err(.ForegroundGrantRequired) }
     expire_idle(mut st)
     let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
     match s.state {
@@ -196,6 +227,7 @@ pub fn SessionStore.grant_foreground_once(
     let .Some(terms) = m.foreground_grant else { return .Err(.ForegroundGrantRequired) }
     if !terms.enabled || terms.max_actions == 0 { return .Err(.ForegroundGrantRequired) }
     let now = wall_ms()
+    if approval.approved_at_ms > now { return .Err(.ForegroundGrantRequired) }
     let expires = now.saturating_add(ttl_ms)
     if terms.expires_at_ms is .Some(until) {
         if now >= until { return .Err(.ForegroundGrantExpired) }
@@ -204,13 +236,16 @@ pub fn SessionStore.grant_foreground_once(
     .Ok(st.tokens.issue_grant(session_id, .Foreground, "", true, expires))
 }
 
-/// Mints a single-use, expiring confirmation grant for one destructive action scope.
+/// Mints a single-use, expiring confirmation grant for one destructive action scope, requiring a
+/// `HumanApproval` receipt from a local human-facing surface.
 pub fn SessionStore.grant_destructive_once(
     mut st: SessionStore,
     session_id: str,
     scope: str,
-    ttl_ms: u64
+    ttl_ms: u64,
+    approval: HumanApproval
 ) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    if approval.approved_by.trim().is_empty() { return .Err(.DestructiveConfirmationRequired) }
     expire_idle(mut st)
     let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
     match s.state {
@@ -221,7 +256,9 @@ pub fn SessionStore.grant_destructive_once(
     if !s.context.manifest.allow_destructive || scope.is_empty() {
         return .Err(.DestructiveConfirmationRequired)
     }
-    let expires = wall_ms().saturating_add(ttl_ms)
+    let now = wall_ms()
+    if approval.approved_at_ms > now { return .Err(.DestructiveConfirmationRequired) }
+    let expires = now.saturating_add(ttl_ms)
     .Ok(st.tokens.issue_grant(session_id, .Destructive, scope, true, expires))
 }
 

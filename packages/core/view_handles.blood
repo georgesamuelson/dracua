@@ -195,6 +195,7 @@ pub fn TokenRegistry.issue_capture(
 }
 
 /// Reads a view without spending it, for the policy check that runs first.
+/// Another session's handle returns `StaleViewId` so callers cannot probe handle existence.
 pub fn TokenRegistry.peek_view(
     r: TokenRegistry,
     view_id: str,
@@ -202,7 +203,7 @@ pub fn TokenRegistry.peek_view(
     now_ms: u64
 ) -> Result<ViewBinding, RefusalCode> {
     let .Some(found) = r.views.get_cloned_str(view_id) else { return .Err(.StaleViewId) }
-    if found.session_id != session_id { return .Err(.UnauthorizedCaller) }
+    if found.session_id != session_id { return .Err(.StaleViewId) }
     if now_ms >= found.expires_at_ms { return .Err(.StaleViewId) }
     .Ok(found)
 }
@@ -221,6 +222,7 @@ pub fn TokenRegistry.take_view(
 }
 
 /// Reads a capture without spending it.
+/// Another session's handle returns `StaleCaptureId` so callers cannot probe handle existence.
 pub fn TokenRegistry.peek_capture(
     r: TokenRegistry,
     capture_id: str,
@@ -228,7 +230,7 @@ pub fn TokenRegistry.peek_capture(
     now_ms: u64
 ) -> Result<CaptureBinding, RefusalCode> {
     let .Some(found) = r.captures.get_cloned_str(capture_id) else { return .Err(.StaleCaptureId) }
-    if found.session_id != session_id { return .Err(.UnauthorizedCaller) }
+    if found.session_id != session_id { return .Err(.StaleCaptureId) }
     if now_ms >= found.expires_at_ms { return .Err(.StaleCaptureId) }
     .Ok(found)
 }
