@@ -308,7 +308,35 @@ code {
   border-top: 1px solid var(--ivory-faint);
   border-bottom: 1px solid var(--ivory-faint);
   background-color: rgba(17, 15, 19, 0.78);
-  margin-bottom: 0.95rem;
+  margin-bottom: 0.45rem;
+}
+
+.telemetry-status-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+  margin: 0 0 0.95rem;
+  padding: 0.42rem 0.68rem;
+  border-left: 2px solid var(--ivory-line);
+  background-color: rgba(17, 15, 19, 0.55);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  line-height: 1.45;
+  color: var(--ivory-dim);
+}
+
+.status-tag {
+  display: inline-block;
+  padding: 0.08rem 0.42rem;
+  border: 1px solid var(--ivory-faint);
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-obsidian);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ivory-soft);
 }
 
 .telemetry-cell {
@@ -461,7 +489,7 @@ code {
   border-bottom: 1px solid var(--ivory-faint);
   overflow: hidden;
   user-select: none;
-  touch-action: none;
+  touch-action: pan-y;
 }
 
 #desktop-3d-canvas {
@@ -652,6 +680,13 @@ code {
   box-shadow: 0 0 16px rgba(224, 38, 63, 0.38);
 }
 
+.modifier-note {
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  color: var(--ivory-dim);
+  flex-basis: 100%;
+}
+
 /* Live Telemetry HUD Grid */
 .hud-readout-grid {
   display: grid;
@@ -774,9 +809,37 @@ code {
 .wire-summary-left,
 .wire-summary-right {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.45rem 0.5rem;
   min-width: 0;
+}
+
+.wire-source-pill {
+  padding: 0.12rem 0.46rem;
+  border-radius: var(--radius-xs);
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.wire-source-canonical {
+  border: 1px solid var(--ivory-line);
+  background-color: rgba(244, 233, 212, 0.1);
+  color: var(--ivory);
+}
+
+.wire-source-illustrative {
+  border: 1px solid var(--crimson-line);
+  background-color: rgba(212, 8, 40, 0.14);
+  color: var(--ivory-soft);
+}
+
+.wire-source-error {
+  border: 1px solid var(--crimson);
+  background-color: rgba(212, 8, 40, 0.28);
+  color: var(--ivory);
 }
 
 .wire-caret {

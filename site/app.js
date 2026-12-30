@@ -16,34 +16,6 @@ const PALETTE = {
   crimsonGlow: 'rgba(224, 38, 63, 0.42)',
 };
 
-const FALLBACK_OUTCOMES = {
-  confirmed: {
-    exit_code: 0,
-    summary: 'Rung 1 AXPress threaded behind your active window into TextEdit and confirmed via a fresh AX diff.',
-    view_lifecycle: {
-      consumed_view_id: 'v1.fqa001.1.4821',
-      token_state: 'spent atomically on dispatch',
-      new_view_id: 'v1.fqa001.2.4821',
-      next_rule: 'Chain the next action with new_view_id; reusing v1.fqa001.1.4821 returns stale_view_id.',
-    },
-    payload: {
-      session_label: 'frontend-qa',
-      session_id: 'sess_01j9dracua0001',
-      outcome: 'confirmed',
-      rung_used: 'rung1_accessibility',
-      route: 'ax_action',
-      duration_ms: 21,
-      evidence: {
-        kind: 'ax_diff',
-        trustworthy: true,
-        changed: true,
-        fresh_view_id: 'v1.fqa001.2.4821',
-        surface_kind: 'native_appkit',
-      },
-    },
-  },
-};
-
 const SCENARIO_META = {
   confirmed: {
     buttonKey: 'confirmed',
@@ -84,8 +56,14 @@ const SCENARIO_META = {
   rung4_granted: {
     buttonKey: 'rung4_strike',
     targetId: 'canvas',
-    banner: 'Rung 4 · 1-Shot Grant spent for 1 strike, then crimson shield snapped closed -> confirmed (exit 0)',
-    badge: '1-SHOT SPENT · SHIELD LOCKED',
+    banner: 'Rung 4 · Opt-in session (background_only: false) spent its 1-shot grant on Opaque Canvas -> unverifiable (exit 4, restored_frontmost: false)',
+    badge: '1-SHOT SPENT · UNVERIFIABLE',
+  },
+  rung4_grant_consumed: {
+    buttonKey: 'rung4_strike',
+    targetId: 'user_shield',
+    banner: 'Rung 4 · Reused spent grant in opted-in session -> refused (foreground_grant_consumed, exit 2)',
+    badge: 'GRANT CONSUMED · REFUSED',
   },
   partial: {
     buttonKey: 'partial',
@@ -105,10 +83,12 @@ const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
 
 const appState = {
   fixtures: null,
+  fixturesState: 'loading',
+  fixturesError: '',
   activeKey: 'confirmed',
   rung2Mode: 'rung2_confirmed',
-  grantArmed: false,
-  grantJustSpent: false,
+  optInSession: false,
+  grantState: 'none',
   userEvents: 0,
   reducedMotion: reducedMotionQuery.matches,
   camera: {
@@ -634,7 +614,7 @@ function drawWindowCard(ctx, layer, cam, w, h, dpr, time, pulseT) {
     ctx.fillStyle = hitGlow > 0.1 ? PALETTE.ivory : PALETTE.ivoryMid;
     ctx.fillText(
       appState.activeKey === 'rung4_granted'
-        ? '1-SHOT SPENT -> CONFIRMED'
+        ? '1-SHOT SPENT -> UNVERIFIABLE'
         : appState.activeKey === 'unverifiable'
           ? 'NO READBACK -> UNVERIFIABLE'
           : 'NO AX TREE · POINTER-ONLY',
@@ -651,7 +631,8 @@ function drawWindowCard(ctx, layer, cam, w, h, dpr, time, pulseT) {
 }
 
 function drawUserShield(ctx, pos, layer, cam, w, h, time) {
-  const shieldOpen = appState.grantArmed;
+  const shieldOpen = appState.optInSession && appState.grantState === 'armed';
+  const optInConsumed = appState.optInSession && appState.grantState === 'consumed';
   const ripple = appState.anim.shieldRipple;
   const snapFlash = appState.anim.shieldCloseFlash;
   const pad = shieldOpen ? 20 : 10;
@@ -678,10 +659,10 @@ function drawUserShield(ctx, pos, layer, cam, w, h, time) {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    ctx.font = '700 9px ui-monospace, Menlo, monospace';
+    ctx.font = '700 8.8px ui-monospace, Menlo, monospace';
     ctx.fillStyle = PALETTE.crimsonLit;
     ctx.textAlign = 'center';
-    ctx.fillText('1-SHOT GRANT ARMED · OPEN FOR 1 STRIKE', (sTL.x + sTR.x) / 2, sTL.y - 7);
+    ctx.fillText('OPT-IN (background_only: false) · 1-SHOT ARMED', (sTL.x + sTR.x) / 2, sTL.y - 7);
   } else {
     const baseAlpha = 0.34 + ripple * 0.55 + snapFlash * 0.45;
     ctx.beginPath();
@@ -721,12 +702,17 @@ function drawUserShield(ctx, pos, layer, cam, w, h, time) {
           ? PALETTE.crimsonLit
           : `rgba(224, 38, 63, ${labelPulse})`;
     ctx.textAlign = 'center';
-    const labelText =
-      ripple > 0.05
-        ? 'SHIELD HELD · REFUSED'
-        : snapFlash > 0.05
-          ? 'GRANT SPENT · SHIELD LOCKED'
-          : 'HARD WALL · background_only: true';
+    let labelText = 'HARD WALL · background_only: true';
+    if (optInConsumed) {
+      labelText =
+        ripple > 0.05
+          ? 'GRANT CONSUMED · REFUSED'
+          : snapFlash > 0.05
+            ? '1-SHOT SPENT · NEXT STRIKE REFUSED'
+            : 'OPT-IN (background_only: false) · GRANT CONSUMED';
+    } else if (ripple > 0.05) {
+      labelText = 'SHIELD HELD · background_only_violation';
+    }
     ctx.fillText(labelText, (sTL.x + sTR.x) / 2, sTL.y - 7);
   }
   ctx.restore();
@@ -781,7 +767,7 @@ function getArcPoints(scenarioKey, time) {
       behindUser: true,
     };
   }
-  if (scenarioKey === 'refused') {
+  if (scenarioKey === 'refused' || scenarioKey === 'rung4_grant_consumed') {
     const shieldPoint = { x: userPos.x - 36, y: userPos.y + 2, z: userPos.z + 18 };
     return {
       p0: start,
@@ -817,12 +803,13 @@ function drawBloodArc(ctx, cam, w, h, time, pulseT, pass) {
   if (pass === 'behind' && !arc.behindUser) return;
   if (pass === 'front' && arc.behindUser) return;
 
+  const isShieldRebound = key === 'refused' || key === 'rung4_grant_consumed';
   let progress = appState.reducedMotion ? 1 : clamp(pulseT * 1.45, 0, 1);
   if (key === 'user_interference') {
     progress = Math.min(progress, 0.56);
   } else if (key === 'partial') {
     progress = Math.min(progress, 0.84);
-  } else if (key === 'refused' && pulseT > 0.5) {
+  } else if (isShieldRebound && pulseT > 0.5) {
     const reboundT = clamp((pulseT - 0.5) / 0.5, 0, 1);
     progress = 1 - reboundT * 0.4;
   }
@@ -852,7 +839,7 @@ function drawBloodArc(ctx, cam, w, h, time, pulseT, pass) {
   ctx.setLineDash([]);
 
   // Smoothly traveling Blood signal packet along active steady-state arcs (no flashing)
-  if (!appState.reducedMotion && key !== 'user_interference' && key !== 'refused') {
+  if (!appState.reducedMotion && key !== 'user_interference' && !isShieldRebound) {
     const flowT = ((time * 0.55) % 1) * progress;
     const flowPt = project3D(cubicBezier3D(arc.p0, arc.p1, arc.p2, arc.p3, flowT), cam, w, h);
     const pGrad = ctx.createRadialGradient(flowPt.x, flowPt.y, 0.5, flowPt.x, flowPt.y, 9);
@@ -893,10 +880,11 @@ function drawArcBadgeOverlay(ctx, cam, w, h, time, pulseT) {
   if (!(pulseT > 0.4 || appState.reducedMotion)) return;
   const key = appState.anim.pulseScenario;
   const arc = getArcPoints(key, time);
+  const isShieldRebound = key === 'refused' || key === 'rung4_grant_consumed';
   let progress = appState.reducedMotion ? 1 : clamp(pulseT * 1.45, 0, 1);
   if (key === 'user_interference') progress = Math.min(progress, 0.56);
   else if (key === 'partial') progress = Math.min(progress, 0.84);
-  else if (key === 'refused' && pulseT > 0.5) {
+  else if (isShieldRebound && pulseT > 0.5) {
     progress = 1 - clamp((pulseT - 0.5) / 0.5, 0, 1) * 0.4;
   }
 
@@ -945,17 +933,93 @@ function getOutcomeEntry(key) {
   if (appState.fixtures && appState.fixtures.outcomes && appState.fixtures.outcomes[key]) {
     return appState.fixtures.outcomes[key];
   }
-  return FALLBACK_OUTCOMES.confirmed;
+  return null;
 }
 
 function updateHUD() {
   const key = appState.activeKey;
-  const entry = getOutcomeEntry(key);
-  const p = entry.payload;
   const meta = SCENARIO_META[key] || SCENARIO_META.confirmed;
 
-  document.getElementById('hud-rung').textContent = p.rung_used;
+  const bgText = !appState.optInSession
+    ? 'background_only: true'
+    : appState.grantState === 'armed'
+      ? 'background_only: false · 1-shot grant armed'
+      : 'background_only: false · grant consumed';
+  document.getElementById('hud-bg').textContent = bgText;
+
+  const wallPill = document.getElementById('wall-state-pill');
+  wallPill.textContent = !appState.optInSession
+    ? 'background_only: true'
+    : appState.grantState === 'armed'
+      ? 'background_only: false · 1 grant'
+      : 'background_only: false · 0 left';
+
+  const grantBtn = document.getElementById('grant-toggle-btn');
+  grantBtn.setAttribute('aria-pressed', String(appState.optInSession));
+  grantBtn.textContent = appState.optInSession
+    ? 'Return to Default Session (background_only: true)'
+    : 'Opt-In Session (background_only: false + 1-Shot Grant)';
+
+  const userEventsEl = document.getElementById('hud-user-events');
+  userEventsEl.textContent =
+    appState.userEvents === 0
+      ? '0 · untouched'
+      : `${appState.userEvents} · user won`;
+
+  document.querySelectorAll('.scenario-btn').forEach((btn) => {
+    const active = btn.dataset.scenario === meta.buttonKey;
+    btn.classList.toggle('is-active', active);
+  });
+
+  document.querySelectorAll('[data-rung2-mode]').forEach((chip) => {
+    chip.classList.toggle('is-selected', chip.dataset.rung2Mode === appState.rung2Mode);
+  });
+
   const outcomeEl = document.getElementById('hud-outcome');
+  const sourcePillEl = document.getElementById('wire-source-pill');
+  const sourceDetailEl = document.getElementById('wire-source-detail');
+
+  if (appState.fixturesState === 'error') {
+    const detail = appState.fixturesError || 'network error';
+    document.getElementById('hud-rung').textContent = 'unavailable';
+    outcomeEl.textContent = 'load_error';
+    outcomeEl.className = 'outcome-pill outcome-refused';
+    document.getElementById('hud-exit').textContent = '—';
+    document.getElementById('hud-summary').textContent =
+      `Unable to load static contract fixtures (${detail}). Serve site/ over HTTP to inspect schema-valid ActionResponse payloads.`;
+    document.getElementById('canvas-banner').textContent =
+      `Static contract fixtures failed to load (${detail}) — reload or serve site/ over HTTP`;
+    if (sourcePillEl) {
+      sourcePillEl.textContent = 'Load error';
+      sourcePillEl.className = 'wire-source-pill wire-source-error';
+    }
+    if (sourceDetailEl) {
+      sourceDetailEl.textContent = `Failed to load ./data/fixtures.json (${detail}).`;
+    }
+    document.getElementById('view-consumed').textContent = '—';
+    document.getElementById('view-state').textContent = 'unavailable';
+    document.getElementById('view-returned').textContent = '—';
+    document.getElementById('view-rule').textContent =
+      'Static fixtures could not be loaded; no simulated outcome is substituted.';
+    document.getElementById('wire-token-pill').textContent = 'fixtures unavailable';
+    document.getElementById('outcome-json').textContent =
+      `Unable to load local static fixtures (${detail}).`;
+    return;
+  }
+
+  const entry = getOutcomeEntry(key);
+  if (!entry) {
+    document.getElementById('hud-rung').textContent = 'loading...';
+    outcomeEl.textContent = 'loading';
+    outcomeEl.className = 'outcome-pill outcome-warn';
+    document.getElementById('hud-exit').textContent = '—';
+    document.getElementById('hud-summary').textContent =
+      'Loading static contract fixtures from ./data/fixtures.json...';
+    return;
+  }
+
+  const p = entry.payload;
+  document.getElementById('hud-rung').textContent = p.rung_used;
   outcomeEl.textContent = p.outcome;
   outcomeEl.className =
     p.outcome === 'confirmed'
@@ -965,29 +1029,22 @@ function updateHUD() {
         : 'outcome-pill outcome-warn';
 
   document.getElementById('hud-exit').textContent = String(entry.exit_code);
-
-  const bgText = appState.grantArmed
-    ? '1-shot grant armed (1 left)'
-    : appState.grantJustSpent
-      ? 'background_only: true (grant spent)'
-      : 'background_only: true';
-  document.getElementById('hud-bg').textContent = bgText;
-
-  const wallPill = document.getElementById('wall-state-pill');
-  wallPill.textContent = appState.grantArmed ? '1-shot grant: 1 action' : 'background_only: true';
-
-  const grantBtn = document.getElementById('grant-toggle-btn');
-  grantBtn.setAttribute('aria-pressed', String(appState.grantArmed));
-  grantBtn.textContent = appState.grantArmed ? '1-Shot Grant Armed (Cancel)' : 'Mint 1-Shot Grant';
-
-  const userEventsEl = document.getElementById('hud-user-events');
-  userEventsEl.textContent =
-    appState.userEvents === 0
-      ? '0 · untouched'
-      : `${appState.userEvents} · user won`;
-
   document.getElementById('hud-summary').textContent = entry.summary;
   document.getElementById('canvas-banner').textContent = meta.banner;
+
+  const isCanonical = entry.payload_kind === 'canonical' || Boolean(entry.canonical_fixture);
+  if (sourcePillEl) {
+    sourcePillEl.textContent = isCanonical ? 'Canonical fixture' : 'Illustrative payload';
+    sourcePillEl.className = isCanonical
+      ? 'wire-source-pill wire-source-canonical'
+      : 'wire-source-pill wire-source-illustrative';
+  }
+  if (sourceDetailEl) {
+    sourceDetailEl.textContent = isCanonical
+      ? `Canonical contract/fixtures/valid/${entry.canonical_fixture}`
+      : entry.illustrative_note ||
+        'Illustrative schema-valid ActionResponse payload (not in contract/fixtures/valid/).';
+  }
 
   const lc = entry.view_lifecycle;
   document.getElementById('view-consumed').textContent = lc.consumed_view_id;
@@ -998,15 +1055,6 @@ function updateHUD() {
     ? `${lc.consumed_view_id} -> ${lc.new_view_id}`
     : `${lc.consumed_view_id} -> halted`;
   document.getElementById('outcome-json').textContent = JSON.stringify(p, null, 2);
-
-  document.querySelectorAll('.scenario-btn').forEach((btn) => {
-    const active = btn.dataset.scenario === meta.buttonKey;
-    btn.classList.toggle('is-active', active);
-  });
-
-  document.querySelectorAll('[data-rung2-mode]').forEach((chip) => {
-    chip.classList.toggle('is-selected', chip.dataset.rung2Mode === appState.rung2Mode);
-  });
 }
 
 function triggerScenario(key) {
@@ -1015,15 +1063,10 @@ function triggerScenario(key) {
   appState.anim.pulseStart = appState.anim.time;
   appState.anim.shards = [];
 
-  if (key !== 'rung4_granted') {
-    appState.grantJustSpent = false;
-  }
-
-  if (key === 'refused') {
+  if (key === 'refused' || key === 'rung4_grant_consumed') {
     appState.anim.shieldRipple = 1;
   } else if (key === 'rung4_granted') {
-    appState.grantArmed = false;
-    appState.grantJustSpent = true;
+    appState.grantState = 'consumed';
     appState.anim.shieldCloseFlash = 1;
   } else if (key === 'user_interference') {
     appState.userEvents += 1;
@@ -1035,10 +1078,12 @@ function triggerScenario(key) {
 }
 
 function triggerRung4Strike() {
-  if (appState.grantArmed) {
+  if (!appState.optInSession) {
+    triggerScenario('refused');
+  } else if (appState.grantState === 'armed') {
     triggerScenario('rung4_granted');
   } else {
-    triggerScenario('refused');
+    triggerScenario('rung4_grant_consumed');
   }
 }
 
@@ -1293,8 +1338,11 @@ async function init() {
 
   const grantBtn = document.getElementById('grant-toggle-btn');
   grantBtn.addEventListener('click', () => {
-    appState.grantArmed = !appState.grantArmed;
-    appState.grantJustSpent = false;
+    appState.optInSession = !appState.optInSession;
+    appState.grantState = appState.optInSession ? 'armed' : 'none';
+    if (!appState.optInSession) {
+      appState.anim.shieldCloseFlash = 0.65;
+    }
     updateHUD();
   });
 
@@ -1320,13 +1368,19 @@ async function init() {
   try {
     const res = await fetch('./data/fixtures.json');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    appState.fixtures = await res.json();
+    const parsed = await res.json();
+    if (!parsed || typeof parsed !== 'object' || !parsed.outcomes) {
+      throw new Error('malformed fixtures payload');
+    }
+    appState.fixtures = parsed;
+    appState.fixturesState = 'ready';
+    appState.fixturesError = '';
     updateHUD();
   } catch (err) {
-    const jsonEl = document.getElementById('outcome-json');
-    if (jsonEl) {
-      jsonEl.textContent = `Unable to load local static fixtures (${err.message}).`;
-    }
+    appState.fixtures = null;
+    appState.fixturesState = 'error';
+    appState.fixturesError = err instanceof Error ? err.message : String(err);
+    updateHUD();
   }
 }
 

@@ -3,7 +3,26 @@
     "schema_version": "0.2.0-draft",
     "protocol": 1,
     "disclosure": "Simulated from static contract fixtures. No live desktop is being controlled.",
-    "source": "contract/fixtures/valid/ActionResponse.*.json"
+    "source": "Canonical payloads match contract/fixtures/valid/ActionResponse.*.json; additional scenarios are illustrative schema-valid ActionResponse payloads."
+  },
+  "opt_in_session": {
+    "label": "frontend-fg-optin",
+    "mode": "live_desktop",
+    "execution_substrate": "host_desktop",
+    "allow_apps": [
+      "com.apple.TextEdit"
+    ],
+    "deny_apps": [
+      "com.apple.keychainaccess"
+    ],
+    "background_only": false,
+    "foreground_grant": {
+      "enabled": true,
+      "max_actions": 1,
+      "require_human_approval": true
+    },
+    "rung_ceiling": "rung4_foreground_hid",
+    "note": "Separate opted-in session created with background_only: false. No CLI or RPC command mints foreground grants yet."
   },
   "session": {
     "label": "frontend-qa",
@@ -40,6 +59,7 @@
   "outcomes": {
     "confirmed": {
       "exit_code": 0,
+      "payload_kind": "canonical",
       "canonical_fixture": "ActionResponse.confirmed_ax_press.json",
       "summary": "Rung 1 AXPress threaded behind your active window into TextEdit and confirmed via a fresh AX diff.",
       "view_lifecycle": {
@@ -90,6 +110,8 @@
     },
     "rung2_confirmed": {
       "exit_code": 0,
+      "payload_kind": "illustrative",
+      "illustrative_note": "Illustrative schema-valid ActionResponse payload (not a canonical contract/fixtures/valid/ file).",
       "summary": "Rung 2 SkyLight per-PID event arced around your active window to a native AppKit target and confirmed via a fresh AX diff.",
       "view_lifecycle": {
         "consumed_view_id": "v1.fqa001.2.4821",
@@ -139,6 +161,7 @@
     },
     "unverifiable": {
       "exit_code": 4,
+      "payload_kind": "canonical",
       "canonical_fixture": "ActionResponse.unverifiable_canvas.json",
       "summary": "Background event reached an opaque or echo-risk surface without an independent trustworthy state readback.",
       "view_lifecycle": {
@@ -197,6 +220,7 @@
     },
     "suspected_noop": {
       "exit_code": 5,
+      "payload_kind": "canonical",
       "canonical_fixture": "ActionResponse.suspected_noop_echo.json",
       "summary": "Event reached the target process, yet two consecutive stable readback samples showed zero UI change.",
       "view_lifecycle": {
@@ -247,6 +271,8 @@
     },
     "rung3_cdp": {
       "exit_code": 0,
+      "payload_kind": "illustrative",
+      "illustrative_note": "Illustrative schema-valid ActionResponse payload (not a canonical contract/fixtures/valid/ file).",
       "summary": "Rung 3 CDP drove the isolated Chromium tab via DOM/ARIA while redacting sensitive input values in memory before serialization.",
       "view_lifecycle": {
         "consumed_view_id": "v1.fqa001.4.4821",
@@ -297,13 +323,14 @@
     },
     "refused": {
       "exit_code": 2,
+      "payload_kind": "canonical",
       "canonical_fixture": "ActionResponse.refused_background_only.json",
       "summary": "Hard-wall policy refusal before dispatch: canvas_gpu rejected background events, and background_only: true blocks Rung 4.",
       "view_lifecycle": {
         "consumed_view_id": "v1.fqa001.1.4821",
         "token_state": "blocked at policy stage before dispatch",
         "new_view_id": null,
-        "next_rule": "No foreground retry happens automatically. Mint a one-shot foreground grant from a human."
+        "next_rule": "No foreground retry happens automatically, and background_only: true never bends. Open a separate opted-in session (background_only: false) with a human-approved one-shot grant."
       },
       "payload": {
         "session_label": "frontend-qa",
@@ -332,32 +359,33 @@
       }
     },
     "rung4_granted": {
-      "exit_code": 0,
-      "summary": "Human-approved 1-shot foreground grant spent on a single Rung 4 strike, then the background_only wall snapped shut immediately.",
+      "exit_code": 4,
+      "payload_kind": "illustrative",
+      "illustrative_note": "Illustrative schema-valid ActionResponse payload for a separate opted-in session (background_only: false); no CLI or RPC command mints foreground grants yet.",
+      "summary": "Separate opted-in session (background_only: false) spent its 1-shot foreground grant on the opaque GPU canvas -> unverifiable (exit 4), and restored_frontmost stayed false.",
       "view_lifecycle": {
-        "consumed_view_id": "v1.fqa001.5.4821",
+        "consumed_view_id": "v1.fgo001.1.4821",
         "token_state": "spent atomically with one-shot foreground grant",
-        "new_view_id": "v1.fqa001.6.4821",
-        "next_rule": "foreground_grant_id is now consumed; the next Rung 4 attempt will rebound against background_only: true."
+        "new_view_id": "v1.fgo001.2.4821",
+        "next_rule": "The 1-shot grant is now consumed in this opted-in session; reusing it returns refused (foreground_grant_consumed, exit 2), and dracua never switches the user's app back."
       },
       "payload": {
-        "session_label": "frontend-qa",
-        "session_id": "sess_01j9dracua0001",
-        "outcome": "confirmed",
+        "session_label": "frontend-fg-optin",
+        "session_id": "sess_01j9dracua_optin",
+        "outcome": "unverifiable",
         "rung_used": "rung4_foreground_hid",
         "route": "foreground_hid",
         "duration_ms": 42,
         "evidence": {
-          "kind": "window_geometry",
-          "trustworthy": true,
-          "changed": true,
-          "fresh_view_id": "v1.fqa001.6.4821",
+          "kind": "dispatch_only",
+          "trustworthy": false,
+          "changed": false,
+          "fresh_view_id": "v1.fgo001.2.4821",
           "checked_at_ms": 1798560000810,
-          "stable_samples": 1,
           "surface_kind": "canvas_gpu",
-          "diff": {
-            "grant_remaining": 0
-          }
+          "warnings": [
+            "opaque_canvas_surface: foreground dispatch alone does not prove state change"
+          ]
         },
         "delivery_receipt": {
           "route": "foreground_hid",
@@ -365,18 +393,71 @@
           "events_sent": 1,
           "activation_detected": true,
           "pointer_moved": true,
-          "restored_frontmost": true,
+          "restored_frontmost": false,
           "user_interference": false,
           "dispatch_started_at_ms": 1798560000768,
           "dispatch_completed_at_ms": 1798560000790
         },
-        "new_view_id": "v1.fqa001.6.4821",
+        "escalation": {
+          "recommended_action": "verify_postcondition",
+          "reason": "The one-shot foreground event reached the opaque GPU canvas, but no trustworthy readback exists. Verify an independent postcondition; dracua never switches the user's app back.",
+          "reason_code": "opaque_canvas_unverifiable",
+          "requires_authorization": false,
+          "retryable": false,
+          "next_call": {
+            "tool": "computer",
+            "args": {
+              "session_label": "frontend-fg-optin",
+              "action": "snapshot",
+              "screenshot_policy": "never"
+            }
+          }
+        },
+        "new_view_id": "v1.fgo001.2.4821",
+        "safe_to_retry": false,
+        "redacted": false
+      }
+    },
+    "rung4_grant_consumed": {
+      "exit_code": 2,
+      "payload_kind": "illustrative",
+      "illustrative_note": "Illustrative schema-valid ActionResponse payload for reusing a spent one-shot grant inside a separate opted-in session (background_only: false).",
+      "summary": "Second Foreground Strike in the opted-in session (background_only: false) hit the consumed-grant barrier before dispatch -> refused (foreground_grant_consumed, exit 2).",
+      "view_lifecycle": {
+        "consumed_view_id": "v1.fgo001.2.4821",
+        "token_state": "blocked at policy stage before dispatch",
+        "new_view_id": null,
+        "next_rule": "A one-shot foreground grant dies after one action. Request a fresh human-approved grant or return to the default background_only: true session."
+      },
+      "payload": {
+        "session_label": "frontend-fg-optin",
+        "session_id": "sess_01j9dracua_optin",
+        "outcome": "refused",
+        "rung_used": "rung4_foreground_hid",
+        "duration_ms": 2,
+        "evidence": {
+          "kind": "none",
+          "trustworthy": true,
+          "changed": false,
+          "surface_kind": "canvas_gpu"
+        },
+        "refusal_code": "foreground_grant_consumed",
+        "failure_stage": "policy",
+        "escalation": {
+          "recommended_action": "request_foreground_permission",
+          "reason": "The foreground grant was already used for one action.",
+          "reason_code": "foreground_grant_consumed",
+          "next_rung": "rung4_foreground_hid",
+          "requires_authorization": true,
+          "retryable": false
+        },
         "safe_to_retry": false,
         "redacted": false
       }
     },
     "partial": {
       "exit_code": 3,
+      "payload_kind": "canonical",
       "canonical_fixture": "ActionResponse.partial_batch.json",
       "summary": "Step 0 succeeded via AXPress, then the pre-step window watch detected a bounds change before step 1 and halted cleanly.",
       "view_lifecycle": {
@@ -453,6 +534,8 @@
     },
     "user_interference": {
       "exit_code": 2,
+      "payload_kind": "illustrative",
+      "illustrative_note": "Illustrative schema-valid ActionResponse payload (not a canonical contract/fixtures/valid/ file).",
       "summary": "Human input detected on the active window. Dracua aborted mid-flight and yielded immediately without switching focus back.",
       "view_lifecycle": {
         "consumed_view_id": "v1.fqa001.6.4821",
@@ -488,10 +571,10 @@
         "failure_stage": "dispatch",
         "escalation": {
           "recommended_action": "wait_for_user",
-          "reason": "Human input was detected during dispatch. Dracua stopped immediately and never switched focus back.",
+          "reason": "A person is using this window. Dracua stopped and left them where they are.",
           "reason_code": "user_interference",
           "requires_authorization": false,
-          "retryable": false
+          "retryable": true
         },
         "safe_to_retry": false,
         "redacted": false

@@ -78,6 +78,11 @@
           </div>
         </div>
 
+        <p class="telemetry-status-note">
+          <span class="status-tag">Verification status</span>
+          Tier 1 deterministic tests pass (370 Blood tests and 547 C shim checks); live macOS app rows in <code>docs/action-support.md</code> remain <code>Untested</code> pending Tier 2.
+        </p>
+
         <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground">
           <div class="chassis-hud-top">
             <div class="chassis-title-group">
@@ -134,12 +139,13 @@
                 <button class="chip-btn" type="button" data-rung2-mode="suspected_noop">Echoing Field</button>
               </div>
 
-              <div class="modifier-group" role="group" aria-label="Rung 4 hard-wall controls">
+              <div class="modifier-group modifier-group-wall" role="group" aria-label="Rung 4 hard-wall controls">
                 <span class="modifier-label">Rung 4 Wall</span>
                 <span id="wall-state-pill" class="wall-pill">background_only: true</span>
                 <button id="grant-toggle-btn" class="grant-btn" type="button" aria-pressed="false">
-                  Mint 1-Shot Grant
+                  Opt-In Session (background_only: false + 1-Shot Grant)
                 </button>
+                <span class="modifier-note">Separate opted-in session — no CLI/RPC command mints grants yet</span>
               </div>
             </div>
           </div>
@@ -176,6 +182,7 @@
               <span class="wire-summary-left">
                 <span class="wire-caret" aria-hidden="true">▸</span>
                 <span>Wire Inspector · Schema-Valid <code>ActionResponse</code> JSON</span>
+                <span class="wire-source-pill wire-source-canonical" id="wire-source-pill">Canonical fixture</span>
               </span>
               <span class="wire-summary-right">
                 <span class="wire-token-pill" id="wire-token-pill">v1.fqa001.1.4821 -> v1.fqa001.2.4821</span>
@@ -185,6 +192,7 @@
             <div class="wire-body">
               <div class="wire-meta-bar">
                 <div class="wire-lifecycle">
+                  <span><strong>Source:</strong> <span id="wire-source-detail">Canonical contract/fixtures/valid/ActionResponse.confirmed_ax_press.json</span></span>
                   <span><strong>Consumed:</strong> <code id="view-consumed">v1.fqa001.1.4821</code> (<span id="view-state">spent atomically on dispatch</span>)</span>
                   <span><strong>Returned:</strong> <code id="view-returned">v1.fqa001.2.4821</code></span>
                   <span class="wire-rule" id="view-rule">Chain the next action with new_view_id; reusing v1.fqa001.1.4821 returns stale_view_id.</span>
