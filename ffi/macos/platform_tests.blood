@@ -193,6 +193,8 @@ test "each shim status becomes the contract's own reason" {
     assert refusal_for(-5, .AxTreeUnavailable) == .WindowUnresponsive
     assert refusal_for(-6, .AxTreeUnavailable) == .WindowChanged
     assert refusal_for(-7, .AxTreeUnavailable) == .BackgroundUnavailable
+    assert refusal_for(-14, .AxTreeUnavailable) == .UnsupportedAction
+    assert refusal_for(-15, .AxTreeUnavailable) == .FocusNotConfirmed
     assert refusal_for(-99, .AxTreeUnavailable) == .AxTreeUnavailable
     assert capture_refusal(-3) == .ScreenRecordingMissing
     assert capture_refusal(-8) == .CaptureUnavailable
@@ -209,10 +211,14 @@ test "an accessibility error that may have worked is unknown, never undelivered"
         assert d.delivered == .Unknown
         assert d.refusal.is_none()
     }
-    let gone = ax_dispatch(.AxValue, -1, false)
-    assert gone.delivered == .NotDelivered
-    assert gone.refusal == .Some(.StaleElementToken)
-    assert gone.events_sent == 0
+}
+
+test "an argument the shim refuses is an unsupported action, not a stale element" {
+    // Text for a slider reaches the shim, which wants a number and sends nothing. A new snapshot would not help.
+    let refused = ax_dispatch(.AxValue, ERR_INVALID_ARG, false)
+    assert refused.delivered == .NotDelivered
+    assert refused.refusal == .Some(.UnsupportedAction)
+    assert refused.events_sent == 0
 }
 
 test "an app counts as brought forward only if it was not in front already" {
@@ -258,14 +264,91 @@ test "the shim is never asked for input it cannot send" {
     assert plan_event(dracua.core.InputAction { op: .Click }, w) == .Err(.InvalidCoordinates)
     let shifted = dracua.core.InputAction { op: .Type, text: "a", modifiers: [.Shift] }
     assert plan_event(shifted, w) == .Err(.UnsupportedAction)
-    // Where a letter sits depends on the keyboard layout.
-    let save = dracua.core.InputAction { op: .KeyCombo, text: "s", modifiers: [.Cmd] }
-    assert plan_event(save, w) == .Err(.UnsupportedAction)
+    // It quits the app, or logs the person out with Shift.
+    let holds: Vec<Vec<dracua.core.Modifier>> = [[.Cmd], [.Cmd, .Shift]]
+    for held in holds {
+        let quit = dracua.core.InputAction { op: .KeyCombo, text: "Q", modifiers: held.clone() }
+        assert plan_event(quit, w) == .Err(.UnsupportedAction)
+    }
     assert plan_event(dracua.core.InputAction { op: .Drag, at: at }, w) == .Err(.UnsupportedAction)
     assert plan_event(dracua.core.InputAction { op: .Scroll, at: at }, w) == .Err(.UnsupportedAction)
     assert plan_event(dracua.core.InputAction { op: .Key, text: "no such key" }, w) == .Err(.UnsupportedAction)
     let .Ok(key) = plan_event(dracua.core.InputAction { op: .Key, text: "Return" }, w) else { fail std.NotFound {} }
     assert key == ShimEvent { kind: EVENT_KEY_CODE, button: 36 }
+}
+
+test "a letter or digit goes to the shim by name, never as a guessed key code" {
+    let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
+    for name in ["s", "a", "c", "z", "0", "9"] {
+        let combo = dracua.core.InputAction { op: .KeyCombo, text: name.clone(), modifiers: [.Cmd] }
+        assert plan_event(combo, w) == .Ok(ShimEvent { kind: EVENT_KEY_NAME, text: name.clone(), modifiers: 1 })
+    }
+    let upper = dracua.core.InputAction { op: .KeyCombo, text: "S", modifiers: [.Cmd, .Shift] }
+    assert plan_event(upper, w) == .Ok(ShimEvent { kind: EVENT_KEY_NAME, text: "s", modifiers: 3 })
+    // Without Command, Q is only a letter.
+    let .Ok(plain) = plan_event(dracua.core.InputAction { op: .Key, text: "q" }, w) else { fail std.NotFound {} }
+    assert plain == ShimEvent { kind: EVENT_KEY_NAME, text: "q" }
+    for odd in ["", "ab", "abc", "-", "é", " "] {
+        assert plan_event(dracua.core.InputAction { op: .Key, text: odd.clone() }, w) == .Err(.UnsupportedAction)
+    }
+}
+
+test "input that was not sent says why, and real clicks say that they moved the pointer" {
+    let click = input_dispatch(.ForegroundHid, .Ok(()), EVENT_MOUSE_CLICK, true)
+    assert click.delivered == .Delivered
+    assert click.events_sent == 1
+    assert click.pointer_moved
+    assert click.activation_detected
+    assert !input_dispatch(.ForegroundHid, .Ok(()), EVENT_KEY_NAME, true).pointer_moved
+    assert !input_dispatch(.MacosPidEvent, .Ok(()), EVENT_MOUSE_CLICK, false).pointer_moved
+    // The window may have come forward although nothing was sent, and that is reported too.
+    let late = input_dispatch(.ForegroundHid, .Err(ERR_NOT_IN_FRONT), EVENT_MOUSE_CLICK, true)
+    assert late.delivered == .NotDelivered
+    assert late.events_sent == 0
+    assert late.refusal == .Some(.FocusNotConfirmed)
+    assert late.activation_detected
+    assert !late.pointer_moved
+    let no_key = input_dispatch(.MacosPidEvent, .Err(ERR_UNSUPPORTED), EVENT_KEY_NAME, false)
+    assert no_key.refusal == .Some(.UnsupportedAction)
+}
+
+test "a window that does not exist gets no input and no new frame" {
+    provide { Native, MacInput, MacWindows } {
+        let nobody: u64 = 4294967295
+        let press = dracua.core.InputAction { op: .Key, text: "s" }
+        for d in [
+            dracua.core.Input.post_foreground(4294, nobody, press)
+            dracua.core.Input.post_background(4294, nobody, press)
+            dracua.core.Windows.set_frame(nobody, screen_rect(0.0, 0.0, 100.0, 100.0, "1"))
+        ] {
+            assert d.delivered == .NotDelivered
+            assert d.refusal == .Some(.WindowChanged)
+        }
+    }
+}
+
+test "a frame needs screen points and a real size" {
+    let good = screen_rect(-1280.0, 40.0, 100.0, 80.0, "3")
+    assert frame_is_usable(good)
+    assert !frame_is_usable(dracua.core.NormalizedRect { width: 0.0, ..good.clone() })
+    assert !frame_is_usable(dracua.core.NormalizedRect { height: -1.0, ..good.clone() })
+    assert !frame_is_usable(dracua.core.NormalizedRect { x: std.f64.INFINITY, ..good.clone() })
+    assert !frame_is_usable(dracua.core.NormalizedRect { coord_space: .WindowLogical, ..good.clone() })
+}
+
+test "a frame that may have changed in part is unknown, and one that was never sent is refused" {
+    assert frame_dispatch(OK, false).delivered == .Delivered
+    assert frame_dispatch(ERR_ACTION_FAILED, false).delivered == .Unknown
+    let reasons: Vec<(i32, dracua.core.RefusalCode)> = [
+        (ERR_AX_UNRESPONSIVE, .WindowUnresponsive), (ERR_PERMISSION_MISSING, .PermissionMissing)
+        (ERR_WINDOW_NOT_FOUND, .WindowChanged), (ERR_UNSUPPORTED, .UnsupportedAction)
+    ]
+    for r in reasons {
+        let d = frame_dispatch(r.0, false)
+        assert d.delivered == .NotDelivered
+        assert d.refusal == .Some(r.1)
+        assert d.events_sent == 0
+    }
 }
 
 test "a captured image carries its bytes and their hash" {
@@ -296,8 +379,8 @@ test "the doctor's facts carry the probe's meaning, not its numbers" {
         accessibility_scope: 1, screen_recording: 0, direct_capture: 0, codesign_kind: 2
         skylight_event_post: 1, cg_event_post_fallback: 1, virtual_display_avail: 0, reserved: 0
     }
-    let facts = doctor_facts(3, DoctorReport { probe: probe, bundle_id: "dracua" }, [])
-    assert facts.abi_version == 3
+    let facts = doctor_facts(EXPECTED_ABI_VERSION, DoctorReport { probe: probe, bundle_id: "dracua" }, [])
+    assert facts.abi_version == EXPECTED_ABI_VERSION
     assert facts.accessibility_scope == .PerApp
     assert facts.screen_recording == .NotDetermined
     assert facts.codesign_kind == .Cdhash

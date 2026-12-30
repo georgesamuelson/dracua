@@ -15,6 +15,8 @@ globs:
 - A new symbol goes in four places in one change: the header, the shim, `ffi.symbols` in `package.blood`,
   and the `extern service` in `native.blood`. Row G2 compares them. Raise the ABI version when a
   prototype, struct, or status code changes.
+- `shim_unit_test.m` tests the shim's private functions. Row G2 runs it under sanitizers. Add a case there for
+  any rule that lives in C, and use made-up elements, counters, and windows. It must never send an event.
 
 ## Blood manifest limits (0.0.26)
 
@@ -50,6 +52,8 @@ globs:
   comment.
 - For web content in Chromium-family apps, use the browser channel. Do not assume a background mouse event
   arrived.
+- Every event carries `DRACUA_EVENT_USER_DATA`, and every send goes through `post_all`, which notes dracua's own
+  presses so that they are not reported as a person's.
 - Wait for a state with a deadline. No fixed sleeps.
 - Never bring an app forward unless the call carries a one-shot foreground grant. If the user takes over,
   stop, and do not switch their app back.

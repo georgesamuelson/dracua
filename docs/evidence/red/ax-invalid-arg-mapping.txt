@@ -1,0 +1,8 @@
+# 2026-12-30: before the fix (issue #30), text sent to a numeric control came back as stale_element_token,
+# which tells the caller to take a new snapshot and try the same bad value again.
+query-v2 test scope=reaching
+dracua.macos.an argument the shim refuses is an unsupported action, not a stale element (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.an argument the shim refuses is an unsupported action, not a stale element (ffi/macos/platform_tests.blood:218)
+
+  rerun: blood test 'dracua.macos.an argument the shim refuses is an unsupported action, not a stale element' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

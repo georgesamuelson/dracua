@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_MACOS_ABI_VERSION 3
+#define DRACUA_MACOS_ABI_VERSION 4
 
 /* Status codes. */
 #define DRACUA_MACOS_OK 0
@@ -44,6 +44,8 @@ extern "C" {
 #define DRACUA_MACOS_ERR_DIRECT_CAPTURE_CONSENT (-11)
 #define DRACUA_MACOS_ERR_ACTION_FAILED (-12)
 #define DRACUA_MACOS_ERR_ELEMENT_STALE (-13)
+#define DRACUA_MACOS_ERR_UNSUPPORTED (-14)
+#define DRACUA_MACOS_ERR_NOT_IN_FRONT (-15)
 #define DRACUA_MACOS_ERR_INTERNAL (-99)
 
 /* dracua_macos_ax_stats_t.truncation_reason */
@@ -57,12 +59,16 @@ extern "C" {
 #define DRACUA_MACOS_WINDOWS_OFFSCREEN 1
 #define DRACUA_MACOS_WINDOWS_ALL_LAYERS 2
 
-/* dracua_macos_bg_event kinds. */
+/* Kinds for dracua_macos_bg_event and dracua_macos_fg_event. */
 #define DRACUA_MACOS_EVENT_MOUSE_CLICK 1
 #define DRACUA_MACOS_EVENT_TEXT_UNICODE 2
 #define DRACUA_MACOS_EVENT_KEY_CODE 3
+#define DRACUA_MACOS_EVENT_KEY_NAME 4
 
-/* dracua_macos_bg_event modifiers. Add them to combine them. */
+/* The user data on every event dracua sends: "dracua" in ASCII. An event tap can tell by it. */
+#define DRACUA_EVENT_USER_DATA 0x647261637561
+
+/* Modifiers for both calls. Add them to combine them. */
 #define DRACUA_MACOS_MODIFIER_COMMAND 1
 #define DRACUA_MACOS_MODIFIER_SHIFT 2
 #define DRACUA_MACOS_MODIFIER_OPTION 4
@@ -196,12 +202,40 @@ int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *
  * text_unicode: types text_utf8. modifiers must be 0. The other input arguments are ignored.
  * key_code: button is the virtual key code, and click_count is the number of presses; 0
  *   means 1. Text must be empty.
+ * key_name: text_utf8 is one lowercase ASCII letter or digit, and click_count is as for
+ *   key_code. The key is looked up on the keyboard layout in use, as it is while Command is held
+ *   if modifiers has Command. A character that has no key of its own there, or a layout that
+ *   cannot be read for sure, is DRACUA_MACOS_ERR_UNSUPPORTED.
  * Keys go to the process, which hands them to its own key window. window_id does not aim
  * them.
  */
 int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x,
                               double local_y, uint32_t button, uint32_t click_count,
                               uint32_t modifiers, const uint8_t *text_utf8, size_t text_len);
+
+/*
+ * Brings one window to the front and sends real input there, as if from the keyboard or mouse. A
+ * click moves the pointer. The arguments are those of dracua_macos_bg_event. This call checks no
+ * grant: only a caller that holds a one-shot foreground grant may use it.
+ * Any error means that no input was sent, but the window may have come forward.
+ * DRACUA_MACOS_ERR_NOT_IN_FRONT means that it did not get there within 2 seconds, that something
+ * covers the point, or that a person pressed something first. Nothing is tried twice, and the app
+ * that was in front before is never brought back.
+ */
+int32_t dracua_macos_fg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x,
+                              double local_y, uint32_t button, uint32_t click_count,
+                              uint32_t modifiers, const uint8_t *text_utf8, size_t text_len);
+
+/*
+ * Moves and resizes one window without bringing it forward. x and y are where its top-left corner
+ * goes. All four numbers must be finite, and the size must be above zero. Only what differs is
+ * changed. DRACUA_MACOS_ERR_UNSUPPORTED means that the window does not allow it. After
+ * DRACUA_MACOS_ERR_ACTION_FAILED the window may have changed in part. After any other error it did
+ * not change. DRACUA_MACOS_OK means that the app took the request. Apps may adjust a frame, so
+ * read the window list again.
+ */
+int32_t dracua_macos_set_window_frame(int32_t pid, uint64_t window_id, double x, double y,
+                                      double width, double height);
 
 /*
  * Counts key and mouse-button presses from this Mac's input devices. *out_count never goes
@@ -211,6 +245,9 @@ int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, do
  * was in front at this call or at the previous call for the window, so work in another app
  * does not count. A visit that starts and ends between two calls is missed, and all windows
  * of the front app are credited alike. window_id 0 counts every press.
+ * macOS may count what dracua itself sends. For up to half a second after a send, a rise that
+ * dracua's own presses explain is held back. If they do not all show up, macOS does not count
+ * them, and the presses held back are added after all.
  */
 int32_t dracua_macos_human_events(uint64_t window_id, uint64_t *out_count);
 

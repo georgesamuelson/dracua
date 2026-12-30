@@ -2,7 +2,7 @@ namespace dracua.macos
 
 /// ABI version this package was written against. Keep equal to
 /// `DRACUA_MACOS_ABI_VERSION` in `dracua_macos_abi.h`.
-pub const EXPECTED_ABI_VERSION: i32 = 3
+pub const EXPECTED_ABI_VERSION: i32 = 4
 
 /// Status codes from `dracua_macos_abi.h`.
 pub const OK: i32 = 0
@@ -19,14 +19,17 @@ pub const ERR_DISPLAY_ASLEEP: i32 = -10
 pub const ERR_DIRECT_CAPTURE_CONSENT: i32 = -11
 pub const ERR_ACTION_FAILED: i32 = -12
 pub const ERR_ELEMENT_STALE: i32 = -13
+pub const ERR_UNSUPPORTED: i32 = -14
+pub const ERR_NOT_IN_FRONT: i32 = -15
 pub const ERR_INTERNAL: i32 = -99
 
-/// Kinds for `send_bg_event`.
+/// Kinds for `send_bg_event` and `send_fg_event`.
 pub const EVENT_MOUSE_CLICK: u32 = 1
 pub const EVENT_TEXT_UNICODE: u32 = 2
 pub const EVENT_KEY_CODE: u32 = 3
+pub const EVENT_KEY_NAME: u32 = 4
 
-/// Modifiers for `send_bg_event`. Add them to combine them.
+/// Modifiers for both calls. Add them to combine them.
 pub const MODIFIER_COMMAND: u32 = 1
 pub const MODIFIER_SHIFT: u32 = 2
 pub const MODIFIER_OPTION: u32 = 4
@@ -111,6 +114,8 @@ pub extern service Native {
     fn ax_snapshot_json(req: AxRequest, mut stats: AxStats, mut json: [u8]) -> i32 = "dracua_macos_ax_snapshot_json"
     fn ax_perform(pid: i32, window_id: u64, action: [u8], value: [u8], element_id: u64, mut out_ax_error: i32) -> i32 = "dracua_macos_ax_perform"
     fn bg_event(pid: i32, window_id: u64, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, modifiers: u32, text: [u8]) -> i32 = "dracua_macos_bg_event"
+    fn fg_event(pid: i32, window_id: u64, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, modifiers: u32, text: [u8]) -> i32 = "dracua_macos_fg_event"
+    fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32 = "dracua_macos_set_window_frame"
     fn human_events(window_id: u64, mut out_count: u64) -> i32 = "dracua_macos_human_events"
     fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_ms: u32, mut meta: CaptureMeta, mut jpeg: [u8]) -> i32 = "dracua_macos_capture_window_jpeg"
 }
@@ -239,6 +244,13 @@ pub fn send_bg_event(pid: i32, window_id: u64, kind: u32, local_x: f64, local_y:
     require_ok(Native.bg_event(pid, window_id, kind, local_x, local_y, button, click_count, modifiers, std.bytes.of_str(text)))?
 }
 
+/// Brings one window forward and sends real input to it. The shim checks no grant, so only
+/// `MacInput.post_foreground` calls this, after the core has spent one. A failure means that no input
+/// was sent, but the window may have come forward.
+priv fn send_fg_event(pid: i32, window_id: u64, kind: u32, local_x: f64, local_y: f64, button: u32, click_count: u32, modifiers: u32, text: str) needs { Native } fails { NativeError } {
+    require_ok(Native.fg_event(pid, window_id, kind, local_x, local_y, button, click_count, modifiers, std.bytes.of_str(text)))?
+}
+
 /// Key and mouse-button presses credited to a window. Only the change between two calls means
 /// anything; see the header for what is credited.
 pub fn count_human_events(window_id: u64) -> u64 needs { Native } fails { NativeError } {
@@ -328,6 +340,23 @@ test "macos bg_event refuses bad arguments before it looks at any window" {
         // Process 0 is never a target, so nothing here can be sent even if a check were missing.
         assert Native.bg_event(0, 1, EVENT_KEY_CODE, 0.0, 0.0, 36, 1, 0, []) == ERR_INVALID_ARG
         assert Native.bg_event(0, 1, EVENT_KEY_CODE, 0.0, 0.0, 36, 1, 16, []) == ERR_INVALID_ARG
+        assert Native.bg_event(0, 1, EVENT_KEY_NAME, 0.0, 0.0, 0, 1, 1, std.bytes.of_str("s")) == ERR_INVALID_ARG
+    }
+}
+
+test "macos fg_event and set_window_frame refuse bad arguments before they touch any app" {
+    provide { Native } {
+        for kind in [EVENT_MOUSE_CLICK, EVENT_KEY_CODE, 0u32, 5u32] {
+            assert Native.fg_event(0, 1, kind, 0.0, 0.0, 0, 1, 0, []) == ERR_INVALID_ARG
+        }
+        assert Native.set_window_frame(0, 1, 0.0, 0.0, 10.0, 10.0) == ERR_INVALID_ARG
+        // No window has this id, so even with the frame checks missing nothing could move.
+        let nobody: u64 = 4294967295
+        for bad in [0.0f64, -1.0f64, std.f64.INFINITY, std.f64.NAN] {
+            assert Native.set_window_frame(1, nobody, 0.0, 0.0, bad, 10.0) == ERR_INVALID_ARG
+            assert Native.set_window_frame(1, nobody, 0.0, 0.0, 10.0, bad) == ERR_INVALID_ARG
+        }
+        assert Native.set_window_frame(1, nobody, std.f64.NAN, 0.0, 10.0, 10.0) == ERR_INVALID_ARG
     }
 }
 

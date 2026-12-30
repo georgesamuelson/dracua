@@ -1,0 +1,432 @@
+// Tier 1 tests for the inside of the macOS shim. Row G2 builds and runs this file with the address
+// and undefined-behavior sanitizers. It is not part of the package: package.blood does not list it.
+//
+// It includes the shim, so it can reach functions that are private to that file. The elements are
+// plain objects, and the counters, times, and window lists are made up. Events are built and never
+// sent. Nothing here reads an app, needs a permission, or changes the desktop.
+#include "dracua_macos_shim.m"
+
+#include <stdio.h>
+
+static int g_checks, g_failures;
+
+#define CHECK(condition)                                                                 \
+    do {                                                                                 \
+        g_checks++;                                                                      \
+        if (!(condition)) {                                                              \
+            g_failures++;                                                                \
+            printf("FAIL %s:%d %s: %s\n", __FILE_NAME__, __LINE__, __func__, #condition); \
+        }                                                                                \
+    } while (0)
+
+// ---------------------------------------------------------------- element ids
+
+static void forget_everything(void) {
+    for (int i = 0; i < SNAPSHOT_SLOTS; i++) drop_slot(&g_slots[i]);
+    g_slot_clock = 0;
+    g_epoch = 0;
+}
+
+// Pretends to read a window that holds these buttons. Returns their ids after the root's.
+static NSArray<NSNumber *> *read_buttons(struct snapshot_slot *slot, id root, NSArray *buttons,
+                                         NSArray<NSString *> *titles) {
+    NSMutableArray *elements = [NSMutableArray arrayWithObject:root];
+    NSMutableData *rows = [NSMutableData data], *json = [NSMutableData data];
+    put(json, "[{");
+    element_row row = {element_label(true, @"AXWindow", nil, nil, @"Untitled"), -1, json.length};
+    [rows appendBytes:&row length:sizeof row];
+    put(json, "\"role\":\"AXWindow\"}");
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        [elements addObject:buttons[i]];
+        put(json, ",{");
+        row = (element_row){element_label(false, @"AXButton", nil, nil, titles[i]), 0, json.length};
+        [rows appendBytes:&row length:sizeof row];
+        put(json, "\"role\":\"AXButton\"");
+        put_text(json, "title", titles[i]);
+        put(json, "}");
+    }
+    put(json, "]");
+    name_elements(slot, elements, rows, json);
+
+    NSArray<NSDictionary *> *read = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
+    CHECK(read.count == elements.count);
+    NSMutableArray *ids = [NSMutableArray array];
+    for (NSDictionary *element in read) [ids addObject:element[@"element_id"]];
+    return ids;
+}
+
+static NSArray *new_objects(NSUInteger count) {
+    NSMutableArray *objects = [NSMutableArray array];
+    for (NSUInteger i = 0; i < count; i++) [objects addObject:[NSObject new]];
+    return objects;
+}
+
+static NSArray *same_titles(NSString *title, NSUInteger count) {
+    NSMutableArray *titles = [NSMutableArray array];
+    for (NSUInteger i = 0; i < count; i++) [titles addObject:title];
+    return titles;
+}
+
+static void labels_follow_what_names_an_element(void) {
+    uint64_t save = element_label(false, @"AXButton", nil, nil, @"Save");
+    CHECK(save == element_label(false, @"AXButton", nil, nil, [NSMutableString stringWithString:@"Save"]));
+    CHECK(save != element_label(false, @"AXButton", nil, nil, @"Send"));
+    CHECK(save != element_label(false, @"AXButton", @"AXCloseButton", nil, @"Save"));
+    // An identifier wins over the title, and is never mistaken for one.
+    CHECK(element_label(false, @"AXButton", nil, @"ok", @"Save") == element_label(false, @"AXButton", nil, @"ok", @"Send"));
+    CHECK(element_label(false, @"AXButton", nil, @"Save", nil) != save);
+    // Typing can change a window's title, so the root does not use it.
+    CHECK(element_label(true, @"AXWindow", nil, nil, @"A") == element_label(true, @"AXWindow", nil, nil, @"B"));
+    CHECK(element_key(1, save) != element_key(2, save));
+}
+
+static void ids_stay_with_their_element(void) {
+    forget_everything();
+    struct snapshot_slot *slot = open_slot(1, 10);
+    id root = [NSObject new];
+    NSArray *b = new_objects(3);
+    NSArray *first = read_buttons(slot, root, @[ b[0], b[1] ], @[ @"Save", @"Delete" ]);
+    NSArray *second = read_buttons(slot, root, @[ b[2], b[0], b[1] ], @[ @"New", @"Save", @"Delete" ]);
+    CHECK([first[0] isEqual:second[0]] && [first[1] isEqual:second[2]] && [first[2] isEqual:second[3]]);
+    CHECK(![first containsObject:second[1]]);
+    for (NSNumber *n in second) CHECK(n.unsignedLongLongValue > 0 && n.unsignedLongLongValue <= ELEMENT_ID_MASK);
+
+    element_mark mark;
+    uint64_t delete_id = [second[3] unsignedLongLongValue];
+    CHECK(find_element(slot, delete_id, &mark) == (__bridge AXUIElementRef)b[1] && mark.id == delete_id);
+    CHECK(find_element(slot, 0, &mark) == NULL);
+    slot->ready = false; // a newer read began and did not finish
+    CHECK(find_element(slot, delete_id, &mark) == NULL);
+
+    // The same history gives the same ids, so a fingerprint does not depend on memory addresses.
+    forget_everything();
+    NSArray *again = read_buttons(open_slot(1, 10), [NSObject new], new_objects(2), @[ @"Save", @"Delete" ]);
+    CHECK([again isEqual:first]);
+}
+
+static void twins_get_their_own_numbers(void) {
+    forget_everything();
+    struct snapshot_slot *slot = open_slot(1, 10);
+    id root = [NSObject new];
+    NSArray *b = new_objects(4);
+    NSArray *first = read_buttons(slot, root, [b subarrayWithRange:NSMakeRange(0, 3)], same_titles(@"Row", 3));
+    CHECK([NSSet setWithArray:first].count == 4);
+    // The first twin leaves, and a new one arrives in the last place. It takes over nobody's id.
+    NSArray *second = read_buttons(slot, root, @[ b[1], b[2] ], same_titles(@"Row", 2));
+    NSArray *third = read_buttons(slot, root, @[ b[1], b[2], b[3] ], same_titles(@"Row", 3));
+    CHECK([second[1] isEqual:first[2]] && [second[2] isEqual:first[3]]);
+    CHECK([third[1] isEqual:first[2]] && [third[2] isEqual:first[3]]);
+    CHECK(![first containsObject:third[3]]);
+}
+
+static void swapped_twins_are_a_change(void) {
+    forget_everything();
+    struct snapshot_slot *slot = open_slot(1, 10);
+    id root = [NSObject new];
+    NSArray *b = new_objects(2);
+    NSArray *first = read_buttons(slot, root, b, same_titles(@"Row", 2));
+    // The JSON is the same, but the two elements traded places. Each keeps its id.
+    NSArray *swapped = read_buttons(slot, root, @[ b[1], b[0] ], same_titles(@"Row", 2));
+    CHECK([swapped[1] isEqual:first[2]] && [swapped[2] isEqual:first[1]]);
+    // All of them were built again and nothing else differs, so the ids stay in place.
+    NSArray *rebuilt = read_buttons(slot, [NSObject new], new_objects(2), same_titles(@"Row", 2));
+    CHECK([rebuilt isEqual:swapped]);
+    // Rebuilt with one visible change: no new element takes over an id.
+    NSArray *changed = read_buttons(slot, root, new_objects(2), @[ @"Row", @"Other" ]);
+    CHECK(![rebuilt containsObject:changed[1]] && ![rebuilt containsObject:changed[2]]);
+}
+
+static void compacting_keeps_live_ids_and_retires_old_ones(void) {
+    forget_everything();
+    struct snapshot_slot *slot = open_slot(1, 10);
+    id root = [NSObject new];
+    NSArray *many = new_objects(KNOWN_ELEMENTS_LIMIT - 1); // with the root, exactly the limit
+    NSArray *first = read_buttons(slot, root, many, same_titles(@"Row", many.count));
+    CHECK(CFDictionaryGetCount(slot->known) == KNOWN_ELEMENTS_LIMIT);
+    CHECK(slot->floor == 0);
+
+    id kept = many[5], added = [NSObject new];
+    NSArray *second = read_buttons(slot, root, @[ kept, added ], same_titles(@"Row", 2));
+    CHECK(CFDictionaryGetCount(slot->known) == 3); // one over the limit, so the rest were forgotten
+    CHECK(slot->floor == slot->peak && slot->floor > 0);
+    CHECK([second[0] isEqual:first[0]] && [second[1] isEqual:first[6]]);
+
+    NSMutableSet *used = [NSMutableSet setWithArray:first];
+    CHECK(used.count == first.count && ![used containsObject:second[2]]);
+    [used addObjectsFromArray:second];
+    // A forgotten element that comes back is a new one, and no old id is given out again.
+    NSArray *third = read_buttons(slot, root, @[ kept, added, many[6] ], same_titles(@"Row", 3));
+    CHECK([third[1] isEqual:second[1]] && [third[2] isEqual:second[2]]);
+    CHECK(![used containsObject:third[3]]);
+}
+
+static void a_lost_slot_never_repeats_its_ids(void) {
+    forget_everything();
+    id root = [NSObject new], button = [NSObject new];
+    NSArray *first = read_buttons(open_slot(1, 10), root, @[ button ], @[ @"Save" ]);
+    for (uint64_t i = 1; i < SNAPSHOT_SLOTS; i++) open_slot(1, 10 + i);
+    CHECK(g_epoch == 0 && find_slot(1, 10) != NULL); // every slot is in use, and none was lost
+    open_slot(2, 10);
+    CHECK(g_epoch == 1 && find_slot(1, 10) == NULL && find_slot(1, 11) != NULL);
+    NSArray *second = read_buttons(open_slot(1, 10), root, @[ button ], @[ @"Save" ]);
+    CHECK(g_epoch == 2);
+    CHECK(![first containsObject:second[0]] && ![first containsObject:second[1]]);
+}
+
+// ---------------------------------------------------------------- a person's input
+
+static void forget_presses(void) {
+    memset(g_human.raw, 0, sizeof g_human.raw);
+    memset(g_human.slots, 0, sizeof g_human.slots);
+    memset(g_human.own, 0, sizeof g_human.own);
+    g_human.total = g_human.clock = 0;
+}
+
+static uint64_t total_at(uint32_t keys, uint32_t clicks, uint64_t now) {
+    return human_total((uint32_t[HUMAN_TYPES]){keys, clicks, 0, 0}, now);
+}
+
+static void owe(int way, uint32_t keys, uint32_t clicks, uint64_t now) {
+    owe_presses(way, (uint32_t[HUMAN_TYPES]){keys, clicks, 0, 0}, now);
+}
+
+static void counters_may_wrap_around(void) {
+    forget_presses();
+    uint64_t before = total_at(UINT32_MAX - 1, 7, 0);
+    CHECK(total_at(UINT32_MAX - 1, 7, 0) == before);
+    CHECK(total_at(3, 7, 0) == before + 5);
+    CHECK(total_at(3, 8, 0) == before + 6);
+    // The same wrap with one of dracua's own presses in it.
+    forget_presses();
+    before = total_at(UINT32_MAX, 0, 0);
+    owe(SENT_TO_FRONT, 1, 0, 0);
+    CHECK(total_at(1, 0, 1) == before + 1);
+}
+
+static void own_presses_are_not_a_person(void) {
+    forget_presses();
+    uint64_t before = total_at(100, 50, 0);
+    owe(SENT_TO_FRONT, 0, 2, 0);
+    CHECK(total_at(100, 51, 1) == before); // macOS counts them one by one
+    CHECK(total_at(100, 52, 2) == before);
+    CHECK(total_at(100, 53, 3) == before + 1); // the next click is a person's
+    CHECK(total_at(100, 53, 9999) == before + 1);
+    CHECK(!g_human.own[SENT_TO_FRONT].not_counted);
+}
+
+static void a_person_beside_dracua_is_seen(void) {
+    forget_presses();
+    uint64_t before = total_at(0, 0, 0);
+    owe(SENT_TO_FRONT, 0, 1, 0);
+    CHECK(total_at(1, 1, 1) == before + 1); // another kind of press
+    owe(SENT_TO_FRONT, 0, 1, 10);
+    CHECK(total_at(1, 3, 11) == before + 2); // more clicks than dracua sent
+}
+
+static void presses_macos_does_not_count_hide_nobody(void) {
+    forget_presses();
+    uint64_t before = total_at(0, 0, 0);
+    owe(SENT_TO_PROCESS, 3, 0, 0);
+    CHECK(total_at(2, 0, 100) == before); // a person's two keys, taken for dracua's at first
+    CHECK(total_at(2, 0, OWN_PRESS_WAIT_MS - 1) == before);
+    CHECK(total_at(2, 0, OWN_PRESS_WAIT_MS) == before + 2);
+    // Now it is known that macOS does not count this way of sending, so nothing is held back.
+    owe(SENT_TO_PROCESS, 3, 0, 1000);
+    CHECK(total_at(3, 0, 1001) == before + 3);
+    // The other way of sending is judged by itself.
+    owe(SENT_TO_FRONT, 1, 0, 2000);
+    CHECK(total_at(4, 0, 2001) == before + 3);
+}
+
+static void own_presses_are_taken_out_for_every_window(void) {
+    forget_presses();
+    uint64_t total = total_at(10, 0, 0);
+    uint64_t front = human_credit(1, total, true), other = human_credit(2, total, false);
+    owe(SENT_TO_FRONT, 1, 0, 0);
+    total = total_at(11, 0, 1);
+    CHECK(human_credit(1, total, true) == front && human_credit(2, total, false) == other);
+    total = total_at(12, 0, 2);
+    CHECK(human_credit(1, total, true) == front + 1 && human_credit(2, total, false) == other);
+}
+
+// ---------------------------------------------------------------- events, built and never sent
+
+static CFMutableArrayRef new_events(void) { return CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks); }
+
+static bool all_marked(CFArrayRef events, CGEventFlags flags) {
+    for (CFIndex i = 0; i < CFArrayGetCount(events); i++) {
+        CGEventRef event = (CGEventRef)CFArrayGetValueAtIndex(events, i);
+        if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) != DRACUA_EVENT_USER_DATA) return false;
+        if (CGEventGetFlags(event) != flags) return false;
+    }
+    return CFArrayGetCount(events) > 0;
+}
+
+static NSDictionary *made_up_window(uint32_t number, int layer, double alpha, CGRect bounds) {
+    return @{
+        (__bridge NSString *)kCGWindowNumber : @(number),
+        (__bridge NSString *)kCGWindowLayer : @(layer),
+        (__bridge NSString *)kCGWindowAlpha : @(alpha),
+        (__bridge NSString *)kCGWindowIsOnscreen : @YES,
+        (__bridge NSString *)kCGWindowBounds : CFBridgingRelease(CGRectCreateDictionaryRepresentation(bounds)),
+    };
+}
+
+static void every_event_is_marked_and_counted(void) {
+    CGEventSourceRef source = create_source();
+    CHECK(source != NULL);
+    if (!source) return;
+    CHECK(CGEventSourceGetUserData(source) == DRACUA_EVENT_USER_DATA);
+    CHECK(CGEventSourceGetLocalEventsSuppressionInterval(source) == 0);
+    uint32_t presses[HUMAN_TYPES];
+
+    CFMutableArrayRef keys = new_events();
+    CHECK(build_keys(source, keys, 36, 3, kCGEventFlagMaskCommand) == DRACUA_MACOS_OK);
+    CHECK(all_marked(keys, kCGEventFlagMaskCommand));
+    count_presses(keys, presses);
+    CHECK(presses[0] == 3 && presses[1] == 0 && presses[2] == 0 && presses[3] == 0);
+
+    CFMutableArrayRef typed = new_events(); // 21 characters need two events
+    CHECK(build_text(source, typed, @"abcdefghijklmnopqrstu") == DRACUA_MACOS_OK);
+    CHECK(all_marked(typed, 0));
+    count_presses(typed, presses);
+    CHECK(presses[0] == 2);
+
+    NSDictionary *window = made_up_window(9, 0, 1, CGRectMake(-300, 40, 200, 100));
+    CFMutableArrayRef clicks = new_events();
+    CHECK(build_click(source, clicks, window, CGPointMake(10, 20), 1, 2, 0, true) == DRACUA_MACOS_OK);
+    CHECK(all_marked(clicks, 0));
+    count_presses(clicks, presses);
+    CHECK(presses[0] == 0 && presses[1] == 0 && presses[2] == 2 && presses[3] == 0);
+    CGPoint at = CGEventGetLocation((CGEventRef)CFArrayGetValueAtIndex(clicks, 0));
+    CHECK(at.x == -290 && at.y == 60);
+    CHECK(build_click(source, clicks, window, CGPointMake(200, 20), 0, 1, 0, true) == DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
+    CHECK(build_click(source, clicks, window, CGPointMake(NAN, 20), 0, 1, 0, true) == DRACUA_MACOS_ERR_INVALID_ARG);
+
+    CFRelease(keys);
+    CFRelease(typed);
+    CFRelease(clicks);
+    CFRelease(source);
+}
+
+static void real_input_reaches_only_the_window_in_front(void) {
+    NSArray *windows = @[
+        made_up_window(1, CGWindowLevelForKey(kCGCursorWindowLevelKey), 1, CGRectMake(0, 0, 500, 500)), // the pointer
+        made_up_window(2, 0, 0, CGRectMake(0, 0, 500, 500)),                                           // invisible
+        made_up_window(3, 3, 1, CGRectMake(0, 0, 50, 50)),                                             // a palette
+        made_up_window(4, 0, 1, CGRectMake(0, 0, 100, 100)),
+        made_up_window(5, 0, 1, CGRectMake(0, 0, 300, 300)),
+    ];
+    CGPoint palette = {10, 10}, front = {80, 80}, behind = {200, 200}, nothing = {400, 400};
+    CHECK(window_in_front(windows, NULL) == 4);
+    CHECK(window_in_front(windows, &palette) == 3);
+    CHECK(window_in_front(windows, &front) == 4);
+    CHECK(window_in_front(windows, &behind) == 5);
+    CHECK(window_in_front(windows, &nothing) == 0);
+    CHECK(window_in_front(@[], NULL) == 0);
+}
+
+static void a_frame_must_be_finite_and_have_a_size(void) {
+    CHECK(frame_is_valid(CGRectMake(-1280, 40, 1, 1)));
+    CHECK(!frame_is_valid((CGRect){{0, 0}, {0, 10}}));
+    CHECK(!frame_is_valid((CGRect){{0, 0}, {10, -10}}));
+    CHECK(!frame_is_valid((CGRect){{NAN, 0}, {10, 10}}));
+    CHECK(!frame_is_valid((CGRect){{0, 0}, {INFINITY, 10}}));
+}
+
+// ---------------------------------------------------------------- keyboard layouts
+
+static const UCKeyboardLayout *layout_named(NSString *name, NSMutableArray *keep) {
+    NSDictionary *wanted = @{(__bridge NSString *)kTISPropertyInputSourceID : name};
+    NSArray *found = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)wanted, true));
+    CHECK(found.count == 1);
+    if (found.count == 0) return NULL;
+    [keep addObject:found];
+    CFDataRef data = TISGetInputSourceProperty((__bridge TISInputSourceRef)found[0], kTISPropertyUnicodeKeyLayoutData);
+    return data ? (const UCKeyboardLayout *)(const void *)CFDataGetBytePtr(data) : NULL;
+}
+
+// Every key in the table must type its own name on that layout. Returns how many names have a key.
+static size_t check_table(const UCKeyboardLayout *layout, const key_table *table, bool command) {
+    size_t count = 0;
+    for (size_t i = 0; i < KEY_NAME_COUNT; i++) {
+        uint32_t code = key_in_table(table, KEY_NAMES[i], command);
+        if (code == NO_KEY) continue;
+        UniChar text[4];
+        UniCharCount length = 0;
+        UInt32 dead = 0;
+        OSStatus status = UCKeyTranslate(layout, (UInt16)code, kUCKeyActionDown, command ? cmdKey >> 8 : 0,
+                                         LMGetKbdType(), 0, &dead, 4, &length, text);
+        CHECK(status == noErr && length == 1 && text[0] == (UniChar)KEY_NAMES[i]);
+        CHECK(code < kVK_ANSI_KeypadDecimal || code > kVK_ANSI_Keypad9);
+        count++;
+    }
+    return count;
+}
+
+// These layouts come with every Mac. Looking them up does not select them.
+static void letters_follow_the_layout(void) {
+    NSMutableArray *keep = [NSMutableArray array];
+    const UCKeyboardLayout *us = layout_named(@"com.apple.keylayout.US", keep);
+    const UCKeyboardLayout *french = layout_named(@"com.apple.keylayout.French", keep);
+    const UCKeyboardLayout *russian = layout_named(@"com.apple.keylayout.Russian", keep);
+    const UCKeyboardLayout *dvorak = layout_named(@"com.apple.keylayout.DVORAK-QWERTYCMD", keep);
+    CHECK(us && french && russian && dvorak);
+    if (!us || !french || !russian || !dvorak) return;
+    uint32_t type = LMGetKbdType();
+    key_table on_us = read_layout(us, type), on_french = read_layout(french, type);
+    key_table on_russian = read_layout(russian, type), on_dvorak = read_layout(dvorak, type);
+
+    CHECK(check_table(us, &on_us, false) == 36 && check_table(us, &on_us, true) == 36);
+    // A is where Q is on the other one. This is why a fixed key code would be a mistake.
+    CHECK(key_in_table(&on_french, 'a', true) == key_in_table(&on_us, 'q', true));
+    // Digits need Shift on this layout, and the number pad is not a stand-in.
+    CHECK(check_table(french, &on_french, true) == 26 && key_in_table(&on_french, '1', true) == NO_KEY);
+    // No Latin letters, except while Command is down.
+    CHECK(check_table(russian, &on_russian, false) == 10 && check_table(russian, &on_russian, true) == 36);
+    CHECK(key_in_table(&on_russian, 's', false) == NO_KEY);
+    // Letters move while Command is down.
+    CHECK(check_table(dvorak, &on_dvorak, false) == 36 && check_table(dvorak, &on_dvorak, true) == 36);
+    CHECK(key_in_table(&on_dvorak, 's', false) != key_in_table(&on_dvorak, 's', true));
+
+    CHECK(key_in_table(&on_us, 'S', true) == NO_KEY && key_in_table(&on_us, 0, true) == NO_KEY);
+    CHECK(key_in_table(&on_us, '-', true) == NO_KEY);
+}
+
+static void look_up_s(void *found) { *(uint32_t *)found = key_for_name('s', true); }
+
+// Reads which layout is in use and changes nothing. It may be a layout that has no S.
+static void the_layout_in_use_gives_one_answer_on_any_thread(void) {
+    uint32_t here = key_for_name('s', true), elsewhere = 0;
+    dispatch_queue_t queue = dispatch_queue_create("com.dracua.macos.unit-test", DISPATCH_QUEUE_SERIAL);
+    dispatch_barrier_sync_f(queue, &elsewhere, look_up_s); // may run here; the next one may not
+    CHECK(elsewhere == here);
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_async_f(group, queue, &elsewhere, look_up_s);
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    CHECK(elsewhere == here && (here == NO_KEY || here < 0x80));
+    CHECK(key_for_name('-', true) == NO_KEY);
+}
+
+int main(void) {
+    @autoreleasepool {
+        labels_follow_what_names_an_element();
+        ids_stay_with_their_element();
+        twins_get_their_own_numbers();
+        swapped_twins_are_a_change();
+        compacting_keeps_live_ids_and_retires_old_ones();
+        a_lost_slot_never_repeats_its_ids();
+        counters_may_wrap_around();
+        own_presses_are_not_a_person();
+        a_person_beside_dracua_is_seen();
+        presses_macos_does_not_count_hide_nobody();
+        own_presses_are_taken_out_for_every_window();
+        every_event_is_marked_and_counted();
+        real_input_reaches_only_the_window_in_front();
+        a_frame_must_be_finite_and_have_a_size();
+        letters_follow_the_layout();
+        the_layout_in_use_gives_one_answer_on_any_thread();
+    }
+    printf("%d shim checks, %d failed\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
