@@ -1,0 +1,14 @@
+query-v2 test scope=reaching
+dracua.core.CDP click scrolls into view and falls back to DOM.getContentQuads when DOM.getBoxModel fails (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.CDP click scrolls into view and falls back to DOM.getContentQuads when DOM.getBoxModel fails (packages/core/browser_cdp_tests.blood:929)
+
+  rerun: blood test 'dracua.core.CDP click scrolls into view and falls back to DOM.getContentQuads when DOM.getBoxModel fails' --engine native
+dracua.mcp.MCP browser form fill confirms type and click by element_ref and selector while preserving destructive refusal (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.MCP browser form fill confirms type and click by element_ref and selector while preserving destructive refusal (packages/mcp/server_tests.blood:876)
+
+  rerun: blood test 'dracua.mcp.MCP browser form fill confirms type and click by element_ref and selector while preserving destructive refusal' --engine native
+dracua.mcp.MCP dom_snapshot with include_boxes populates viewport bounds and skips hidden nodes cleanly (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.MCP dom_snapshot with include_boxes populates viewport bounds and skips hidden nodes cleanly (packages/mcp/server_tests.blood:820)
+
+  rerun: blood test 'dracua.mcp.MCP dom_snapshot with include_boxes populates viewport bounds and skips hidden nodes cleanly' --engine native
+listed=0 picked=3 executed=3 passed=0 failed=3 skipped=0 refused=0

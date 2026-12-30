@@ -285,6 +285,17 @@ priv struct GetDocumentParams { depth: i64 }
 priv struct BackendNodeParams { backendNodeId: u64 }
 
 @derive(Eq, Show, std.Json)
+priv struct QuerySelectorParams {
+    nodeId: u64
+    selector: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct DescribeNodeParams {
+    nodeId: u64
+}
+
+@derive(Eq, Show, std.Json)
 priv struct MouseEventParams {
     @std.Json(rename: "type") event_type: str
     x: f64
@@ -347,6 +358,42 @@ pub fn cdp_dom_get_box_model(id: u64, backend_node_id: u64) -> CdpCommand {
         id: id
         method: "DOM.getBoxModel"
         params: std.json.encode(BackendNodeParams { backendNodeId: backend_node_id })
+    }
+}
+
+/// Builds a `DOM.getContentQuads` command for a `backendDOMNodeId`.
+pub fn cdp_dom_get_content_quads(id: u64, backend_node_id: u64) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "DOM.getContentQuads"
+        params: std.json.encode(BackendNodeParams { backendNodeId: backend_node_id })
+    }
+}
+
+/// Builds a `DOM.scrollIntoViewIfNeeded` command for a `backendDOMNodeId`.
+pub fn cdp_dom_scroll_into_view(id: u64, backend_node_id: u64) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "DOM.scrollIntoViewIfNeeded"
+        params: std.json.encode(BackendNodeParams { backendNodeId: backend_node_id })
+    }
+}
+
+/// Builds a `DOM.querySelector` command for a root `nodeId` and CSS `selector`.
+pub fn cdp_dom_query_selector(id: u64, node_id: u64, selector: str) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "DOM.querySelector"
+        params: std.json.encode(QuerySelectorParams { nodeId: node_id, selector: selector.clone() })
+    }
+}
+
+/// Builds a `DOM.describeNode` command for a DOM `nodeId`.
+pub fn cdp_dom_describe_node(id: u64, node_id: u64) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "DOM.describeNode"
+        params: std.json.encode(DescribeNodeParams { nodeId: node_id })
     }
 }
 
@@ -586,22 +633,101 @@ pub fn cdp_eval_readonly(
 @derive(Eq, Show, std.Json)
 priv struct BoxModelBody {
     content: Vec<f64> = []
+    border: Vec<f64> = []
 }
 
 @derive(Eq, Show, std.Json)
 priv struct BoxModelResponse {
     model: Option<BoxModelBody> = .None
+    quads: Vec<Vec<f64>> = []
 }
 
-/// Computes the center point `(x, y)` of a `DOM.getBoxModel` result's content quad.
-pub fn parse_box_model_center(result_json: str) -> Option<(f64, f64)> {
+priv fn quad_to_viewport_rect(quad: [f64]) -> Option<NormalizedRect> {
+    if quad.len() < 8 { return .None }
+    for i in 0..8 {
+        if !quad[i].is_finite() { return .None }
+    }
+    let min_x = quad[0]
+    let max_x = quad[0]
+    let min_y = quad[1]
+    let max_y = quad[1]
+    let xs: [f64; 3] = [quad[2], quad[4], quad[6]]
+    let ys: [f64; 3] = [quad[3], quad[5], quad[7]]
+    for x in xs {
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+    }
+    for y in ys {
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+    }
+    let width = max_x - min_x
+    let height = max_y - min_y
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return .None
+    }
+    .Some(NormalizedRect {
+        x: min_x
+        y: min_y
+        width: width
+        height: height
+        coord_space: .ViewportCss
+        display_id: "viewport"
+    })
+}
+
+/// Converts a `DOM.getBoxModel` (`content` or `border` quad) or `DOM.getContentQuads` (`quads[0]`)
+/// JSON result into a `NormalizedRect` in `viewport_css` coordinates.
+pub fn parse_box_model_rect(result_json: str) -> Option<NormalizedRect> {
     let .Ok(resp) = try std.json.decode<BoxModelResponse>(result_json) else { return .None }
-    let .Some(model) = resp.model else { return .None }
-    if model.content.len() < 8 { return .None }
-    let cx = (model.content[0] + model.content[2] + model.content[4] + model.content[6]) / 4.0
-    let cy = (model.content[1] + model.content[3] + model.content[5] + model.content[7]) / 4.0
+    if resp.model is .Some(model) {
+        if quad_to_viewport_rect(model.content) is .Some(rect) {
+            return .Some(rect)
+        }
+        if quad_to_viewport_rect(model.border) is .Some(rect) {
+            return .Some(rect)
+        }
+    }
+    for quad in resp.quads {
+        if quad_to_viewport_rect(quad) is .Some(rect) {
+            return .Some(rect)
+        }
+    }
+    .None
+}
+
+/// Computes the center point `(x, y)` of a `DOM.getBoxModel` or `DOM.getContentQuads` quad.
+pub fn parse_box_model_center(result_json: str) -> Option<(f64, f64)> {
+    let .Some(rect) = parse_box_model_rect(result_json) else { return .None }
+    let cx = rect.x + rect.width / 2.0
+    let cy = rect.y + rect.height / 2.0
     if !cx.is_finite() || !cy.is_finite() { return .None }
     .Some((cx, cy))
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct DomDocumentRoot {
+    nodeId: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct DomDocumentResponse {
+    root: Option<DomDocumentRoot> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct DomQuerySelectorResponse {
+    nodeId: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct DomDescribedNode {
+    backendNodeId: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct DomDescribeNodeResponse {
+    node: Option<DomDescribedNode> = .None
 }
 
 // ---------------------------------------------------------------- CDP AXTree -> TreeRead snapshot builder
@@ -1008,6 +1134,63 @@ priv fn cdp_send_cmd(
     CdpTransport.send_cdp(target_id, cmd.method, cmd.params)
 }
 
+/// Fetches a viewport CSS bounding box for one DOM-backed node via `DOM.getBoxModel`,
+/// falling back to `DOM.getContentQuads` if `DOM.getBoxModel` fails or returns an empty quad.
+/// Returns `.None` cleanly for hidden/`display: none` or synthetic nodes without failing the snapshot.
+pub fn cdp_fetch_element_box(
+    target_id: str,
+    backend_node_id: u64
+) -> Option<NormalizedRect> needs { CdpTransport } {
+    if backend_node_id == 0 || is_cdp_synthetic_node_id(backend_node_id) {
+        return .None
+    }
+    if cdp_send_cmd(target_id, cdp_dom_get_box_model(1, backend_node_id)) is .Ok(box_json) {
+        if parse_box_model_rect(box_json) is .Some(rect) {
+            return .Some(rect)
+        }
+    }
+    if cdp_send_cmd(target_id, cdp_dom_get_content_quads(2, backend_node_id)) is .Ok(quads_json) {
+        if parse_box_model_rect(quads_json) is .Some(rect) {
+            return .Some(rect)
+        }
+    }
+    .None
+}
+
+/// Resolves a CSS selector on a CDP target via `DOM.getDocument(depth: 0)` ->
+/// `DOM.querySelector(rootNodeId, selector)` -> `DOM.describeNode(nodeId)` -> `backendNodeId`.
+pub fn cdp_resolve_selector(
+    target_id: str,
+    selector: str
+) -> Result<u64, RefusalCode> needs { CdpTransport } {
+    let trimmed = selector.trim()
+    if trimmed.is_empty() || trimmed.len() > 2_048 || trimmed.contains("\0") {
+        return .Err(.InvalidCoordinates)
+    }
+    let doc_json = cdp_send_cmd(target_id, cdp_dom_get_document(1, 0))?
+    let .Ok(doc) = try std.json.decode<DomDocumentResponse>(doc_json) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let .Some(root) = doc.root else { return .Err(.BrowserCdpUnavailable) }
+    if root.nodeId == 0 { return .Err(.BrowserCdpUnavailable) }
+
+    let q_json = cdp_send_cmd(target_id, cdp_dom_query_selector(2, root.nodeId, trimmed))?
+    let .Ok(q) = try std.json.decode<DomQuerySelectorResponse>(q_json) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if q.nodeId == 0 { return .Err(.StaleElementToken) }
+
+    let desc_json = cdp_send_cmd(target_id, cdp_dom_describe_node(3, q.nodeId))?
+    let .Ok(desc) = try std.json.decode<DomDescribeNodeResponse>(desc_json) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let .Some(node) = desc.node else { return .Err(.StaleElementToken) }
+    if node.backendNodeId == 0 || is_cdp_synthetic_node_id(node.backendNodeId) {
+        return .Err(.UnsupportedAction)
+    }
+    .Ok(node.backendNodeId)
+}
+
 priv fn cdp_resolve_element_coords(
     target_id: str,
     backend_node_id: u64
@@ -1015,9 +1198,29 @@ priv fn cdp_resolve_element_coords(
     if backend_node_id == 0 || is_cdp_synthetic_node_id(backend_node_id) {
         return .Err(.UnsupportedAction)
     }
-    let box_json = cdp_send_cmd(target_id, cdp_dom_get_box_model(1, backend_node_id))?
-    let .Some(center) = parse_box_model_center(box_json) else { return .Err(.InvalidCoordinates) }
-    .Ok(center)
+    // Best-effort scroll so offscreen controls enter the viewport before querying layout boxes.
+    let _ = cdp_send_cmd(target_id, cdp_dom_scroll_into_view(1, backend_node_id))
+
+    let box_err: Option<RefusalCode> = .None
+    match cdp_send_cmd(target_id, cdp_dom_get_box_model(2, backend_node_id)) {
+        .Ok(box_json) => {
+            if parse_box_model_center(box_json) is .Some(center) {
+                return .Ok(center)
+            }
+        }
+        .Err(code) => { box_err = .Some(code) }
+    }
+    match cdp_send_cmd(target_id, cdp_dom_get_content_quads(3, backend_node_id)) {
+        .Ok(quads_json) => {
+            if parse_box_model_center(quads_json) is .Some(center) {
+                return .Ok(center)
+            }
+            .Err(.InvalidCoordinates)
+        }
+        .Err(code) => {
+            if box_err.is_some() { .Err(code) } else { .Err(.InvalidCoordinates) }
+        }
+    }
 }
 
 priv fn cdp_dispatch_error(events_sent: u64, code: RefusalCode) -> Dispatch {

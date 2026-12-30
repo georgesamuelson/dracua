@@ -1,0 +1,305 @@
+namespace dracua.daemon
+
+// Tier 1 deterministic tests for live CDP browser_snapshot (include_boxes + cap + hidden nodes)
+// and browser_act (selector resolution, scroll-into-view, content-quads fallback, and destructive safety).
+// Never launches a real browser.
+
+@derive(Eq, Show)
+priv struct LiveBrowserTestState {
+    next_pid: u64 = 61_000
+    many_nodes: bool = false
+    clicked_go: bool = false
+    typed_name: str = ""
+    hovered: bool = false
+    selected: bool = false
+    box_queries: u64 = 0
+    cdp_calls: Vec<str> = []
+}
+
+priv shareable service LiveBrowserTestBus {
+    fn load() -> LiveBrowserTestState;
+    fn store(st: LiveBrowserTestState);
+}
+
+priv layer LiveBrowserTestBus.Memory(move st: LiveBrowserTestState): LiveBrowserTestBus {
+    let cell: std.sync.Mutex<LiveBrowserTestState> = std.sync.Mutex.new(move st)
+    fn load() -> LiveBrowserTestState { cell.with { mut s => s.clone() } }
+    fn store(st: LiveBrowserTestState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv fn build_many_nodes_ax() -> str {
+    let parts: Vec<str> = ["{\"nodes\":["]
+    // 80 non-interactive containers followed by 5 interactive buttons to prove interactive-first + cap.
+    for i in 0..80 {
+        let bid = 1_000 + i
+        let comma = if i > 0 { "," } else { "" }
+        parts.push("$comma{\"nodeId\":\"g$i\",\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"name\":{\"type\":\"computedString\",\"value\":\"Row $i\"},\"backendDOMNodeId\":$bid}")
+    }
+    for j in 0..5 {
+        let bid = 2_000 + j
+        parts.push(",{\"nodeId\":\"b$j\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Action $j\"},\"backendDOMNodeId\":$bid}")
+    }
+    // Plus one synthetic node lacking backendDOMNodeId (must never be queried for boxes).
+    parts.push(",{\"nodeId\":\"syn1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Synthetic\"}}")
+    parts.push("]}")
+    std.text.join(parts, "")
+}
+
+priv layer LiveTestBrowserLauncher: BrowserLauncher needs { LiveBrowserTestBus, std.sys.Fs } {
+    fn launch(
+        _binary: str,
+        _args: Vec<str>,
+        profile_dir: str,
+        _debug_host: str,
+        _timeout_ms: u64
+    ) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        let st = LiveBrowserTestBus.load()
+        let _ = try std.sys.Fs.make_dir_all(profile_dir)
+        st.next_pid += 1
+        let pid = st.next_pid
+        LiveBrowserTestBus.store(st)
+        .Ok(SpawnedBrowser { pid: pid, ws_url: "ws://127.0.0.1:54100/devtools/browser/live-$pid" })
+    }
+
+    fn terminate(_pid: u64, _grace_ms: u64) -> bool { true }
+
+    fn cdp_list_targets(
+        _ws_url: str,
+        _timeout_ms: u64
+    ) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        .Ok([CdpPageTarget {
+            id: "tab-live"
+            kind: "page"
+            title: "Live Form"
+            url: "https://example.com/live"
+            ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-live")
+        }])
+    }
+
+    fn cdp_send(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        method: str,
+        params_json: str,
+        _timeout_ms: u64
+    ) -> Result<str, dracua.core.RefusalCode> {
+        let st = LiveBrowserTestBus.load()
+        st.cdp_calls.push("$method $params_json")
+        if method == "Accessibility.getFullAXTree" {
+            let many = st.many_nodes
+            let go_label = if st.clicked_go { "Done" } else { "Continue" }
+            let hover_label = if st.hovered { "Hovered" } else { "Hover Target" }
+            let sel_label = if st.selected { "Option B" } else { "Option A" }
+            let name_val = st.typed_name.clone()
+            LiveBrowserTestBus.store(st)
+            if many { return .Ok(build_many_nodes_ax()) }
+            return .Ok(std.text.join([
+                "{\"nodes\":["
+                "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Live Form\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"],\"backendDOMNodeId\":700},"
+                "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":\"$name_val\"},\"backendDOMNodeId\":701},"
+                "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$go_label\"},\"backendDOMNodeId\":702},"
+                "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$sel_label\"},\"backendDOMNodeId\":703},"
+                "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"name\":{\"type\":\"computedString\",\"value\":\"$hover_label\"},\"backendDOMNodeId\":704},"
+                "{\"nodeId\":\"6\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Submit Form\"},\"backendDOMNodeId\":705},"
+                "{\"nodeId\":\"7\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Hidden\"},\"backendDOMNodeId\":706}"
+                "]}"
+            ], ""))
+        }
+        if method == "DOM.getDocument" {
+            LiveBrowserTestBus.store(st)
+            return .Ok("{\"root\":{\"nodeId\":1,\"backendNodeId\":700}}")
+        }
+        if method == "DOM.querySelector" {
+            LiveBrowserTestBus.store(st)
+            if params_json.contains("\"#name\"") { return .Ok("{\"nodeId\":21}") }
+            if params_json.contains("\"#go\"") { return .Ok("{\"nodeId\":22}") }
+            if params_json.contains("\"#choice\"") { return .Ok("{\"nodeId\":23}") }
+            if params_json.contains("\"#tip\"") { return .Ok("{\"nodeId\":24}") }
+            if params_json.contains("\"#submit\"") { return .Ok("{\"nodeId\":25}") }
+            return .Ok("{\"nodeId\":0}")
+        }
+        if method == "DOM.describeNode" {
+            LiveBrowserTestBus.store(st)
+            if params_json.contains("\"nodeId\":21") { return .Ok("{\"node\":{\"backendNodeId\":701}}") }
+            if params_json.contains("\"nodeId\":22") { return .Ok("{\"node\":{\"backendNodeId\":702}}") }
+            if params_json.contains("\"nodeId\":23") { return .Ok("{\"node\":{\"backendNodeId\":703}}") }
+            if params_json.contains("\"nodeId\":24") { return .Ok("{\"node\":{\"backendNodeId\":704}}") }
+            if params_json.contains("\"nodeId\":25") { return .Ok("{\"node\":{\"backendNodeId\":705}}") }
+            return .Err(.BrowserCdpUnavailable)
+        }
+        if method == "DOM.getBoxModel" {
+            st.box_queries += 1
+            LiveBrowserTestBus.store(st)
+            if params_json.contains("706") { return .Err(.BrowserCdpUnavailable) }
+            if params_json.contains("702") { return .Ok("{\"model\":{\"content\":[]}}") }
+            if params_json.contains("703") {
+                return .Ok("{\"model\":{\"content\":[10,120,110,120,110,150,10,150]}}")
+            }
+            if params_json.contains("704") {
+                return .Ok("{\"model\":{\"content\":[10,170,110,170,110,190,10,190]}}")
+            }
+            return .Ok("{\"model\":{\"content\":[10,20,110,20,110,50,10,50]}}")
+        }
+        if method == "DOM.getContentQuads" {
+            LiveBrowserTestBus.store(st)
+            if params_json.contains("702") {
+                return .Ok("{\"quads\":[[15,70,135,70,135,106,15,106]]}")
+            }
+            return .Err(.BrowserCdpUnavailable)
+        }
+        if method == "Input.dispatchMouseEvent" {
+            if params_json.contains("\"mouseMoved\"") { st.hovered = true }
+            if params_json.contains("\"mouseReleased\"") {
+                if params_json.contains("\"y\":88") { st.clicked_go = true }
+                if params_json.contains("\"y\":135") { st.selected = true }
+            }
+            LiveBrowserTestBus.store(st)
+            return .Ok("{}")
+        }
+        if method == "Input.insertText" {
+            if (try std.json.Value.parse(params_json)) is .Ok(v) {
+                if (try v.get("text")) is .Ok(tv) {
+                    if tv.as_str() is .Some(t) { st.typed_name = t }
+                }
+            }
+            LiveBrowserTestBus.store(st)
+            return .Ok("{}")
+        }
+        LiveBrowserTestBus.store(st)
+        .Ok("{}")
+    }
+}
+
+priv fn live_browser_store() -> SessionStore {
+    let fixed: [u8; 16] = b"live-browser-t1!"
+    SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+}
+
+priv fn live_browser_manifest(label: str) -> dracua.core.CapabilityManifest {
+    dracua.core.CapabilityManifest {
+        label: label.clone()
+        mode: .Background
+        allow_apps: ["com.google.Chrome"]
+        background_only: true
+        rung_ceiling: .BrowserCdp
+    }
+}
+
+test "handle_browser_snapshot caps box queries, prioritizes interactive elements, and skips when include_boxes is false" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { many_nodes: true })
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("cap-boxes"), "tok-cap") else {
+            fail std.NotFound {}
+        }
+        assert st.open_browser(sess.session_id, "tok-cap", BrowserOpenConfig { base_temp_dir: "/tmp/cap" }).is_ok()
+
+        // 1. Default include_boxes: false issues zero DOM.getBoxModel queries.
+        let .Ok(no_boxes) = handle_browser_snapshot(
+            mut st, sess.session_id, "tok-cap", BrowserSnapshotParams {}
+        ) else { fail std.NotFound {} }
+        assert LiveBrowserTestBus.load().box_queries == 0
+        for e in no_boxes.elements { assert !e.bounds_known }
+
+        // 2. include_boxes: true caps queries at MAX_SNAPSHOT_BOX_QUERIES and prioritizes interactive buttons first.
+        let .Ok(with_boxes) = handle_browser_snapshot(
+            mut st, sess.session_id, "tok-cap", BrowserSnapshotParams { include_boxes: true }
+        ) else { fail std.NotFound {} }
+        assert LiveBrowserTestBus.load().box_queries == MAX_SNAPSHOT_BOX_QUERIES
+
+        let interactive_boxed: u64 = 0
+        let total_boxed: u64 = 0
+        for e in with_boxes.elements {
+            if e.bounds_known { total_boxed += 1 }
+            if e.element_id >= 2_000 && e.element_id < 2_005 {
+                assert e.bounds_known
+                let .Some(b) = e.bounds else { fail std.NotFound {} }
+                assert b.coord_space == .ViewportCss
+                assert b.display_id == "viewport"
+                interactive_boxed += 1
+            }
+            if dracua.core.is_cdp_synthetic_node_id(e.element_id) {
+                assert !e.bounds_known
+            }
+        }
+        assert interactive_boxed == 5
+        assert total_boxed == MAX_SNAPSHOT_BOX_QUERIES
+    }
+}
+
+test "handle_browser_act resolves CSS selector for click, type, select, and pointer, and refuses missing or destructive selectors" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("sel-live"), "tok-sel") else {
+            fail std.NotFound {}
+        }
+        assert st.open_browser(sess.session_id, "tok-sel", BrowserOpenConfig { base_temp_dir: "/tmp/sel" }).is_ok()
+
+        // 1. Missing selector returns refused with stale_element_token.
+        let .Ok(miss_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-sel"
+            BrowserActParams { action: "click", selector: .Some("#does-not-exist") }
+        ) else { fail std.NotFound {} }
+        let miss_resp: dracua.core.ActionResponse = std.json.decode(miss_json)?
+        assert miss_resp.outcome == .Refused
+        assert miss_resp.refusal_code == .Some(.StaleElementToken)
+
+        // 2. Empty whitespace selector is refused with invalid_coordinates before CDP dispatch.
+        let blank_res = handle_browser_act(
+            mut st, sess.session_id, "tok-sel"
+            BrowserActParams { action: "click", selector: .Some("   ") }
+        )
+        assert blank_res.is_err()
+        let .Err(blank_env) = blank_res else { fail std.NotFound {} }
+        assert blank_env.code == .InvalidCoordinates
+
+        // 3. type, click, select, and pointer all confirm through selector resolution.
+        let .Ok(type_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-sel"
+            BrowserActParams { action: "type", selector: .Some("#name"), text: .Some("Ada") }
+        ) else { fail std.NotFound {} }
+        let type_resp: dracua.core.ActionResponse = std.json.decode(type_json)?
+        assert type_resp.outcome == .Confirmed
+
+        let .Ok(click_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-sel"
+            BrowserActParams { action: "click", selector: .Some("#go") }
+        ) else { fail std.NotFound {} }
+        let click_resp: dracua.core.ActionResponse = std.json.decode(click_json)?
+        assert click_resp.outcome == .Confirmed
+
+        let .Ok(sel_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-sel"
+            BrowserActParams { action: "select", selector: .Some("#choice") }
+        ) else { fail std.NotFound {} }
+        let sel_resp: dracua.core.ActionResponse = std.json.decode(sel_json)?
+        assert sel_resp.outcome == .Confirmed
+
+        let .Ok(ptr_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-sel"
+            BrowserActParams { action: "pointer", selector: .Some("#tip") }
+        ) else { fail std.NotFound {} }
+        let ptr_resp: dracua.core.ActionResponse = std.json.decode(ptr_json)?
+        assert ptr_resp.outcome == .Confirmed
+
+        // 4. Destructive button targeted by selector refuses with destructive_confirmation_required.
+        let .Ok(dest_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-sel"
+            BrowserActParams { action: "click", selector: .Some("#submit") }
+        ) else { fail std.NotFound {} }
+        let dest_resp: dracua.core.ActionResponse = std.json.decode(dest_json)?
+        assert dest_resp.outcome == .Refused
+        assert dest_resp.refusal_code == .Some(.DestructiveConfirmationRequired)
+    }
+}

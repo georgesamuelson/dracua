@@ -204,6 +204,9 @@ priv struct FakeCdpState {
     ax_json: str
     next_ax_json: Option<str> = .None
     eval_reply: Option<str> = .None
+    box_model_reply: Option<str> = .None
+    box_model_fail: bool = false
+    content_quads_reply: Option<str> = .None
     calls: Vec<str> = []
 }
 
@@ -228,8 +231,17 @@ priv layer CdpTransport.Fake: CdpTransport needs { FakeCdpBus } {
             return .Ok(out)
         }
         if method == "DOM.getBoxModel" {
+            let should_fail = st.box_model_fail
+            let reply = (st.box_model_reply ?? "{\"model\":{\"content\":[100,200,200,200,200,240,100,240]}}").clone()
             FakeCdpBus.store(st)
-            return .Ok("{\"model\":{\"content\":[100,200,200,200,200,240,100,240]}}")
+            if should_fail { return .Err(.BrowserCdpUnavailable) }
+            return .Ok(reply)
+        }
+        if method == "DOM.getContentQuads" {
+            let maybe_quads = st.content_quads_reply.clone()
+            FakeCdpBus.store(st)
+            if maybe_quads is .Some(q) { return .Ok(q) }
+            return .Err(.BrowserCdpUnavailable)
         }
         if method == "Input.dispatchMouseEvent" || method == "Input.insertText"
             || method == "Input.dispatchKeyEvent" {
@@ -666,12 +678,14 @@ test "CDP SetValue clears existing text, Enter sets vk 13 and CR, and DoubleClic
         assert dbl_disp.delivered == .Delivered
         assert dbl_disp.events_sent == 4
         let dbl_calls = FakeCdpBus.load().calls
-        // Calls: DOM.getBoxModel, mousePressed(1), mouseReleased(1), mousePressed(2), mouseReleased(2)
-        assert dbl_calls.len() == 5
-        assert dbl_calls[1].contains("\"type\":\"mousePressed\"") && dbl_calls[1].contains("\"clickCount\":1")
-        assert dbl_calls[2].contains("\"type\":\"mouseReleased\"") && dbl_calls[2].contains("\"clickCount\":1")
-        assert dbl_calls[3].contains("\"type\":\"mousePressed\"") && dbl_calls[3].contains("\"clickCount\":2")
-        assert dbl_calls[4].contains("\"type\":\"mouseReleased\"") && dbl_calls[4].contains("\"clickCount\":2")
+        // Calls: DOM.scrollIntoViewIfNeeded, DOM.getBoxModel, mousePressed(1), mouseReleased(1), mousePressed(2), mouseReleased(2)
+        assert dbl_calls.len() == 6
+        assert dbl_calls[0].contains("DOM.scrollIntoViewIfNeeded")
+        assert dbl_calls[1].contains("DOM.getBoxModel")
+        assert dbl_calls[2].contains("\"type\":\"mousePressed\"") && dbl_calls[2].contains("\"clickCount\":1")
+        assert dbl_calls[3].contains("\"type\":\"mouseReleased\"") && dbl_calls[3].contains("\"clickCount\":1")
+        assert dbl_calls[4].contains("\"type\":\"mousePressed\"") && dbl_calls[4].contains("\"clickCount\":2")
+        assert dbl_calls[5].contains("\"type\":\"mouseReleased\"") && dbl_calls[5].contains("\"clickCount\":2")
     }
 }
 
@@ -894,4 +908,146 @@ test "validate_browser_navigation_url allows only http, https, and exact about:b
     assert validate_browser_navigation_url("http:///no-host") == .Err(.UnsupportedAction)
     assert validate_browser_navigation_url("") == .Err(.UnsupportedAction)
     assert validate_browser_navigation_url("https://example.com\nheader:bad") == .Err(.UnsupportedAction)
+}
+
+test "CDP click scrolls into view and falls back to DOM.getContentQuads when DOM.getBoxModel fails" {
+    let ax = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Continue\"},\"backendDOMNodeId\":503}"
+        "]}"
+    ], "")
+    let bus = FakeCdpState {
+        ax_json: ax
+        box_model_fail: true
+        content_quads_reply: .Some("{\"quads\":[[20,40,120,40,120,80,20,80]]}")
+    }
+    provide {
+        FakeCdpBus.Memory(bus)
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1", [])
+    } {
+        let _ = Browser.read_page(FAKE_WINDOW, SnapshotOptions {}.budget())
+        let disp = Browser.send(FAKE_WINDOW, .Some(503), InputAction { op: .Click })
+        assert disp.delivered == .Delivered
+        assert disp.events_sent == 2
+
+        let calls = FakeCdpBus.load().calls
+        let idx_scroll: Option<u64> = .None
+        let idx_box: Option<u64> = .None
+        let idx_quads: Option<u64> = .None
+        let saw_press_at_center = false
+        let saw_release_at_center = false
+        for i in 0..calls.len() {
+            let c = calls[i]
+            if c.contains("DOM.scrollIntoViewIfNeeded") && c.contains("503") && idx_scroll.is_none() {
+                idx_scroll = .Some(i)
+            }
+            if c.contains("DOM.getBoxModel") && c.contains("503") && idx_box.is_none() {
+                idx_box = .Some(i)
+            }
+            if c.contains("DOM.getContentQuads") && c.contains("503") && idx_quads.is_none() {
+                idx_quads = .Some(i)
+            }
+            if c.contains("Input.dispatchMouseEvent") && c.contains("\"mousePressed\"")
+                && c.contains("\"x\":70") && c.contains("\"y\":60") {
+                saw_press_at_center = true
+            }
+            if c.contains("Input.dispatchMouseEvent") && c.contains("\"mouseReleased\"")
+                && c.contains("\"x\":70") && c.contains("\"y\":60") {
+                saw_release_at_center = true
+            }
+        }
+        let .Some(s_i) = idx_scroll else { fail std.NotFound {} }
+        let .Some(b_i) = idx_box else { fail std.NotFound {} }
+        let .Some(q_i) = idx_quads else { fail std.NotFound {} }
+        assert s_i < b_i && b_i < q_i
+        assert saw_press_at_center && saw_release_at_center
+    }
+}
+
+test "parse_box_model_rect parses content, border, and DOM.getContentQuads into ViewportCss rects" {
+    // 1. Standard DOM.getBoxModel content quad (with extra Chrome fields ignored).
+    let content_json = "{\"model\":{\"content\":[10,20,110,20,110,60,10,60],\"padding\":[8,18,112,18,112,62,8,62],\"width\":100,\"height\":40}}"
+    let .Some(r1) = parse_box_model_rect(content_json) else { fail std.NotFound {} }
+    assert r1 == NormalizedRect {
+        x: 10.0, y: 20.0, width: 100.0, height: 40.0, coord_space: .ViewportCss, display_id: "viewport"
+    }
+    assert parse_box_model_center(content_json) == .Some((60.0, 40.0))
+
+    // 2. Empty or degenerate content quad falls back to border quad.
+    let border_json = "{\"model\":{\"content\":[50,50,50,50,50,50,50,50],\"border\":[40,40,80,40,80,70,40,70]}}"
+    let .Some(r2) = parse_box_model_rect(border_json) else { fail std.NotFound {} }
+    assert r2 == NormalizedRect {
+        x: 40.0, y: 40.0, width: 40.0, height: 30.0, coord_space: .ViewportCss, display_id: "viewport"
+    }
+    assert parse_box_model_center(border_json) == .Some((60.0, 55.0))
+
+    // 3. DOM.getContentQuads payload uses quads[0].
+    let quads_json = "{\"quads\":[[12,34,112,34,112,74,12,74],[200,200,250,200,250,220,200,220]]}"
+    let .Some(r3) = parse_box_model_rect(quads_json) else { fail std.NotFound {} }
+    assert r3 == NormalizedRect {
+        x: 12.0, y: 34.0, width: 100.0, height: 40.0, coord_space: .ViewportCss, display_id: "viewport"
+    }
+    assert parse_box_model_center(quads_json) == .Some((62.0, 54.0))
+
+    // 4. Empty, zero-area, malformed, or short quads return .None.
+    assert parse_box_model_rect("{\"model\":{\"content\":[]}}").is_none()
+    assert parse_box_model_rect("{\"model\":{\"content\":[0,0,0,0,0,0,0,0]}}").is_none()
+    assert parse_box_model_rect("{\"quads\":[]}").is_none()
+    assert parse_box_model_rect("{\"quads\":[[1,2,3]]}").is_none()
+    assert parse_box_model_rect("not-json").is_none()
+}
+
+test "CDP DOM command builders, empty-quad fallback, and selector resolver behave deterministically" {
+    let scroll_cmd = encode_cdp_command(cdp_dom_scroll_into_view(10, 77))
+    assert scroll_cmd.contains("\"method\":\"DOM.scrollIntoViewIfNeeded\"")
+    assert scroll_cmd.contains("\"backendNodeId\":77")
+
+    let quads_cmd = encode_cdp_command(cdp_dom_get_content_quads(11, 77))
+    assert quads_cmd.contains("\"method\":\"DOM.getContentQuads\"")
+    assert quads_cmd.contains("\"backendNodeId\":77")
+
+    let qs_cmd = encode_cdp_command(cdp_dom_query_selector(12, 1, "#go"))
+    assert qs_cmd.contains("\"method\":\"DOM.querySelector\"")
+    assert qs_cmd.contains("\"nodeId\":1")
+    assert qs_cmd.contains("\"#go\"")
+
+    let desc_cmd = encode_cdp_command(cdp_dom_describe_node(13, 9))
+    assert desc_cmd.contains("\"method\":\"DOM.describeNode\"")
+    assert desc_cmd.contains("\"nodeId\":9")
+
+    // Empty box model quad triggers DOM.getContentQuads fallback for hover and scroll too.
+    let ax = "{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Continue\"},\"backendDOMNodeId\":503}]}"
+    let bus = FakeCdpState {
+        ax_json: ax
+        box_model_reply: .Some("{\"model\":{\"content\":[]}}")
+        content_quads_reply: .Some("{\"quads\":[[30,50,130,50,130,90,30,90]]}")
+    }
+    provide {
+        FakeCdpBus.Memory(bus)
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1", [])
+    } {
+        let _ = Browser.read_page(FAKE_WINDOW, SnapshotOptions {}.budget())
+
+        // cdp_fetch_element_box falls back from empty box model to DOM.getContentQuads.
+        let .Some(rect) = cdp_fetch_element_box("page-1", 503) else { fail std.NotFound {} }
+        assert rect.x == 30.0 && rect.y == 50.0 && rect.width == 100.0 && rect.height == 40.0
+        assert rect.coord_space == .ViewportCss && rect.display_id == "viewport"
+        // Synthetic IDs return .None without querying CDP.
+        assert cdp_fetch_element_box("page-1", CDP_SYNTHETIC_NODE_ID_MIN + 1).is_none()
+
+        let hover_disp = Browser.send(FAKE_WINDOW, .Some(503), InputAction { op: .Hover })
+        assert hover_disp.delivered == .Delivered
+        assert hover_disp.events_sent == 1
+
+        let scroll_disp = Browser.send(
+            FAKE_WINDOW, .Some(503), InputAction { op: .Scroll, delta_x: 0.0, delta_y: 120.0 }
+        )
+        assert scroll_disp.delivered == .Delivered
+        assert scroll_disp.events_sent == 1
+
+        // Invalid or empty selector is refused before sending any CDP command.
+        assert cdp_resolve_selector("page-1", "   ") == .Err(.InvalidCoordinates)
+    }
 }
