@@ -238,7 +238,7 @@ priv fn send_backend(
     mut store: dracua.daemon.SessionStore,
     req: dracua.daemon.IpcRequest
 ) -> Result<dracua.daemon.IpcResponse, str> needs {
-    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -281,7 +281,7 @@ priv fn dispatch_apps(
     action: str,
     args: std.json.Value
 ) -> Result<str, RpcFault> needs {
-    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -394,7 +394,7 @@ priv fn dispatch_computer(
     action: str,
     args: std.json.Value
 ) -> Result<str, RpcFault> needs {
-    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -481,7 +481,7 @@ priv fn handle_tools_call(
     mut store: dracua.daemon.SessionStore,
     params_json: str
 ) -> Result<str, RpcFault> needs {
-    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -547,7 +547,7 @@ pub fn handle_line(
     mut store: dracua.daemon.SessionStore,
     line: str
 ) -> Option<str> needs {
-    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -594,7 +594,7 @@ pub fn serve_stdio(
     cfg: McpServerConfig,
     mut store: dracua.daemon.SessionStore
 ) needs {
-    std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {

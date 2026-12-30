@@ -37,11 +37,16 @@ pub struct WsDecoded {
     pub consumed: u64
 }
 
+/// Default monotonic timeout (in milliseconds) for one loopback CDP connect + command/reply exchange.
+pub const DEFAULT_CDP_TIMEOUT_MS: u64 = 5_000
+
 /// Failure modes for RFC 6455 frame decoding.
 @derive(Copy, Eq, Show)
 pub enum WsFrameError {
     Incomplete
     InvalidOpcode
+    InvalidRsvBits
+    InvalidControlFrame
     FrameTooLarge
 }
 
@@ -120,14 +125,21 @@ pub fn encode_ws_client_close(mask_key: [u8; 4]) -> Vec<u8> {
 }
 
 /// Decodes one RFC 6455 WebSocket frame from the front of `bytes`.
+/// Rejects non-zero RSV bits (`0x70`) and control frames (`Close`, `Ping`, `Pong`) that are
+/// fragmented (`FIN=0`) or carry payloads longer than 125 bytes (RFC 6455 sections 5.2 and 5.5).
 pub fn decode_ws_frame(bytes: [u8]) -> Result<WsDecoded, WsFrameError> {
     if bytes.len() < 2 { return .Err(.Incomplete) }
     let b0 = bytes[0]
     let b1 = bytes[1]
+    if (b0 & 0x70u8) != 0u8 { return .Err(.InvalidRsvBits) }
     let fin = (b0 & 0x80u8) != 0u8
     let opcode = u8_to_opcode(b0 & 0x0Fu8)?
     let masked = (b1 & 0x80u8) != 0u8
     let len_code: u64 = (b1 & 0x7Fu8).to_u64()
+    let is_control = opcode == .Close || opcode == .Ping || opcode == .Pong
+    if is_control && (!fin || len_code > 125) {
+        return .Err(.InvalidControlFrame)
+    }
     let pos: u64 = 2
     let payload_len: u64 = 0
 
@@ -377,27 +389,170 @@ priv fn find_header_end(buf: [u8]) -> Option<u64> {
     .None
 }
 
-/// Runs one RFC 6455 handshake + CDP command/reply exchange over an already-connected loopback socket `fd`.
-pub fn cdp_exchange_over_fd(
+priv fn ms_to_timespec(ms: u64) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (ms / 1_000).to_i64()
+        nsec: ((ms % 1_000) * 1_000_000).to_i64()
+    }
+}
+
+priv fn random_ws_mask() -> Result<[u8; 4], dracua.core.RefusalCode> needs { std.sys.Random } {
+    let .Ok(mask_vec) = try std.sys.Random.bytes(4) else { return .Err(.BrowserCdpUnavailable) }
+    if mask_vec.len() < 4 { return .Err(.BrowserCdpUnavailable) }
+    .Ok([mask_vec[0], mask_vec[1], mask_vec[2], mask_vec[3]])
+}
+
+priv fn net_send_with_deadline(
+    fd: std.os.Fd,
+    bytes: [u8],
+    deadline_mono_ms: u64
+) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    let sent: u64 = 0
+    while sent < buf.len() {
+        let now = mono_ms()
+        if now >= deadline_mono_ms { return .Err(.BrowserCdpUnavailable) }
+        match try std.sys.Net.send_from(fd, buf, sent) {
+            .Ok(n) => {
+                if n == 0 { return .Err(.BrowserCdpUnavailable) }
+                sent += n
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    let rem = deadline_mono_ms.saturating_sub(mono_ms())
+                    if rem == 0 { return .Err(.BrowserCdpUnavailable) }
+                    std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 5).to_i64()))
+                } else {
+                    return .Err(.BrowserCdpUnavailable)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn net_recv_with_deadline(
+    fd: std.os.Fd,
+    mut chunk: std.bytes.Bytes,
+    deadline_mono_ms: u64
+) -> Result<u64, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let now = mono_ms()
+        if now >= deadline_mono_ms { return .Err(.BrowserCdpUnavailable) }
+        match try std.sys.Net.recv(fd, mut chunk) {
+            .Ok(n) => { return .Ok(n) }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    let rem = deadline_mono_ms.saturating_sub(mono_ms())
+                    if rem == 0 { return .Err(.BrowserCdpUnavailable) }
+                    std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 5).to_i64()))
+                } else {
+                    return .Err(.BrowserCdpUnavailable)
+                }
+            }
+        }
+    }
+    .Err(.BrowserCdpUnavailable)
+}
+
+/// Stateful RFC 6455 fragmented message reassembler (FIN=0 + Continuation frames, with interleaved control frames).
+pub struct WsTextAssembler {
+    priv active: bool = false
+    priv is_text: bool = false
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Outcome of feeding one decoded `WsFrame` into `WsTextAssembler`.
+@derive(Eq, Show)
+pub enum WsAssembled {
+    Pending
+    TextMessage { text: str }
+    Ping { payload: Vec<u8> }
+    Pong
+    Close
+}
+
+/// Creates a fresh WebSocket message reassembler.
+pub fn WsTextAssembler.new() -> WsTextAssembler {
+    WsTextAssembler { active: false, is_text: false, buf: std.bytes.Bytes.new() }
+}
+
+/// Feeds one decoded frame into the assembler, enforcing RFC 6455 section 5.4 fragmentation rules.
+pub fn WsTextAssembler.push(
+    mut a: WsTextAssembler,
+    frame: WsFrame
+) -> Result<WsAssembled, dracua.core.RefusalCode> {
+    match frame.opcode {
+        .Ping => .Ok(.Ping { payload: frame.payload.clone() }),
+        .Pong => .Ok(.Pong),
+        .Close => .Ok(.Close),
+        .Text => {
+            if a.active { return .Err(.BrowserCdpUnavailable) }
+            if frame.fin {
+                let .Ok(text) = try std.text.from_utf8(frame.payload) else {
+                    return .Err(.BrowserCdpUnavailable)
+                }
+                return .Ok(.TextMessage { text: text })
+            }
+            if frame.payload.len() > MAX_WS_FRAME_BYTES { return .Err(.BrowserCdpUnavailable) }
+            a.active = true
+            a.is_text = true
+            a.buf = std.bytes.Bytes.with_capacity(frame.payload.len())
+            a.buf.push_bytes(frame.payload.view_of())
+            .Ok(.Pending)
+        }
+        .Binary => {
+            if a.active { return .Err(.BrowserCdpUnavailable) }
+            if !frame.fin {
+                if frame.payload.len() > MAX_WS_FRAME_BYTES { return .Err(.BrowserCdpUnavailable) }
+                a.active = true
+                a.is_text = false
+                a.buf = std.bytes.Bytes.new()
+            }
+            .Ok(.Pending)
+        }
+        .Continuation => {
+            if !a.active { return .Err(.BrowserCdpUnavailable) }
+            if a.is_text {
+                if a.buf.len() + frame.payload.len() > MAX_WS_FRAME_BYTES {
+                    return .Err(.BrowserCdpUnavailable)
+                }
+                a.buf.push_bytes(frame.payload.view_of())
+            }
+            if !frame.fin { return .Ok(.Pending) }
+            a.active = false
+            if !a.is_text { return .Ok(.Pending) }
+            let raw = std.bytes.Bytes.into_vec(move a.buf)
+            a.buf = std.bytes.Bytes.new()
+            let .Ok(text) = try std.text.from_utf8(raw) else {
+                return .Err(.BrowserCdpUnavailable)
+            }
+            .Ok(.TextMessage { text: text })
+        }
+    }
+}
+
+/// Runs one RFC 6455 handshake + CDP command/reply exchange over an already-connected loopback socket `fd`,
+/// enforcing a hard monotonic deadline, fresh per-frame random 4-byte masks, and fragmented text reassembly.
+pub fn cdp_exchange_over_fd_with_deadline(
     fd: std.os.Fd,
     host: str,
     port: u64,
     path: str,
     sec_key_b64: str,
-    mask_key: [u8; 4],
-    cmd: dracua.core.CdpCommand
-) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net } {
+    cmd: dracua.core.CdpCommand,
+    deadline_mono_ms: u64
+) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     let req = ws_handshake_request(host, port, path, sec_key_b64)?
-    if (try std.sys.Net.send(fd, std.bytes.of_str(req))).is_err() {
-        return .Err(.BrowserCdpUnavailable)
-    }
+    net_send_with_deadline(fd, std.bytes.of_str(req), deadline_mono_ms)?
 
     let pending = std.bytes.Bytes.new()
     let header_end: Option<u64> = .None
     while header_end.is_none() {
         if pending.len() > 16_384 { return .Err(.BrowserCdpUnavailable) }
         let chunk = std.bytes.Bytes.new()
-        let .Ok(n) = try std.sys.Net.recv(fd, mut chunk) else { return .Err(.BrowserCdpUnavailable) }
+        let n = net_recv_with_deadline(fd, mut chunk, deadline_mono_ms)?
         if n == 0 { return .Err(.BrowserCdpUnavailable) }
         pending.push_bytes(chunk.view_of())
         header_end = find_header_end(pending.view_of())
@@ -413,16 +568,17 @@ pub fn cdp_exchange_over_fd(
     rest.push_bytes(pending.view_of()[hend..pending.len()])
     pending = rest
 
-    // Send the CDP JSON-RPC command in a masked text frame.
+    // Send the CDP JSON-RPC command in a masked text frame with a fresh random 4-byte mask.
+    let cmd_mask = random_ws_mask()?
     let encoded_cmd = dracua.core.encode_cdp_command(cmd)
-    let ws_bytes = encode_ws_client_text(encoded_cmd, mask_key)
-    if (try std.sys.Net.send(fd, ws_bytes.view_of())).is_err() {
-        return .Err(.BrowserCdpUnavailable)
-    }
+    let ws_bytes = encode_ws_client_text(encoded_cmd, cmd_mask)
+    net_send_with_deadline(fd, ws_bytes.view_of(), deadline_mono_ms)?
 
-    // Read frames until the reply matching `cmd.id` arrives, answering Ping with Pong.
+    // Read frames until the reply matching `cmd.id` arrives, supporting fragmented text and Ping/Pong.
+    let assembler = WsTextAssembler.new()
     let frames_seen: u64 = 0
-    while frames_seen < 64 {
+    while frames_seen < 256 {
+        if mono_ms() >= deadline_mono_ms { return .Err(.BrowserCdpUnavailable) }
         match decode_ws_frame(pending.view_of()) {
             .Ok(dec) => {
                 let tail = std.bytes.Bytes.with_capacity(pending.len() - dec.consumed)
@@ -430,29 +586,24 @@ pub fn cdp_exchange_over_fd(
                 pending = tail
                 frames_seen += 1
 
-                match dec.frame.opcode {
-                    .Ping => {
-                        let pong = encode_ws_client_pong(dec.frame.payload, mask_key)
-                        if (try std.sys.Net.send(fd, pong.view_of())).is_err() {
-                            return .Err(.BrowserCdpUnavailable)
-                        }
+                match assembler.push(dec.frame)? {
+                    .Ping { payload } => {
+                        let pong_mask = random_ws_mask()?
+                        let pong = encode_ws_client_pong(payload, pong_mask)
+                        net_send_with_deadline(fd, pong.view_of(), deadline_mono_ms)?
                     }
-                    .Pong => {}
+                    .Pong | .Pending => {}
                     .Close => { return .Err(.BrowserCdpUnavailable) }
-                    .Text => {
-                        let .Ok(text) = try std.text.from_utf8(dec.frame.payload) else {
-                            return .Err(.BrowserCdpUnavailable)
-                        }
+                    .TextMessage { text } => {
                         if dracua.core.decode_cdp_reply(text) is .Ok(reply) {
                             if reply.id == cmd.id { return .Ok(reply) }
                         }
                     }
-                    _ => {}
                 }
             }
             .Err(.Incomplete) => {
                 let chunk = std.bytes.Bytes.new()
-                let .Ok(n) = try std.sys.Net.recv(fd, mut chunk) else { return .Err(.BrowserCdpUnavailable) }
+                let n = net_recv_with_deadline(fd, mut chunk, deadline_mono_ms)?
                 if n == 0 { return .Err(.BrowserCdpUnavailable) }
                 pending.push_bytes(chunk.view_of())
             }
@@ -462,40 +613,91 @@ pub fn cdp_exchange_over_fd(
     .Err(.BrowserCdpUnavailable)
 }
 
-priv fn send_close_quiet(fd: std.os.Fd, mask_key: [u8; 4]) -> bool needs { std.sys.Net } {
-    let close_frame = encode_ws_client_close(mask_key)
-    try {
-        std.sys.Net.send(fd, close_frame.view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+/// Runs one RFC 6455 handshake + CDP command/reply exchange over `fd` using `DEFAULT_CDP_TIMEOUT_MS`.
+pub fn cdp_exchange_over_fd(
+    fd: std.os.Fd,
+    host: str,
+    port: u64,
+    path: str,
+    sec_key_b64: str,
+    cmd: dracua.core.CdpCommand
+) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let deadline = mono_ms().saturating_add(DEFAULT_CDP_TIMEOUT_MS)
+    cdp_exchange_over_fd_with_deadline(fd, host, port, path, sec_key_b64, cmd, deadline)
 }
 
-/// Connects to a loopback-only DevTools WebSocket URL, sends one CDP command, and closes the socket.
-pub fn cdp_call_loopback(
+priv fn send_close_quiet(
+    fd: std.os.Fd,
+    deadline_mono_ms: u64
+) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let .Ok(mask_key) = random_ws_mask() else { return false }
+    let close_frame = encode_ws_client_close(mask_key)
+    let close_deadline = std.num.min(deadline_mono_ms, mono_ms().saturating_add(50))
+    net_send_with_deadline(fd, close_frame.view_of(), close_deadline).is_ok()
+}
+
+/// Connects to a loopback-only DevTools WebSocket URL with explicit monotonic connect/read deadlines,
+/// sends one CDP command using fresh per-frame random masks, and closes the socket cleanly.
+pub fn cdp_call_loopback_with_timeout(
     ws_url: str,
-    cmd: dracua.core.CdpCommand
-) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random } {
+    cmd: dracua.core.CdpCommand,
+    timeout_ms: u64
+) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
     let (host, port, path) = dracua.core.validate_cdp_ws_url(ws_url)?
     let addr = loopback_socket_addr(host, port)?
     let .Ok(nonce) = try std.sys.Random.bytes(16) else { return .Err(.BrowserCdpUnavailable) }
-    let .Ok(mask_vec) = try std.sys.Random.bytes(4) else { return .Err(.BrowserCdpUnavailable) }
     let sec_key = base64_encode(nonce.view_of())
-    let mask_key: [u8; 4] = [mask_vec[0], mask_vec[1], mask_vec[2], mask_vec[3]]
 
-    let .Ok(fd) = try std.sys.Net.connect(addr, .None) else { return .Err(.BrowserCdpUnavailable) }
-    let result = cdp_exchange_over_fd(fd, host, port, path, sec_key, mask_key, cmd)
-    let _ = send_close_quiet(fd, mask_key)
+    let deadline_mono_ms = mono_ms().saturating_add(timeout_ms)
+    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(ms_to_timespec(timeout_ms))) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let result = cdp_exchange_over_fd_with_deadline(fd, host, port, path, sec_key, cmd, deadline_mono_ms)
+    let _ = send_close_quiet(fd, deadline_mono_ms)
     std.sys.Net.close_quiet(move fd)
     result
+}
+
+/// Connects to a loopback-only DevTools WebSocket URL using `DEFAULT_CDP_TIMEOUT_MS`.
+pub fn cdp_call_loopback(
+    ws_url: str,
+    cmd: dracua.core.CdpCommand
+) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    cdp_call_loopback_with_timeout(ws_url, cmd, DEFAULT_CDP_TIMEOUT_MS)
+}
+
+/// Real `dracua.core.CdpTransport` layer backed by loopback RFC 6455 WebSocket calls.
+pub layer LoopbackCdpTransport(
+    ws_url: str,
+    timeout_ms: u64
+): dracua.core.CdpTransport needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let next_id: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn send_cdp(target_id: str, method: str, params_json: str) -> Result<str, dracua.core.RefusalCode> {
+        if target_id.is_empty() { return .Err(.BrowserEndpointMismatch) }
+        let id = next_id.with { mut n =>
+            n += 1
+            n
+        }
+        let cmd = dracua.core.CdpCommand { id: id, method: method.clone(), params: params_json.clone() }
+        let reply = cdp_call_loopback_with_timeout(ws_url, cmd, timeout_ms)?
+        if reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+        .Ok(reply.result)
+    }
 }
 
 // ---------------------------------------------------------------- Chrome Launch Args & Temp Profile Cleanup
 
 /// Validates `spec` against policy and builds deterministic Chromium launch flags.
-/// Isolated profiles default to `--headless=new`, `--mute-audio`, `--use-mock-keychain`,
+/// Isolated profiles emit `--headless=new`, `--mute-audio`, `--use-mock-keychain`,
 /// `--password-store=basic`, loopback-only `--remote-debugging-address`, and `--user-data-dir=<temp>`.
+/// Existing signed-in profiles (with a valid human-approved `ProfileGrant`) do NOT force
+/// `--use-mock-keychain` or `--password-store=basic` so the user's keychain is never disrupted.
 pub fn chrome_launch_args(
     manifest: dracua.core.CapabilityManifest,
     session_id: str,
@@ -507,8 +709,10 @@ pub fn chrome_launch_args(
     let args: Vec<str> = []
     if spec.headless { args.push("--headless=new") }
     if spec.mute_audio { args.push("--mute-audio") }
-    if spec.use_mock_keychain { args.push("--use-mock-keychain") }
-    if spec.password_store_basic { args.push("--password-store=basic") }
+    if spec.profile_mode == .Isolated {
+        if spec.use_mock_keychain { args.push("--use-mock-keychain") }
+        if spec.password_store_basic { args.push("--password-store=basic") }
+    }
     args.push("--remote-debugging-address=${spec.remote_debugging_host.trim()}")
     args.push("--remote-debugging-port=${spec.remote_debugging_port}")
     args.push("--user-data-dir=${spec.user_data_dir.trim()}")
@@ -517,17 +721,65 @@ pub fn chrome_launch_args(
     .Ok(args)
 }
 
+/// Validated, filesystem-checked Chromium launch arguments ready to pass to process spawn.
+@derive(Eq, Show)
+pub struct PreparedChromeLaunch {
+    pub args: Vec<str>
+    pub profile_dir: str
+    pub job_root: Option<str> = .None
+}
+
+/// Extracts the `/.../dracua-cdp-job-<id>` job root directory containing `profile_dir`, if any.
+pub fn derive_isolated_job_root(profile_dir: str) -> Option<str> {
+    if !is_normalized_abs_path(profile_dir) { return .None }
+    let tail = profile_dir[1..profile_dir.len()].clone()
+    let segs = tail.split("/")
+    let cur = ""
+    let found: Option<str> = .None
+    for i in 0..segs.len() {
+        cur = "$cur/${segs[i]}"
+        if i + 1 < segs.len() && segs[i].starts_with(ISOLATED_JOB_PREFIX) {
+            let suffix = segs[i][ISOLATED_JOB_PREFIX.len()..segs[i].len()].clone()
+            if is_valid_job_id(suffix) { found = .Some(cur.clone()) }
+        }
+    }
+    found
+}
+
+/// Validates policy, builds Chromium launch flags, and runs `verify_isolated_launch_dir` right before
+/// spawning Chrome for isolated profiles so symlink escapes are refused before process creation.
+pub fn prepare_chrome_launch(
+    manifest: dracua.core.CapabilityManifest,
+    session_id: str,
+    spec: dracua.core.BrowserLaunchSpec,
+    grant: Option<dracua.core.ProfileGrant>,
+    now_ms: u64
+) -> Result<PreparedChromeLaunch, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let args = chrome_launch_args(manifest, session_id, spec, grant, now_ms)?
+    let profile_dir = spec.user_data_dir.trim()
+    let job_root: Option<str> = .None
+    if spec.profile_mode == .Isolated {
+        let .Some(jr) = derive_isolated_job_root(profile_dir) else {
+            return .Err(.BrowserEndpointMismatch)
+        }
+        verify_isolated_launch_dir(profile_dir, jr)?
+        job_root = .Some(jr)
+    }
+    .Ok(PreparedChromeLaunch { args: args, profile_dir: profile_dir, job_root: job_root })
+}
+
 /// Required directory name prefix for isolated Rung 3 browser job roots.
 pub const ISOLATED_JOB_PREFIX: str = "dracua-cdp-job-"
 
 /// Marker file created inside every dracua-owned isolated job root.
 pub const ISOLATED_JOB_MARKER: str = ".dracua-isolated-job"
 
-/// Summary of cleaned temporary profile and Chromium temp-folder artifacts.
+/// Summary of cleaned temporary profile, Chromium temp-folder artifacts, and job root.
 @derive(Copy, Eq, Show)
 pub struct ProfileCleanupReport {
     pub removed_profile: bool = false
     pub removed_temp_entries: u64 = 0
+    pub removed_job_root: bool = false
 }
 
 /// Returns `true` for Chromium temporary artifacts (`com.google.Chrome.*` and `scoped_dir*`).
@@ -652,8 +904,18 @@ priv fn verify_profile_inside_job_root(
     .Ok(())
 }
 
-/// Creates a dracua-owned isolated browser job root `<base_temp_dir>/dracua-cdp-job-<job_id>`
+/// Generates an unpredictable 128-bit hexadecimal job ID using `std.sys.Random`.
+pub fn generate_job_id() -> Result<str, std.os.Errno> needs { std.sys.Random } {
+    let .Ok(raw) = try std.sys.Random.bytes(16) else {
+        return .Err(std.os.Errno { code: 5 })
+    }
+    .Ok(std.enc.hex_str(raw))
+}
+
+/// Creates a brand-new dracua-owned isolated browser job root `<base_temp_dir>/dracua-cdp-job-<job_id>`
 /// and writes the `.dracua-isolated-job` marker file inside it.
+/// Refuses immediately if the target directory or symlink already exists (never plants a marker into
+/// a pre-existing directory).
 pub fn create_isolated_job_root(
     base_temp_dir: str,
     job_id: str
@@ -661,8 +923,15 @@ pub fn create_isolated_job_root(
     if !is_normalized_abs_path(base_temp_dir) || !is_valid_job_id(job_id) {
         return .Err(std.sys.IoError { kind: .Invalid, path: base_temp_dir.clone() })
     }
+    if (try std.sys.Fs.lstat(base_temp_dir)).is_err() {
+        if (try std.sys.Fs.make_dir_all(base_temp_dir)) is .Err(e) { return .Err(e) }
+    }
     let job_root = std.path.join(base_temp_dir, "$ISOLATED_JOB_PREFIX$job_id")
-    if (try std.sys.Fs.make_dir_all(job_root)) is .Err(e) { return .Err(e) }
+    // Refuse if job_root already exists as a directory, file, or symlink.
+    if (try std.sys.Fs.lstat(job_root)).is_ok() {
+        return .Err(std.sys.IoError { kind: .Exists, path: job_root.clone() })
+    }
+    if (try std.sys.Fs.create_dir_mode(job_root, 448u32)) is .Err(e) { return .Err(e) }
     let .Ok(st) = try std.sys.Fs.lstat(job_root) else {
         return .Err(std.sys.IoError { kind: .Invalid, path: job_root.clone() })
     }
@@ -673,6 +942,16 @@ pub fn create_isolated_job_root(
     if (try std.sys.write_text(marker, "dracua-isolated-job\n")) is .Err(e) { return .Err(e) }
     let _ = verify_job_root_fs(job_root)?
     .Ok(job_root)
+}
+
+/// Generates an unpredictable job ID and creates a fresh isolated job root inside `base_temp_dir`.
+pub fn create_fresh_isolated_job_root(
+    base_temp_dir: str
+) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.sys.Random } {
+    let .Ok(job_id) = generate_job_id() else {
+        return .Err(std.sys.IoError { kind: .Invalid, path: base_temp_dir.clone() })
+    }
+    create_isolated_job_root(base_temp_dir, job_id)
 }
 
 /// Verifies on the filesystem that `profile_dir` is strictly inside a real, marker-bearing
@@ -691,9 +970,10 @@ pub fn verify_isolated_launch_dir(
 }
 
 /// Removes an isolated browser profile directory and any job-scoped `com.google.Chrome.*` or
-/// `scoped_dir*` leftover entries directly inside `job_root`. Refuses immediately without deleting
-/// anything if `job_root` is missing the marker, is a shared temp directory, contains symlinks
-/// escaping `job_root`, or `profile_dir` is not strictly inside `job_root`.
+/// `scoped_dir*` leftover entries directly inside `job_root`. Once only `.dracua-isolated-job`
+/// remains inside `job_root`, removes the marker and the now-empty `job_root` directory cleanly.
+/// Refuses immediately without deleting anything if `job_root` is missing the marker, is a shared
+/// temp directory, contains symlinks escaping `job_root`, or `profile_dir` is not strictly inside `job_root`.
 pub fn cleanup_isolated_profile(
     profile_dir: str,
     job_root: str
@@ -729,5 +1009,31 @@ pub fn cleanup_isolated_profile(
             }
         }
     }
+
+    // If only the marker file remains, remove the marker and the now-empty job_root directory.
+    let remaining = std.sys.Fs.list(job_root)?
+    let has_other = for entry in remaining {
+        if entry.name != ISOLATED_JOB_MARKER { break true }
+    } else {
+        false
+    }
+    if !has_other {
+        let marker = std.path.join(job_root, ISOLATED_JOB_MARKER)
+        if (try std.sys.Fs.lstat(marker)).is_ok() {
+            std.sys.Fs.remove(marker)?
+        }
+        if std.sys.Fs.list(job_root)?.is_empty() {
+            std.sys.Fs.remove_tree(job_root)?
+            report.removed_job_root = true
+        }
+    }
     report
+}
+
+/// Cleans an isolated browser profile, its Chromium temp artifacts, its marker file, and the now-empty job root.
+pub fn cleanup_isolated_job_root(
+    profile_dir: str,
+    job_root: str
+) -> ProfileCleanupReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    cleanup_isolated_profile(profile_dir, job_root)?
 }

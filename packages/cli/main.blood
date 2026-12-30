@@ -308,7 +308,7 @@ priv fn daemon_cmd(
     o: Options,
     mut store: dracua.daemon.SessionStore
 ) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -660,6 +660,7 @@ priv fn run_with_mode(
     prefer_local: bool
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
+    dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -717,6 +718,7 @@ priv fn run_cli(
     caller: str
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
+    dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -730,17 +732,20 @@ priv fn run(
     caller: str
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
+    dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
     run_with_mode(args, mut store, caller, true)?
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Unix } {
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Unix, std.sys.Process
+} {
     try {
         let store = dracua.daemon.SessionStore.new(std.crypto.SipKey.random()?)
         let caller = std.enc.hex_str(std.sys.Random.bytes(32)?)
-        provide { dracua.macos.Native } {
+        provide { dracua.macos.Native, dracua.daemon.LiveBrowserLauncher } {
             provide { dracua.macos.MacPlatform } { run_cli(std.os.args(), mut store, caller)? }
         }
     } catch {

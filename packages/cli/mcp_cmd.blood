@@ -10,7 +10,7 @@ priv fn mcp_cmd(
     caller: str,
     prefer_local: bool
 ) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random
+    std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {

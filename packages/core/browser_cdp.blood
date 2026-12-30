@@ -269,6 +269,12 @@ priv struct MouseEventParams {
 priv struct KeyEventParams {
     @std.Json(rename: "type") event_type: str
     key: str
+    @std.Json(omit_empty) code: Option<str> = .None
+    @std.Json(omit_empty) text: Option<str> = .None
+    @std.Json(omit_empty) unmodifiedText: Option<str> = .None
+    @std.Json(omit_empty) windowsVirtualKeyCode: Option<u64> = .None
+    @std.Json(omit_empty) nativeVirtualKeyCode: Option<u64> = .None
+    @std.Json(omit_empty) commands: Vec<str> = []
     modifiers: u64 = 0
 }
 
@@ -348,13 +354,92 @@ pub fn cdp_dispatch_mouse_event(
     CdpCommand { id: id, method: "Input.dispatchMouseEvent", params: std.json.encode(params) }
 }
 
-/// Builds an `Input.dispatchKeyEvent` command.
+/// Builds an `Input.dispatchKeyEvent` command with proper virtual key codes and text for special keys.
 pub fn cdp_dispatch_key_event(id: u64, event_type: str, key: str, modifiers: u64) -> CdpCommand {
-    CdpCommand {
-        id: id
-        method: "Input.dispatchKeyEvent"
-        params: std.json.encode(KeyEventParams { event_type: event_type.clone(), key: key.clone(), modifiers: modifiers })
+    let lower = std.text.ascii_lower_str(key)
+    let is_down = event_type == "keyDown" || event_type == "rawKeyDown"
+    let norm_key = key.clone()
+    let code: Option<str> = .None
+    let text: Option<str> = .None
+    let unmodified: Option<str> = .None
+    let vk: Option<u64> = .None
+
+    if lower == "enter" || lower == "return" || lower == "kp_enter" || lower == "numpadenter" || key == "\r"
+        || key == "\n" {
+        norm_key = "Enter"
+        code = .Some("Enter")
+        vk = .Some(13)
+        if is_down {
+            text = .Some("\r")
+            unmodified = .Some("\r")
+        }
+    } else if lower == "backspace" {
+        norm_key = "Backspace"
+        code = .Some("Backspace")
+        vk = .Some(8)
+    } else if lower == "tab" {
+        norm_key = "Tab"
+        code = .Some("Tab")
+        vk = .Some(9)
+    } else if lower == "escape" || lower == "esc" {
+        norm_key = "Escape"
+        code = .Some("Escape")
+        vk = .Some(27)
+    } else if lower == "space" || key == " " {
+        norm_key = " "
+        code = .Some("Space")
+        vk = .Some(32)
+        if is_down {
+            text = .Some(" ")
+            unmodified = .Some(" ")
+        }
+    } else if lower == "delete" {
+        norm_key = "Delete"
+        code = .Some("Delete")
+        vk = .Some(46)
+    } else if lower == "arrowleft" || lower == "left" {
+        norm_key = "ArrowLeft"
+        code = .Some("ArrowLeft")
+        vk = .Some(37)
+    } else if lower == "arrowup" || lower == "up" {
+        norm_key = "ArrowUp"
+        code = .Some("ArrowUp")
+        vk = .Some(38)
+    } else if lower == "arrowright" || lower == "right" {
+        norm_key = "ArrowRight"
+        code = .Some("ArrowRight")
+        vk = .Some(39)
+    } else if lower == "arrowdown" || lower == "down" {
+        norm_key = "ArrowDown"
+        code = .Some("ArrowDown")
+        vk = .Some(40)
     }
+
+    let params = KeyEventParams {
+        event_type: event_type.clone()
+        key: norm_key
+        code: code
+        text: text
+        unmodifiedText: unmodified
+        windowsVirtualKeyCode: vk
+        nativeVirtualKeyCode: vk
+        modifiers: modifiers
+    }
+    CdpCommand { id: id, method: "Input.dispatchKeyEvent", params: std.json.encode(params) }
+}
+
+/// Builds an `Input.dispatchKeyEvent` command requesting the Chromium `selectAll` editing command.
+pub fn cdp_dispatch_select_all(id: u64) -> CdpCommand {
+    let params = KeyEventParams {
+        event_type: "keyDown"
+        key: "a"
+        code: .Some("KeyA")
+        windowsVirtualKeyCode: .Some(65)
+        nativeVirtualKeyCode: .Some(65)
+        commands: ["selectAll"]
+        modifiers: 4
+    }
+    CdpCommand { id: id, method: "Input.dispatchKeyEvent", params: std.json.encode(params) }
 }
 
 /// Builds an `Input.insertText` command.
@@ -470,7 +555,64 @@ priv fn cdp_role_actions(role: str) -> Vec<str> {
     }
 }
 
-priv fn is_password_node(node: CdpAxNode, role: str, title: Option<str>, desc: Option<str>) -> bool {
+/// Floor for synthetic non-DOM CDP AX node IDs that lack a `backendDOMNodeId`.
+/// Synthetic IDs are strictly non-actionable and must never be sent to `DOM.*` or `Input.*`.
+pub const CDP_SYNTHETIC_NODE_ID_MIN: u64 = 900_000_000
+
+/// Prefix tagging `UIElement.ax_identifier` on elements sourced from a real CDP `backendDOMNodeId`.
+pub const CDP_DOM_ID_PREFIX: str = "cdp_dom:"
+
+/// Returns `true` when `id` lies in the synthetic non-DOM CDP fallback range.
+pub fn is_cdp_synthetic_node_id(id: u64) -> bool {
+    id >= CDP_SYNTHETIC_NODE_ID_MIN
+}
+
+/// Formats the canonical `ax_identifier` tag for a real CDP `backendDOMNodeId`.
+pub fn cdp_dom_identifier(backend_node_id: u64) -> str {
+    "${CDP_DOM_ID_PREFIX}${backend_node_id}"
+}
+
+/// Returns `true` when `e` represents an actionable DOM node (not a synthetic fallback ID).
+pub fn is_cdp_actionable_dom_element(e: UIElement) -> bool {
+    if e.element_id == 0 || is_cdp_synthetic_node_id(e.element_id) { return false }
+    if e.ax_identifier is .Some(ident) {
+        if ident.starts_with(CDP_DOM_ID_PREFIX) {
+            return ident == cdp_dom_identifier(e.element_id)
+        }
+    }
+    true
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn has_sensitive_word(lower_hint: str) -> bool {
+    if lower_hint.contains("security code") || lower_hint.contains("social security")
+        || lower_hint.contains("one time") || lower_hint.contains("one-time")
+        || lower_hint.contains("api key") || lower_hint.contains("access key")
+        || lower_hint.contains("private key") || lower_hint.contains("recovery code") {
+        return true
+    }
+    let i: u64 = 0
+    while i < lower_hint.len() {
+        while i < lower_hint.len() && !is_ascii_alnum(lower_hint.byte(i)) { i += 1 }
+        let start = i
+        while i < lower_hint.len() && is_ascii_alnum(lower_hint.byte(i)) { i += 1 }
+        if i > start {
+            let word = lower_hint[start..i].clone()
+            if word == "password" || word == "passwd" || word == "passcode" || word == "passphrase"
+                || word == "passkey" || word == "pin" || word == "otp" || word == "totp" || word == "hotp"
+                || word == "2fa" || word == "mfa" || word == "cvv" || word == "cvc" || word == "csc"
+                || word == "ssn" || word == "secret" || word == "secrets" || word == "apikey" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_sensitive_field_node(node: CdpAxNode, role: str, title: Option<str>, desc: Option<str>) -> bool {
     let lower_role = std.text.ascii_lower_str(role)
     if lower_role == "password" || lower_role == "passwordtext" { return true }
     for prop in node.properties {
@@ -478,13 +620,18 @@ priv fn is_password_node(node: CdpAxNode, role: str, title: Option<str>, desc: O
         let pval = std.text.ascii_lower_str(ax_str(.Some(prop.value.clone())) ?? "")
         if pname == "type" && pval == "password" { return true }
         if pname == "inputtype" && pval == "password" { return true }
-        if pname == "autocomplete" && pval.contains("password") { return true }
-    }
-    if lower_role == "textbox" {
-        let hint = std.text.ascii_lower_str("${title ?? ""} ${desc ?? ""}")
-        if hint.contains("password") || hint.contains("passcode") || hint.contains("passphrase") {
-            return true
+        if pname == "autocomplete" {
+            if pval.contains("password") || pval.contains("one-time-code") || pval.contains("cc-csc")
+                || pval.contains("cc-number") {
+                return true
+            }
         }
+    }
+    let is_input_role = lower_role == "textbox" || lower_role == "searchbox" || lower_role == "spinbutton"
+        || lower_role == "combobox"
+    if is_input_role || node.value.is_some() {
+        let hint = std.text.ascii_lower_str("${title ?? ""} ${desc ?? ""}")
+        if has_sensitive_word(hint) { return true }
     }
     false
 }
@@ -500,10 +647,13 @@ priv fn fnv1a_64(bytes: [u8]) -> u64 {
 }
 
 /// Converts a CDP `Accessibility.getFullAXTree` JSON payload into a `TreeRead`:
-/// - Uses stable `backendDOMNodeId`-derived `element_id` values.
-/// - Automatically redacts password fields (`value_redacted = true`, value replaced with `[redacted]`)
-///   and runs `redact_text` on all element text fields.
-/// - Respects `budget.node_budget` and `budget.depth_budget`.
+/// - Uses stable `backendDOMNodeId`-derived `element_id` values tagged with `cdp_dom:<id>`.
+/// - Assigns non-actionable synthetic IDs (`>= 900_000_000`, `actions: []`) to AX nodes lacking
+///   `backendDOMNodeId` so synthetic IDs are never misrouted to `DOM.*` or `Input.*`.
+/// - Automatically redacts sensitive fields (`value_redacted = true`, value replaced with `[redacted]`)
+///   and runs `redact_text` on all element text fields with the session's registered secrets.
+/// - Respects `budget.node_budget` and `budget.depth_budget`, reporting `.DepthBudget` truncation both
+///   when deeper nodes exceed `depth_budget` and when nodes at `depth_budget` have omitted `childIds`.
 pub fn parse_cdp_ax_tree(
     result_json: str,
     budget: SnapshotBudget,
@@ -514,27 +664,25 @@ pub fn parse_cdp_ax_tree(
     }
     let depths = Map.new<str, u64>()
     let id_map = Map.new<str, u64>()
-    let next_fallback: u64 = 900_000_000
+    let dom_backed = Map.new<str, bool>()
+    let next_fallback: u64 = CDP_SYNTHETIC_NODE_ID_MIN
 
     for node in raw.nodes {
+        let has_dom_id = false
         let eid: u64 = if node.backendDOMNodeId is .Some(bid) {
-            if bid > 0 { bid } else {
-                next_fallback += 1
-                next_fallback
-            }
-        } else {
-            let parsed_id: Option<u64> = try std.num.parse_u64(node.nodeId)
-            if parsed_id is .Some(parsed) {
-                if parsed > 0 { parsed } else {
-                    next_fallback += 1
-                    next_fallback
-                }
+            if bid > 0 && !is_cdp_synthetic_node_id(bid) {
+                has_dom_id = true
+                bid
             } else {
                 next_fallback += 1
                 next_fallback
             }
+        } else {
+            next_fallback += 1
+            next_fallback
         }
         id_map.insert(node.nodeId.clone(), eid)
+        dom_backed.insert(node.nodeId.clone(), has_dom_id)
         let d: u64 = if node.parentId is .Some(pid) {
             (depths.lookup(pid) ?? 0) + 1
         } else {
@@ -564,11 +712,24 @@ pub fn parse_cdp_ax_tree(
         }
         visited += 1
 
+        // Chromium's `Accessibility.getFullAXTree(depth)` omits children beyond `depth_budget`
+        // while keeping their IDs in `childIds`; detect that cap honestly.
+        if d == budget.depth_budget && !node.childIds.is_empty() {
+            for cid in node.childIds {
+                if !id_map.contains(cid) {
+                    truncated = true
+                    if truncation_reason.is_none() { truncation_reason = .Some(.DepthBudget) }
+                    break
+                }
+            }
+        }
+
         let role = ax_str(node.role.clone()) ?? "unknown"
         let raw_title = ax_str(node.name.clone())
         let raw_desc = ax_str(node.description.clone())
         let raw_val = ax_str(node.value.clone())
-        let eid = id_map.lookup(node.nodeId) ?? visited
+        let eid = id_map.lookup(node.nodeId) ?? (CDP_SYNTHETIC_NODE_ID_MIN + visited)
+        let has_dom_id = dom_backed.lookup(node.nodeId) ?? false
         let parent_eid: Option<u64> = if node.parentId is .Some(pid) { id_map.lookup(pid) } else { .None }
 
         let enabled: Option<bool> = .Some(true)
@@ -595,12 +756,12 @@ pub fn parse_cdp_ax_tree(
             }
         }
 
-        let password = is_password_node(node.clone(), role, raw_title, raw_desc)
+        let sensitive = is_sensitive_field_node(node.clone(), role, raw_title, raw_desc)
         let final_title: Option<str> = if raw_title is .Some(t) { .Some(redact_text(t, secrets)) } else { .None }
         let final_desc: Option<str> = if raw_desc is .Some(s) { .Some(redact_text(s, secrets)) } else { .None }
         let final_val: Option<str> = .None
         let val_redacted: Option<bool> = .None
-        if password {
+        if sensitive {
             final_val = .Some(REDACTED)
             val_redacted = .Some(true)
         } else if raw_val is .Some(v) {
@@ -624,10 +785,11 @@ pub fn parse_cdp_ax_tree(
             selected: selected
             checked: checked
             expanded: expanded
-            interactive: .Some(cdp_role_is_interactive(role))
+            interactive: .Some(if has_dom_id { cdp_role_is_interactive(role) } else { false })
             bounds_known: false
             echo_risk: false
-            actions: cdp_role_actions(role)
+            ax_identifier: if has_dom_id { .Some(cdp_dom_identifier(eid)) } else { .None }
+            actions: if has_dom_id { cdp_role_actions(role) } else { [] }
         })
     }
 
@@ -668,6 +830,9 @@ priv fn cdp_resolve_element_coords(
     target_id: str,
     backend_node_id: u64
 ) -> Result<(f64, f64), RefusalCode> needs { CdpTransport } {
+    if backend_node_id == 0 || is_cdp_synthetic_node_id(backend_node_id) {
+        return .Err(.UnsupportedAction)
+    }
     let box_json = cdp_send_cmd(target_id, cdp_dom_get_box_model(1, backend_node_id))?
     let .Some(center) = parse_box_model_center(box_json) else { return .Err(.InvalidCoordinates) }
     .Ok(center)
@@ -681,13 +846,35 @@ priv fn cdp_dispatch_error(events_sent: u64, code: RefusalCode) -> Dispatch {
     }
 }
 
+priv struct KnownDomIds {
+    populated: bool = false
+    ids: Vec<u64> = []
+}
+
 /// Pure `Browser` layer backed by `CdpTransport` for one DevTools target.
-pub layer CdpBrowserLayer(target_id: str): Browser needs { CdpTransport } {
+/// Accepts the session's registered secrets so `parse_cdp_ax_tree` redacts them before leaving the layer.
+pub layer CdpBrowserLayer(
+    target_id: str,
+    secrets: Vec<std.Redacted<str>>
+): Browser needs { CdpTransport } {
+    let dom_ids: std.sync.Mutex<KnownDomIds> = std.sync.Mutex.new(KnownDomIds {})
+
     fn read_page(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode> {
         if window_id == 0 { return .Err(.WindowChanged) }
         let cmd = cdp_get_full_ax_tree(1, .Some(budget.depth_budget))
         let json = cdp_send_cmd(target_id, cmd)?
-        parse_cdp_ax_tree(json, budget, [])
+        let raw_secrets: Vec<str> = []
+        for s in secrets { raw_secrets.push(s.expose().to_owned()) }
+        let tree = parse_cdp_ax_tree(json, budget, raw_secrets)?
+        let valid_ids: Vec<u64> = []
+        for e in tree.elements {
+            if is_cdp_actionable_dom_element(e) { valid_ids.push(e.element_id) }
+        }
+        dom_ids.with { mut k =>
+            k.populated = true
+            k.ids = valid_ids.clone()
+        }
+        .Ok(tree)
     }
 
     fn send(window_id: u64, element_id: Option<u64>, action: InputAction) -> Dispatch {
@@ -696,10 +883,20 @@ pub layer CdpBrowserLayer(target_id: str): Browser needs { CdpTransport } {
         if action.at.is_some() || action.to.is_some() {
             return cdp_dispatch_error(0, .InvalidCoordinates)
         }
+        // Refuse synthetic fallback IDs or IDs absent from the last read CDP DOM tree.
+        if element_id is .Some(bid) {
+            if bid == 0 || is_cdp_synthetic_node_id(bid) {
+                return cdp_dispatch_error(0, .UnsupportedAction)
+            }
+            let allowed = dom_ids.with { mut k => !k.populated || k.ids.contains(bid) }
+            if !allowed {
+                return cdp_dispatch_error(0, .UnsupportedAction)
+            }
+        }
         let mods = cdp_modifier_bits(action.modifiers)
         let sent: u64 = 0
 
-        if action.op == .Type || action.op == .SetValue || action.op == .AxSetValue {
+        if action.op == .Type {
             if element_id is .Some(bid) {
                 if cdp_send_cmd(target_id, cdp_dom_focus(1, bid)) is .Err(code) {
                     return cdp_dispatch_error(sent, code)
@@ -709,6 +906,38 @@ pub layer CdpBrowserLayer(target_id: str): Browser needs { CdpTransport } {
                 return cdp_dispatch_error(sent, code)
             }
             sent += 1
+            return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
+        }
+
+        if action.op == .SetValue || action.op == .AxSetValue {
+            if element_id is .Some(bid) {
+                if cdp_send_cmd(target_id, cdp_dom_focus(1, bid)) is .Err(code) {
+                    return cdp_dispatch_error(sent, code)
+                }
+            }
+            // Select all existing text and delete it before inserting the replacement value.
+            if cdp_send_cmd(target_id, cdp_dispatch_select_all(2)) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            if cdp_send_cmd(target_id, cdp_dispatch_key_event(3, "keyUp", "a", 4)) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            if cdp_send_cmd(target_id, cdp_dispatch_key_event(4, "keyDown", "Backspace", 0)) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            if cdp_send_cmd(target_id, cdp_dispatch_key_event(5, "keyUp", "Backspace", 0)) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            if !action.text.is_empty() {
+                if cdp_send_cmd(target_id, cdp_insert_text(6, action.text)) is .Err(code) {
+                    return cdp_dispatch_error(sent, code)
+                }
+                sent += 1
+            }
             return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
         }
 
@@ -759,18 +988,22 @@ pub layer CdpBrowserLayer(target_id: str): Browser needs { CdpTransport } {
             }
             let btn: MouseButton = if action.op == .RightClick { .Right } else { action.button }
             let clicks = if action.op == .DoubleClick { 2 } else { std.num.max(action.count, 1) }
-            if cdp_send_cmd(
-                target_id, cdp_dispatch_mouse_event(1, "mousePressed", pt.0, pt.1, btn, clicks, mods, 0.0, 0.0)
-            ) is .Err(code) {
-                return cdp_dispatch_error(sent, code)
+            for click_num in 1..(clicks + 1) {
+                if cdp_send_cmd(
+                    target_id
+                    cdp_dispatch_mouse_event(click_num * 2 - 1, "mousePressed", pt.0, pt.1, btn, click_num, mods, 0.0, 0.0)
+                ) is .Err(code) {
+                    return cdp_dispatch_error(sent, code)
+                }
+                sent += 1
+                if cdp_send_cmd(
+                    target_id
+                    cdp_dispatch_mouse_event(click_num * 2, "mouseReleased", pt.0, pt.1, btn, click_num, mods, 0.0, 0.0)
+                ) is .Err(code) {
+                    return cdp_dispatch_error(sent, code)
+                }
+                sent += 1
             }
-            sent += 1
-            if cdp_send_cmd(
-                target_id, cdp_dispatch_mouse_event(2, "mouseReleased", pt.0, pt.1, btn, clicks, mods, 0.0, 0.0)
-            ) is .Err(code) {
-                return cdp_dispatch_error(sent, code)
-            }
-            sent += 1
             return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
         }
 

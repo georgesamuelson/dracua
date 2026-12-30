@@ -1,0 +1,347 @@
+namespace dracua.daemon
+
+// Tier 1 deterministic tests for live isolated Chrome launcher, binary discovery, DevTools URL parsing,
+// BrowserSessionManager, IPC wiring (open/list/close/stop/panic_stop), and real temp-dir symlink checks.
+// Zero live Chrome processes are ever launched during tests.
+
+@derive(Eq, Show)
+priv struct FakeLaunchRecord {
+    binary: str
+    args: Vec<str>
+    profile_dir: str
+    debug_host: str
+    timeout_ms: u64
+}
+
+@derive(Eq, Show)
+priv struct FakeLauncherState {
+    next_pid: u64 = 41_000
+    next_ws_url: str = "ws://127.0.0.1:51234/devtools/browser/test-id"
+    fail_with: Option<dracua.core.RefusalCode> = .None
+    launches: Vec<FakeLaunchRecord> = []
+    killed_pids: Vec<u64> = []
+}
+
+priv shareable service FakeLauncherBus {
+    fn load() -> FakeLauncherState;
+    fn store(st: FakeLauncherState);
+}
+
+priv layer FakeLauncherBus.Memory(move st: FakeLauncherState): FakeLauncherBus {
+    let cell: std.sync.Mutex<FakeLauncherState> = std.sync.Mutex.new(move st)
+    fn load() -> FakeLauncherState { cell.with { mut s => s.clone() } }
+    fn store(st: FakeLauncherState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv layer FakeBrowserLauncher: BrowserLauncher needs { FakeLauncherBus, std.sys.Fs } {
+    fn launch(
+        binary: str,
+        args: Vec<str>,
+        profile_dir: str,
+        debug_host: str,
+        timeout_ms: u64
+    ) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        let st = FakeLauncherBus.load()
+        st.launches.push(FakeLaunchRecord {
+            binary: binary.clone()
+            args: args.clone()
+            profile_dir: profile_dir.clone()
+            debug_host: debug_host.clone()
+            timeout_ms: timeout_ms
+        })
+        if st.fail_with is .Some(code) {
+            FakeLauncherBus.store(st)
+            return .Err(code)
+        }
+        // Simulate Chrome creating its profile directory on launch.
+        let _ = try std.sys.Fs.make_dir_all(profile_dir)
+        st.next_pid += 1
+        let pid = st.next_pid
+        let url = st.next_ws_url.clone()
+        FakeLauncherBus.store(st)
+        .Ok(SpawnedBrowser { pid: pid, ws_url: url })
+    }
+
+    fn terminate(pid: u64) -> bool {
+        let st = FakeLauncherBus.load()
+        st.killed_pids.push(pid)
+        FakeLauncherBus.store(st)
+        true
+    }
+}
+
+priv fn launcher_manifest(label: str) -> dracua.core.CapabilityManifest {
+    dracua.core.CapabilityManifest {
+        label: label.clone()
+        mode: .Background
+        allow_apps: ["com.google.Chrome"]
+        background_only: true
+        rung_ceiling: .BrowserCdp
+    }
+}
+
+priv fn launcher_store() -> SessionStore {
+    let fixed: [u8; 16] = b"launcher-seed-11"
+    SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+}
+
+test "discover_chrome_binary supports explicit path, macOS/Linux defaults, and rejects traversal or missing files" {
+    provide { std.sys.MemFs } {
+        // No browser installed yet -> BrowserCdpUnavailable.
+        assert discover_chrome_binary(.None) == .Err(.BrowserCdpUnavailable)
+        assert discover_chrome_binary(.Some("relative/chrome")) == .Err(.BrowserEndpointMismatch)
+        assert discover_chrome_binary(.Some("/usr/bin/../bin/chrome")) == .Err(.BrowserEndpointMismatch)
+        assert discover_chrome_binary(.Some("/opt/missing/chrome")) == .Err(.BrowserCdpUnavailable)
+
+        // Explicit binary path succeeds when present as a regular file.
+        std.sys.Fs.make_dir_all("/opt/testing/bin")?
+        std.sys.write_text("/opt/testing/bin/chromium", "bin")?
+        assert discover_chrome_binary(.Some("/opt/testing/bin/chromium")) == .Ok("/opt/testing/bin/chromium")
+
+        // Standard Linux path discovered when explicit path is omitted.
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        assert discover_chrome_binary(.None) == .Ok("/usr/bin/chromium")
+
+        // macOS standard path takes priority over Linux path when both exist.
+        std.sys.Fs.make_dir_all("/Applications/Google Chrome.app/Contents/MacOS")?
+        std.sys.write_text("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "bin")?
+        assert discover_chrome_binary(.None)
+            == .Ok("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    }
+}
+
+test "DevTools stderr and DevToolsActivePort parsers accept loopback URLs and reject non-loopback hosts" {
+    let stderr_std = "[1234:5678] DevTools listening on ws://127.0.0.1:59123/devtools/browser/abc-123\n"
+    assert parse_devtools_stderr_ws_url(stderr_std)
+        == .Some("ws://127.0.0.1:59123/devtools/browser/abc-123")
+
+    let stderr_compact = "DevToolsListening on ws://[::1]:59124/devtools/browser/v6-id\r\n"
+    assert parse_devtools_stderr_ws_url(stderr_compact)
+        == .Some("ws://[::1]:59124/devtools/browser/v6-id")
+
+    // Non-loopback host or non-ws scheme must be rejected.
+    let stderr_remote = "DevTools listening on ws://0.0.0.0:9222/devtools/browser/bad\n"
+    assert parse_devtools_stderr_ws_url(stderr_remote).is_none()
+    let stderr_lan = "DevTools listening on ws://192.168.1.44:9222/devtools/browser/bad\n"
+    assert parse_devtools_stderr_ws_url(stderr_lan).is_none()
+
+    // DevToolsActivePort parsing for IPv4 and IPv6 loopback.
+    assert parse_devtools_active_port("54321\n/devtools/browser/uuid-1\n", "127.0.0.1")
+        == .Some("ws://127.0.0.1:54321/devtools/browser/uuid-1")
+    assert parse_devtools_active_port("54322\n/devtools/browser/uuid-2\n", "::1")
+        == .Some("ws://[::1]:54322/devtools/browser/uuid-2")
+    assert parse_devtools_active_port("54321\n/devtools/browser/uuid-1\n", "0.0.0.0").is_none()
+    assert parse_devtools_active_port("0\n/devtools/browser/uuid-1\n", "127.0.0.1").is_none()
+    assert parse_devtools_active_port("54321\nno-leading-slash\n", "127.0.0.1").is_none()
+}
+
+test "spawn_isolated_chrome creates fresh job root, cleans up on launch failure or non-loopback WS URL" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/Applications/Google Chrome.app/Contents/MacOS")?
+        std.sys.write_text("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "bin")?
+        let m = launcher_manifest("web")
+        let now: u64 = 1_798_560_000_000
+
+        // 1. Launch failure leaves zero leftover dracua-cdp-job-* directories behind.
+        let st = FakeLauncherBus.load()
+        st.fail_with = .Some(.BrowserCdpUnavailable)
+        FakeLauncherBus.store(st)
+        let failed = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, now)
+        assert failed == .Err(.BrowserCdpUnavailable)
+        let tmp_entries = std.sys.Fs.list("/tmp")?
+        for e in tmp_entries { assert !e.name.starts_with(ISOLATED_JOB_PREFIX) }
+
+        // 2. Non-loopback WS URL returned by launcher triggers immediate kill AND job-root cleanup.
+        st = FakeLauncherBus.load()
+        st.fail_with = .None
+        st.next_ws_url = "ws://192.168.1.9:9222/devtools/browser/evil"
+        FakeLauncherBus.store(st)
+        let bad_ws = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, now)
+        assert bad_ws == .Err(.BrowserEndpointMismatch)
+        assert FakeLauncherBus.load().killed_pids == [41_001]
+        let after_bad = std.sys.Fs.list("/tmp")?
+        for e in after_bad { assert !e.name.starts_with(ISOLATED_JOB_PREFIX) }
+
+        // 3. Successful isolated launch emits all required hidden-Chrome safety flags and cleans on reap.
+        st = FakeLauncherBus.load()
+        st.next_ws_url = "ws://127.0.0.1:52001/devtools/browser/good"
+        FakeLauncherBus.store(st)
+        let .Ok(target) = spawn_isolated_chrome(m, "s1", BrowserOpenConfig { base_temp_dir: "/tmp" }, now) else {
+            fail std.NotFound {}
+        }
+        assert target.pid == 41_002
+        assert target.ws_url == "ws://127.0.0.1:52001/devtools/browser/good"
+        let .Some(jr) = target.job_root.clone() else { fail std.NotFound {} }
+        assert jr.starts_with("/tmp/dracua-cdp-job-")
+        assert (try std.sys.Fs.exists(jr)).unwrap_or(false)
+        let launches = FakeLauncherBus.load().launches
+        let last_launch = launches[launches.len() - 1].clone()
+        assert last_launch.args.contains("--headless=new")
+        assert last_launch.args.contains("--mute-audio")
+        assert last_launch.args.contains("--use-mock-keychain")
+        assert last_launch.args.contains("--password-store=basic")
+        assert last_launch.args.contains("--remote-debugging-address=127.0.0.1")
+        assert last_launch.args.contains("--remote-debugging-port=0")
+        assert last_launch.args.contains("--user-data-dir=${target.profile_dir}")
+
+        let reap = reap_browser_target(target)
+        assert reap.targets_closed == 1
+        assert reap.pids_killed == 1
+        assert reap.job_roots_cleaned == 1
+        assert FakeLauncherBus.load().killed_pids.contains(41_002)
+        assert !(try std.sys.Fs.exists(jr)).unwrap_or(true)
+    }
+}
+
+test "IPC browser_open, browser_list, browser_close, stop, and stop --panic reap every Chrome PID and temp dir" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = launcher_store()
+
+        // Open two sessions via IPC.
+        let r1 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 1, method: "start"
+            params: std.json.encode(StartParams { manifest: launcher_manifest("web-a") })
+        }))
+        assert r1.ok
+        let s1: StartResult = std.json.decode(r1.result)?
+
+        let r2 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 2, method: "start"
+            params: std.json.encode(StartParams { manifest: launcher_manifest("web-b") })
+        }))
+        assert r2.ok
+        let s2: StartResult = std.json.decode(r2.result)?
+
+        // Open an isolated browser target in each session (using distinct base dirs so Random.Fixed does not collide).
+        let open1 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 3, method: "browser_open", session_label: .Some("web-a")
+            caller_token: .Some(s1.caller_token.clone())
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/a" })
+        }))
+        assert open1.ok
+        let t1: BrowserTarget = std.json.decode(open1.result)?
+        let .Some(jr1) = t1.job_root.clone() else { fail std.NotFound {} }
+
+        let open2 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 4, method: "browser_open", session_label: .Some("web-b")
+            caller_token: .Some(s2.caller_token.clone())
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/b" })
+        }))
+        assert open2.ok
+        let t2: BrowserTarget = std.json.decode(open2.result)?
+        let .Some(jr2) = t2.job_root.clone() else { fail std.NotFound {} }
+
+        // browser_list reports both live browser targets.
+        let listed_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 5, method: "browser_list" }))
+        assert listed_resp.ok
+        let listed: Vec<BrowserTarget> = std.json.decode(listed_resp.result)?
+        assert listed.len() == 2
+
+        // Normal session stop on web-a kills web-a's Chrome PID and removes jr1 while keeping web-b alive.
+        let stop_a = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 6, method: "stop", session_label: .Some("web-a")
+            caller_token: .Some(s1.caller_token.clone())
+        }))
+        assert stop_a.ok
+        let stop_a_res: StopResult = std.json.decode(stop_a.result)?
+        assert stop_a_res.browsers == 1
+        assert FakeLauncherBus.load().killed_pids.contains(t1.pid)
+        assert !(try std.sys.Fs.exists(jr1)).unwrap_or(true)
+        assert (try std.sys.Fs.exists(jr2)).unwrap_or(false)
+        assert st.browsers.count() == 1
+
+        // stop --panic stops web-b and reaps its Chrome PID and isolated job root.
+        let panic_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 7, method: "stop", params: std.json.encode(StopParams { panic: true })
+        }))
+        assert panic_resp.ok
+        let panic_res: StopResult = std.json.decode(panic_resp.result)?
+        assert panic_res.sessions == 1
+        assert panic_res.browsers == 1
+        assert FakeLauncherBus.load().killed_pids.contains(t2.pid)
+        assert !(try std.sys.Fs.exists(jr2)).unwrap_or(true)
+        assert st.browsers.count() == 0
+    }
+}
+
+test "ExistingSignedIn browser launch omits mock keychain flags and reap never deletes user profile" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        std.sys.Fs.make_dir_all("/Users/me/ChromeSignedIn")?
+        std.sys.write_text("/Users/me/ChromeSignedIn/Cookies", "keep-user-data")?
+
+        let now: u64 = 1_798_560_000_000
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 60_000)
+            ..launcher_manifest("signed")
+        }
+        let grant = dracua.core.ProfileGrant {
+            grant_id: "pg-live"
+            profile_dir: "/Users/me/ChromeSignedIn"
+            session_id: "s-signed"
+            expires_at_ms: now + 30_000
+            human_approved: true
+        }
+        let cfg = BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some("/Users/me/ChromeSignedIn")
+            profile_grant_id: .Some("pg-live")
+            grant: .Some(grant)
+        }
+        let .Ok(target) = spawn_isolated_chrome(m, "s-signed", cfg, now) else { fail std.NotFound {} }
+        let launch = FakeLauncherBus.load().launches[0].clone()
+        assert !launch.args.contains("--use-mock-keychain")
+        assert !launch.args.contains("--password-store=basic")
+
+        let report = reap_browser_target(target)
+        assert report.pids_killed == 1
+        assert report.job_roots_cleaned == 0
+        // Signed-in user profile directory must NEVER be deleted on reap!
+        assert (try std.sys.Fs.exists("/Users/me/ChromeSignedIn/Cookies")).unwrap_or(false)
+    }
+}
+
+test "real OS filesystem symlink inside isolated job root is refused before launch and target stays intact" {
+    provide { std.sys.SystemFs } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-cdp-symlink")
+        let base = "/tmp/dracua-cdp-symlink-$pid-$seq"
+        std.sys.Fs.make_dir_all("$base/victim")?
+        std.sys.write_text("$base/victim/note.txt", "do-not-touch")?
+
+        let .Ok(job_root) = create_isolated_job_root(base, "real1") else { fail std.NotFound {} }
+        std.sys.Fs.symlink("$base/victim", "$job_root/evil-profile")?
+
+        let m = launcher_manifest("web")
+        let now: u64 = 1_798_560_000_000
+        let evil_spec = dracua.core.BrowserLaunchSpec { user_data_dir: "$job_root/evil-profile" }
+        let prep_res = prepare_chrome_launch(m, "s1", evil_spec, .None, now)
+        let cleanup_res = try cleanup_isolated_job_root("$job_root/evil-profile", job_root)
+        let maybe_victim: Option<str> = try std.sys.Fs.read_text("$base/victim/note.txt")
+        let victim_intact = maybe_victim ?? ""
+
+        // Always remove our temporary test directory on exit.
+        let _ = try std.sys.Fs.remove_tree(base)
+
+        assert prep_res == .Err(.BrowserEndpointMismatch)
+        assert cleanup_res.is_err()
+        assert victim_intact == "do-not-touch"
+    }
+}
