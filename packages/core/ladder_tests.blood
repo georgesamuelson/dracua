@@ -831,6 +831,112 @@ test "legitimate indirect changes like opening a dialog still confirm a targeted
     }
 }
 
+test "targeted action succeeds across unrelated sibling tick or truncation while non-targeted step keeps StaleRevision" {
+    // 1. Unrelated sibling addition between snapshot and pre-action read bumps revision; unique target succeeds.
+    let w_tick = world_with([check_wrap()])
+    w_tick.timeline = [
+        FakeTiming { read: 2, effect: .AddElement { element: fake_element(99, "AXStaticText", "Unread 4", []) } }
+    ]
+    provide { FakeDesktop.Memory(w_tick), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert FakeDesktop.load().sent == ["ax 912:3 AXPress"]
+    }
+
+    // 2. Truncation delta dropping an unrelated tail element bumps revision; unique target still succeeds.
+    let w_trunc = world_with([check_wrap()])
+    w_trunc.timeline = [FakeTiming { read: 2, effect: .RemoveElement { element_id: 5 } }]
+    provide { FakeDesktop.Memory(w_trunc), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert FakeDesktop.load().sent == ["ax 912:3 AXPress"]
+    }
+
+    // 3. Non-element-targeted step bound to a view still refuses with StaleRevision when revision changes.
+    let w_rev = world_with([check_wrap()])
+    w_rev.timeline = [
+        FakeTiming { read: 2, effect: .AddElement { element: fake_element(99, "AXStaticText", "Unread 4", []) } }
+    ]
+    provide { FakeDesktop.Memory(w_rev), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { op: .Key, key: .Some("a") })
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 4. Explicit strict revision pinning still refuses targeted steps when live revision changes.
+    let w_strict = world_with([check_wrap()])
+    w_strict.timeline = [
+        FakeTiming { read: 2, effect: .AddElement { element: fake_element(99, "AXStaticText", "Unread 4", []) } }
+    ]
+    provide { FakeDesktop.Memory(w_strict), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_batch(
+            mut r, mut ctx, ActionCall { steps: [on(.AxPress, 3)], view_id: view, strict_revision: true }
+        )
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleElementToken)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 5. Missing target or duplicate ambiguous target in the live tree fails closed with StaleElementToken.
+    let w_gone = world_with([check_wrap()])
+    w_gone.timeline = [FakeTiming { read: 2, effect: .RemoveElement { element_id: 3 } }]
+    provide { FakeDesktop.Memory(w_gone), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleElementToken)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    let dup_target = fake_textedit().tree.elements[2].clone()
+    let w_dup = world_with([check_wrap()])
+    w_dup.timeline = [FakeTiming { read: 2, effect: .AddElement { element: dup_target } }]
+    provide { FakeDesktop.Memory(w_dup), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleElementToken)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 6. Window move still fails closed with WindowChanged even when same_element uniquely matches.
+    let w_move = world_with([check_wrap()])
+    w_move.timeline = [FakeTiming { read: 2, effect: .MoveWindow { dx: 15.0, dy: 0.0 } }]
+    provide { FakeDesktop.Memory(w_move), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.WindowChanged)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
 test "a window that moves or changes displays during a browser page read is refused before spending a grant" {
     let page = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
     let allow_del = CapabilityManifest { allow_destructive: true, ..fake_manifest("qa") }

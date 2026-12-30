@@ -117,7 +117,7 @@ test "IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop
         let .Some(unauth) = bad_inspect.error else { fail std.NotFound {} }
         assert unauth.code == .UnauthorizedCaller
 
-        // 4. inspect with owner token succeeds and returns a view_id
+        // 4. inspect with owner token succeeds and defaults to compact format
         let good_inspect = dispatch_ipc(
             mut st,
             std.json.encode(IpcRequest {
@@ -128,6 +128,37 @@ test "IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop
         assert good_inspect.ok
         let view: dracua.core.ViewSnapshot = std.json.decode(good_inspect.result)?
         assert view.session_label == "qa"
+        assert view.tree_format == .Some(.Compact)
+        assert view.elements.is_empty()
+        assert (view.tree_text ?? "").contains("[3] check_box \"Wrap\"")
+
+        // 4b. inspect with tree_format=json returns full elements and is larger on the wire
+        let json_inspect = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 41, method: "inspect", session_label: .Some("qa")
+                caller_token: .Some(token.clone())
+                params: std.json.encode(InspectParams { target: ipc_window(), tree_format: .Some(.Json) })
+            })
+        )
+        assert json_inspect.ok
+        let view_json: dracua.core.ViewSnapshot = std.json.decode(json_inspect.result)?
+        assert view_json.tree_format == .Some(.Json)
+        assert view_json.elements.len() == 5
+        assert good_inspect.result.len() < json_inspect.result.len()
+
+        // Re-issue a compact snapshot so step 6 proves compact inspect directly drives act.
+        let compact_again = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 42, method: "inspect", session_label: .Some("qa")
+                caller_token: .Some(token.clone())
+                params: std.json.encode(InspectParams { target: ipc_window() })
+            })
+        )
+        assert compact_again.ok
+        let view: dracua.core.ViewSnapshot = std.json.decode(compact_again.result)?
+        assert view.elements.is_empty()
 
         // 5. capture with owner token succeeds
         let cap_resp = dispatch_ipc(

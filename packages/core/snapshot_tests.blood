@@ -1,0 +1,142 @@
+namespace dracua.core
+
+// Deterministic Tier 1 tests for compact vs. json snapshots, wire payload reduction, secret redaction,
+// and immediate actionability of every compact tree element via `element_token` or `element_id`.
+
+priv fn snapshot_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"snapshot-test-id"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+priv fn snapshot_ctx() -> SessionContext {
+    SessionContext {
+        session_label: "qa", session_id: "s1", manifest: fake_manifest("qa"), last_activity_mono_ms: 5_000
+    }
+}
+
+priv fn snapshot_target() -> TargetSelector { TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) } }
+
+test "default compact snapshot omits verbose elements array while keeping every element actionable" {
+    let w = FakeWorld {
+        script: [
+            FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+            FakeStep { effect: .SetValue { element_id: 2, value: "updated body" } }
+        ]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = TokenRegistry.new(snapshot_key())
+        let ctx = snapshot_ctx()
+
+        let .Ok(compact) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert compact.tree_format == .Some(.Compact)
+        assert compact.elements.is_empty()
+        let text = compact.tree_text ?? ""
+        assert text.contains("[1] button \"Save\"")
+        assert text.contains("[2] text_area \"Document\"")
+        assert text.contains("[3] check_box \"Wrap\"")
+
+        // TokenRegistry still holds the full bound element list, so ax_press immediately confirms.
+        let tok3 = element_token_for(compact.view_id, 3)
+        let press = execute_step(
+            mut r, mut ctx, .None, ActionStep { op: .AxPress, element_token: .Some(tok3) }
+        )
+        assert press.outcome == .Confirmed
+        assert FakeDesktop.load().sent == ["ax 912:3 AXPress"]
+
+        // And ax_set_value immediately confirms from a fresh compact snapshot.
+        let .Ok(compact2) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert compact2.elements.is_empty()
+        let tok2 = element_token_for(compact2.view_id, 2)
+        let set_val = execute_step(
+            mut r, mut ctx, .None
+            ActionStep { op: .AxSetValue, element_token: .Some(tok2), value: .Some("updated body") }
+        )
+        assert set_val.outcome == .Confirmed
+        assert FakeDesktop.load().sent == ["ax 912:3 AXPress", "value 912:2 updated body"]
+    }
+}
+
+test "json tree_format populates full elements and compact format sharply reduces wire size" {
+    let w = fake_textedit()
+    for i in 10..50 {
+        w.tree.elements.push(UIElement {
+            element_token: ""
+            element_id: i
+            parent_id: .Some(0)
+            depth: .Some(3)
+            role: "AXButton"
+            title: .Some("Row item $i")
+            description: .Some("Detailed row description for Finder item $i")
+            enabled: .Some(true)
+            focused: .Some(false)
+            interactive: .Some(true)
+            bounds_known: true
+            bounds: .Some(NormalizedRect {
+                x: -1200.0, y: 100.0 + (i.to_f64() * 20.0), width: 220.0, height: 22.0
+                coord_space: .LogicalScreen, display_id: "left"
+            })
+            echo_risk: false
+            ax_identifier: .Some("finder-row-$i")
+            actions: ["AXPress", "AXShowMenu"]
+        })
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = TokenRegistry.new(snapshot_key())
+        let ctx = snapshot_ctx()
+
+        let .Ok(compact) = take_snapshot(
+            mut r, ctx, snapshot_target(), SnapshotOptions { tree_format: .Compact, include_bounds: true }
+        ) else { fail std.NotFound {} }
+        let .Ok(verbose) = take_snapshot(
+            mut r, ctx, snapshot_target(), SnapshotOptions { tree_format: .Json, include_bounds: true }
+        ) else { fail std.NotFound {} }
+
+        assert compact.tree_format == .Some(.Compact)
+        assert compact.elements.is_empty()
+        assert verbose.tree_format == .Some(.Json)
+        assert verbose.elements.len() == 45
+        assert compact.tree_text == verbose.tree_text
+
+        let compact_bytes = std.json.encode(compact).len()
+        let verbose_bytes = std.json.encode(verbose).len()
+        // Eliminating the duplicate UIElement array drops the wire payload by more than 4x on 45 items.
+        assert compact_bytes * 4 < verbose_bytes
+    }
+}
+
+test "compact and json snapshots both redact secrets and password fields" {
+    let w = fake_textedit()
+    w.tree.elements.push(UIElement {
+        element_token: ""
+        element_id: 99
+        role: "AXSecureTextField"
+        title: .Some("Passcode")
+        value: .Some("super-secret-value")
+        bounds_known: false
+        echo_risk: false
+    })
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = TokenRegistry.new(snapshot_key())
+        let ctx = snapshot_ctx()
+        ctx.remember_secret("super-secret-value")
+
+        let .Ok(compact) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        let compact_json = std.json.encode(compact)
+        assert !compact_json.contains("super-secret-value")
+        assert compact_json.contains("[redacted]")
+
+        let .Ok(verbose) = take_snapshot(
+            mut r, ctx, snapshot_target(), SnapshotOptions { tree_format: .Json }
+        ) else { fail std.NotFound {} }
+        let verbose_json = std.json.encode(verbose)
+        assert !verbose_json.contains("super-secret-value")
+        assert verbose_json.contains("[redacted]")
+    }
+}

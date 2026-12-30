@@ -299,6 +299,18 @@ priv fn dispatch_apps(
         let .Ok(pid) = opt_u64_field(args, "pid") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "pid must be a whole number" })
         }
+        let .Ok(raw_fmt) = opt_str_field(args, "tree_format") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "tree_format must be a string" })
+        }
+        let tree_format: Option<dracua.core.TreeFormat> = match raw_fmt {
+            .None => .Some(.Compact),
+            .Some(s) => match try std.json.decode<dracua.core.TreeFormat>(std.json.encode(s)) {
+                .Ok(fmt) => .Some(fmt),
+                .Err(_) => {
+                    return .Err(RpcFault { code: INVALID_PARAMS, message: "tree_format must be compact or json" })
+                }
+            },
+        }
         let target = dracua.core.TargetSelector {
             kind: .Window, pid: pid, window_id: window_id, app_bundle_id: bundle_id
         }
@@ -307,7 +319,7 @@ priv fn dispatch_apps(
             method: "inspect"
             session_label: .Some(label.clone())
             caller_token: .Some(cfg.caller_token.clone())
-            params: std.json.encode(dracua.daemon.InspectParams { target: target })
+            params: std.json.encode(dracua.daemon.InspectParams { target: target, tree_format: tree_format })
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
     }
@@ -655,12 +667,24 @@ priv fn dispatch_computer(
             }
             return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
         }
+        let .Ok(raw_fmt) = opt_str_field(args, "tree_format") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "tree_format must be a string" })
+        }
+        let tree_format: Option<dracua.core.TreeFormat> = match raw_fmt {
+            .None => .Some(.Compact),
+            .Some(s) => match try std.json.decode<dracua.core.TreeFormat>(std.json.encode(s)) {
+                .Ok(fmt) => .Some(fmt),
+                .Err(_) => {
+                    return .Err(RpcFault { code: INVALID_PARAMS, message: "tree_format must be compact or json" })
+                }
+            },
+        }
         let req = dracua.daemon.IpcRequest {
             id: 1
             method: "inspect"
             session_label: .Some(label.clone())
             caller_token: .Some(cfg.caller_token.clone())
-            params: std.json.encode(dracua.daemon.InspectParams { target: target })
+            params: std.json.encode(dracua.daemon.InspectParams { target: target, tree_format: tree_format })
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
     }

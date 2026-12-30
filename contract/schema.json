@@ -2343,6 +2343,14 @@
       "properties": {
         "target": {
           "$ref": "#/$defs/TargetSelector"
+        },
+        "tree_format": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "json"
+          ],
+          "default": "compact"
         }
       }
     },

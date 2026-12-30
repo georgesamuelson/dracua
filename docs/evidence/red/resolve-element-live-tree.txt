@@ -1,0 +1,13 @@
+# 2026-12-30: before the fix for #83, resolve_element unconditionally rejected any live_revision != bound.tree_revision with StaleElementToken even when window identity and bounds were unchanged and same_element uniquely matched the target across unrelated sibling ticks or walk-budget truncation deltas.
+query-v2 test scope=reaching
+dracua.core.resolve_element succeeds across unrelated live-tree churn and refuses ambiguity (depth 0, Direct) native
+  fail cases=1: blood failure: test dracua.core.resolve_element succeeds across unrelated live-tree churn and refuses ambiguity returned error std.NotFound (tag 1), propagated by '?' or 'fail'
+
+  rerun: blood test 'dracua.core.resolve_element succeeds across unrelated live-tree churn and refuses ambiguity' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+query-v2 test scope=reaching
+dracua.core.targeted action succeeds across unrelated sibling tick or truncation while non-targeted step keeps StaleRevision (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.targeted action succeeds across unrelated sibling tick or truncation while non-targeted step keeps StaleRevision (packages/core/ladder_tests.blood:846)
+
+  rerun: blood test 'dracua.core.targeted action succeeds across unrelated sibling tick or truncation while non-targeted step keeps StaleRevision' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

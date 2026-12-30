@@ -202,26 +202,68 @@ test "element tokens bind to tree revision and exact element identity" {
     assert found.element_id == 1
     assert found.role == "AXButton"
 
-    // Any revision change refuses the element token.
-    assert resolve_element(bound, tok, tree.revision + 1, tree.elements) == .Err(.StaleElementToken)
+    // Strict revision-pinned resolution refuses any revision change.
+    assert resolve_element_strict(bound, tok, tree.revision + 1, tree.elements) == .Err(.StaleElementToken)
+    let .Ok(strict_ok) = resolve_element_strict(bound, tok, tree.revision, tree.elements) else {
+        fail std.NotFound {}
+    }
+    assert strict_ok.element_id == 1
 
-    // Changing role, parent_id, or ax_identifier refuses the element token.
+    // Changing role, parent_id, or ax_identifier refuses the element token even if revision matches or differs.
     let bad_role = tree.elements.clone()
     bad_role[0] = UIElement { role: "AXStaticText", ..bad_role[0].clone() }
     assert resolve_element(bound, tok, tree.revision, bad_role) == .Err(.StaleElementToken)
+    assert resolve_element(bound, tok, tree.revision + 1, bad_role) == .Err(.StaleElementToken)
 
     let bad_parent = tree.elements.clone()
     bad_parent[0] = UIElement { parent_id: .Some(99), ..bad_parent[0].clone() }
     assert resolve_element(bound, tok, tree.revision, bad_parent) == .Err(.StaleElementToken)
+    assert resolve_element(bound, tok, tree.revision + 1, bad_parent) == .Err(.StaleElementToken)
 
     let bad_ident = tree.elements.clone()
     bad_ident[0] = UIElement { ax_identifier: .Some("other-id"), ..bad_ident[0].clone() }
     assert resolve_element(bound, tok, tree.revision, bad_ident) == .Err(.StaleElementToken)
+    assert resolve_element(bound, tok, tree.revision + 1, bad_ident) == .Err(.StaleElementToken)
 
     // Unknown element token or removed element is refused.
     assert resolve_element(bound, element_token_for(bound.view_id, 999), tree.revision, tree.elements)
         == .Err(.StaleElementToken)
     assert resolve_element(bound, tok, tree.revision, []) == .Err(.StaleElementToken)
+    assert resolve_element(bound, tok, tree.revision + 1, []) == .Err(.StaleElementToken)
+}
+
+test "resolve_element succeeds across unrelated live-tree churn and refuses ambiguity" {
+    let r = make_registry()
+    let tree = sample_tree()
+    let bound = r.issue_view("s1", sample_window(), tree, 1, BASE_NOW_MS)
+    let tok = element_token_for(bound.view_id, 1)
+
+    // Unrelated sibling added or ticked bumps live_revision, while target element 1 matches uniquely.
+    let with_sibling = tree.elements.clone()
+    with_sibling.push(fake_element(77, "AXStaticText", "Unread 4", []))
+    let .Ok(found_tick) = resolve_element(bound, tok, tree.revision + 1, with_sibling) else {
+        fail std.NotFound {}
+    }
+    assert found_tick.element_id == 1
+    assert found_tick.role == "AXButton"
+
+    // Strict mode still refuses the revision mismatch even with a unique target match.
+    assert resolve_element_strict(bound, tok, tree.revision + 1, with_sibling) == .Err(.StaleElementToken)
+
+    // Truncation cutoff delta drops an unrelated tail node and bumps live_revision; unique target still resolves.
+    let truncated: Vec<UIElement> = []
+    for e in tree.elements { if e.element_id != 5 { truncated.push(e.clone()) } }
+    let .Ok(found_trunc) = resolve_element(bound, tok, tree.revision + 2, truncated) else {
+        fail std.NotFound {}
+    }
+    assert found_trunc.element_id == 1
+
+    // Ambiguous duplicate matching same_element (> 1 matches) fails closed in both live and strict modes.
+    let duplicated = tree.elements.clone()
+    duplicated.push(tree.elements[0].clone())
+    assert resolve_element(bound, tok, tree.revision, duplicated) == .Err(.StaleElementToken)
+    assert resolve_element(bound, tok, tree.revision + 3, duplicated) == .Err(.StaleElementToken)
+    assert resolve_element_strict(bound, tok, tree.revision, duplicated) == .Err(.StaleElementToken)
 }
 
 test "resolve_bound_target handles tokens, raw ids, mismatches, foreign views, and capture-only bindings" {

@@ -114,8 +114,10 @@ priv fn address_of(mut st: dracua.daemon.SessionStore, element_id: u64) -> str n
     let _ = run(["inspect", "--session", "qa", "--app", APP, "--json"], mut st, MINE)?
     let view: dracua.core.ViewSnapshot = std.json.decode(printed())?
     std.sys.Stdio.Capture.clear_stdout()
-    for e in view.elements { if e.element_id == element_id { return e.element_token.clone() } }
-    ""
+    assert view.tree_format == .Some(.Compact)
+    assert view.elements.is_empty()
+    assert (view.tree_text ?? "").contains("[$element_id]")
+    dracua.core.element_token_for(view.view_id, element_id)
 }
 
 priv fn step_json(op: str, address: str, more: str) -> str {
@@ -411,14 +413,35 @@ test "inspect prints the view of a session's own app" {
         open_qa(mut st, MINE)
         let ask: Vec<str> = ["inspect", "--session", "qa", "--app", APP, "--window-id", "912", "--json"]
         assert run(ask, mut st, MINE)? == 0
-        let view: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        let compact_raw = printed()
+        let view: dracua.core.ViewSnapshot = std.json.decode(compact_raw)?
         assert view.session_label == "qa"
         assert view.window_id == dracua.core.FAKE_WINDOW
-        assert view.elements.len() == 5
+        assert view.tree_format == .Some(.Compact)
+        assert view.elements.is_empty()
+        assert (view.tree_text ?? "").contains("[1] button \"Save\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["inspect", "--session", "qa", "--app", APP, "--elements", "--json"], mut st, MINE)? == 0
+        let elements_raw = printed()
+        let view_elements: dracua.core.ViewSnapshot = std.json.decode(elements_raw)?
+        assert view_elements.tree_format == .Some(.Json)
+        assert view_elements.elements.len() == 5
+        assert compact_raw.len() < elements_raw.len()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["inspect", "--session", "qa", "--app", APP, "--tree-format", "json", "--json"], mut st, MINE)? == 0
+        let view_json: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert view_json.tree_format == .Some(.Json)
+        assert view_json.elements.len() == 5
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["inspect", "--session", "qa", "--app", APP, "--tree-format", "compact", "--elements"], mut st, MINE)? == 1
+        assert run(["inspect", "--session", "qa", "--app", APP, "--tree-format", "xml"], mut st, MINE)? == 1
+
         std.sys.Stdio.Capture.clear_stdout()
         assert run(["inspect", "--session", "qa", "--app", APP], mut st, MINE)? == 0
         assert printed().contains("[1] button \"Save\"")
-        assert complained().is_empty()
     }
 }
 

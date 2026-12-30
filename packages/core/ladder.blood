@@ -16,6 +16,8 @@ pub struct ActionCall {
     pub steps: Vec<ActionStep>
     pub view_id: Option<str> = .None
     pub capture_id: Option<str> = .None
+    /// When true, element-targeted steps also require `before.revision == bound.tree_revision`.
+    pub strict_revision: bool = false
 }
 
 /// The first of two optional texts that is there.
@@ -371,6 +373,8 @@ priv struct StepScope {
     bound: ViewBinding
     /// False for a call that brought only an image, which says nothing about the tree.
     revision_bound: bool
+    /// True when the caller explicitly pinned `ui_tree_revision` on element-targeted steps.
+    strict_revision: bool = false
     capture: Option<CaptureBinding>
     step_count: u64
     /// Optional monotonic deadline inherited from a bounded `ScriptCall`.
@@ -524,7 +528,9 @@ priv fn run_step_inner(
         match resolve_bound_target(bound, step.element_token, step.element_id) {
             .Ok(.Some(ident)) => {
                 bound_ax_ident = .Some(ident.clone())
-                match resolve_element(bound, ident.element_token, before.revision, before.elements) {
+                match resolve_element_checked(
+                    bound, ident.element_token, before.revision, before.elements, scope.strict_revision
+                ) {
                     .Ok(e) => { element = .Some(e.clone()) }
                     .Err(code) => { return refuse(code, .Token, .BrowserCdp, surface, label) }
                 }
@@ -550,7 +556,9 @@ priv fn run_step_inner(
         match resolve_bound_target(bound, step.element_token, step.element_id) {
             .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
             .Ok(.Some(ident)) => {
-                match resolve_element(bound, ident.element_token, before.revision, before.elements) {
+                match resolve_element_checked(
+                    bound, ident.element_token, before.revision, before.elements, scope.strict_revision
+                ) {
                     .Ok(e) => { element = .Some(e.clone()) }
                     .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
                 }
@@ -1153,7 +1161,11 @@ priv fn execute_batch_inner(
     }
 
     let scope = StepScope {
-        bound: view, revision_bound: view_id.is_some(), capture: capture, step_count: call.steps.len()
+        bound: view
+        revision_bound: view_id.is_some()
+        strict_revision: call.strict_revision
+        capture: capture
+        step_count: call.steps.len()
     }
     let results: Vec<StepResult> = []
     let completed: u64 = 0

@@ -142,11 +142,11 @@ test "tools/call dispatches computer snapshot and step through FakeDesktop" {
         let snap_text = snap_frame.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
         let view: dracua.core.ViewSnapshot = std.json.decode(snap_text)?
         assert view.session_label == "qa"
-        assert view.elements.len() == 5
+        assert view.tree_format == .Some(.Compact)
+        assert view.elements.is_empty()
+        assert (view.tree_text ?? "").contains("[3] check_box \"Wrap\"")
 
-        let tok = ""
-        for e in view.elements { if e.element_id == 3 { tok = e.element_token.clone() } }
-        assert !tok.is_empty()
+        let tok = dracua.core.element_token_for(view.view_id, 3)
 
         let step_req = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_token\":\"$tok\"}}}}"
         let .Some(step_reply) = handle_line(cfg, mut st, step_req) else { fail std.NotFound {} }
@@ -156,6 +156,58 @@ test "tools/call dispatches computer snapshot and step through FakeDesktop" {
         let ans: dracua.core.ActionResponse = std.json.decode(step_text)?
         assert ans.outcome == .Confirmed
         assert dracua.core.FakeDesktop.load().sent == ["ax 912:3 AXPress"]
+    }
+}
+
+test "tools/call honors compact default and json tree_format across computer.snapshot and apps.windows" {
+    let set_body = dracua.core.FakeStep { effect: .SetValue { element_id: 2, value: "compact-driven" } }
+    let world = dracua.core.FakeWorld { script: [set_body], ..dracua.core.fake_textedit() }
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(world) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "qa")
+        let cfg = local_cfg(.Some("qa"))
+
+        // 1. computer.snapshot defaults to compact (empty elements, compact tree_text).
+        let compact_req = "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(compact_reply) = handle_line(cfg, mut st, compact_req) else { fail std.NotFound {} }
+        let compact_text = std.json.Value.parse(compact_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let compact_view: dracua.core.ViewSnapshot = std.json.decode(compact_text)?
+        assert compact_view.tree_format == .Some(.Compact)
+        assert compact_view.elements.is_empty()
+        assert (compact_view.tree_text ?? "").contains("[2] text_area \"Document\"")
+
+        // 2. computer.snapshot with tree_format=json returns full elements and is strictly larger.
+        let json_req = "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"tree_format\":\"json\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(json_reply) = handle_line(cfg, mut st, json_req) else { fail std.NotFound {} }
+        let json_text = std.json.Value.parse(json_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let json_view: dracua.core.ViewSnapshot = std.json.decode(json_text)?
+        assert json_view.tree_format == .Some(.Json)
+        assert json_view.elements.len() == 5
+        assert compact_text.len() < json_text.len()
+
+        // 3. Invalid tree_format returns JSON-RPC INVALID_PARAMS.
+        let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"tree_format\":\"xml\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(bad_reply) = handle_line(cfg, mut st, bad_req) else { fail std.NotFound {} }
+        assert bad_reply.contains("-32602")
+
+        // 4. apps.windows defaults to compact and its view_id immediately drives ax_set_value.
+        let apps_win_req = "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"windows\",\"bundle_id\":\"$TEST_APP\"}}}"
+        let .Some(apps_win_reply) = handle_line(cfg, mut st, apps_win_req) else { fail std.NotFound {} }
+        assert apps_win_reply.contains("\"isError\":false")
+        let apps_win_text = std.json.Value.parse(apps_win_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let apps_view: dracua.core.ViewSnapshot = std.json.decode(apps_win_text)?
+        assert apps_view.tree_format == .Some(.Compact)
+        assert apps_view.elements.is_empty()
+        assert (apps_view.tree_text ?? "").contains("[2] text_area \"Document\"")
+
+        let tok2 = dracua.core.element_token_for(apps_view.view_id, 2)
+        let set_req = "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"step\",\"step\":{\"op\":\"ax_set_value\",\"element_token\":\"$tok2\",\"value\":\"compact-driven\"}}}}"
+        let .Some(set_reply) = handle_line(cfg, mut st, set_req) else { fail std.NotFound {} }
+        assert set_reply.contains("\"isError\":false")
+        let set_text = std.json.Value.parse(set_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let ans: dracua.core.ActionResponse = std.json.decode(set_text)?
+        assert ans.outcome == .Confirmed
+        assert dracua.core.FakeDesktop.load().sent == ["value 912:2 compact-driven"]
     }
 }
 
