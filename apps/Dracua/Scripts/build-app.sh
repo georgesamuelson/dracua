@@ -57,9 +57,10 @@ build=(swift build --package-path "$pkg" --scratch-path "$scratch" --product Dra
 bin=$("${build[@]}" --show-bin-path)
 
 app=$work/Dracua.app
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/DracuaApp" "$app/Contents/MacOS/Dracua"
 cp "$pkg/Resources/Info.plist" "$app/Contents/Info.plist"
+swift "$pkg/Scripts/make-icon.swift" "$app/Contents/Resources/Dracua.icns" "$work/icon-work"
 if [ -n "$cli" ]; then
   # Not next to the app's own program: on a disk that ignores case, the two names are the same file.
   mkdir "$app/Contents/Helpers"

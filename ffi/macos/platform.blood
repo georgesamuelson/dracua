@@ -103,7 +103,7 @@ priv fn decode_windows(json: str) -> Vec<dracua.core.WindowMeta> {
             window_title: w.title.clone()
             window_bounds: screen_rect(w.x, w.y, w.width, w.height, display)
             display_id: display.clone()
-            surface_kind: .Unknown
+            surface_kind: traits_for_bundle(w.bundle_id).surface_kind
         })
     }
     out
@@ -137,15 +137,57 @@ priv fn display_info(d: Display) -> dracua.core.DisplayInfo {
     }
 }
 
+/// Internal seam over `Native` so Tier 1 tests can run `MacWindows` and `MacAccessibility`
+/// against canned shim responses without touching the live desktop.
+priv service MacShim {
+    fn list_windows_json(flags: u32) -> Result<str, i32>;
+    fn frontmost_pid() -> Result<i32, i32>;
+    fn snapshot_ax_json(req: AxRequest) -> Result<AxSnapshot, i32>;
+    fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome;
+    fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32;
+}
+
+priv layer LiveMacShim: MacShim needs { Native } {
+    fn list_windows_json(flags: u32) -> Result<str, i32> {
+        try { .Ok(windows_json(flags)?) } catch { NativeError { status } => .Err(status) }
+    }
+    fn frontmost_pid() -> Result<i32, i32> {
+        try { .Ok(frontmost_pid()?) } catch { NativeError { status } => .Err(status) }
+    }
+    fn snapshot_ax_json(req: AxRequest) -> Result<AxSnapshot, i32> {
+        try { .Ok(snapshot_ax_json(req)?) } catch { NativeError { status } => .Err(status) }
+    }
+    fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome {
+        perform_ax(pid, window_id, action, value, element_id)
+    }
+    fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32 {
+        Native.set_window_frame(pid, window_id, x, y, width, height)
+    }
+}
+
 /// The windows on screen now. The service has no way to report an error, so a failed read is an empty list,
 /// and the core then refuses instead of acting.
-priv fn read_windows(flags: u32) -> Vec<dracua.core.WindowMeta> needs { Native } {
-    try { decode_windows(windows_json(flags)?) } catch { NativeError { .. } => [] }
+priv fn read_windows_shim(flags: u32) -> Vec<dracua.core.WindowMeta> needs { MacShim } {
+    match MacShim.list_windows_json(flags) {
+        .Ok(json) => decode_windows(json),
+        .Err(_) => [],
+    }
+}
+
+priv fn find_window_shim(window_id: u64) -> Option<dracua.core.WindowMeta> needs { MacShim } {
+    for w in read_windows_shim(0) { if w.window_id == window_id { return .Some(w.clone()) } }
+    .None
+}
+
+priv fn front_pid_shim() -> Option<u64> needs { MacShim } {
+    match MacShim.frontmost_pid() {
+        .Ok(pid) => .Some(pid.to_u64()),
+        .Err(_) => .None,
+    }
 }
 
 priv fn find_window(window_id: u64) -> Option<dracua.core.WindowMeta> needs { Native } {
-    for w in read_windows(0) { if w.window_id == window_id { return .Some(w.clone()) } }
-    .None
+    provide { LiveMacShim } { find_window_shim(window_id) }
 }
 
 priv fn read_displays() -> Vec<dracua.core.DisplayInfo> needs { Native } fails { NativeError } {
@@ -170,19 +212,67 @@ priv fn untested_traits() -> dracua.core.SurfaceTraits {
     dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
 }
 
-pub layer MacWindows: dracua.core.Windows needs { Native } {
-    fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows(WINDOWS_OFFSCREEN)) }
-    fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows(0) }
-    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
-    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { untested_traits() }
-    fn frontmost_pid() -> Option<u64> { front_pid() }
+/// Classifies a macOS bundle identifier into conservative surface traits.
+///
+/// Verified native Apple AppKit apps mark `echo_risk: false` so readback of `ax_set_value` can confirm.
+/// Safari stays `echo_risk: true` because its windows mix native chrome with WebKit web content.
+/// Chromium, Electron, and unknown bundles (including Outlook until write verification runs) stay
+/// conservative with `echo_risk: true`, and `accepts_background_events` remains `false` on all bundles
+/// until Rung 2 is empirically proven.
+pub fn traits_for_bundle(bundle_id: str) -> dracua.core.SurfaceTraits {
+    if bundle_id == "com.apple.TextEdit"
+        || bundle_id == "com.apple.finder"
+        || bundle_id == "com.apple.calculator"
+        || bundle_id == "com.apple.Notes"
+        || bundle_id == "com.apple.mail" {
+        return dracua.core.SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: false }
+    }
+    if bundle_id == "com.apple.Safari" {
+        return dracua.core.SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: true }
+    }
+    if bundle_id == "com.google.Chrome"
+        || bundle_id == "com.google.Chrome.canary"
+        || bundle_id == "org.chromium.Chromium"
+        || bundle_id == "com.brave.Browser"
+        || bundle_id == "com.microsoft.edgemac"
+        || bundle_id == "company.thebrowser.Browser" {
+        return dracua.core.SurfaceTraits { surface_kind: .Chromium, echo_risk: true }
+    }
+    if bundle_id == "com.microsoft.VSCode"
+        || bundle_id == "com.tinyspeck.slackmacgap"
+        || bundle_id == "com.hnc.Discord" {
+        return dracua.core.SurfaceTraits { surface_kind: .Electron, echo_risk: true }
+    }
+    untested_traits()
+}
+
+priv layer MacWindowsOnShim: dracua.core.Windows needs { MacShim } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows_shim(WINDOWS_OFFSCREEN)) }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows_shim(0) }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window_shim(window_id) }
+    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
+        let .Some(w) = find_window_shim(window_id) else { return untested_traits() }
+        traits_for_bundle(w.app_bundle_id)
+    }
+    fn frontmost_pid() -> Option<u64> { front_pid_shim() }
     /// Moves and resizes through accessibility, so the window stays where it is in the stack.
     fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
         if !frame_is_usable(frame) { return not_sent(.AxValue, .InvalidCoordinates) }
-        let .Some(w) = find_window(window_id) else { return not_sent(.AxValue, .WindowChanged) }
-        let before = front_pid()
-        let status = Native.set_window_frame(w.pid.to_i32(), window_id, frame.x, frame.y, frame.width, frame.height)
-        frame_dispatch(status, came_forward(before, front_pid(), w.pid))
+        let .Some(w) = find_window_shim(window_id) else { return not_sent(.AxValue, .WindowChanged) }
+        let before = front_pid_shim()
+        let status = MacShim.set_window_frame(w.pid.to_i32(), window_id, frame.x, frame.y, frame.width, frame.height)
+        frame_dispatch(status, came_forward(before, front_pid_shim(), w.pid))
+    }
+}
+
+pub layer MacWindows: dracua.core.Windows needs { Native } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.list_apps() } }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.list_windows() } }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.find(window_id) } }
+    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.traits_of(window_id) } }
+    fn frontmost_pid() -> Option<u64> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.frontmost_pid() } }
+    fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.set_frame(window_id, frame) }
     }
 }
 
@@ -241,7 +331,7 @@ priv fn check_state(role: str, value: Option<str>) -> Option<dracua.core.CheckSt
     .None
 }
 
-priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> dracua.core.UIElement {
+priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str, echo_risk: bool) -> dracua.core.UIElement {
     let bounds: Option<dracua.core.NormalizedRect> = .None
     if e.x is .Some(x) {
         bounds = .Some(screen_rect(x, e.y ?? 0.0, e.width ?? 0.0, e.height ?? 0.0, display_id))
@@ -265,7 +355,7 @@ priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> d
         interactive: .Some(!e.actions.is_empty())
         bounds_known: e.x.is_some()
         bounds: bounds
-        echo_risk: untested_traits().echo_risk
+        echo_risk: echo_risk
         ax_identifier: e.identifier.clone()
         actions: e.actions.clone()
     }
@@ -288,7 +378,8 @@ priv fn decode_tree(
     json: str,
     stats: AxStats,
     budget: dracua.core.SnapshotBudget,
-    display_id: str
+    display_id: str,
+    echo_risk: bool
 ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
     let .Ok(rows) = try std.json.decode<Vec<ShimElement>>(json) else { return .Err(.AxTreeUnavailable) }
     let elements: Vec<dracua.core.UIElement> = []
@@ -306,7 +397,7 @@ priv fn decode_tree(
         }
         // The walk goes level by level, so the last focused element is the deepest one.
         if e.focused ?? false { focus = .Some(e.element_id) }
-        elements.push(ui_element(e, parent_id, display_id))
+        elements.push(ui_element(e, parent_id, display_id, echo_risk))
     }
     let visited = stats.nodes_visited.to_u64()
     let pending = stats.nodes_pending.to_u64()
@@ -327,8 +418,8 @@ priv fn decode_tree(
 priv fn read_ax(
     window_id: u64,
     budget: dracua.core.SnapshotBudget
-) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { Native } {
-    let .Some(w) = find_window(window_id) else { return .Err(.WindowChanged) }
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { MacShim } {
+    let .Some(w) = find_window_shim(window_id) else { return .Err(.WindowChanged) }
     let req = AxRequest {
         pid: w.pid.to_i32()
         node_budget: budget.node_budget.to_u32()
@@ -336,11 +427,10 @@ priv fn read_ax(
         time_budget_ms: budget.time_budget_ms.to_u32()
         window_id: window_id
     }
-    try {
-        let snap = snapshot_ax_json(req)?
-        decode_tree(snap.json, snap.stats, budget, w.display_id)
-    } catch {
-        NativeError { status } => .Err(refusal_for(status, .AxTreeUnavailable)),
+    let echo_risk = traits_for_bundle(w.app_bundle_id).echo_risk
+    match MacShim.snapshot_ax_json(req) {
+        .Ok(snap) => decode_tree(snap.json, snap.stats, budget, w.display_id, echo_risk),
+        .Err(status) => .Err(refusal_for(status, .AxTreeUnavailable)),
     }
 }
 
@@ -350,11 +440,11 @@ priv fn perform_on(
     element_id: u64,
     action: str,
     value: str
-) -> dracua.core.Dispatch needs { Native } {
-    let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
-    let before = front_pid()
-    let done = perform_ax(w.pid.to_i32(), window_id, action, value, element_id)
-    ax_dispatch(route, done.status, came_forward(before, front_pid(), w.pid))
+) -> dracua.core.Dispatch needs { MacShim } {
+    let .Some(w) = find_window_shim(window_id) else { return not_sent(route, .WindowChanged) }
+    let before = front_pid_shim()
+    let done = MacShim.perform_ax(w.pid.to_i32(), window_id, action, value, element_id)
+    ax_dispatch(route, done.status, came_forward(before, front_pid_shim(), w.pid))
 }
 
 priv fn permission_report(r: DoctorReport) -> dracua.core.PermissionReport {
@@ -377,6 +467,36 @@ priv fn codesign_kind(raw: i32) -> dracua.core.CodesignKind {
     .Unknown
 }
 
+priv layer MacAccessibilityOnShim: dracua.core.Accessibility needs { MacShim, dracua.core.Ticker } {
+    fn permissions() -> dracua.core.PermissionReport {
+        dracua.core.PermissionReport {
+            accessibility_scope: .AllApps, screen_recording: .NotDetermined, direct_capture: .NotDetermined
+        }
+    }
+    fn read_tree(
+        window_id: u64,
+        budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        read_ax(window_id, budget)
+    }
+    /// Settled means two reads in a row are equal. Each read has its own time limit, so nothing here sleeps.
+    fn wait_settled(window_id: u64, timeout_ms: u64) {
+        let deadline = dracua.core.Ticker.now().mono_ms.saturating_add(timeout_ms)
+        let last: Option<u64> = .None
+        while dracua.core.Ticker.now().mono_ms < deadline {
+            let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }
+            if last == .Some(tree.revision) { return }
+            last = .Some(tree.revision)
+        }
+    }
+    fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        perform_on(.AxAction, window_id, element_id, action, "")
+    }
+    fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
+        perform_on(.AxValue, window_id, element_id, "set_value", value)
+    }
+}
+
 pub layer MacAccessibility: dracua.core.Accessibility needs { Native, std.sys.Clock } {
     fn permissions() -> dracua.core.PermissionReport {
         try { permission_report(probe_doctor()?) } catch {
@@ -389,23 +509,23 @@ pub layer MacAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
         window_id: u64,
         budget: dracua.core.SnapshotBudget
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
-        read_ax(window_id, budget)
+        provide { LiveMacShim } { read_ax(window_id, budget) }
     }
     /// Settled means two reads in a row are equal. Each read has its own time limit, so nothing here sleeps.
     fn wait_settled(window_id: u64, timeout_ms: u64) {
         let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
         let last: Option<u64> = .None
         while std.sys.Clock.now() < deadline {
-            let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }
+            let .Ok(tree) = provide { LiveMacShim } { read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) } else { return }
             if last == .Some(tree.revision) { return }
             last = .Some(tree.revision)
         }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
-        perform_on(.AxAction, window_id, element_id, action, "")
+        provide { LiveMacShim } { perform_on(.AxAction, window_id, element_id, action, "") }
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
-        perform_on(.AxValue, window_id, element_id, "set_value", value)
+        provide { LiveMacShim } { perform_on(.AxValue, window_id, element_id, "set_value", value) }
     }
 }
 
