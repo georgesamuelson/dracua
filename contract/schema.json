@@ -2158,6 +2158,397 @@
           }
         }
       ]
+    },
+    "IpcMethod": {
+      "type": "string",
+      "description": "Allowed local Unix-socket daemon IPC method names. Privilege-escalation methods are refused.",
+      "enum": [
+        "ping",
+        "shutdown",
+        "ps",
+        "start",
+        "stop",
+        "inspect",
+        "capture",
+        "act",
+        "browser_open",
+        "browser_list",
+        "browser_close"
+      ]
+    },
+    "SessionState": {
+      "type": "string",
+      "description": "Lifecycle state of one labeled daemon session.",
+      "enum": [
+        "active",
+        "idle_expired",
+        "ended",
+        "panic_stopped"
+      ]
+    },
+    "SessionSummary": {
+      "type": "object",
+      "description": "Redacted summary of one daemon session returned by ps and start.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "session_id",
+        "mode",
+        "state",
+        "background_only",
+        "created_at_ms",
+        "last_activity_ms"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "$ref": "#/$defs/SessionMode"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "background_only": {
+          "type": "boolean"
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_activity_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "StartParams": {
+      "type": "object",
+      "description": "Parameters for the daemon IPC start method.",
+      "additionalProperties": false,
+      "required": [
+        "manifest"
+      ],
+      "properties": {
+        "manifest": {
+          "$ref": "#/$defs/CapabilityManifest"
+        }
+      }
+    },
+    "StartResult": {
+      "type": "object",
+      "description": "One-time result of opening a session over daemon IPC.",
+      "additionalProperties": false,
+      "required": [
+        "session",
+        "caller_token"
+      ],
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/SessionSummary"
+        },
+        "caller_token": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "StopParams": {
+      "type": "object",
+      "description": "Parameters for the daemon IPC stop method.",
+      "additionalProperties": false,
+      "properties": {
+        "panic": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "StopResult": {
+      "type": "object",
+      "description": "Summary returned by the daemon IPC stop method.",
+      "additionalProperties": false,
+      "required": [
+        "stopped"
+      ],
+      "properties": {
+        "stopped": {
+          "type": "boolean"
+        },
+        "sessions": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "leases": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "browsers": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      }
+    },
+    "InspectParams": {
+      "type": "object",
+      "description": "Parameters for the daemon IPC inspect method.",
+      "additionalProperties": false,
+      "required": [
+        "target"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/TargetSelector"
+        }
+      }
+    },
+    "CaptureParams": {
+      "type": "object",
+      "description": "Parameters for the daemon IPC capture method.",
+      "additionalProperties": false,
+      "required": [
+        "target"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/TargetSelector"
+        },
+        "max_image_edge": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 2576,
+          "default": 1280
+        }
+      }
+    },
+    "ActParams": {
+      "type": "object",
+      "description": "Parameters for the daemon IPC act method.",
+      "additionalProperties": false,
+      "required": [
+        "steps"
+      ],
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/ActionStep"
+          }
+        },
+        "view_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capture_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "IpcRequest": {
+      "type": "object",
+      "description": "One newline-delimited JSON request frame sent to the local Unix-socket daemon.",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "method"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1
+        },
+        "method": {
+          "$ref": "#/$defs/IpcMethod"
+        },
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "caller_token": {
+          "type": "string",
+          "minLength": 1
+        },
+        "params": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "start"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "params"
+            ],
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/StartParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "stop"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/StopParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "inspect"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "params"
+            ],
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/InspectParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "capture"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "params"
+            ],
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/CaptureParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "act"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "params"
+            ],
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/ActParams"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "IpcResponse": {
+      "type": "object",
+      "description": "One newline-delimited JSON response frame returned by the local Unix-socket daemon.",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "ok"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {
+          "description": "Method-specific JSON payload returned when ok is true."
+        },
+        "error": {
+          "$ref": "#/$defs/ErrorEnvelope"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "ok"
+            ],
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "result"
+            ]
+          }
+        }
+      ]
     }
   }
 }

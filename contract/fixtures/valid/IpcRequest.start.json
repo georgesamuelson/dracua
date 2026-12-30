@@ -1,0 +1,14 @@
+{
+  "id": 1,
+  "method": "start",
+  "params": {
+    "manifest": {
+      "label": "frontend-qa",
+      "mode": "background",
+      "allow_apps": [
+        "com.apple.TextEdit"
+      ],
+      "background_only": true
+    }
+  }
+}

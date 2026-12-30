@@ -50,6 +50,18 @@ const REQUIRED_DEFS = [
   'ComputerToolRequest',
   'AppsToolRequest',
   'BrowserToolRequest',
+  'IpcMethod',
+  'SessionState',
+  'SessionSummary',
+  'StartParams',
+  'StartResult',
+  'StopParams',
+  'StopResult',
+  'InspectParams',
+  'CaptureParams',
+  'ActParams',
+  'IpcRequest',
+  'IpcResponse',
 ];
 
 const ROOT_KEYWORDS = new Set([

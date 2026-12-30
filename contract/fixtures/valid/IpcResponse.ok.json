@@ -1,0 +1,11 @@
+{
+  "id": 2,
+  "ok": true,
+  "result": {
+    "stopped": true,
+    "sessions": 1,
+    "tokens": 2,
+    "leases": 0,
+    "browsers": 0
+  }
+}

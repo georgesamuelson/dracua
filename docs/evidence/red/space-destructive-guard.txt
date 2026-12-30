@@ -1,0 +1,6 @@
+query-v2 test scope=reaching
+dracua.core.sending Space while a destructive button is focused requires destructive confirmation (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.sending Space while a destructive button is focused requires destructive confirmation (packages/core/ladder_tests.blood:554)
+
+  rerun: blood test 'dracua.core.sending Space while a destructive button is focused requires destructive confirmation' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

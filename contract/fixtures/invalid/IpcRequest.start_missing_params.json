@@ -1,0 +1,11 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/params",
+    "reason": "A start IPC request must include params carrying a CapabilityManifest."
+  },
+  "data": {
+    "id": 10,
+    "method": "start"
+  }
+}

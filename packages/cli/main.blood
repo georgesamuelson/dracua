@@ -31,8 +31,9 @@ priv const USAGE: str = """
     usage: dracua <command> [options]
 
     commands:
-      daemon  [--socket <path>]
-              Run the local Unix-socket daemon (mode 0600, local-only).
+      daemon  [stop] [--socket <path>] [--json]
+              Run the local Unix-socket daemon (mode 0600, local-only), or shut
+              down a running daemon cleanly with 'dracua daemon stop'.
       mcp     [--session <label>] [--socket <path>] [--token <token>]
               Run the stdio JSON-RPC 2.0 MCP server (apps, browser, and computer).
       start   --label <label> --allow <bundle_id> [--mode background|observed|interactive]
@@ -60,6 +61,10 @@ priv const USAGE: str = """
               type from standard input, so it never appears in the arguments.
       version Print the version, the protocol, and the macOS ABI. Also --version.
       help    Print this text. Also --help.
+
+    environment: DRACUA_TOKEN (recommended over --token to avoid exposing caller
+                 credentials in local process lists), DRACUA_SOCKET (overrides
+                 the default local Unix socket path)
 
     exit status: 0 ok or confirmed, 1 command error, 2 refused, 3 partial,
                  4 unverifiable, 5 suspected no-op
@@ -318,11 +323,34 @@ priv fn daemon_cmd(
     o: Options,
     mut store: dracua.daemon.SessionStore
 ) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
+    std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs
+    std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
-} {
+} fails { std.sys.IoError } {
     let path = resolve_socket(o).path
+    if o.body is .Some(sub) {
+        if sub != "stop" {
+            return command_error("daemon", "unexpected subcommand; use 'dracua daemon' or 'dracua daemon stop'")
+        }
+        let req = dracua.daemon.IpcRequest { id: 1, method: "shutdown" }
+        return match dracua.daemon.ipc_call(path, req) {
+            .Err(msg) => command_error("daemon", msg),
+            .Ok(resp) => {
+                if !resp.ok { return remote_error("daemon", resp, o.json)? }
+                if o.json {
+                    let body = if resp.result.is_empty() { "{\"shutdown\":true}" } else { resp.result.clone() }
+                    print_json(body)?
+                } else {
+                    std.sys.Stdio.write_out("daemon stopped\n")?
+                }
+                EXIT_OK
+            }
+        }
+    }
+    if o.json {
+        return command_error("daemon", "--json is only supported with 'dracua daemon stop'")
+    }
     try {
         dracua.daemon.serve_unix_socket(mut store, path)?
         EXIT_OK
@@ -669,8 +697,8 @@ priv fn run_with_mode(
     caller: str,
     prefer_local: bool
 ) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
-    dracua.daemon.BrowserLauncher
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
+    std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -681,7 +709,7 @@ priv fn run_with_mode(
         return EXIT_ERROR
     }
     let allowed: Vec<str> = if verb == "daemon" {
-        ["--socket"]
+        [BODY, "--socket", "--json"]
     } else if verb == "mcp" {
         ["--session", "--socket", "--token"]
     } else if verb == "start" {
@@ -705,7 +733,7 @@ priv fn run_with_mode(
     match parse_options(args[from..args.len()], allowed) {
         .Err(what) => command_error(verb, what),
         .Ok(o) => {
-            if verb == "daemon" { return daemon_cmd(o, mut store) }
+            if verb == "daemon" { return daemon_cmd(o, mut store)? }
             if verb == "mcp" { return mcp_cmd(o, mut store, caller, prefer_local) }
             if verb == "start" { return start_cmd(o)? }
             if verb == "stop" { return stop_cmd(o, caller)? }
@@ -728,8 +756,8 @@ priv fn run_cli(
     mut store: dracua.daemon.SessionStore,
     caller: str
 ) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
-    dracua.daemon.BrowserLauncher
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
+    std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -742,8 +770,8 @@ priv fn run(
     mut store: dracua.daemon.SessionStore,
     caller: str
 ) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Fs, dracua.macos.Native
-    dracua.daemon.BrowserLauncher
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
+    std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -751,7 +779,8 @@ priv fn run(
 }
 
 pub fn main() -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Unix, std.sys.Process
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Unix
+    std.sys.Net, std.sys.Poll, std.sys.Process
 } {
     try {
         let store = dracua.daemon.SessionStore.new(std.crypto.SipKey.random()?)

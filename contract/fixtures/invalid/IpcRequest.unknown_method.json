@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "enum",
+    "path": "/method",
+    "reason": "Self-grant and unlisted daemon IPC methods must be rejected by IpcMethod."
+  },
+  "data": {
+    "id": 9,
+    "method": "grant_foreground_once",
+    "session_label": "frontend-qa"
+  }
+}
