@@ -131,6 +131,14 @@ priv fn live_test_cdp_send(
         LiveBrowserTestBus.store(st)
         return .Ok("{}")
     }
+    if method == "Page.captureScreenshot" {
+        LiveBrowserTestBus.store(st)
+        return .Ok("{\"data\":\"iVBORw0KGgo=\"}")
+    }
+    if method == "Runtime.evaluate" {
+        LiveBrowserTestBus.store(st)
+        return .Ok("{\"result\":{\"type\":\"string\",\"value\":\"ok\"}}")
+    }
     LiveBrowserTestBus.store(st)
     .Ok("{}")
 }
@@ -564,5 +572,276 @@ test "SessionStore and handle_browser_navigate honor caller-supplied allowed_dom
         let .Err(bad_signed_nav_env) = bad_signed_nav else { fail std.NotFound {} }
         assert bad_signed_nav_env.code == .ProfileGrantRequired
         assert LiveBrowserTestBus.load().cdp_calls.len() == signed_calls_before
+    }
+}
+
+test "browser handoff enforces hard pause gate across all mutating, DOM, eval, and capture calls until human confirmation and resume" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("ho-flow"), "tok-ho") else {
+            fail std.NotFound {}
+        }
+        let .Ok(target) = st.open_browser(sess.session_id, "tok-ho", BrowserOpenConfig {
+            base_temp_dir: "/tmp/ho-flow"
+        }) else { fail std.NotFound {} }
+
+        // Initial handoff status is none.
+        let .Ok(init_status) = handle_browser_handoff_status(
+            mut st, sess.session_id, "tok-ho", BrowserHandoffStatusParams {}
+        ) else { fail std.NotFound {} }
+        assert init_status.status == .None
+        assert init_status.handoff.is_none()
+
+        // Start handoff without explicit url -> best-effort probes cdp_list_targets for active tab URL.
+        let .Ok(started) = handle_browser_handoff(
+            mut st, sess.session_id, "tok-ho"
+            BrowserHandoffParams {
+                reason: .TwoFactor
+                message: .Some("Complete two-factor sign-in in Chrome.")
+            }
+        ) else { fail std.NotFound {} }
+        assert started.handoff.status == .WaitingForHuman
+        assert !started.handoff.human_confirmed
+        assert started.handoff.reason == .TwoFactor
+        assert started.handoff.url == .Some("https://example.com/live")
+        assert started.handoff.tab_id == .Some("tab-live")
+        assert started.prompt.contains(started.handoff.handoff_id)
+        assert st.live_browser_handoffs() == 1
+
+        // Every mutating, DOM, eval, and screenshot call MUST be refused with UserInterference and ZERO CDP calls.
+        let calls_before_pause = LiveBrowserTestBus.load().cdp_calls.len()
+
+        let r_nav = handle_browser_navigate(
+            mut st, sess.session_id, "tok-ho", BrowserNavigateParams { url: "https://example.com/next" }
+        )
+        assert r_nav.is_err()
+        let .Err(e_nav) = r_nav else { fail std.NotFound {} }
+        assert e_nav.code == .UserInterference
+        assert e_nav.hint.reason.contains(started.handoff.handoff_id)
+
+        let r_snap = handle_browser_snapshot(
+            mut st, sess.session_id, "tok-ho", BrowserSnapshotParams { include_boxes: true }
+        )
+        assert r_snap.is_err()
+        let .Err(e_snap) = r_snap else { fail std.NotFound {} }
+        assert e_snap.code == .UserInterference
+
+        let blocked_acts: Vec<BrowserActParams> = [
+            BrowserActParams { action: "click", selector: .Some("#go") }
+            BrowserActParams { action: "type", selector: .Some("#name"), text: .Some("Alice") }
+            BrowserActParams { action: "select", selector: .Some("#choice") }
+            BrowserActParams { action: "pointer", selector: .Some("#tip") }
+            BrowserActParams { action: "eval_readonly", expression: .Some("document.title") }
+            BrowserActParams { action: "screenshot", screenshot_format: .Some("png") }
+        ]
+        for act in blocked_acts {
+            let res = handle_browser_act(mut st, sess.session_id, "tok-ho", act)
+            assert res.is_err()
+            let .Err(env) = res else { fail std.NotFound {} }
+            assert env.code == .UserInterference
+            assert env.hint.reason.contains(started.handoff.handoff_id)
+        }
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before_pause
+
+        // Meanwhile tabs and handoff_status still work cleanly.
+        assert handle_browser_tabs(mut st, sess.session_id, "tok-ho", BrowserTabsParams {}).is_ok()
+        let .Ok(wait_st) = handle_browser_handoff_status(
+            mut st, sess.session_id, "tok-ho", BrowserHandoffStatusParams {}
+        ) else { fail std.NotFound {} }
+        assert wait_st.status == .WaitingForHuman
+
+        // Agent attempting to resume BEFORE human confirmation is refused with UserInterference.
+        let early_resume = handle_browser_handoff_resume(
+            mut st, sess.session_id, "tok-ho"
+            BrowserHandoffResumeParams { handoff_id: started.handoff.handoff_id.clone() }
+        )
+        assert early_resume.is_err()
+        let .Err(e_early) = early_resume else { fail std.NotFound {} }
+        assert e_early.code == .UserInterference
+
+        // Human confirms via unforgeable non-JSON HumanApproval.
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", wall_ms()) else {
+            fail std.NotFound {}
+        }
+        let .Ok(confirmed) = st.confirm_browser_handoff(
+            sess.session_id, started.handoff.handoff_id, approval
+        ) else { fail std.NotFound {} }
+        assert confirmed.status == .ConfirmedReadyToResume
+        assert confirmed.human_confirmed
+        assert confirmed.confirmed_at_ms.is_some()
+
+        // Calling handoff again while already paused preserves human_confirmed without wiping it.
+        let .Ok(idempotent) = handle_browser_handoff(
+            mut st, sess.session_id, "tok-ho"
+            BrowserHandoffParams { reason: .Login, message: .Some("Should not overwrite") }
+        ) else { fail std.NotFound {} }
+        assert idempotent.handoff.handoff_id == started.handoff.handoff_id
+        assert idempotent.handoff.human_confirmed
+        assert idempotent.handoff.status == .ConfirmedReadyToResume
+
+        // Status reports confirmed_ready_to_resume, and pause gate STILL blocks until resume finishes.
+        let .Ok(ready_st) = handle_browser_handoff_status(
+            mut st, sess.session_id, "tok-ho", BrowserHandoffStatusParams {}
+        ) else { fail std.NotFound {} }
+        assert ready_st.status == .ConfirmedReadyToResume
+        assert handle_browser_navigate(
+            mut st, sess.session_id, "tok-ho", BrowserNavigateParams { url: "https://example.com/still-blocked" }
+        ).is_err()
+
+        // Resume now succeeds and lifts the pause gate.
+        let .Ok(resumed) = handle_browser_handoff_resume(
+            mut st, sess.session_id, "tok-ho"
+            BrowserHandoffResumeParams {
+                target_id: .Some(target.target_id.clone())
+                handoff_id: started.handoff.handoff_id.clone()
+            }
+        ) else { fail std.NotFound {} }
+        assert resumed.handoff.status == .Resumed
+        assert resumed.handoff.human_confirmed
+        assert resumed.handoff.resumed_at_ms.is_some()
+        assert st.live_browser_handoffs() == 0
+
+        let .Ok(after_st) = handle_browser_handoff_status(
+            mut st, sess.session_id, "tok-ho", BrowserHandoffStatusParams {}
+        ) else { fail std.NotFound {} }
+        assert after_st.status == .None
+
+        // Navigate, dom_snapshot, and click succeed again.
+        assert handle_browser_navigate(
+            mut st, sess.session_id, "tok-ho", BrowserNavigateParams { url: "https://example.com/dashboard" }
+        ).is_ok()
+        assert handle_browser_snapshot(
+            mut st, sess.session_id, "tok-ho", BrowserSnapshotParams {}
+        ).is_ok()
+        let .Ok(click_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-ho"
+            BrowserActParams { action: "click", selector: .Some("#go") }
+        ) else { fail std.NotFound {} }
+        let click_ans: dracua.core.ActionResponse = std.json.decode(click_json)?
+        assert click_ans.outcome == .Confirmed
+    }
+}
+
+test "browser handoff enforces cross-session isolation, per-target scoping, secret redaction, and cleanup on close, end_session, and panic_stop" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+
+        let .Ok(sa) = st.create_session(live_browser_manifest("ho-a"), "tok-a") else { fail std.NotFound {} }
+        let .Ok(sb) = st.create_session(live_browser_manifest("ho-b"), "tok-b") else { fail std.NotFound {} }
+
+        let .Ok(a1) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig { base_temp_dir: "/tmp/ho-a1" }) else {
+            fail std.NotFound {}
+        }
+        let .Ok(a2) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig { base_temp_dir: "/tmp/ho-a2" }) else {
+            fail std.NotFound {}
+        }
+        let .Ok(b1) = st.open_browser(sb.session_id, "tok-b", BrowserOpenConfig { base_temp_dir: "/tmp/ho-b1" }) else {
+            fail std.NotFound {}
+        }
+
+        // Register a session secret on session A via secret typing on target a1 before pausing.
+        let secret_val = "SuperSecretHandoff42!"
+        assert handle_browser_act(
+            mut st, sa.session_id, "tok-a"
+            BrowserActParams {
+                target_id: .Some(a1.target_id.clone())
+                action: "type"
+                selector: .Some("#name")
+                text: .Some(secret_val.clone())
+                secret: true
+            }
+        ).is_ok()
+
+        // Pause ONLY target a1 with secret embedded in both message and url.
+        let .Ok(ho_a1) = handle_browser_handoff(
+            mut st, sa.session_id, "tok-a"
+            BrowserHandoffParams {
+                target_id: .Some(a1.target_id.clone())
+                reason: .Payment
+                message: .Some("Approve checkout with code $secret_val now")
+                url: .Some("https://pay.example.com/confirm?code=$secret_val")
+            }
+        ) else { fail std.NotFound {} }
+
+        // Redaction check: raw secret never appears in handoff fields, prompt, or status output.
+        let ho_json = std.json.encode(ho_a1)
+        assert !ho_json.contains(secret_val)
+        assert ho_json.contains("[redacted]")
+        let .Ok(st_a1) = handle_browser_handoff_status(
+            mut st, sa.session_id, "tok-a"
+            BrowserHandoffStatusParams { target_id: .Some(a1.target_id.clone()) }
+        ) else { fail std.NotFound {} }
+        assert !std.json.encode(st_a1).contains(secret_val)
+
+        // Session B cannot view, pause, or resume session A's target or handoff_id.
+        assert handle_browser_handoff_status(
+            mut st, sb.session_id, "tok-b"
+            BrowserHandoffStatusParams { target_id: .Some(a1.target_id.clone()) }
+        ).is_err()
+        assert handle_browser_handoff(
+            mut st, sb.session_id, "tok-b"
+            BrowserHandoffParams { target_id: .Some(a1.target_id.clone()), reason: .Login }
+        ).is_err()
+        assert handle_browser_handoff_resume(
+            mut st, sb.session_id, "tok-b"
+            BrowserHandoffResumeParams { handoff_id: ho_a1.handoff.handoff_id.clone() }
+        ).is_err()
+
+        // Target a1 pause does NOT block session A's unpaused target a2 OR session B's target b1.
+        assert handle_browser_navigate(
+            mut st, sa.session_id, "tok-a"
+            BrowserNavigateParams { target_id: .Some(a2.target_id.clone()), url: "https://example.com/a2" }
+        ).is_ok()
+        assert handle_browser_snapshot(
+            mut st, sa.session_id, "tok-a"
+            BrowserSnapshotParams { target_id: .Some(a2.target_id.clone()) }
+        ).is_ok()
+        assert handle_browser_navigate(
+            mut st, sb.session_id, "tok-b"
+            BrowserNavigateParams { target_id: .Some(b1.target_id.clone()), url: "https://example.com/b1" }
+        ).is_ok()
+        assert handle_browser_snapshot(
+            mut st, sb.session_id, "tok-b"
+            BrowserSnapshotParams { target_id: .Some(b1.target_id.clone()) }
+        ).is_ok()
+
+        // 1. close_browser_target cleanly aborts a paused target and clears its handoff.
+        assert st.close_browser_target(sa.session_id, "tok-a", .Some(a1.target_id.clone())).is_ok()
+        assert st.live_browser_handoffs() == 0
+
+        // 2. end_session clears active handoffs owned by that session without touching other sessions.
+        assert handle_browser_handoff(
+            mut st, sa.session_id, "tok-a"
+            BrowserHandoffParams { target_id: .Some(a2.target_id.clone()), reason: .Captcha }
+        ).is_ok()
+        assert handle_browser_handoff(
+            mut st, sb.session_id, "tok-b"
+            BrowserHandoffParams { target_id: .Some(b1.target_id.clone()), reason: .Passkey }
+        ).is_ok()
+        assert st.live_browser_handoffs() == 2
+
+        assert st.end_session_and_reap(sa.session_id, "tok-a").is_ok()
+        assert st.live_browser_handoffs() == 1
+        let .Ok(st_b1) = handle_browser_handoff_status(
+            mut st, sb.session_id, "tok-b"
+            BrowserHandoffStatusParams { target_id: .Some(b1.target_id.clone()) }
+        ) else { fail std.NotFound {} }
+        assert st_b1.status == .WaitingForHuman
+
+        // 3. panic_stop clears every remaining active handoff.
+        let _ = st.panic_stop_and_reap()
+        assert st.live_browser_handoffs() == 0
     }
 }

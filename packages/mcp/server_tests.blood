@@ -1181,3 +1181,123 @@ test "MCP browser open refuses downgrading a Persistent ProfileGrant to existing
         assert st.browsers.count() == 0
     }
 }
+
+test "MCP browser handoff end-to-end flow: validation, hard wall, pause gate, human confirmation, and resume" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true })
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+
+        let st = mcp_test_store()
+        let .Ok(sess) = st.create_session(browser_mcp_manifest("ho-mcp"), TEST_CALLER) else {
+            fail std.NotFound {}
+        }
+        let cfg = local_cfg(.Some("ho-mcp"))
+
+        // 1. Hard wall blocks confirm_browser_handoff over MCP.
+        let confirm_wall = "{\"jsonrpc\":\"2.0\",\"id\":160,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"confirm_browser_handoff\",\"handoff_id\":\"ho1.x.1\"}}}"
+        let .Some(r_wall) = handle_line(cfg, mut st, confirm_wall) else { fail std.NotFound {} }
+        assert r_wall.contains("\"isError\":true")
+        assert r_wall.contains("user_interference")
+
+        // 2. Open browser target.
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":161,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"open\",\"url\":\"https://example.com/login\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+
+        // 3. Invalid params on handoff and resume return JSON-RPC INVALID_PARAMS (-32602).
+        let bad_calls: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":162,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":163,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\",\"handoff_reason\":\"bogus\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":164,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\",\"handoff_reason\":\"login\",\"handoff_message\":\"   \"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":165,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\",\"handoff_reason\":\"login\",\"handoff_message\":123}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":166,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"resume\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":167,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"resume\",\"handoff_id\":\"\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":168,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"resume\",\"handoff_id\":99}}}"
+        ]
+        for bc in bad_calls {
+            let .Some(reply) = handle_line(cfg, mut st, bc) else { fail std.NotFound {} }
+            assert reply.contains("-32602")
+        }
+
+        // 4. Start handoff for login.
+        let ho_req = "{\"jsonrpc\":\"2.0\",\"id\":169,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff\",\"handoff_reason\":\"login\",\"handoff_message\":\"Please sign in and complete passkey prompt.\",\"url\":\"https://example.com/login\"}}}"
+        let .Some(r_ho) = handle_line(cfg, mut st, ho_req) else { fail std.NotFound {} }
+        assert r_ho.contains("\"isError\":false")
+        let ho_res: dracua.daemon.BrowserHandoffResult = std.json.decode(extract_tool_text(r_ho)?)?
+        assert ho_res.handoff.status == .WaitingForHuman
+        assert !ho_res.handoff.human_confirmed
+        let hid = ho_res.handoff.handoff_id.clone()
+
+        // 5. While paused, navigate, dom_snapshot, click, type, select, pointer, eval_readonly, and screenshot are ALL refused with user_interference and ZERO CDP calls.
+        let calls_before = McpFakeBrowserBus.load().cdp_calls.len()
+        let paused_calls: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":170,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"navigate\",\"url\":\"https://example.com/after\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":171,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"dom_snapshot\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":172,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"click\",\"selector\":\"#go\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":173,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"type\",\"selector\":\"#name\",\"text\":\"Alice\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":174,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"select\",\"element_ref\":\"cdp_dom:603\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":175,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"pointer\",\"element_ref\":\"cdp_dom:603\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":176,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"eval_readonly\",\"expression\":\"1+1\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":177,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"screenshot\"}}}"
+        ]
+        for pc in paused_calls {
+            let .Some(reply) = handle_line(cfg, mut st, pc) else { fail std.NotFound {} }
+            assert reply.contains("\"isError\":true")
+            assert reply.contains("user_interference")
+            assert reply.contains(hid)
+        }
+        assert McpFakeBrowserBus.load().cdp_calls.len() == calls_before
+
+        // 6. tabs and handoff_status still work while paused.
+        let tabs_req = "{\"jsonrpc\":\"2.0\",\"id\":178,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"tabs\"}}}"
+        let .Some(r_tabs) = handle_line(cfg, mut st, tabs_req) else { fail std.NotFound {} }
+        assert r_tabs.contains("\"isError\":false")
+
+        // 7. Agent calling resume before human confirmation is refused with user_interference.
+        let resume_req = "{\"jsonrpc\":\"2.0\",\"id\":179,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"resume\",\"handoff_id\":\"$hid\"}}}"
+        let .Some(r_early) = handle_line(cfg, mut st, resume_req) else { fail std.NotFound {} }
+        assert r_early.contains("\"isError\":true")
+        assert r_early.contains("user_interference")
+
+        // 8. Human confirms via SessionStore.confirm_browser_handoff.
+        let .Some(approval) = dracua.daemon.HumanApproval.record(.LocalTty, "george", dracua.daemon.wall_ms()) else {
+            fail std.NotFound {}
+        }
+        assert st.confirm_browser_handoff(sess.session_id, hid, approval).is_ok()
+
+        // 9. handoff_status reports confirmed_ready_to_resume.
+        let st_req = "{\"jsonrpc\":\"2.0\",\"id\":180,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"handoff_status\"}}}"
+        let .Some(r_st) = handle_line(cfg, mut st, st_req) else { fail std.NotFound {} }
+        assert r_st.contains("\"isError\":false")
+        let st_res: dracua.daemon.BrowserHandoffStatusResult = std.json.decode(extract_tool_text(r_st)?)?
+        assert st_res.status == .ConfirmedReadyToResume
+
+        // 10. resume now succeeds, and navigate, dom_snapshot, and click succeed again.
+        let .Some(r_res) = handle_line(cfg, mut st, resume_req) else { fail std.NotFound {} }
+        assert r_res.contains("\"isError\":false")
+        let res_body: dracua.daemon.BrowserHandoffResult = std.json.decode(extract_tool_text(r_res)?)?
+        assert res_body.handoff.status == .Resumed
+        assert res_body.handoff.human_confirmed
+        assert res_body.handoff.resumed_at_ms.is_some()
+
+        let nav_ok = "{\"jsonrpc\":\"2.0\",\"id\":181,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"navigate\",\"url\":\"https://example.com/dashboard\"}}}"
+        let .Some(r_nav) = handle_line(cfg, mut st, nav_ok) else { fail std.NotFound {} }
+        assert r_nav.contains("\"isError\":false")
+
+        let snap_ok = "{\"jsonrpc\":\"2.0\",\"id\":182,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"dom_snapshot\"}}}"
+        let .Some(r_snap) = handle_line(cfg, mut st, snap_ok) else { fail std.NotFound {} }
+        assert r_snap.contains("\"isError\":false")
+
+        let click_ok = "{\"jsonrpc\":\"2.0\",\"id\":183,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-mcp\",\"action\":\"click\",\"selector\":\"#go\"}}}"
+        let .Some(r_click) = handle_line(cfg, mut st, click_ok) else { fail std.NotFound {} }
+        assert r_click.contains("\"isError\":false")
+        let ans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_click)?)?
+        assert ans.outcome == .Confirmed
+    }
+}

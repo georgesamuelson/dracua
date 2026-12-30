@@ -1,0 +1,256 @@
+namespace dracua.core
+
+// Pure browser human-handoff state machine (caps: [], zero host services, zero FFI).
+// Lets an agent pause automation on one browser target for login, two-factor authentication,
+// passkey, CAPTCHA, payment, or other human-only steps, and refuses resume until the daemon
+// records an unforgeable human confirmation.
+
+/// Maximum length in bytes of a caller-supplied handoff message.
+pub const MAX_HANDOFF_MESSAGE_BYTES: u64 = 512
+
+/// Why the agent handed control of a browser target to a person.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HandoffReason {
+    Login
+    TwoFactor
+    Passkey
+    Captcha
+    Payment
+    Other
+}
+
+/// Exact contract wire name for a `HandoffReason`.
+pub fn handoff_reason_name(r: HandoffReason) -> str {
+    match r {
+        .Login => "login",
+        .TwoFactor => "two_factor",
+        .Passkey => "passkey",
+        .Captcha => "captcha",
+        .Payment => "payment",
+        .Other => "other",
+    }
+}
+
+/// Parses a snake_case contract reason string into a `HandoffReason`.
+pub fn parse_handoff_reason(raw: str) -> Option<HandoffReason> {
+    if raw == "login" { return .Some(.Login) }
+    if raw == "two_factor" { return .Some(.TwoFactor) }
+    if raw == "passkey" { return .Some(.Passkey) }
+    if raw == "captcha" { return .Some(.Captcha) }
+    if raw == "payment" { return .Some(.Payment) }
+    if raw == "other" { return .Some(.Other) }
+    .None
+}
+
+/// Lifecycle status of a browser target's human handoff.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HandoffStatus {
+    None
+    WaitingForHuman
+    ConfirmedReadyToResume
+    Resumed
+}
+
+/// Exact contract wire name for a `HandoffStatus`.
+pub fn handoff_status_name(s: HandoffStatus) -> str {
+    match s {
+        .None => "none",
+        .WaitingForHuman => "waiting_for_human",
+        .ConfirmedReadyToResume => "confirmed_ready_to_resume",
+        .Resumed => "resumed",
+    }
+}
+
+/// Active or completed human handoff record bound to one session and one browser target.
+@derive(Eq, Show, std.Json)
+pub struct BrowserHandoff {
+    pub handoff_id: str
+    pub session_id: str
+    pub target_id: str
+    @std.Json(omit_empty) pub tab_id: Option<str> = .None
+    pub reason: HandoffReason
+    @std.Json(omit_empty) pub message: Option<str> = .None
+    @std.Json(omit_empty) pub url: Option<str> = .None
+    pub status: HandoffStatus
+    pub human_confirmed: bool = false
+    pub started_at_ms: u64
+    @std.Json(omit_empty) pub confirmed_at_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub resumed_at_ms: Option<u64> = .None
+}
+
+/// True while a handoff holds the hard pause gate on its target (before `resume` finishes).
+pub fn is_handoff_blocking(h: BrowserHandoff) -> bool {
+    h.status == .WaitingForHuman || h.status == .ConfirmedReadyToResume
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Validates an optional caller-supplied handoff message: rejects empty or whitespace-only text,
+/// messages over 512 bytes, and ASCII control characters (< 32 or 127).
+pub fn validate_handoff_message(msg: Option<str>) -> Result<Option<str>, RefusalCode> {
+    let .Some(raw) = msg else { return .Ok(.None) }
+    if raw.len() > MAX_HANDOFF_MESSAGE_BYTES || has_control_byte(raw) {
+        return .Err(.UnsupportedAction)
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(.UnsupportedAction)
+    }
+    .Ok(.Some(trimmed))
+}
+
+priv fn clean_optional_field(raw: Option<str>) -> Result<Option<str>, RefusalCode> {
+    let .Some(val) = raw else { return .Ok(.None) }
+    if has_control_byte(val) { return .Err(.UnsupportedAction) }
+    let trimmed = val.trim()
+    if trimmed.is_empty() { return .Ok(.None) }
+    .Ok(.Some(trimmed))
+}
+
+/// Truncates a string to at most `max_bytes` on a UTF-8 character boundary.
+pub fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    // Back up past any UTF-8 continuation byte (0b10xxxxxx) so slicing stays valid UTF-8.
+    while end > 0 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Builds a clear human-readable escalation hint for an active browser handoff, naming `handoff_id`,
+/// `reason`, redacted `url` and `tab_id` when present, and instructing the agent to pause until the
+/// person confirms completion.
+pub fn handoff_escalation_hint(h: BrowserHandoff, session_label: str) -> EscalationHint {
+    let reason_text = handoff_reason_name(h.reason)
+    let context_parts: Vec<str> = []
+    if h.tab_id is .Some(tid) {
+        context_parts.push("tab $tid")
+    }
+    if h.url is .Some(u) {
+        context_parts.push("url $u")
+    }
+    let context_suffix = if context_parts.is_empty() {
+        ""
+    } else {
+        " (${std.text.join(context_parts, ", ")})"
+    }
+    let detail_suffix = match h.message {
+        .Some(m) => " Details: $m"
+        .None => ""
+    }
+    let prompt = if h.status == .ConfirmedReadyToResume {
+        "Browser handoff ${h.handoff_id} (${reason_text})${context_suffix} was confirmed by the user and is ready to resume. Call browser with action \"resume\" and handoff_id \"${h.handoff_id}\" before continuing automation."
+    } else {
+        "Browser handoff ${h.handoff_id} (${reason_text})${context_suffix} is waiting for human completion.${detail_suffix} Pause all browser automation on target ${h.target_id} until the user confirms completion."
+    }
+
+    let label_json = std.json.encode(session_label.clone())
+    let target_json = std.json.encode(h.target_id.clone())
+    let status_call = NextCall {
+        tool: .Browser
+        args: "{\"session_label\":$label_json,\"action\":\"handoff_status\",\"target_id\":$target_json}"
+    }
+    let confirmed = h.status == .ConfirmedReadyToResume
+    EscalationHint {
+        recommended_action: if confirmed { .WaitForUser } else { .RequestHumanTakeover }
+        reason: prompt
+        reason_code: .Some(refusal_code_name(.UserInterference))
+        requires_authorization: !confirmed
+        retryable: true
+        next_call: .Some(status_call)
+    }
+}
+
+/// Starts a new browser handoff in `.WaitingForHuman` state with `human_confirmed: false`.
+pub fn begin_handoff(
+    handoff_id: str,
+    session_id: str,
+    target_id: str,
+    tab_id: Option<str>,
+    reason: HandoffReason,
+    message: Option<str>,
+    url: Option<str>,
+    now_ms: u64
+) -> Result<BrowserHandoff, RefusalCode> {
+    let hid = handoff_id.trim()
+    let sid = session_id.trim()
+    let tid = target_id.trim()
+    if hid.is_empty() || sid.is_empty() || tid.is_empty() {
+        return .Err(.UnsupportedAction)
+    }
+    if has_control_byte(hid) || has_control_byte(sid) || has_control_byte(tid) {
+        return .Err(.UnsupportedAction)
+    }
+    let clean_msg = validate_handoff_message(message)?
+    let clean_tab = clean_optional_field(tab_id)?
+    let clean_url = clean_optional_field(url)?
+    .Ok(BrowserHandoff {
+        handoff_id: hid
+        session_id: sid
+        target_id: tid
+        tab_id: clean_tab
+        reason: reason
+        message: clean_msg
+        url: clean_url
+        status: .WaitingForHuman
+        human_confirmed: false
+        started_at_ms: now_ms
+    })
+}
+
+/// Records an unforgeable human confirmation on a waiting handoff, transitioning it to
+/// `.ConfirmedReadyToResume`. Fails closed with `.UserInterference` on any mismatch or wrong state.
+pub fn confirm_handoff_by_human(
+    h: BrowserHandoff,
+    session_id: str,
+    handoff_id: str,
+    now_ms: u64
+) -> Result<BrowserHandoff, RefusalCode> {
+    if h.session_id != session_id || h.handoff_id != handoff_id {
+        return .Err(.UserInterference)
+    }
+    if h.status != .WaitingForHuman || now_ms < h.started_at_ms {
+        return .Err(.UserInterference)
+    }
+    .Ok(BrowserHandoff {
+        status: .ConfirmedReadyToResume
+        human_confirmed: true
+        confirmed_at_ms: .Some(now_ms)
+        ..h.clone()
+    })
+}
+
+/// Resumes a human-confirmed handoff for its owning session and target, transitioning it to `.Resumed`.
+/// Fails closed with `.UserInterference` unless `human_confirmed` is true, `status` is
+/// `.ConfirmedReadyToResume`, and `session_id`, `target_id`, and `handoff_id` all match.
+pub fn resume_handoff(
+    h: BrowserHandoff,
+    session_id: str,
+    target_id: str,
+    handoff_id: str,
+    now_ms: u64
+) -> Result<BrowserHandoff, RefusalCode> {
+    if !h.human_confirmed || h.status != .ConfirmedReadyToResume {
+        return .Err(.UserInterference)
+    }
+    if h.session_id != session_id || h.target_id != target_id || h.handoff_id != handoff_id {
+        return .Err(.UserInterference)
+    }
+    if h.confirmed_at_ms is .Some(confirmed_at) {
+        if now_ms < confirmed_at { return .Err(.UserInterference) }
+    }
+    .Ok(BrowserHandoff {
+        status: .Resumed
+        resumed_at_ms: .Some(now_ms)
+        ..h.clone()
+    })
+}

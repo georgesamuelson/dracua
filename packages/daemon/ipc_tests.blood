@@ -638,3 +638,198 @@ test "normal shutdown cleans socket and lockfile so a subsequent daemon starts c
         std.sys.Fs.remove_tree(base)?
     }
 }
+
+priv layer IpcHandoffBrowserLauncher: BrowserLauncher needs { std.sys.Fs } {
+    fn launch(
+        _binary: str,
+        _args: Vec<str>,
+        profile_dir: str,
+        _debug_host: str,
+        _timeout_ms: u64
+    ) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        let _ = try std.sys.Fs.make_dir_all(profile_dir)
+        .Ok(SpawnedBrowser { pid: 62_101, ws_url: "ws://127.0.0.1:54110/devtools/browser/ipc-ho" })
+    }
+
+    fn terminate(_pid: u64, _grace_ms: u64) -> bool { true }
+
+    fn cdp_list_targets(
+        _ws_url: str,
+        _timeout_ms: u64
+    ) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        .Ok([CdpPageTarget {
+            id: "tab-ipc"
+            kind: "page"
+            title: "IPC Login"
+            url: "https://example.com/sso"
+            ws_url: .Some("ws://127.0.0.1:54110/devtools/page/tab-ipc")
+        }])
+    }
+
+    fn cdp_send(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _method: str,
+        _params_json: str,
+        _timeout_ms: u64
+    ) -> Result<str, dracua.core.RefusalCode> {
+        .Ok("{}")
+    }
+
+    fn cdp_resolve_selector(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _selector: str,
+        _timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+
+    fn cdp_fetch_boxes(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _backend_ids: Vec<u64>,
+        _timeout_ms: u64
+    ) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> {
+        .Ok([])
+    }
+}
+
+test "IPC blocks confirm_browser_handoff self-confirmation and dispatches browser_handoff lifecycle" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs
+        IpcHandoffBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = ipc_store()
+
+        // Hard security barrier blocks any RPC attempt to confirm a handoff.
+        for method in ["confirm_browser_handoff", "confirm_browser_handoff_once", "browser_handoff_confirm"] {
+            let blocked = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest { id: 90, method: method.clone(), session_label: .Some("ipc-ho") })
+            )
+            assert !blocked.ok
+            let .Some(env) = blocked.error else { fail std.NotFound {} }
+            assert env.code == .UserInterference
+            assert env.failure_stage == .Policy
+        }
+
+        // Start session and open a browser target over IPC.
+        let m = dracua.core.CapabilityManifest {
+            label: "ipc-ho"
+            mode: .Background
+            allow_apps: ["com.google.Chrome"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let start_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 91, method: "start", params: std.json.encode(StartParams { manifest: m })
+            })
+        )
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        let tok = started.caller_token.clone()
+        let sid = started.session.session_id.clone()
+
+        let open_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 92, method: "browser_open", session_label: .Some("ipc-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/ipc-ho" })
+            })
+        )
+        assert open_resp.ok
+
+        // Trigger handoff over IPC.
+        let ho_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 93, method: "browser_handoff", session_label: .Some("ipc-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserHandoffParams {
+                    reason: .Login, message: .Some("Sign in via SSO")
+                })
+            })
+        )
+        assert ho_resp.ok
+        let ho_res: BrowserHandoffResult = std.json.decode(ho_resp.result)?
+        assert ho_res.handoff.status == .WaitingForHuman
+
+        // browser_navigate is refused with UserInterference while paused.
+        let nav_blocked = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 94, method: "browser_navigate", session_label: .Some("ipc-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserNavigateParams { url: "https://example.com/after" })
+            })
+        )
+        assert !nav_blocked.ok
+        let .Some(nav_env) = nav_blocked.error else { fail std.NotFound {} }
+        assert nav_env.code == .UserInterference
+
+        // browser_handoff_resume before human confirmation is refused with UserInterference.
+        let res_early = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 95, method: "browser_handoff_resume", session_label: .Some("ipc-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserHandoffResumeParams {
+                    handoff_id: ho_res.handoff.handoff_id.clone()
+                })
+            })
+        )
+        assert !res_early.ok
+        let .Some(early_env) = res_early.error else { fail std.NotFound {} }
+        assert early_env.code == .UserInterference
+
+        // Human confirms via SessionStore.confirm_browser_handoff.
+        let .Some(approval) = HumanApproval.record(.MenuBar, "george", wall_ms()) else {
+            fail std.NotFound {}
+        }
+        assert st.confirm_browser_handoff(sid, ho_res.handoff.handoff_id, approval).is_ok()
+
+        // browser_handoff_status reports confirmed_ready_to_resume.
+        let st_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 96, method: "browser_handoff_status", session_label: .Some("ipc-ho")
+                caller_token: .Some(tok.clone())
+            })
+        )
+        assert st_resp.ok
+        let st_res: BrowserHandoffStatusResult = std.json.decode(st_resp.result)?
+        assert st_res.status == .ConfirmedReadyToResume
+
+        // browser_handoff_resume now succeeds and unblocks browser_navigate.
+        let res_ok = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 97, method: "browser_handoff_resume", session_label: .Some("ipc-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserHandoffResumeParams {
+                    handoff_id: ho_res.handoff.handoff_id.clone()
+                })
+            })
+        )
+        assert res_ok.ok
+        let resumed: BrowserHandoffResult = std.json.decode(res_ok.result)?
+        assert resumed.handoff.status == .Resumed
+
+        let nav_ok = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 98, method: "browser_navigate", session_label: .Some("ipc-ho")
+                caller_token: .Some(tok)
+                params: std.json.encode(BrowserNavigateParams { url: "https://example.com/after" })
+            })
+        )
+        assert nav_ok.ok
+    }
+}
