@@ -332,6 +332,39 @@ pub fn check_window(
     .Ok(())
 }
 
+/// Resolves an optional `element_token` and/or raw `element_id` against a view's bound element list.
+/// Both actions and waits use this single resolver so stale or mismatched targets are always refused.
+pub fn resolve_bound_target(
+    bound: ViewBinding,
+    element_token: Option<str>,
+    element_id: Option<u64>
+) -> Result<Option<ElementIdentity>, RefusalCode> {
+    if element_token.is_none() && element_id.is_none() { return .Ok(.None) }
+    if element_token is .Some(token) {
+        let .Some(vid) = view_id_of_element(token) else { return .Err(.StaleElementToken) }
+        if vid != bound.view_id { return .Err(.StaleViewId) }
+        let matched: Option<ElementIdentity> = .None
+        for known in bound.elements {
+            if known.element_token == token {
+                matched = .Some(known.clone())
+                break
+            }
+        }
+        let .Some(ident) = matched else { return .Err(.StaleElementToken) }
+        if element_id is .Some(eid) {
+            if eid != ident.element_id { return .Err(.StaleElementToken) }
+        }
+        return .Ok(.Some(ident))
+    }
+    let .Some(eid) = element_id else { return .Ok(.None) }
+    if bound.view_id.is_empty() { return .Err(.StaleElementToken) }
+    let token = element_token_for(bound.view_id, eid)
+    for known in bound.elements {
+        if known.element_token == token { return .Ok(.Some(known.clone())) }
+    }
+    .Err(.StaleElementToken)
+}
+
 /// Finds the live element a token names. Any doubt is a refusal, never a guess at a similar element.
 pub fn resolve_element(
     bound: ViewBinding,

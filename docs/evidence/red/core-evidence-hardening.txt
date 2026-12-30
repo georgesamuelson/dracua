@@ -1,0 +1,22 @@
+# 2026-12-29: failing-first red test evidence for core evidence hardening (#6):
+# 1. judge_frame hardcoded stable_samples: .Some(2) even after a single confirming window read.
+# 2. execute_batch set safe_to_retry: true on UserInterference after the view handle was already spent.
+# 3. observe confirmed a targeted press solely because an unrelated ticking clock element changed.
+
+dracua.core.judge_frame counts actual confirming samples instead of hardcoding two (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.judge_frame counts actual confirming samples instead of hardcoding two (packages/core/ladder_tests.blood:744)
+
+  rerun: blood test 'dracua.core.judge_frame counts actual confirming samples instead of hardcoding two' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+dracua.core.user interference after spending a view handle sets safe_to_retry to false (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.user interference after spending a view handle sets safe_to_retry to false (packages/core/ladder_tests.blood:768)
+
+  rerun: blood test 'dracua.core.user interference after spending a view handle sets safe_to_retry to false' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+dracua.core.an unrelated ticking clock change does not falsely confirm a targeted press (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.an unrelated ticking clock change does not falsely confirm a targeted press (packages/core/ladder_tests.blood:785)
+
+  rerun: blood test 'dracua.core.an unrelated ticking clock change does not falsely confirm a targeted press' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

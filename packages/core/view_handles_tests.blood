@@ -224,6 +224,48 @@ test "element tokens bind to tree revision and exact element identity" {
     assert resolve_element(bound, tok, tree.revision, []) == .Err(.StaleElementToken)
 }
 
+test "resolve_bound_target handles tokens, raw ids, mismatches, foreign views, and capture-only bindings" {
+    let r = make_registry()
+    let tree = sample_tree()
+    let bound = r.issue_view("s1", sample_window(), tree, 1, BASE_NOW_MS)
+    let tok1 = element_token_for(bound.view_id, 1)
+
+    // Both None -> Ok(None).
+    assert resolve_bound_target(bound, .None, .None) == .Ok(.None)
+
+    // Valid element_token -> Ok(Some(ident)).
+    let .Ok(.Some(by_tok)) = resolve_bound_target(bound, .Some(tok1.clone()), .None) else { fail std.NotFound {} }
+    assert by_tok.element_id == 1
+    assert by_tok.element_token == tok1
+
+    // Valid raw element_id -> Ok(Some(ident)).
+    let .Ok(.Some(by_id)) = resolve_bound_target(bound, .None, .Some(1)) else { fail std.NotFound {} }
+    assert by_id == by_tok
+
+    // Matching element_token and element_id -> Ok(Some(ident)).
+    assert resolve_bound_target(bound, .Some(tok1.clone()), .Some(1)) == .Ok(.Some(by_tok))
+
+    // Foreign view -> StaleViewId.
+    assert resolve_bound_target(bound, .Some("v1.other.1.1:1"), .None) == .Err(.StaleViewId)
+
+    // Malformed or unknown token -> StaleElementToken.
+    assert resolve_bound_target(bound, .Some("not-a-token"), .None) == .Err(.StaleElementToken)
+    assert resolve_bound_target(bound, .Some(element_token_for(bound.view_id, 999)), .None)
+        == .Err(.StaleElementToken)
+
+    // Unknown raw element_id -> StaleElementToken.
+    assert resolve_bound_target(bound, .None, .Some(999)) == .Err(.StaleElementToken)
+
+    // Mismatched element_token and element_id -> StaleElementToken.
+    assert resolve_bound_target(bound, .Some(tok1.clone()), .Some(2)) == .Err(.StaleElementToken)
+
+    // Capture-only binding (empty view_id) refuses both raw ids and element tokens.
+    let capture_only = ViewBinding { view_id: "", elements: [], ..bound.clone() }
+    assert resolve_bound_target(capture_only, .None, .None) == .Ok(.None)
+    assert resolve_bound_target(capture_only, .None, .Some(1)) == .Err(.StaleElementToken)
+    assert resolve_bound_target(capture_only, .Some(tok1), .None) == .Err(.StaleViewId)
+}
+
 test "check_window and watch_window agree on moved, resized, invalid, and display-changed windows" {
     let base = sample_window()
     let b = base.window_bounds.clone()

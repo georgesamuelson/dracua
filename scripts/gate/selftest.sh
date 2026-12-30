@@ -146,5 +146,25 @@ catches "broken local asset link in site" "broken local asset link" $SITE
 fresh
 catches "Blood is missing" "Blood not found" env BLOOD_BIN=/nonexistent/blood ./scripts/check.sh
 
+# Linear handle negative compile checks: Blood 0.0.26 must reject double-consuming or dropping ViewToken / CaptureToken.
+BLOOD_BIN="${BLOOD_BIN:-$(command -v blood 2>/dev/null || true)}"
+if [ -z "$BLOOD_BIN" ] && [ -x "$HOME/.blood/bin/blood" ]; then BLOOD_BIN="$HOME/.blood/bin/blood"; fi
+fresh
+cat << 'EOF' > packages/core/neg_linear_double.blood
+namespace dracua.core
+priv fn bad_double(move t: ViewToken) -> ViewBinding {
+    let _ = ViewToken.consume(move t)
+    ViewToken.consume(move t)
+}
+EOF
+catches "double-consuming linear ViewToken" "use_after_move" "$BLOOD_BIN" check
+fresh
+cat << 'EOF' > packages/core/neg_linear_drop.blood
+namespace dracua.core
+priv fn bad_drop(move t: CaptureToken) {
+}
+EOF
+catches "dropping linear CaptureToken" "linear_not_consumed" "$BLOOD_BIN" check
+
 echo "$COUNT cases, $BAD wrong"
 [ "$BAD" -eq 0 ]

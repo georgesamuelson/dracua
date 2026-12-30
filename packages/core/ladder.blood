@@ -123,10 +123,13 @@ priv fn only_value_differs(a: UIElement, b: UIElement) -> bool {
 priv fn observe(
     before: TreeRead,
     after: TreeRead,
+    before_title: str,
+    after_title: str,
     target: Option<u64>,
     sent: Option<str>,
     echo: bool,
-    value_target: bool
+    value_target: bool,
+    has_expect: bool
 ) -> Observation {
     let seen = Observation { changed: false, trustworthy: true }
     let proof = false
@@ -141,7 +144,10 @@ priv fn observe(
                 seen.updated += 1
                 let is_target = target == .Some(b.element_id)
                 let repeats = if sent is .Some(s) { (b.value ?? "").contains(s) } else { false }
-                if only_value_differs(a, b) && (is_target || repeats) {
+                if target.is_some() && !is_target && !has_expect {
+                    // An unrelated element changed (such as a ticking clock) without an explicit
+                    // expect predicate; do not treat it as proof on its own.
+                } else if only_value_differs(a, b) && (is_target || repeats) {
                     if is_target && b.value == sent { landed = true }
                     if !echo { proof = true }
                 } else {
@@ -162,6 +168,10 @@ priv fn observe(
         }
     }
     if before.focus_element_id != after.focus_element_id {
+        seen.updated += 1
+        proof = true
+    }
+    if before_title != after_title {
         seen.updated += 1
         proof = true
     }
@@ -340,6 +350,8 @@ priv struct StepScope {
     revision_bound: bool
     capture: Option<CaptureBinding>
     step_count: u64
+    /// Optional monotonic deadline inherited from a bounded `ScriptCall`.
+    deadline_mono_ms: Option<u64> = .None
 }
 
 /// Runs one step. The order matters: nothing before the send touches the app, and nothing after it is
@@ -355,6 +367,11 @@ priv fn run_step(
     let window_id = bound.window.window_id
     let surface = bound.window.surface_kind
     let start = Ticker.now()
+    if scope.deadline_mono_ms is .Some(cap) {
+        if start.mono_ms >= cap {
+            return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+        }
+    }
     let touched = Input.human_events(window_id)
     let request = PolicyRequest {
         app_bundle_id: bound.window.app_bundle_id.clone(), op: step.op, step_count: scope.step_count
@@ -364,12 +381,11 @@ priv fn run_step(
     }
     // A secret kept elsewhere has to be filled in before it gets here. Typing nothing would be worse.
     if step.secret_ref.is_some() { return refuse(.UnsupportedAction, .Policy, .Accessibility, surface, label) }
-    // Expectations are not checked yet, and ignoring one would make `confirmed` say more than was proven.
-    if !step.expect.is_empty() { return refuse(.UnsupportedAction, .Policy, .Accessibility, surface, label) }
     // One view feeds one call, so a step cannot bring another.
     if step.view_id is .Some(id) {
         if id != bound.view_id { return refuse(.StaleViewId, .Token, .Accessibility, surface, label) }
     }
+    if is_wait_op(step.op) { return run_wait_step(ctx, scope, step, touched) }
 
     let before = match Accessibility.read_tree(window_id, bound.budget) {
         .Ok(t) => t.clone(),
@@ -382,15 +398,19 @@ priv fn run_step(
     let .Some(window) = live else { return refuse(.WindowChanged, .WindowWatch, .Accessibility, surface, label) }
 
     let element: Option<UIElement> = .None
-    let named: Option<str> = step.element_token.clone()
-    if named.is_none() { if step.element_id is .Some(id) { named = .Some(element_token_for(bound.view_id, id)) } }
-    if named is .Some(token) {
-        match resolve_element(bound, token, before.revision, before.elements) {
-            .Ok(e) => { element = .Some(e.clone()) }
-            .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+    match resolve_bound_target(bound, step.element_token, step.element_id) {
+        .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+        .Ok(.Some(ident)) => {
+            match resolve_element(bound, ident.element_token, before.revision, before.elements) {
+                .Ok(e) => { element = .Some(e.clone()) }
+                .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+            }
         }
-    } else if scope.revision_bound && before.revision != bound.tree_revision {
-        return refuse(.StaleRevision, .WindowWatch, .Accessibility, surface, label)
+        .Ok(.None) => {
+            if scope.revision_bound && before.revision != bound.tree_revision {
+                return refuse(.StaleRevision, .WindowWatch, .Accessibility, surface, label)
+            }
+        }
     }
 
     let known = Windows.traits_of(window_id)
@@ -435,9 +455,15 @@ priv fn run_step(
         }
     }
 
-    // The last look before sending: a person who touched the window since the step began comes first.
+    // The last look before sending: a person who touched the window since the step began comes first,
+    // and a script whose monotonic deadline already elapsed never dispatches another action.
     if Input.human_events(window_id) != touched {
         return refuse(.UserInterference, .WindowWatch, rung, surface, label)
+    }
+    if scope.deadline_mono_ms is .Some(cap) {
+        if Ticker.now().mono_ms >= cap {
+            return refuse(.ScriptLimitExceeded, .Budget, rung, surface, label)
+        }
     }
     // Grants are spent now, so a crash after this point can never leave one usable.
     if rung == .ForegroundHid {
@@ -505,7 +531,9 @@ priv fn run_step(
         return run
     }
 
-    if step.op == .SetWindowFrame { return judge_frame(run, step, window, nothing_sent, sent, bound.budget, label) }
+    if step.op == .SetWindowFrame {
+        return judge_frame(ctx, run, step, window, nothing_sent, sent, bound.budget, scope.deadline_mono_ms, label)
+    }
 
     let kind: EvidenceKind = if rung == .BrowserCdp {
         .DomDiff
@@ -516,11 +544,64 @@ priv fn run_step(
     }
     let echo = rung != .BrowserCdp && (surface_may_echo(known) || (element is .Some(e) && e.echo_risk))
     let payload: Option<str> = if step.op == .Type || sets_value(step.op) { .Some(input.text.clone()) } else { .None }
+    let has_expect = !step.expect.is_empty()
+    let expect_pre_satisfied = has_expect && evaluate_predicates(step.expect, base_read, window, target, ctx) == .Satisfied
+    let allow_unrelated_for_expect = has_expect && !expect_pre_satisfied
+    let needed_expect_samples: u64 = if has_expect { expect_stable_samples(step.expect) } else { 1 }
+    let wait_budget_ms: u64 = if has_expect { expect_timeout_ms(step.expect, SETTLE_TIMEOUT_MS) } else { SETTLE_TIMEOUT_MS }
+    let step_deadline = Ticker.now().mono_ms.saturating_add(wait_budget_ms)
+    let readback_deadline = if scope.deadline_mono_ms is .Some(cap) {
+        std.num.min(step_deadline, cap)
+    } else {
+        step_deadline
+    }
     let samples: u64 = 0
+    let expect_ok_samples: u64 = 0
+    let last_verdict: PredicateVerdict = .Satisfied
     let last: Option<TreeRead> = .None
     let seen = Observation { changed: false, trustworthy: false }
-    while samples < 2 && !(seen.changed && seen.trustworthy) {
-        if samples > 0 { Accessibility.wait_settled(window_id, SETTLE_TIMEOUT_MS) }
+    let done_reading = false
+    let budget_exceeded = false
+    if scope.deadline_mono_ms is .Some(cap) {
+        if Ticker.now().mono_ms >= cap {
+            budget_exceeded = true
+            done_reading = true
+        }
+    }
+    while !done_reading {
+        if samples > 0 {
+            if Input.human_events(window_id) != touched {
+                run.code = .Some(.UserInterference)
+                run.stage = .Some(.Dispatch)
+                run.hint = .Some(refusal_hint(.UserInterference, label))
+                return run
+            }
+            let now_wait = Ticker.now().mono_ms
+            if scope.deadline_mono_ms is .Some(cap) {
+                if now_wait >= cap {
+                    budget_exceeded = true
+                    break
+                }
+            }
+            let rem = if has_expect || scope.deadline_mono_ms.is_some() {
+                readback_deadline.saturating_sub(now_wait)
+            } else {
+                SETTLE_TIMEOUT_MS
+            }
+            if rem == 0 {
+                if scope.deadline_mono_ms is .Some(cap) {
+                    if now_wait >= cap { budget_exceeded = true }
+                }
+                break
+            }
+            Accessibility.wait_settled(window_id, std.num.min(rem, SETTLE_TIMEOUT_MS))
+            if scope.deadline_mono_ms is .Some(cap) {
+                if Ticker.now().mono_ms >= cap {
+                    budget_exceeded = true
+                    break
+                }
+            }
+        }
         let read = if rung == .BrowserCdp {
             Browser.read_page(window_id, bound.budget)
         } else {
@@ -530,12 +611,37 @@ priv fn run_step(
             .Ok(t) => {
                 // Two reads count as stable only when they agree with each other.
                 let agrees = if last is .Some(earlier) { earlier == t } else { true }
-                seen = observe(base_read, t, target, payload, echo, sets_value(step.op))
+                let live_after = Windows.find(window_id) ?? window
+                seen = observe(
+                    base_read, t, window.window_title, live_after.window_title, target, payload, echo,
+                    sets_value(step.op), allow_unrelated_for_expect
+                )
                 last = .Some(t.clone())
                 samples += 1
                 if !agrees && !seen.changed { seen.trustworthy = false }
+                let now_after = Ticker.now().mono_ms
+                if scope.deadline_mono_ms is .Some(cap) {
+                    if now_after >= cap {
+                        budget_exceeded = true
+                        done_reading = true
+                    }
+                }
+                if !done_reading && has_expect {
+                    last_verdict = evaluate_predicates(step.expect, t, live_after, target, ctx)
+                    if last_verdict == .Satisfied && seen.changed && seen.trustworthy {
+                        expect_ok_samples += 1
+                    } else {
+                        expect_ok_samples = 0
+                    }
+                    let satisfied_enough = expect_ok_samples >= needed_expect_samples
+                    let timed_out = now_after >= readback_deadline && samples >= 2
+                    let max_reads = samples >= 32
+                    if satisfied_enough || timed_out || max_reads { done_reading = true }
+                } else if !done_reading && (samples >= 2 || (seen.changed && seen.trustworthy)) {
+                    done_reading = true
+                }
             }
-            .Err(_) => { return judge_unread(run, window_id, sets_value(step.op), nothing_sent, sent, label) }
+            .Err(_) => { return judge_unread(run, window_id, sets_value(step.op), has_expect, nothing_sent, sent, label) }
         }
     }
     // A view is always bound to the accessibility tree, so a page read cannot stand in for one.
@@ -546,9 +652,39 @@ priv fn run_step(
     }
     run.evidence = evidence_from(seen, kind, surface, samples, Ticker.now())
 
+    if budget_exceeded {
+        run.outcome = .Unverifiable
+        run.evidence.trustworthy = false
+        run.code = .Some(.ScriptLimitExceeded)
+        run.stage = .Some(.Budget)
+        run.hint = .Some(refusal_hint(.ScriptLimitExceeded, label))
+        return run
+    }
+
     if sent.delivered == .Unknown {
         run.evidence.trustworthy = false
         run.hint = .Some(unverified_hint("The connection dropped while the action was being sent.", label))
+        return run
+    }
+    if has_expect && (last_verdict != .Satisfied || expect_ok_samples < needed_expect_samples) {
+        if nothing_sent && !seen.changed {
+            let code = sent.refusal ?? .UnsupportedAction
+            return refuse(code, .Dispatch, rung, surface, label)
+        }
+        let after = last ?? base_read
+        let blind = surface == .CanvasGpu || surface == .Sparse || after.truncated || after.elements.is_empty()
+        if last_verdict == .Unsatisfied && !seen.changed && !blind && seen.trustworthy && samples >= 2 {
+            run.outcome = .SuspectedNoop
+            run.hint = .Some(noop_hint("The action was sent, no change appeared, and the expected postcondition failed.", label))
+            return run
+        }
+        run.evidence.trustworthy = false
+        let why = if last_verdict == .Unknown {
+            "The window did not expose enough information to verify the expected postcondition."
+        } else {
+            "The action was sent, but an expected postcondition was not satisfied."
+        }
+        run.hint = .Some(unverified_hint(why, label))
         return run
     }
     if seen.changed && seen.trustworthy {
@@ -563,8 +699,10 @@ priv fn run_step(
     if seen.changed {
         let why = if echo {
             "The app repeated the value back, which does not prove it was applied."
-        } else {
+        } else if sets_value(step.op) {
             "The field does not show the value that was sent."
+        } else {
+            "Only an unrelated element changed while the target, focus, structure, and window title stayed unchanged."
         }
         run.hint = .Some(unverified_hint(why, label))
         return run
@@ -576,17 +714,26 @@ priv fn run_step(
         run.hint = .Some(unverified_hint("The window shows too little to tell whether anything happened.", label))
         return run
     }
+    if samples < 2 {
+        run.evidence.trustworthy = false
+        run.hint = .Some(unverified_hint(
+            "The action was sent, but the readback deadline elapsed before a second matching read could confirm no change.",
+            label
+        ))
+        return run
+    }
     run.outcome = .SuspectedNoop
     run.hint = .Some(noop_hint("The action was sent, and two matching reads show no change.", label))
     run
 }
 
-/// Judges a step whose result could not be read. A window that is gone is proof by itself, except for a
-/// value that was supposed to land in it.
+/// Judges a step whose result could not be read. A window that is gone is proof by itself, except when a
+/// value was supposed to land in it or an explicit `expect` predicate still had to be verified.
 priv fn judge_unread(
     run: StepRun,
     window_id: u64,
     set_value: bool,
+    has_expect: bool,
     nothing_sent: bool,
     sent: Dispatch,
     label: str
@@ -596,7 +743,8 @@ priv fn judge_unread(
         let surface = run.evidence.surface_kind ?? .Unknown
         return refuse(sent.refusal ?? .UnsupportedAction, .Dispatch, run.rung, surface, label)
     }
-    if Windows.find(window_id).is_none() && !set_value && sent.delivered == .Delivered {
+    let closed = Windows.find(window_id).is_none()
+    if closed && !set_value && !has_expect && sent.delivered == .Delivered {
         out.outcome = .Confirmed
         out.evidence = Evidence {
             kind: .WindowGeometry
@@ -609,27 +757,49 @@ priv fn judge_unread(
         return out
     }
     out.stage = .Some(.Readback)
-    out.hint = .Some(unverified_hint("The action was sent, and the window could not be read afterward.", label))
+    let reason = if closed && has_expect {
+        "The window closed before the expected postcondition could be verified."
+    } else {
+        "The action was sent, and the window could not be read afterward."
+    }
+    out.hint = .Some(unverified_hint(reason, label))
     out
 }
 
 /// Judges a move or resize by the window list, not by the call's return value.
 priv fn judge_frame(
+    ctx: SessionContext,
     run: StepRun,
     step: ActionStep,
     old: WindowMeta,
     nothing_sent: bool,
     sent: Dispatch,
     budget: SnapshotBudget,
+    deadline_mono_ms: Option<u64>,
     label: str
 ) -> StepRun needs { Windows, Accessibility, Ticker } {
     let out = run.clone()
     let wanted = step.window_frame ?? old.window_bounds
+    let samples: u64 = 0
+    let agrees = true
     let found: Option<WindowMeta> = Windows.find(old.window_id)
     if found is .Some(w) {
+        samples = 1
         if !same_bounds(w.window_bounds, wanted) {
-            Accessibility.wait_settled(old.window_id, SETTLE_TIMEOUT_MS)
-            found = Windows.find(old.window_id)
+            let settle_ms = if deadline_mono_ms is .Some(cap) {
+                std.num.min(cap.saturating_sub(Ticker.now().mono_ms), SETTLE_TIMEOUT_MS)
+            } else {
+                SETTLE_TIMEOUT_MS
+            }
+            if settle_ms > 0 { Accessibility.wait_settled(old.window_id, settle_ms) }
+            let second = Windows.find(old.window_id)
+            if second is .Some(w2) {
+                samples += 1
+                agrees = same_bounds(w.window_bounds, w2.window_bounds)
+                found = .Some(w2)
+            } else {
+                found = .None
+            }
         }
     }
     let now = found ?? old
@@ -638,21 +808,30 @@ priv fn judge_frame(
     if nothing_sent && !moved {
         return refuse(sent.refusal ?? .UnsupportedAction, .Dispatch, run.rung, old.surface_kind, label)
     }
+    if found.is_some() { out.after = (Accessibility.read_tree(old.window_id, budget)).ok() }
+    let expect_ok = true
+    if !step.expect.is_empty() {
+        if out.after is .Some(t) {
+            expect_ok = evaluate_predicates(step.expect, t, now, .None, ctx) == .Satisfied
+        } else {
+            expect_ok = false
+        }
+    }
     out.evidence = Evidence {
         kind: .WindowGeometry
-        trustworthy: found.is_some() && (landed || !moved)
+        trustworthy: found.is_some() && ((landed && expect_ok) || (!moved && agrees))
         changed: moved
         checked_at_ms: .Some(Ticker.now().wall_ms)
-        stable_samples: .Some(2)
+        stable_samples: if samples > 0 { .Some(samples) } else { .None }
         surface_kind: .Some(old.surface_kind)
     }
-    if found.is_some() { out.after = (Accessibility.read_tree(old.window_id, budget)).ok() }
-    if moved && landed && sent.delivered != .Unknown {
+    if moved && landed && expect_ok && sent.delivered != .Unknown {
         out.outcome = .Confirmed
-    } else if found.is_some() && !moved && sent.delivered == .Delivered {
+    } else if found.is_some() && !moved && agrees && samples >= 2 && sent.delivered == .Delivered {
         out.outcome = .SuspectedNoop
         out.hint = .Some(noop_hint("The window did not move.", label))
     } else {
+        out.evidence.trustworthy = false
         out.hint = .Some(unverified_hint("The window did not end up where it was asked to go.", label))
     }
     out
@@ -852,7 +1031,8 @@ pub fn execute_batch(
     response.new_view_id = new_view
     response.new_tree_revision = if fresh is .Some(v) { .Some(v.tree_revision) } else { .None }
     response.warnings = warnings
-    response.safe_to_retry = response.outcome == .Refused && waiting_helps(run.code)
+    // The view or capture handle was already spent before the first step, so retrying this call as-is would fail.
+    response.safe_to_retry = false
     response
 }
 

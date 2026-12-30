@@ -1,0 +1,483 @@
+namespace dracua.core
+
+// Bounded in-process script interpreter (`execute_script`). Runs structured multi-step scripts with
+// conditional and predicate-wait branches inside pure `dracua.core` (`caps: []`), enforcing hard step,
+// call, iteration, and monotonic time budgets and re-checking policy, window watch, display generation,
+// and human input before every step.
+
+/// Hard limits enforced on one `ScriptCall`. Every cap is also clamped by the session manifest and schema.
+@derive(Copy, Eq, Show)
+pub struct ScriptCaps {
+    pub max_steps: u64 = 32
+    pub max_calls: u64 = 100
+    pub timeout_ms: u64 = 15_000
+    pub max_iterations: u64 = 10
+}
+
+/// One bounded instruction inside a `ScriptCall`.
+@derive(Eq, Show)
+pub enum ScriptInstruction {
+    /// Run a single action or wait step through the full ladder.
+    Step { step: ActionStep }
+    /// Evaluate `condition` against a fresh read; run `then_steps` if satisfied, else `else_steps`.
+    IfPredicate {
+        condition: Vec<VerifyPredicate>
+        then_steps: Vec<ActionStep>
+        else_steps: Vec<ActionStep> = []
+    }
+    /// Repeat `body` up to `max_runs` times until `until` holds on a fresh read.
+    RepeatUntil {
+        until: Vec<VerifyPredicate>
+        body: Vec<ActionStep>
+        max_runs: u64 = 3
+    }
+}
+
+/// One request to execute a bounded script against a single-use view or capture handle.
+@derive(Eq, Show)
+pub struct ScriptCall {
+    pub instructions: Vec<ScriptInstruction>
+    pub view_id: Option<str> = .None
+    pub capture_id: Option<str> = .None
+    pub caps: ScriptCaps = ScriptCaps {}
+}
+
+priv const SCRIPT_MAX_STEPS_CEILING: u64 = 64
+priv const SCRIPT_MAX_TIMEOUT_MS: u64 = 60_000
+priv const SCRIPT_MAX_ITERATIONS_CEILING: u64 = 50
+
+/// Collects every `ActionStep` inside a script to inspect secrets or find the first operation.
+priv fn collect_script_steps(instructions: [ScriptInstruction]) -> Vec<ActionStep> {
+    let out: Vec<ActionStep> = []
+    for inst in instructions {
+        match inst {
+            .Step { step } => { out.push(step.clone()) }
+            .IfPredicate { then_steps, else_steps, .. } => {
+                for s in then_steps { out.push(s.clone()) }
+                for s in else_steps { out.push(s.clone()) }
+            }
+            .RepeatUntil { body, .. } => {
+                for s in body { out.push(s.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn script_has_secret(instructions: [ScriptInstruction]) -> bool {
+    for s in collect_script_steps(instructions) { if s.secret { return true } }
+    false
+}
+
+priv fn script_base(
+    ctx: SessionContext,
+    rung: Rung,
+    route: Option<Route>,
+    start: Now,
+    end: Now,
+    redacted: bool
+) -> ResponseBase {
+    ResponseBase {
+        session_label: ctx.session_label.clone()
+        session_id: ctx.session_id.clone()
+        rung_used: rung
+        route: route
+        duration_ms: end.mono_ms.saturating_sub(start.mono_ms)
+        redacted: redacted
+    }
+}
+
+priv fn refuse_script_pre_spend(
+    ctx: SessionContext,
+    code: RefusalCode,
+    stage: FailureStage,
+    start: Now,
+    redacted: bool
+) -> ActionResponse {
+    let base = script_base(ctx, .Accessibility, .None, start, start, redacted)
+    let refused = make_refused(base, code, stage, refusal_hint(code, ctx.session_label))
+    refused.safe_to_retry = waiting_helps(.Some(code))
+    refused
+}
+
+/// Mutable state threaded through bounded script execution.
+priv struct ScriptState {
+    scope: StepScope
+    capture_id: Option<str>
+    deadline_mono_ms: u64
+    max_steps: u64
+    max_calls: u64
+    max_iterations: u64
+    touched: u64
+    calls_used: u64 = 0
+    steps_executed: u64 = 0
+    completed: u64 = 0
+    results: Vec<StepResult> = []
+    proven: Option<Evidence> = .None
+    last: Option<StepRun> = .None
+    tree: Option<TreeRead> = .None
+    warnings: Vec<str> = []
+    stopped: bool = false
+}
+
+/// Checks monotonic time, call budget, human takeover, and window watch before any read or step.
+priv fn check_script_guards(
+    state: ScriptState,
+    ctx: SessionContext,
+    needs_step_slot: bool
+) -> Option<StepRun> needs { Ticker, Windows, Input, Displays } {
+    let surface = state.scope.bound.window.surface_kind
+    let label = ctx.session_label
+    let window_id = state.scope.bound.window.window_id
+    if Ticker.now().mono_ms >= state.deadline_mono_ms {
+        return .Some(refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label))
+    }
+    if state.calls_used >= state.max_calls {
+        return .Some(refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label))
+    }
+    if needs_step_slot && state.steps_executed >= state.max_steps {
+        return .Some(refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label))
+    }
+    if Input.human_events(window_id) != state.touched {
+        return .Some(refuse(.UserInterference, .WindowWatch, .Accessibility, surface, label))
+    }
+    let live = Windows.find(window_id)
+    if watch_window(state.scope.bound.window, state.scope.bound.display_generation, live, Displays.generation()) is .Err(code) {
+        return .Some(refuse(code, .WindowWatch, .Accessibility, surface, label))
+    }
+    .None
+}
+
+priv fn record_script_run(
+    mut state: ScriptState,
+    op: ActionOp,
+    run: StepRun,
+    began_mono_ms: u64
+) needs { Ticker, Windows } {
+    let idx = state.results.len()
+    let ok = run.outcome == .Confirmed
+    state.results.push(StepResult {
+        index: idx
+        op: op
+        ok: ok
+        outcome: run.outcome
+        refusal_code: run.code
+        failure_stage: run.stage
+        duration_ms: .Some(Ticker.now().mono_ms.saturating_sub(began_mono_ms))
+        escalation: if ok { .None } else { run.hint.clone() }
+    })
+    for w in run.warnings { state.warnings.push(w.clone()) }
+    if run.after is .Some(t) {
+        state.tree = .Some(t.clone())
+    } else if run.outcome != .Refused {
+        state.tree = .None
+    }
+    state.last = .Some(run.clone())
+    if !ok {
+        state.stopped = true
+        return
+    }
+    state.completed += 1
+    state.proven = .Some(run.evidence.clone())
+    if run.after is .Some(t) { state.scope.bound.tree_revision = t.revision }
+    if op == .SetWindowFrame {
+        if Windows.find(state.scope.bound.window.window_id) is .Some(w) {
+            state.scope.bound.window = w.clone()
+        }
+    }
+}
+
+priv fn run_script_step(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    mut state: ScriptState,
+    step: ActionStep
+) needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    if state.stopped { return }
+    let began = Ticker.now().mono_ms
+    if check_script_guards(state, ctx, true) is .Some(guard_fail) {
+        record_script_run(mut state, step.op, guard_fail, began)
+        return
+    }
+    let reuses = state.steps_executed > 0 && step.capture_id.is_some() && step.capture_id != state.capture_id
+    state.calls_used += 1
+    state.steps_executed += 1
+    let run = if reuses {
+        refuse(.StaleCaptureId, .Token, .Accessibility, state.scope.bound.window.surface_kind, ctx.session_label)
+    } else {
+        run_step(mut r, mut ctx, state.scope, step)
+    }
+    record_script_run(mut state, step.op, run, began)
+}
+
+priv fn eval_script_condition(
+    ctx: SessionContext,
+    mut state: ScriptState,
+    preds: [VerifyPredicate]
+) -> Result<PredicateVerdict, StepRun> needs { Ticker, Accessibility, Windows, Input, Displays } {
+    if check_script_guards(state, ctx, false) is .Some(guard_fail) { return .Err(guard_fail) }
+    let now = Ticker.now()
+    let req = PolicyRequest {
+        app_bundle_id: state.scope.bound.window.app_bundle_id.clone(), op: .Verify, step_count: 1
+    }
+    if evaluate_policy(ctx.manifest, req, ctx.usage(now.mono_ms), now.wall_ms) is .Err(code) {
+        return .Err(refuse(code, .Policy, .Accessibility, state.scope.bound.window.surface_kind, ctx.session_label))
+    }
+    let window_id = state.scope.bound.window.window_id
+    state.calls_used += 1
+    let tree = match Accessibility.read_tree(window_id, state.scope.bound.budget) {
+        .Ok(t) => t.clone(),
+        .Err(code) => {
+            return .Err(refuse(code, .WindowWatch, .Accessibility, state.scope.bound.window.surface_kind, ctx.session_label))
+        }
+    }
+    let .Some(live) = Windows.find(window_id) else {
+        return .Err(refuse(.WindowChanged, .WindowWatch, .Accessibility, state.scope.bound.window.surface_kind, ctx.session_label))
+    }
+    state.tree = .Some(tree.clone())
+    .Ok(evaluate_predicates(preds, tree, live, .None, ctx))
+}
+
+/// Runs a bounded script inside pure `dracua.core`, enforcing step, call, iteration, and monotonic time
+/// budgets, and re-checking policy, window watch, display generation, and human events before every step.
+pub fn execute_script(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    call: ScriptCall
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    let start = Ticker.now()
+    let redacted = script_has_secret(call.instructions)
+    let all_steps = collect_script_steps(call.instructions)
+    for s in all_steps { if s.secret { ctx.remember_secret(s.text ?? s.value ?? "") } }
+
+    if call.instructions.is_empty() || call.caps.max_steps == 0 || call.caps.max_calls == 0
+        || call.caps.timeout_ms == 0 || call.caps.max_iterations == 0 {
+        return refuse_script_pre_spend(ctx, .ScriptLimitExceeded, .Budget, start, redacted)
+    }
+
+    let first_op: ActionOp = .Verify
+    let first_view: Option<str> = .None
+    let first_token: Option<str> = .None
+    let first_capture: Option<str> = .None
+    if !all_steps.is_empty() {
+        first_op = all_steps[0].op
+        first_view = all_steps[0].view_id.clone()
+        first_token = all_steps[0].element_token.clone()
+        first_capture = all_steps[0].capture_id.clone()
+    }
+
+    let view_id: Option<str> = either(call.view_id, first_view)
+    if view_id.is_none() { if first_token is .Some(t) { view_id = view_id_of_element(t) } }
+    let capture_id: Option<str> = either(call.capture_id, first_capture)
+
+    let app = ""
+    if view_id is .Some(id) {
+        match r.peek_view(id, ctx.session_id, start.wall_ms) {
+            .Ok(v) => { app = v.window.app_bundle_id.clone() }
+            .Err(code) => { return refuse_script_pre_spend(ctx, code, .Token, start, redacted) }
+        }
+    } else if capture_id is .Some(id) {
+        match r.peek_capture(id, ctx.session_id, start.wall_ms) {
+            .Ok(c) => { app = c.window.app_bundle_id.clone() }
+            .Err(code) => { return refuse_script_pre_spend(ctx, code, .Token, start, redacted) }
+        }
+    } else {
+        return refuse_script_pre_spend(ctx, .StaleViewId, .Token, start, redacted)
+    }
+
+    let request = PolicyRequest { app_bundle_id: app, op: first_op, step_count: 1 }
+    if evaluate_policy(ctx.manifest, request, ctx.usage(start.mono_ms), start.wall_ms) is .Err(code) {
+        return refuse_script_pre_spend(ctx, code, .Policy, start, redacted)
+    }
+
+    // Spend the view and capture handles before running any instruction.
+    let capture: Option<CaptureBinding> = .None
+    if capture_id is .Some(id) {
+        match move r.take_capture(id, ctx.session_id, start.wall_ms) {
+            .Ok(token) => { capture = .Some(CaptureToken.consume(move token)) }
+            .Err(code) => { return refuse_script_pre_spend(ctx, code, .Token, start, redacted) }
+        }
+    }
+    let bound: Option<ViewBinding> = .None
+    if view_id is .Some(id) {
+        match move r.take_view(id, ctx.session_id, start.wall_ms) {
+            .Ok(token) => { bound = .Some(ViewToken.consume(move token)) }
+            .Err(code) => { return refuse_script_pre_spend(ctx, code, .Token, start, redacted) }
+        }
+    } else if capture is .Some(c) {
+        bound = .Some(ViewBinding {
+            view_id: ""
+            session_id: c.session_id.clone()
+            window: c.window.clone()
+            tree_revision: 0
+            display_generation: c.display_generation
+            expires_at_ms: c.expires_at_ms
+            budget: SnapshotOptions {}.budget()
+        })
+    }
+    let .Some(view) = bound else {
+        return refuse_script_pre_spend(ctx, .StaleViewId, .Token, start, redacted)
+    }
+    if capture is .Some(c) {
+        if watch_window(view.window, view.display_generation, .Some(c.window.clone()), c.display_generation) is .Err(_) {
+            let base = script_base(ctx, .Accessibility, .None, start, Ticker.now(), redacted)
+            return make_refused(base, .StaleCaptureId, .Token, refusal_hint(.StaleCaptureId, ctx.session_label))
+        }
+    }
+
+    let max_steps = std.num.min(call.caps.max_steps, SCRIPT_MAX_STEPS_CEILING)
+    let max_calls = std.num.min(call.caps.max_calls, ctx.manifest.max_script_calls)
+    let timeout_ms = std.num.min(call.caps.timeout_ms, SCRIPT_MAX_TIMEOUT_MS)
+    let max_iterations = std.num.min(call.caps.max_iterations, SCRIPT_MAX_ITERATIONS_CEILING)
+
+    let deadline = start.mono_ms.saturating_add(timeout_ms)
+    let state = ScriptState {
+        scope: StepScope {
+            bound: view.clone()
+            revision_bound: view_id.is_some()
+            capture: capture
+            step_count: 1
+            deadline_mono_ms: .Some(deadline)
+        }
+        capture_id: capture_id
+        deadline_mono_ms: deadline
+        max_steps: max_steps
+        max_calls: max_calls
+        max_iterations: max_iterations
+        touched: Input.human_events(view.window.window_id)
+    }
+
+    for inst in call.instructions {
+        if state.stopped { break }
+        match inst {
+            .Step { step } => { run_script_step(mut r, mut ctx, mut state, step) }
+            .IfPredicate { condition, then_steps, else_steps } => {
+                let began = Ticker.now().mono_ms
+                match eval_script_condition(ctx, mut state, condition) {
+                    .Ok(verdict) => {
+                        let chosen = if verdict == .Satisfied { then_steps.clone() } else { else_steps.clone() }
+                        for s in chosen {
+                            if state.stopped { break }
+                            run_script_step(mut r, mut ctx, mut state, s)
+                        }
+                    }
+                    .Err(fail_run) => { record_script_run(mut state, .Verify, fail_run, began) }
+                }
+            }
+            .RepeatUntil { until, body, max_runs } => {
+                let began = Ticker.now().mono_ms
+                if max_runs == 0 || max_runs > state.max_iterations {
+                    let fail_run = refuse(
+                        .ScriptLimitExceeded, .Budget, .Accessibility, state.scope.bound.window.surface_kind,
+                        ctx.session_label
+                    )
+                    record_script_run(mut state, .Verify, fail_run, began)
+                    break
+                }
+                let satisfied = false
+                let iter: u64 = 0
+                while iter <= max_runs && !state.stopped {
+                    match eval_script_condition(ctx, mut state, until) {
+                        .Ok(verdict) => {
+                            if verdict == .Satisfied {
+                                satisfied = true
+                                break
+                            }
+                        }
+                        .Err(fail_run) => {
+                            record_script_run(mut state, .Verify, fail_run, began)
+                            break
+                        }
+                    }
+                    if iter == max_runs { break }
+                    for s in body {
+                        if state.stopped { break }
+                        run_script_step(mut r, mut ctx, mut state, s)
+                    }
+                    iter += 1
+                }
+                if !satisfied && !state.stopped {
+                    let surface = state.scope.bound.window.surface_kind
+                    let unverified = StepRun {
+                        outcome: .Unverifiable
+                        rung: .Accessibility
+                        evidence: Evidence {
+                            kind: .AxDiff
+                            trustworthy: false
+                            changed: false
+                            checked_at_ms: .Some(Ticker.now().wall_ms)
+                            surface_kind: .Some(surface)
+                        }
+                        stage: .Some(.Budget)
+                        hint: .Some(unverified_hint(
+                            "The script repeat condition was not satisfied within its iteration cap.",
+                            ctx.session_label
+                        ))
+                        after: state.tree.clone()
+                    }
+                    record_script_run(mut state, .Verify, unverified, began)
+                }
+            }
+        }
+    }
+
+    // Issue a fresh view whenever a tree was read and the window is still live.
+    let fresh: Option<ViewBinding> = .None
+    if state.tree is .Some(t) {
+        if Windows.find(state.scope.bound.window.window_id) is .Some(w) {
+            fresh = .Some(r.issue_view(ctx.session_id, w, t, Displays.generation(), Ticker.now().wall_ms))
+        }
+    }
+    let new_view: Option<str> = if fresh is .Some(v) { .Some(v.view_id.clone()) } else { .None }
+
+    // A script that executed zero action or wait steps has no change to confirm.
+    let run = match state.last {
+        .Some(last_run) => last_run.clone(),
+        .None => StepRun {
+            outcome: .Unverifiable
+            rung: .Accessibility
+            evidence: Evidence {
+                kind: .AxDiff
+                trustworthy: false
+                changed: false
+                checked_at_ms: .Some(Ticker.now().wall_ms)
+                stable_samples: .Some(1)
+                surface_kind: .Some(state.scope.bound.window.surface_kind)
+            }
+            hint: .Some(unverified_hint(
+                "The script completed without executing any action or wait steps.",
+                ctx.session_label
+            ))
+            after: state.tree.clone()
+        }
+    }
+
+    let total = state.results.len()
+    let base = script_base(ctx, run.rung, run.route, start, Ticker.now(), redacted)
+    let response = single_response(base, run, new_view)
+    if run.outcome != .Confirmed && state.completed > 0 {
+        let hint = run.hint ?? unverified_hint("The script stopped before finishing every step.", ctx.session_label)
+        let evidence = Evidence { fresh_view_id: new_view.clone(), ..(state.proven ?? run.evidence) }
+        let failed_at = state.completed
+        response = (try make_partial(base, evidence, state.completed, failed_at, total, state.results, hint))
+            .unwrap_or(response.clone())
+        response.delivery_receipt = run.receipt
+    } else if total > 0 {
+        response.completed_steps = .Some(state.completed)
+        response.total_steps = .Some(total)
+        response.step_results = state.results
+        if state.completed < total {
+            response.failed_step_index = .Some(state.completed)
+            response.failed_step_outcome = .Some(run.outcome)
+        }
+    }
+    if run.outcome != .Confirmed {
+        response.refusal_code = run.code
+        response.failure_stage = run.stage
+    }
+    response.new_view_id = new_view
+    response.new_tree_revision = if fresh is .Some(v) { .Some(v.tree_revision) } else { .None }
+    response.warnings = state.warnings
+    response.safe_to_retry = false
+    response
+}
