@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>DracuaApp</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.dracua.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Dracua</string>
+	<key>CFBundleDisplayName</key>
+	<string>Dracua</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<!-- Apple does not document this one, and macOS may not show it. System Settings grants Accessibility. -->
+	<key>NSAccessibilityUsageDescription</key>
+	<string>Dracua uses Accessibility to read and operate only the apps you allow for each session.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Dracua uses Screen Recording to capture only the windows of the apps you allow, and to show you a live view.</string>
+</dict>
+</plist>

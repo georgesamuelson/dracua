@@ -3,6 +3,7 @@ description: Native macOS rules for accessibility, background events, capture, c
 trigger: glob
 globs:
   - "ffi/macos/**"
+  - "apps/Dracua/**"
 ---
 
 # macOS native rules for dracua
@@ -17,6 +18,18 @@ globs:
   prototype, struct, or status code changes.
 - `shim_unit_test.m` tests the shim's private functions. Row G2 runs it under sanitizers. Add a case there for
   any rule that lives in C, and use made-up elements, counters, and windows. It must never send an event.
+
+## The menu-bar app
+
+- `apps/Dracua/` is the one other home for native macOS code. It is a thin Swift and AppKit menu-bar host
+  that shows what the daemon reports and passes a person's clicks to it.
+- It holds no automation, no accessibility-tree walk, and no input events. That work stays in `ffi/macos`,
+  behind the daemon.
+- It decides and changes no policy. It never grants itself anything, and it never sends a grant over the
+  normal socket. When the daemon has no method for something, the app says so and changes nothing.
+- It never activates another app, and never switches the person's app back.
+- Live-view frames stay in memory, go to one window, and never reach an agent, a file, or the clipboard.
+- It has no third-party dependency. Its tests use a fake daemon, and never open a window or raise a prompt.
 
 ## Blood manifest limits (0.0.26)
 

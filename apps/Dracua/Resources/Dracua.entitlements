@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Empty on purpose. The hardened runtime is a signing option (codesign with "options runtime"), and every
+  entry here would loosen it. There is no App Sandbox, because it would block the daemon's local socket.
+-->
+<dict/>
+</plist>
