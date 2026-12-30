@@ -59,10 +59,10 @@ were also looked up directly, outside dracua.
 - **`doctor` on a local build:** signing is `cdhash`, so a permission given to one build is not expected
   to carry over to the next (not tested). `direct_capture` is always `not_determined`, because only a real capture can tell.
 
-### What macOS ABI 3 can do
+### What macOS ABI 4 can do
 
-2026-12-29, macOS 27.2.1 (26B131), `arm64`, dracua 0.1.0-dev. This is what the code does. The checks
-used made-up elements and windows. Events were built but never sent. No app has received any of it, so every
+2026-12-30, macOS 27.2.1 (26B131), `arm64`, dracua 0.1.0-dev. This is what the code does. The checks
+used made-up elements, windows, and counters. Events were built but never sent. No app has received any of it, so every
 app row above stays "Untested".
 
 - **A click names its window.** `window_id` picks the window, so two windows of one app that overlap are no
@@ -72,12 +72,27 @@ app row above stays "Untested".
   app with several windows, that may not be the window that was asked for. Test this before any app row
   lists keys as working.
 - **Modifiers** (Command, Shift, Option, and Control) are marked on clicks and on named keys, such as Return,
-  Tab, and the arrows. Typed text takes none. Letter shortcuts, such as Command-S, are refused with
-  `unsupported_action`, because a letter's key code depends on the keyboard layout.
+  Tab, and the arrows. Typed text takes none.
+- **Letter shortcuts**, such as Command-S, use the keyboard layout in use. The shim looks up which key gives
+  the letter while Command is held, so S is right on a French, Russian, or Dvorak layout too. It refuses with
+  `unsupported_action` if the layout has no such key (digits on a French layout, for example), or if macOS
+  gives two answers about which layout is in use. Command-Q is always refused. Untested: whether an app that
+  has its own input source reads the key the same way.
 - **A person's input** comes from the counters macOS keeps for key and mouse-button presses. Reading them
   raises no prompt. They cover the whole Mac, so dracua credits a press to a window only while that window's
-  app is in front. Pointer movement and scrolling do not count. Untested: whether macOS adds dracua's own
-  background events to these counters. If it does, dracua would report itself as a person.
+  app is in front. Pointer movement and scrolling do not count.
+- **Dracua's own presses are not a person's.** Every event carries dracua's mark, but the counters do not show
+  it. So for up to half a second after a send, dracua holds back a rise that its own presses explain. If they
+  do not all show up, macOS does not count that way of sending: the held presses are given back, and nothing
+  is held for that way again. Untested: which way macOS behaves. Until the first answer is in, a person's
+  press of the same kind can be missed if it comes right after dracua's.
+- **One foreground action** (Rung 4) needs a spent one-shot grant. The shim brings the window forward, checks
+  that it is in front and that nothing covers the point, and only then sends. It waits at most 2 seconds, stops
+  if a person presses anything, and never brings the old app back. A see-through overlay on top counts as
+  covering the point, and the answer is then `focus_not_confirmed`. Untested in every app.
+- **Moving and resizing** goes through accessibility and does not raise the window. A window that does not allow
+  it is refused with `unsupported_action`. The result is judged by the window list, not by the app's answer.
+  Untested in every app.
 - **Elements keep their id.** `element_id` is a fingerprint of the parent, role, subrole, and identifier (or
   title), plus a number that tells twins apart. An inserted or removed element changes no other id, and a
   new element gets an id that was never used. Right before an action, the shim reads the element again and refuses

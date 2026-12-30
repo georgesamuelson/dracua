@@ -5,12 +5,12 @@
 Dracua lets an agent, a script, or a person drive desktop apps and browsers in the background, while you
 keep your mouse and keyboard. It works with any model because there is no model inside it.
 
-> **Status: Phase 2 (Wave 2 in progress).** The pinned Blood `0.0.26` workspace, contract
-> (`contract/schema.json` `0.2.0-draft`, protocol 1), macOS shim (ABI version 3), local Unix-socket
+> **Status: Phase 3 (in progress).** The pinned Blood `0.0.26` workspace, contract
+> (`contract/schema.json` `0.2.0-draft`, protocol 1), macOS shim (ABI version 4), local Unix-socket
 > daemon, action ladder, `VerifyPredicate` expectations, state-predicate waits (fresh reads and polls up
 > to a monotonic deadline, with no fixed sleeps), bounded `run_script` in `dracua.core` (not yet exposed
-> as a CLI command), interactive site, and all 12 gate checks are in place (`FAILS: 0`). Today
-> `dracua daemon`, `dracua start`, `dracua stop`, `dracua doctor`, `dracua setup`, `dracua ps`,
+> as a CLI command), interactive site, and all 13 gate checks are in place (`FAILS: 0`). Today
+> `dracua daemon`, `dracua mcp`, `dracua start`, `dracua stop`, `dracua doctor`, `dracua setup`, `dracua ps`,
 > `dracua inspect`, `dracua act`, `dracua capture`, `dracua version`, and `dracua help` work.
 
 ## What it will do
@@ -43,10 +43,11 @@ blood build dracua.cli.main -o ./dracua
 | Command | Purpose | Today |
 |---|---|---|
 | `dracua daemon` | Run the local Unix-socket daemon (mode `0600`, local-only) | works |
+| `dracua mcp` | Run the stdio MCP server (`apps`, `browser`, and `computer`) | works |
 | `dracua start` | Open a labeled session in the daemon and print its caller token once | works |
 | `dracua stop` | End one session, or panic-stop every session | works |
 | `dracua doctor` | Report permissions, signing, and capabilities without prompting | works |
-| `dracua setup` | List what is left on this Mac and print MCP client config text | works |
+| `dracua setup` | List what is left on this Mac and print the MCP client configuration; `--json` puts it on one line | works |
 | `dracua inspect` | Read a window as a short list of elements | works |
 | `dracua act` | Run one action and report the honest outcome | works |
 | `dracua capture` | Take a window-only screenshot | works |
@@ -54,8 +55,9 @@ blood build dracua.cli.main -o ./dracua
 | `dracua version` | Print the version, protocol, and native ABI | works |
 | `dracua help` | Print usage | works |
 
-The stdio MCP server (`dracua mcp`), the browser DevTools channel, and the raw contract command
-(`dracua call`) complete Phase 2.
+"Works" means that the deterministic tests pass. No app has been driven on a real Mac yet; see
+[app support](docs/action-support.md). The live browser DevTools channel and the raw contract command
+(`dracua call`) are not wired yet.
 
 ## How it fits together
 
