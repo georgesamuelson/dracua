@@ -170,7 +170,7 @@ pub fn dispatch_ipc(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
-    let _ = st.reap_pending_browsers()
+    let _ = st.tick_reap_idle_browsers()
     if line.len() > MAX_IPC_FRAME_BYTES {
         return msg_err(0, "IPC frame exceeds maximum size")
     }
@@ -238,12 +238,82 @@ pub fn dispatch_ipc(
         }
     }
     if m == "browser_close" {
+        let close_params = if req.params.is_empty() {
+            BrowserCloseParams {}
+        } else {
+            let .Ok(parsed) = try std.json.decode<BrowserCloseParams>(req.params) else {
+                return msg_err(id, "invalid browser_close parameters")
+            }
+            parsed
+        }
         let sid = match resolve_session_id(st, req) {
             .Ok(found) => found,
             .Err(env) => { return env_err(id, env) }
         }
-        return match st.close_browser(sid, req.caller_token ?? "") {
+        return match st.close_browser_target(sid, req.caller_token ?? "", close_params.target_id) {
             .Ok(report) => ok_resp(id, std.json.encode(report)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_tabs" {
+        let tabs_params = if req.params.is_empty() {
+            BrowserTabsParams {}
+        } else {
+            let .Ok(parsed) = try std.json.decode<BrowserTabsParams>(req.params) else {
+                return msg_err(id, "invalid browser_tabs parameters")
+            }
+            parsed
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_browser_tabs(mut st, sid, req.caller_token ?? "", tabs_params) {
+            .Ok(tabs) => ok_resp(id, std.json.encode(tabs)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_navigate" {
+        let .Ok(nav_params) = try std.json.decode<BrowserNavigateParams>(req.params) else {
+            return msg_err(id, "invalid browser_navigate parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_browser_navigate(mut st, sid, req.caller_token ?? "", nav_params) {
+            .Ok(res) => ok_resp(id, std.json.encode(res)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_snapshot" {
+        let snap_params = if req.params.is_empty() {
+            BrowserSnapshotParams {}
+        } else {
+            let .Ok(parsed) = try std.json.decode<BrowserSnapshotParams>(req.params) else {
+                return msg_err(id, "invalid browser_snapshot parameters")
+            }
+            parsed
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_browser_snapshot(mut st, sid, req.caller_token ?? "", snap_params) {
+            .Ok(snap) => ok_resp(id, std.json.encode(snap)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "browser_act" {
+        let .Ok(act_params) = try std.json.decode<BrowserActParams>(req.params) else {
+            return msg_err(id, "invalid browser_act parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_browser_act(mut st, sid, req.caller_token ?? "", act_params) {
+            .Ok(body) => ok_resp(id, body),
             .Err(env) => env_err(id, env),
         }
     }
@@ -336,7 +406,7 @@ pub fn dispatch_ipc(
         let call = dracua.core.ActionCall {
             steps: params.steps, view_id: params.view_id, capture_id: params.capture_id
         }
-        return match handle_act(mut st, sid, req.caller_token ?? "", call) {
+        return match handle_act_live(mut st, sid, req.caller_token ?? "", call) {
             .Ok(ans) => ok_resp(id, std.json.encode(ans)),
             .Err(env) => env_err(id, env),
         }

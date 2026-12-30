@@ -163,6 +163,27 @@ pub fn SessionStore.authorize(
     }
 }
 
+/// Sibling helper reading a cloned `SessionContext` by `session_id`.
+priv fn session_context_of(st: SessionStore, session_id: str) -> Option<dracua.core.SessionContext> {
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .None }
+    .Some(s.context.clone())
+}
+
+/// Sibling helper persisting an updated `SessionContext` and activity wall-clock timestamp.
+priv fn update_session_context_of(
+    mut st: SessionStore,
+    session_id: str,
+    ctx: dracua.core.SessionContext,
+    wall: u64
+) {
+    if st.sessions.index_of_str_opt(session_id) is .Some(i) {
+        st.sessions.with_value_mut(i) { mut s =>
+            s.context = ctx.clone()
+            s.last_activity_ms = wall
+        }
+    }
+}
+
 /// The live session with this label, for a command line that only knows the name.
 pub fn SessionStore.find_by_label(st: SessionStore, session_label: str) -> Option<str> {
     for s in st.sessions.values_view() {
@@ -363,11 +384,31 @@ pub fn SessionStore.panic_stop(mut st: SessionStore) -> PanicReport {
     }
 }
 
+/// Number of currently stored daemon-side browser profile grants.
+pub fn SessionStore.live_profile_grants(st: SessionStore) -> u64 {
+    st.profile_grants.len()
+}
+
 /// Kills and cleans every browser target queued for teardown (from session end, idle expiry, or panic stop).
 pub fn SessionStore.reap_pending_browsers(
     mut st: SessionStore
 ) -> BrowserReapReport needs { BrowserLauncher, std.sys.Fs } {
     st.browsers.reap_pending()
+}
+
+/// Proactively expires idle sessions and immediately kills/cleans their browser processes and temp profiles.
+pub fn SessionStore.tick_reap_idle_browsers(
+    mut st: SessionStore
+) -> BrowserReapReport needs { std.sys.Clock, BrowserLauncher, std.sys.Fs } {
+    expire_idle(mut st)
+    st.browsers.reap_pending()
+}
+
+/// Kills and cleans every live and pending browser target across all sessions (for daemon teardown).
+pub fn SessionStore.reap_all_browsers(
+    mut st: SessionStore
+) -> BrowserReapReport needs { BrowserLauncher, std.sys.Fs } {
+    st.browsers.reap_all()
 }
 
 /// Ends a session on its owner's word and immediately reaps every browser process and temp profile it owned.
@@ -389,6 +430,15 @@ pub fn SessionStore.panic_stop_and_reap(
     PanicReport { browsers: std.num.max(report.browsers, reaped.targets_closed), ..report }
 }
 
+/// Returns a refusal envelope omitting `session_id` and `session_label` so unauthenticated callers
+/// learn nothing about other sessions.
+priv fn refused_anonymous(
+    code: dracua.core.RefusalCode,
+    stage: dracua.core.FailureStage
+) -> dracua.core.ErrorEnvelope {
+    dracua.core.refusal_envelope(code, stage, "")
+}
+
 /// Opens a session-scoped browser target (isolated temp profile by default) for an authorized session.
 pub fn SessionStore.open_browser(
     mut st: SessionStore,
@@ -398,13 +448,28 @@ pub fn SessionStore.open_browser(
 ) -> Result<BrowserTarget, dracua.core.ErrorEnvelope> needs {
     std.sys.Clock, std.sys.Fs, std.sys.Random, BrowserLauncher
 } {
-    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused(code, .Policy, "", session_id)) }
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
     touch(mut st, session_id)
     let .Some(s) = st.sessions.get_view_str(session_id) else {
-        return .Err(refused(.UnknownSession, .Policy, "", session_id))
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
     }
     let label = s.context.session_label.clone()
     let manifest = s.context.manifest.clone()
+    if cfg.url is .Some(nav_url) {
+        if dracua.core.validate_browser_navigation_url(nav_url) is .Err(code) {
+            let base_env = refused(code, .Policy, label, session_id)
+            let hint = dracua.core.EscalationHint {
+                reason: "Only http://, https://, and about:blank URLs are allowed for browser navigation."
+                ..base_env.hint
+            }
+            return .Err(dracua.core.ErrorEnvelope {
+                message: "Navigation URL scheme is not allowed."
+                hint: hint
+                ..base_env
+            })
+        }
+    }
     let now = wall_ms()
     let grant: Option<dracua.core.ProfileGrant> = match cfg.profile_mode {
         .Isolated => .None,
@@ -417,14 +482,40 @@ pub fn SessionStore.open_browser(
 }
 
 /// Lists every live browser target owned by an authorized session.
+/// Wrong-credential refusals omit `session_id` so unauthenticated callers learn nothing about other sessions.
 pub fn SessionStore.list_browsers(
     mut st: SessionStore,
     session_id: str,
     caller_token: str
 ) -> Result<Vec<BrowserTarget>, dracua.core.ErrorEnvelope> needs { std.sys.Clock } {
-    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused(code, .Policy, "", session_id)) }
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
     touch(mut st, session_id)
     .Ok(st.browsers.list_for_session(session_id))
+}
+
+/// Closes and reaps one or all browser targets owned by an authorized session.
+pub fn SessionStore.close_browser_target(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    target_id: Option<str>
+) -> Result<BrowserReapReport, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let label = match st.sessions.get_view_str(session_id) {
+        .Some(s) => s.context.session_label.clone(),
+        .None => "",
+    }
+    if target_id is .Some(tid) {
+        return match st.browsers.close_target(session_id, tid) {
+            .Ok(report) => .Ok(report),
+            .Err(code) => .Err(refused(code, .Dispatch, label, session_id)),
+        }
+    }
+    .Ok(st.browsers.close_session(session_id))
 }
 
 /// Closes and reaps every browser target owned by an authorized session.
@@ -435,9 +526,7 @@ pub fn SessionStore.close_browser(
 ) -> Result<BrowserReapReport, dracua.core.ErrorEnvelope> needs {
     std.sys.Clock, std.sys.Fs, BrowserLauncher
 } {
-    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused(code, .Policy, "", session_id)) }
-    touch(mut st, session_id)
-    .Ok(st.browsers.close_session(session_id))
+    st.close_browser_target(session_id, caller_token, .None)
 }
 
 /// Every session this daemon knows, oldest first.
@@ -595,4 +684,58 @@ pub fn handle_act(
         let _ = st.leases.release_lease(held)
     }
     .Ok(answer)
+}
+
+/// The PID of the window a call is bound to, without spending its token.
+priv fn call_window_pid(
+    st: SessionStore,
+    session_id: str,
+    call: dracua.core.ActionCall
+) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(first) = call.steps.get_cloned(0) else { return .None }
+    let view_id = if call.view_id.is_some() { call.view_id.clone() } else { first.view_id.clone() }
+    if view_id.is_none() { if first.element_token is .Some(t) { view_id = dracua.core.view_id_of_element(t) } }
+    if view_id is .Some(id) {
+        return match st.tokens.peek_view(id, session_id, wall_ms()) {
+            .Ok(v) => .Some(v.window.pid),
+            .Err(_) => .None,
+        }
+    }
+    let capture_id = if call.capture_id.is_some() { call.capture_id.clone() } else { first.capture_id.clone() }
+    let .Some(id) = capture_id else { return .None }
+    match st.tokens.peek_capture(id, session_id, wall_ms()) {
+        .Ok(c) => .Some(c.window.pid),
+        .Err(_) => .None,
+    }
+}
+
+/// Production `handle_act` entry point used by daemon IPC and CLI: when `session_id` has an open
+/// browser target in `st.browsers`, binds `LauncherCdpTransport` + `dracua.core.CdpBrowserLayer`
+/// (with the session's registered redacted values) so Rung 3 actions execute through the real CDP
+/// channel. When no browser target is open for the session, falls through to the outer `Browser`
+/// layer (`DaemonBrowser` fails closed in production; `Browser.Fake` runs in Tier 1 unit tests).
+pub fn handle_act_live(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    call: dracua.core.ActionCall
+) -> Result<dracua.core.ActionResponse, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
+    dracua.core.Browser
+} {
+    let bound_pid = call_window_pid(st, session_id, call)
+    let active_target = st.browsers.find_for_session(session_id, .None, bound_pid)
+    if active_target is .Some(bt) {
+        let secrets = match session_context_of(st, session_id) {
+            .Some(ctx) => ctx.secrets.clone(),
+            .None => [],
+        }
+        return provide { LauncherCdpTransport(bt.ws_url, .None, DEFAULT_CDP_TIMEOUT_MS) } {
+            provide { dracua.core.CdpBrowserLayer(bt.target_id.clone(), secrets) } {
+                handle_act(mut st, session_id, caller_token, call)
+            }
+        }
+    }
+    handle_act(mut st, session_id, caller_token, call)
 }

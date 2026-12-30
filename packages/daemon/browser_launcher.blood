@@ -7,22 +7,65 @@ namespace dracua.daemon
 /// Default monotonic startup deadline (in milliseconds) when waiting for Chrome's DevTools endpoint.
 pub const DEFAULT_CHROME_STARTUP_TIMEOUT_MS: u64 = 10_000
 
+/// Hard ceiling (in milliseconds) on caller-supplied Chrome startup deadlines so a caller cannot
+/// stall the daemon indefinitely.
+pub const MAX_CHROME_STARTUP_TIMEOUT_MS: u64 = 30_000
+
+/// Bounded SIGTERM grace window (in milliseconds) before SIGKILL when tearing down an existing
+/// signed-in browser profile, giving Chromium time to flush its profile state cleanly.
+pub const SIGNED_IN_SIGTERM_GRACE_MS: u64 = 500
+
 /// Maximum stderr bytes buffered while waiting for Chrome's DevTools listening line (64 KiB).
 priv const MAX_CHROME_STDERR_BYTES: u64 = 65_536
 
-/// Standard macOS and Linux Chromium/Chrome binary locations checked during auto-discovery.
-pub const CHROME_CANDIDATE_PATHS: [str; 10] = [
+/// Standard macOS and Linux Chromium/Chrome binary locations checked during auto-discovery and
+/// enforced as the executable allowlist for caller-supplied `binary_path`.
+pub const CHROME_CANDIDATE_PATHS: [str; 11] = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
     "/Applications/Chromium.app/Contents/MacOS/Chromium"
     "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
     "/usr/bin/google-chrome"
     "/usr/bin/google-chrome-stable"
     "/usr/bin/chromium"
     "/usr/bin/chromium-browser"
     "/snap/bin/chromium"
 ]
+
+/// Clamps caller-supplied startup timeouts to `(0, MAX_CHROME_STARTUP_TIMEOUT_MS]`, defaulting 0
+/// to `DEFAULT_CHROME_STARTUP_TIMEOUT_MS`.
+pub fn clamp_startup_timeout_ms(requested_ms: u64) -> u64 {
+    if requested_ms == 0 {
+        DEFAULT_CHROME_STARTUP_TIMEOUT_MS
+    } else {
+        std.num.min(requested_ms, MAX_CHROME_STARTUP_TIMEOUT_MS)
+    }
+}
+
+/// Returns `true` only when `path` is a normalized absolute path matching either a standard
+/// allowlisted browser executable or the daemon-side configured override (`DRACUA_CHROME_BIN`).
+pub fn is_allowlisted_chrome_binary(path: str, daemon_configured_bin: Option<str>) -> bool {
+    let trimmed = path.trim()
+    if !is_normalized_abs_path(trimmed) { return false }
+    if daemon_configured_bin is .Some(cfg_raw) {
+        let cfg = cfg_raw.trim()
+        if is_normalized_abs_path(cfg) && trimmed == cfg { return true }
+    }
+    for candidate in CHROME_CANDIDATE_PATHS {
+        if trimmed == candidate { return true }
+    }
+    false
+}
+
+/// Reads the optional local daemon-side browser executable override from `DRACUA_CHROME_BIN`.
+/// Ignores blank, relative, or traversal paths.
+pub fn configured_chrome_binary_from_env() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("DRACUA_CHROME_BIN") else { return .None }
+    let trimmed = raw.trim()
+    if is_normalized_abs_path(trimmed) { .Some(trimmed) } else { .None }
+}
 
 /// Low-level result of spawning a Chrome/Chromium process and discovering its loopback DevTools URL.
 @derive(Eq, Show)
@@ -54,6 +97,7 @@ pub struct BrowserOpenConfig {
     pub remote_debugging_host: str = "127.0.0.1"
     pub remote_debugging_port: u64 = 0
     @std.Json(omit_empty) pub profile_grant_id: Option<str> = .None
+    @std.Json(omit_empty) pub url: Option<str> = .None
     pub startup_timeout_ms: u64 = DEFAULT_CHROME_STARTUP_TIMEOUT_MS
 }
 
@@ -65,7 +109,7 @@ pub struct BrowserReapReport {
     pub job_roots_cleaned: u64 = 0
 }
 
-/// Abstract process spawner and terminator for Chrome/Chromium.
+/// Abstract process spawner, terminator, and loopback CDP channel for Chrome/Chromium.
 /// Production uses `LiveBrowserLauncher`; Tier 1 tests use a deterministic fake or `NoopBrowserLauncher`.
 pub service BrowserLauncher {
     fn launch(
@@ -75,20 +119,90 @@ pub service BrowserLauncher {
         debug_host: str,
         timeout_ms: u64
     ) -> Result<SpawnedBrowser, dracua.core.RefusalCode>;
-    fn terminate(pid: u64) -> bool;
+    fn terminate(pid: u64, grace_ms: u64) -> bool;
+    fn cdp_list_targets(ws_url: str, timeout_ms: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode>;
+    fn cdp_send(
+        ws_url: str,
+        tab_id: Option<str>,
+        method: str,
+        params_json: str,
+        timeout_ms: u64
+    ) -> Result<str, dracua.core.RefusalCode>;
 }
 
-/// Discovers a local Chrome/Chromium executable, using `explicit_path` if supplied or probing standard
-/// macOS and Linux paths. Refuses relative or traversal paths and missing binaries.
-pub fn discover_chrome_binary(
-    explicit_path: Option<str>
+/// Signal delivery primitive used to test the bounded SIGTERM-before-SIGKILL grace window deterministically.
+pub service SignalProbe {
+    fn send_signal(pid: u64, sig: i32) -> bool;
+}
+
+/// Sends SIGTERM and, when `grace_ms > 0`, polls process liveness (signal 0) against a monotonic
+/// `Clock.now()` deadline up to `SIGNED_IN_SIGTERM_GRACE_MS` before escalating to SIGKILL.
+pub fn terminate_with_sigterm_grace(
+    pid: u64,
+    grace_ms: u64
+) -> bool needs { SignalProbe, std.sys.Clock } {
+    if pid == 0 { return false }
+    let term_sent = SignalProbe.send_signal(pid, 15)
+    if !term_sent { return false }
+    if grace_ms > 0 {
+        let bounded = std.num.min(grace_ms, SIGNED_IN_SIGTERM_GRACE_MS)
+        let deadline = mono_ms().saturating_add(bounded)
+        while mono_ms() < deadline {
+            if !SignalProbe.send_signal(pid, 0) { return true }
+            let rem = deadline.saturating_sub(mono_ms())
+            if rem == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 10).to_i64()))
+        }
+        if !SignalProbe.send_signal(pid, 0) { return true }
+    }
+    let kill_sent = SignalProbe.send_signal(pid, std.sys.SIGKILL)
+    term_sent || kill_sent
+}
+
+priv fn terminate_live_pid(pid: u64, grace_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if pid == 0 { return false }
+    let term_sent = (try std.sys.Process.kill(pid, 15)).is_ok()
+    if !term_sent { return false }
+    if grace_ms > 0 {
+        let bounded = std.num.min(grace_ms, SIGNED_IN_SIGTERM_GRACE_MS)
+        let deadline = mono_ms().saturating_add(bounded)
+        while mono_ms() < deadline {
+            if (try std.sys.Process.kill(pid, 0)).is_err() { return true }
+            let rem = deadline.saturating_sub(mono_ms())
+            if rem == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 10).to_i64()))
+        }
+        if (try std.sys.Process.kill(pid, 0)).is_err() { return true }
+    }
+    let kill_sent = (try std.sys.Process.kill(pid, std.sys.SIGKILL)).is_ok()
+    term_sent || kill_sent
+}
+
+/// Discovers a local Chrome/Chromium executable restricted to `CHROME_CANDIDATE_PATHS` or the
+/// daemon-side `daemon_configured_bin` override (`DRACUA_CHROME_BIN`).
+/// Refuses arbitrary caller-supplied executables, relative/traversal paths, and missing binaries.
+pub fn discover_chrome_binary_with_config(
+    explicit_path: Option<str>,
+    daemon_configured_bin: Option<str>
 ) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let valid_cfg: Option<str> = match daemon_configured_bin {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if is_normalized_abs_path(trimmed) { .Some(trimmed) } else { .None }
+        }
+        .None => .None,
+    }
     if explicit_path is .Some(raw) {
         let p = raw.trim()
-        if !is_normalized_abs_path(p) { return .Err(.BrowserEndpointMismatch) }
+        if !is_allowlisted_chrome_binary(p, valid_cfg) { return .Err(.BrowserEndpointMismatch) }
         let .Ok(st) = try std.sys.Fs.stat(p) else { return .Err(.BrowserCdpUnavailable) }
         if st.kind != .File { return .Err(.BrowserCdpUnavailable) }
         return .Ok(p)
+    }
+    if valid_cfg is .Some(cfg_path) {
+        if (try std.sys.Fs.stat(cfg_path)) is .Ok(st) {
+            if st.kind == .File { return .Ok(cfg_path) }
+        }
     }
     for candidate in CHROME_CANDIDATE_PATHS {
         if (try std.sys.Fs.stat(candidate)) is .Ok(st) {
@@ -96,6 +210,13 @@ pub fn discover_chrome_binary(
         }
     }
     .Err(.BrowserCdpUnavailable)
+}
+
+/// Discovers a local Chrome/Chromium executable restricted strictly to `CHROME_CANDIDATE_PATHS`.
+pub fn discover_chrome_binary(
+    explicit_path: Option<str>
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    discover_chrome_binary_with_config(explicit_path, .None)
 }
 
 priv fn is_ws_url_delimiter(b: u8) -> bool {
@@ -150,10 +271,14 @@ priv fn check_active_port_file(profile_dir: str, debug_host: str) -> Option<str>
     parse_devtools_active_port(content, debug_host)
 }
 
-/// Live `BrowserLauncher` backed by Blood `std.sys.Process`, `std.sys.Fs`, and `std.sys.Clock`.
+/// Live `BrowserLauncher` backed by Blood `std.sys.Process`, `std.sys.Fs`, `std.sys.Clock`,
+/// `std.sys.Net`, and `std.sys.Random`.
 /// Enforces a hard monotonic deadline while reading Chrome's stderr and `DevToolsActivePort`,
-/// and guarantees child termination on timeout, premature exit, or non-loopback endpoint.
-pub layer LiveBrowserLauncher: BrowserLauncher needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+/// guarantees child termination on timeout, premature exit, or non-loopback endpoint, and routes
+/// loopback CDP commands through page-target discovery and RFC 6455 WebSocket transport.
+pub layer LiveBrowserLauncher: BrowserLauncher needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random
+} {
     fn launch(
         binary: str,
         args: Vec<str>,
@@ -223,11 +348,22 @@ pub layer LiveBrowserLauncher: BrowserLauncher needs { std.sys.Process, std.sys.
         .Err(.BrowserCdpUnavailable)
     }
 
-    fn terminate(pid: u64) -> bool {
-        if pid == 0 { return false }
-        let term_ok = (try std.sys.Process.kill(pid, 15)).is_ok()
-        let kill_ok = (try std.sys.Process.kill(pid, std.sys.SIGKILL)).is_ok()
-        term_ok || kill_ok
+    fn terminate(pid: u64, grace_ms: u64) -> bool {
+        terminate_live_pid(pid, grace_ms)
+    }
+
+    fn cdp_list_targets(ws_url: str, timeout_ms: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        cdp_list_page_targets_with_timeout(ws_url, timeout_ms)
+    }
+
+    fn cdp_send(
+        ws_url: str,
+        tab_id: Option<str>,
+        method: str,
+        params_json: str,
+        timeout_ms: u64
+    ) -> Result<str, dracua.core.RefusalCode> {
+        cdp_send_to_page_with_timeout(ws_url, tab_id, method, params_json, timeout_ms)
     }
 }
 
@@ -242,24 +378,42 @@ pub layer NoopBrowserLauncher: BrowserLauncher {
     ) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
         .Err(.BrowserCdpUnavailable)
     }
-    fn terminate(_pid: u64) -> bool { true }
+    fn terminate(_pid: u64, _grace_ms: u64) -> bool { true }
+    fn cdp_list_targets(_ws_url: str, _timeout_ms: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+    fn cdp_send(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _method: str,
+        _params_json: str,
+        _timeout_ms: u64
+    ) -> Result<str, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
 }
 
 priv fn cleanup_isolated_quiet(profile_dir: str, job_root: Option<str>) -> bool needs { std.sys.Fs } {
     let .Some(jr) = job_root else { return false }
-    (try cleanup_isolated_job_root(profile_dir, jr)).is_ok()
+    match try cleanup_isolated_job_root(profile_dir, jr) {
+        .Ok(r) => r.removed_job_root || (try std.sys.Fs.lstat(jr)).is_err(),
+        .Err(_) => false,
+    }
 }
 
 /// Prepares, verifies, and launches a hidden isolated (or explicitly granted existing) Chrome instance
-/// for `session_id`. Guarantees immediate termination and temp job-root cleanup on any failure.
-pub fn spawn_isolated_chrome(
+/// for `session_id`, honoring optional daemon-side `daemon_configured_bin` allowlist override and
+/// capping `startup_timeout_ms` to `MAX_CHROME_STARTUP_TIMEOUT_MS`.
+pub fn spawn_isolated_chrome_with_config(
     manifest: dracua.core.CapabilityManifest,
     session_id: str,
     cfg: BrowserOpenConfig,
     grant: Option<dracua.core.ProfileGrant>,
-    now_ms: u64
+    now_ms: u64,
+    daemon_configured_bin: Option<str>
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
-    let binary = discover_chrome_binary(cfg.binary_path)?
+    let binary = discover_chrome_binary_with_config(cfg.binary_path, daemon_configured_bin)?
+    let startup_timeout_ms = clamp_startup_timeout_ms(cfg.startup_timeout_ms)
     let created_job_root: Option<str> = .None
     let profile_dir = ""
     let spec = dracua.core.BrowserLaunchSpec {
@@ -316,7 +470,7 @@ pub fn spawn_isolated_chrome(
     }
 
     let spawned = match BrowserLauncher.launch(
-        binary, prepared.args, prepared.profile_dir, spec.remote_debugging_host, cfg.startup_timeout_ms
+        binary, prepared.args, prepared.profile_dir, spec.remote_debugging_host, startup_timeout_ms
     ) {
         .Ok(s) => s,
         .Err(code) => {
@@ -330,7 +484,8 @@ pub fn spawn_isolated_chrome(
         return .Err(.BrowserCdpUnavailable)
     }
     if dracua.core.validate_cdp_ws_url(spawned.ws_url) is .Err(code) {
-        let _ = BrowserLauncher.terminate(spawned.pid)
+        let grace = if cfg.profile_mode == .ExistingSignedIn { SIGNED_IN_SIGTERM_GRACE_MS } else { 0 }
+        let _ = BrowserLauncher.terminate(spawned.pid, grace)
         let _ = cleanup_isolated_quiet(prepared.profile_dir, created_job_root)
         return .Err(code)
     }
@@ -347,12 +502,25 @@ pub fn spawn_isolated_chrome(
     })
 }
 
-/// Terminates a spawned browser process and cleans its isolated job root (never deletes an existing
-/// user profile directory).
+/// Prepares, verifies, and launches a hidden isolated (or explicitly granted existing) Chrome instance
+/// for `session_id` using the standard browser allowlist.
+pub fn spawn_isolated_chrome(
+    manifest: dracua.core.CapabilityManifest,
+    session_id: str,
+    cfg: BrowserOpenConfig,
+    grant: Option<dracua.core.ProfileGrant>,
+    now_ms: u64
+) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
+    spawn_isolated_chrome_with_config(manifest, session_id, cfg, grant, now_ms, .None)
+}
+
+/// Terminates a spawned browser process (with a bounded SIGTERM grace window for `.ExistingSignedIn`
+/// profiles before SIGKILL) and cleans its isolated job root (never deletes an existing user profile).
 pub fn reap_browser_target(
     target: BrowserTarget
 ) -> BrowserReapReport needs { BrowserLauncher, std.sys.Fs } {
-    let killed = BrowserLauncher.terminate(target.pid)
+    let grace = if target.profile_mode == .ExistingSignedIn { SIGNED_IN_SIGTERM_GRACE_MS } else { 0 }
+    let killed = if target.pid == 0 { false } else { BrowserLauncher.terminate(target.pid, grace) }
     let cleaned: u64 = 0
     if target.profile_mode == .Isolated {
         if cleanup_isolated_quiet(target.profile_dir, target.job_root) { cleaned = 1 }
@@ -368,16 +536,38 @@ pub fn reap_browser_target(
 pub struct BrowserSessionManager {
     priv active: Vec<BrowserTarget> = []
     priv pending_reap: Vec<BrowserTarget> = []
+    priv configured_binary: Option<str> = .None
 }
 
 /// Creates an empty browser session manager.
 pub fn BrowserSessionManager.new() -> BrowserSessionManager {
-    BrowserSessionManager { active: [], pending_reap: [] }
+    BrowserSessionManager { active: [], pending_reap: [], configured_binary: .None }
+}
+
+/// Configures a local daemon-side browser executable allowlist override (such as `DRACUA_CHROME_BIN`).
+pub fn BrowserSessionManager.set_configured_binary(mut m: BrowserSessionManager, path: Option<str>) {
+    m.configured_binary = match path {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if is_normalized_abs_path(trimmed) { .Some(trimmed) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns the daemon-side configured browser executable override, if any.
+pub fn BrowserSessionManager.configured_binary(m: BrowserSessionManager) -> Option<str> {
+    m.configured_binary.clone()
 }
 
 /// Number of currently live browser targets tracked across all sessions.
 pub fn BrowserSessionManager.count(m: BrowserSessionManager) -> u64 {
     m.active.len()
+}
+
+/// Number of terminated/queued browser targets still awaiting cleanup completion.
+pub fn BrowserSessionManager.pending_reap_count(m: BrowserSessionManager) -> u64 {
+    m.pending_reap.len()
 }
 
 /// Returns all live browser targets.
@@ -394,6 +584,30 @@ pub fn BrowserSessionManager.list_for_session(m: BrowserSessionManager, session_
     out
 }
 
+/// Finds a live browser target owned by `session_id`, preferring `target_id` if given or `pid` if given.
+pub fn BrowserSessionManager.find_for_session(
+    m: BrowserSessionManager,
+    session_id: str,
+    target_id: Option<str>,
+    pid: Option<u64>
+) -> Option<BrowserTarget> {
+    if target_id is .Some(tid) {
+        for t in m.active {
+            if t.session_id == session_id && t.target_id == tid { return .Some(t.clone()) }
+        }
+        return .None
+    }
+    if pid is .Some(want_pid) {
+        for t in m.active {
+            if t.session_id == session_id && t.pid == want_pid { return .Some(t.clone()) }
+        }
+    }
+    for t in m.active {
+        if t.session_id == session_id { return .Some(t.clone()) }
+    }
+    .None
+}
+
 /// Registers an already-spawned browser target under its owning session.
 pub fn BrowserSessionManager.register(mut m: BrowserSessionManager, target: BrowserTarget) {
     m.active.push(target.clone())
@@ -408,9 +622,31 @@ pub fn BrowserSessionManager.open_for_session(
     grant: Option<dracua.core.ProfileGrant>,
     now_ms: u64
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
-    let target = spawn_isolated_chrome(manifest, session_id, cfg, grant, now_ms)?
+    let target = spawn_isolated_chrome_with_config(
+        manifest, session_id, cfg, grant, now_ms, m.configured_binary
+    )?
     m.active.push(target.clone())
     .Ok(target)
+}
+
+/// Moves one live target owned by `session_id` into the pending-reap queue.
+pub fn BrowserSessionManager.queue_target_reap(
+    mut m: BrowserSessionManager,
+    session_id: str,
+    target_id: str
+) -> bool {
+    let found = false
+    let keep: Vec<BrowserTarget> = []
+    for t in m.active {
+        if t.session_id == session_id && t.target_id == target_id && !found {
+            m.pending_reap.push(t.clone())
+            found = true
+        } else {
+            keep.push(t.clone())
+        }
+    }
+    m.active = keep
+    found
 }
 
 /// Moves every live target owned by `session_id` into the pending-reap queue (no host effects).
@@ -438,18 +674,50 @@ pub fn BrowserSessionManager.queue_all_reap(mut m: BrowserSessionManager) -> u64
 }
 
 /// Kills and cleans up every browser target queued for reaping.
+/// If an isolated job-root cleanup fails (leaving the `dracua-cdp-job-*` directory on disk), retains
+/// the target record (with `pid: 0` once killed) in `pending_reap` so subsequent ticks retry cleanup
+/// instead of orphaning temporary profiles.
 pub fn BrowserSessionManager.reap_pending(
     mut m: BrowserSessionManager
 ) -> BrowserReapReport needs { BrowserLauncher, std.sys.Fs } {
     let report = BrowserReapReport {}
     let batch = std.mem.take(mut m.pending_reap)
+    let retry: Vec<BrowserTarget> = []
     for target in batch {
         let one = reap_browser_target(target)
-        report.targets_closed += one.targets_closed
         report.pids_killed += one.pids_killed
         report.job_roots_cleaned += one.job_roots_cleaned
+        let needs_retry = false
+        if target.profile_mode == .Isolated {
+            if target.job_root is .Some(jr) {
+                if one.job_roots_cleaned == 0 && (try std.sys.Fs.lstat(jr)).is_ok() {
+                    needs_retry = true
+                }
+            }
+        }
+        if needs_retry {
+            retry.push(BrowserTarget {
+                pid: if one.pids_killed > 0 { 0 } else { target.pid }
+                ..target.clone()
+            })
+        } else {
+            report.targets_closed += one.targets_closed
+        }
     }
+    for t in retry { m.pending_reap.push(t.clone()) }
     report
+}
+
+/// Closes and immediately reaps one browser target owned by `session_id`.
+pub fn BrowserSessionManager.close_target(
+    mut m: BrowserSessionManager,
+    session_id: str,
+    target_id: str
+) -> Result<BrowserReapReport, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs } {
+    if !m.queue_target_reap(session_id, target_id) {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    .Ok(m.reap_pending())
 }
 
 /// Closes and immediately reaps every browser target owned by `session_id`.

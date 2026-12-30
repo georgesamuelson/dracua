@@ -203,6 +203,7 @@ test "parse_cdp_ax_tree maps backendDOMNodeId, redacts passwords, and enforces s
 priv struct FakeCdpState {
     ax_json: str
     next_ax_json: Option<str> = .None
+    eval_reply: Option<str> = .None
     calls: Vec<str> = []
 }
 
@@ -238,6 +239,11 @@ priv layer CdpTransport.Fake: CdpTransport needs { FakeCdpBus } {
             }
             FakeCdpBus.store(st)
             return .Ok("{}")
+        }
+        if method == "Runtime.evaluate" {
+            let reply = (st.eval_reply ?? "{\"result\":{\"type\":\"string\",\"value\":\"ok\"}}").clone()
+            FakeCdpBus.store(st)
+            return .Ok(reply)
         }
         FakeCdpBus.store(st)
         .Ok("{}")
@@ -714,4 +720,178 @@ test "CDP AX tree redacts sensitive fields, session secrets, and reports depth t
             }
         }
     }
+}
+
+test "parse_cdp_ax_tree propagates within_sensitive to redact all descendant StaticText and InlineTextBox nodes" {
+    let raw = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Login\"},\"childIds\":[\"2\",\"5\",\"8\",\"10\"],\"backendDOMNodeId\":700},"
+        "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Account Password\"},\"value\":{\"type\":\"string\",\"value\":\"pw-top-99\"},\"properties\":[{\"name\":\"type\",\"value\":{\"type\":\"string\",\"value\":\"password\"}}],\"childIds\":[\"3\"],\"backendDOMNodeId\":701},"
+        "{\"nodeId\":\"3\",\"parentId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"GenericContainer\"},\"childIds\":[\"4\"],\"backendDOMNodeId\":702},"
+        "{\"nodeId\":\"4\",\"parentId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"pw-top-99\"},\"value\":{\"type\":\"string\",\"value\":\"pw-top-99\"},\"backendDOMNodeId\":703},"
+        "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"AXSecureTextField\"},\"name\":{\"type\":\"computedString\",\"value\":\"Passcode\"},\"childIds\":[\"6\"],\"backendDOMNodeId\":704},"
+        "{\"nodeId\":\"6\",\"parentId\":\"5\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"482910\"},\"childIds\":[\"7\"],\"backendDOMNodeId\":705},"
+        "{\"nodeId\":\"7\",\"parentId\":\"6\",\"role\":{\"type\":\"role\",\"value\":\"InlineTextBox\"},\"name\":{\"type\":\"computedString\",\"value\":\"482910\"},\"backendDOMNodeId\":706},"
+        "{\"nodeId\":\"8\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Card CVV\"},\"childIds\":[\"9\"],\"backendDOMNodeId\":707},"
+        "{\"nodeId\":\"9\",\"parentId\":\"8\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"739\"},\"backendDOMNodeId\":708},"
+        "{\"nodeId\":\"10\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Display Name\"},\"value\":{\"type\":\"string\",\"value\":\"Alice\"},\"childIds\":[\"11\"],\"backendDOMNodeId\":709},"
+        "{\"nodeId\":\"11\",\"parentId\":\"10\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"Alice\"},\"backendDOMNodeId\":710}"
+        "]}"
+    ], "")
+
+    let .Ok(tree) = parse_cdp_ax_tree(raw, SnapshotOptions {}.budget(), []) else { fail std.NotFound {} }
+    let encoded = std.json.encode(tree.elements)
+    assert !encoded.contains("pw-top-99")
+    assert !encoded.contains("482910")
+    assert !encoded.contains("739")
+    // Non-sensitive sibling field and its StaticText remain intact.
+    assert encoded.contains("Alice")
+
+    for e in tree.elements {
+        // Parent sensitive field keeps its label so the agent knows which field it is, while value is redacted.
+        if e.element_id == 701 {
+            assert e.title == .Some("Account Password")
+            assert e.value == .Some(REDACTED)
+            assert e.value_redacted == .Some(true)
+        }
+        // Descendant StaticText and InlineTextBox nodes under sensitive fields must have text and value redacted.
+        if e.element_id == 703 || e.element_id == 705 || e.element_id == 706 || e.element_id == 708 {
+            assert e.title == .Some(REDACTED)
+            assert e.value == .Some(REDACTED)
+            assert e.value_redacted == .Some(true)
+        }
+        if e.element_id == 710 {
+            assert e.title == .Some("Alice")
+            assert e.value_redacted.is_none()
+        }
+    }
+}
+
+test "Rung 3 allows valid raw CDP backendDOMNodeId overlapping desktop AX ID while refusing desktop-only AX IDs" {
+    // Desktop AX has element_id 3 ("Back") and 4 ("Reload").
+    // CDP DOM has a legitimate backendDOMNodeId 3 ("Next", tagged cdp_dom:3), and does NOT have node 4.
+    let before_ax = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Next\"},\"backendDOMNodeId\":3}"
+        "]}"
+    ], "")
+    let after_ax = before_ax.replace("\"value\":\"Next\"", "\"value\":\"Opened\"")
+    let bus = FakeCdpState { ax_json: before_ax, next_ax_json: .Some(after_ax) }
+
+    provide {
+        FakeDesktop.Memory(cdp_distinct_world())
+        FakeCdpBus.Memory(bus)
+        Ticker.Fake
+        Accessibility.Fake
+        Windows.Fake
+        Input.Fake
+        Capture.Fake
+        Displays.Fake
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1", [])
+    } {
+        let r = TokenRegistry.new(cdp_test_key())
+        let ctx = SessionContext {
+            session_label: "web", session_id: "s1", manifest: cdp_manifest("web"), last_activity_mono_ms: 5_000
+        }
+        let target = TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }
+
+        // 1. Raw CDP backendDOMNodeId 3 (no element_token) succeeds on Rung 3 despite desktop AX ID 3 overlap.
+        let .Ok(snap1) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let ok_dom = execute_step(
+            mut r, mut ctx, .Some(snap1.view_id.clone()), ActionStep { op: .Click, element_id: .Some(3) }
+        )
+        assert ok_dom.outcome == .Confirmed
+        assert ok_dom.rung_used == .BrowserCdp
+        assert ok_dom.route == .Some(.CdpInput)
+
+        // 2. Desktop AX-only ID 4 (absent from CDP page_before) is still refused cleanly.
+        let calls_before = FakeCdpBus.load().calls.len()
+        let .Ok(snap2) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let ax_only = execute_step(
+            mut r, mut ctx, .Some(snap2.view_id.clone()), ActionStep { op: .Click, element_id: .Some(4) }
+        )
+        assert ax_only.outcome == .Refused
+        assert ax_only.refusal_code == .Some(.StaleElementToken)
+        let calls_after = FakeCdpBus.load().calls
+        for i in calls_before..calls_after.len() {
+            assert !calls_after[i].contains("DOM.getBoxModel")
+            assert !calls_after[i].contains("Input.")
+        }
+
+        // 3. Synthetic ID (>= 900_000_000) is still refused cleanly.
+        let .Ok(snap3) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+        let synth = execute_step(
+            mut r, mut ctx, .Some(snap3.view_id.clone()), ActionStep { op: .Click, element_id: .Some(900_000_001) }
+        )
+        assert synth.outcome == .Refused
+        assert synth.refusal_code == .Some(.UnsupportedAction)
+    }
+}
+
+test "eval_readonly sets throwOnSideEffect true on Runtime.evaluate" {
+    let cmd = cdp_runtime_evaluate_readonly(8, "document.querySelector('#delete').click()")
+    let encoded = encode_cdp_command(cmd)
+    assert encoded.contains("\"method\":\"Runtime.evaluate\"")
+    assert encoded.contains("\"returnByValue\":true")
+    assert encoded.contains("\"awaitPromise\":false")
+    assert encoded.contains("\"userGesture\":false")
+    assert encoded.contains("\"throwOnSideEffect\":true")
+
+    // Direct parser refuses non-null exceptionDetails and redacts registered values.
+    let ex_reply = "{\"result\":{\"type\":\"object\",\"subtype\":\"error\"},\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"EvalError: Possible side-effect in debug-evaluate near tok-991\"}}}"
+    let parsed_err = parse_cdp_eval_readonly_result(ex_reply, ["tok-991"])
+    assert parsed_err.is_err()
+    let .Err(e) = parsed_err else { fail std.NotFound {} }
+    assert e.code == .UnsupportedAction
+    assert e.stage == .Policy
+    assert e.redacted
+    assert !e.detail.contains("tok-991")
+    assert e.detail.contains(REDACTED)
+
+    // Null exceptionDetails succeeds cleanly and redacts value payloads.
+    let ok_reply = "{\"result\":{\"type\":\"string\",\"value\":\"hello tok-991\"},\"exceptionDetails\":null}"
+    let .Ok(ok_out) = parse_cdp_eval_readonly_result(ok_reply, ["tok-991"]) else { fail std.NotFound {} }
+    assert ok_out.redacted
+    assert !ok_out.value_json.contains("tok-991")
+    assert ok_out.value_json.contains(REDACTED)
+
+    // Malformed reply is refused.
+    assert parse_cdp_eval_readonly_result("not-json", []).is_err()
+
+    // Pure cdp_eval_readonly over CdpTransport sends throwOnSideEffect:true and refuses exceptionDetails.
+    let bus = FakeCdpState { ax_json: "{\"nodes\":[]}", eval_reply: .Some(ex_reply) }
+    provide { FakeCdpBus.Memory(bus), CdpTransport.Fake } {
+        let res = cdp_eval_readonly("page-1", "document.querySelector('#delete').click()", ["tok-991"])
+        assert res.is_err()
+        let .Err(err) = res else { fail std.NotFound {} }
+        assert err.code == .UnsupportedAction
+        assert !err.detail.contains("tok-991")
+        let calls = FakeCdpBus.load().calls
+        assert calls.len() == 1
+        assert calls[0].contains("Runtime.evaluate")
+        assert calls[0].contains("\"throwOnSideEffect\":true")
+        assert calls[0].contains("\"returnByValue\":true")
+    }
+}
+
+test "validate_browser_navigation_url allows only http, https, and exact about:blank" {
+    assert validate_browser_navigation_url("https://example.com") == .Ok("https://example.com")
+    assert validate_browser_navigation_url("http://127.0.0.1:8080/app") == .Ok("http://127.0.0.1:8080/app")
+    assert validate_browser_navigation_url("HTTPS://EXAMPLE.COM/path") == .Ok("HTTPS://EXAMPLE.COM/path")
+    assert validate_browser_navigation_url("about:blank") == .Ok("about:blank")
+    assert validate_browser_navigation_url("ABOUT:BLANK") == .Ok("ABOUT:BLANK")
+
+    assert validate_browser_navigation_url("file:///etc/passwd") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("FILE:///etc/passwd") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("javascript:alert(1)") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("JavaScript:alert(1)") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("chrome://settings") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("data:text/html,<h1>x</h1>") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("about:srcdoc") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("about:blank#frag") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("ftp://example.com/file") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("http:///no-host") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("") == .Err(.UnsupportedAction)
+    assert validate_browser_navigation_url("https://example.com\nheader:bad") == .Err(.UnsupportedAction)
 }

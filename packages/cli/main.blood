@@ -353,9 +353,13 @@ priv fn daemon_cmd(
     }
     try {
         dracua.daemon.serve_unix_socket(mut store, path)?
+        let _ = store.reap_all_browsers()
         EXIT_OK
     } catch {
-        std.sys.IoError { .. } => command_error("daemon", "could not bind local Unix socket at $path"),
+        std.sys.IoError { .. } => {
+            let _ = store.reap_all_browsers()
+            command_error("daemon", "could not bind local Unix socket at $path")
+        }
     }
 }
 
@@ -631,7 +635,7 @@ priv fn act(
     caller: str,
     prefer_local: bool
 ) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input
     dracua.core.Displays, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -677,7 +681,9 @@ priv fn act(
     }
     match bind_session(store, label, body.session_label) {
         .Err(e) => print_refusal(e, o.json)?,
-        .Ok(id) => match dracua.daemon.handle_act(mut store, id, caller, dracua.core.ActionCall { steps: [step] }) {
+        .Ok(id) => match dracua.daemon.handle_act_live(
+            mut store, id, caller, dracua.core.ActionCall { steps: [step] }
+        ) {
             .Err(e) => print_refusal(e, o.json)?,
             .Ok(answer) => {
                 if o.json { print_json(std.json.encode(answer))? } else { std.sys.Stdio.write_out(action_text(answer))? }
@@ -784,9 +790,17 @@ pub fn main() -> u8 needs {
 } {
     try {
         let store = dracua.daemon.SessionStore.new(std.crypto.SipKey.random()?)
+        store.browsers.set_configured_binary(dracua.daemon.configured_chrome_binary_from_env())
         let caller = std.enc.hex_str(std.sys.Random.bytes(32)?)
         provide { dracua.macos.Native, dracua.daemon.LiveBrowserLauncher } {
-            provide { dracua.macos.MacPlatform } { run_cli(std.os.args(), mut store, caller)? }
+            provide {
+                dracua.macos.MacAccessibility
+                dracua.macos.MacWindows
+                dracua.macos.MacInput
+                dracua.macos.MacCapture
+                dracua.macos.MacDisplays
+                dracua.daemon.DaemonBrowser
+            } { run_cli(std.os.args(), mut store, caller)? }
         }
     } catch {
         std.sys.IoError { .. } => EXIT_ERROR,

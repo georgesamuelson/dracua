@@ -1,0 +1,10 @@
+query-v2 test scope=workspace
+dracua.core.eval_readonly sets throwOnSideEffect true on Runtime.evaluate (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.eval_readonly sets throwOnSideEffect true on Runtime.evaluate (packages/core/browser_cdp_tests.blood:833)
+
+  rerun: blood test 'dracua.core.eval_readonly sets throwOnSideEffect true on Runtime.evaluate' --engine native
+dracua.mcp.MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionDetails with redaction (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionDetails with redaction (packages/mcp/server_tests.blood:600)
+
+  rerun: blood test 'dracua.mcp.MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionDetails with redaction' --engine native
+listed=0 picked=3 executed=3 passed=1 failed=2 skipped=0 refused=0
