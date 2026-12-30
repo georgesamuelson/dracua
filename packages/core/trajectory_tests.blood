@@ -1,0 +1,429 @@
+namespace dracua.core
+
+// Deterministic unit and property tests for in-memory secret-redacted trajectory recording and
+// offline replay against FakeWorld / FakePlatform.
+
+priv fn traj_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"traj-test-seed01"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+priv fn traj_target() -> TargetSelector {
+    TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }
+}
+
+priv fn traj_now(offset_ms: u64) -> Now {
+    Now { wall_ms: 1_798_560_000_000 + offset_ms, mono_ms: 5_000 + offset_ms }
+}
+
+test "recording is off by default and records nothing when disabled" {
+    let cfg = TrajectoryConfig {}
+    assert !cfg.record_trajectory
+    assert !cfg.record_images
+    assert cfg.max_events == 1_000
+
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_1", 5_000)
+    assert !rec.is_enabled()
+    let step = ActionStep { op: .AxPress, element_id: .Some(1) }
+    let resp = make_refused(
+        ResponseBase { session_label: "qa", session_id: "sess_1", rung_used: .Accessibility }
+        .BackgroundOnlyViolation
+        .Policy
+        refusal_hint(.BackgroundOnlyViolation, "qa")
+    )
+    assert rec.record_action(traj_now(10), step, resp, []).is_none()
+    assert rec.record_refusal(traj_now(20), .Some(.FocusWindow), .Some(.ForegroundHid), .BackgroundOnlyViolation, "blocked", []).is_none()
+    assert rec.len() == 0
+
+    let .Ok(jsonl) = rec.encode_jsonl([]) else { fail std.NotFound {} }
+    assert !jsonl.is_enabled()
+    assert jsonl.is_empty()
+    assert jsonl.event_count() == 0
+}
+
+test "trajectory redacts secret steps, password fields, value_redacted elements, and registered secrets" {
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_2", 5_000)
+    let sample_phrase = "cedar barn"
+    let hidden_input = "velvet coat"
+    let marked_input = "cobalt bowl"
+    let kept: Vec<str> = [sample_phrase.clone()]
+
+    // Snapshot containing a password role element, a value_redacted element, and a registered value in a title.
+    let snap = ViewSnapshot {
+        session_label: "qa"
+        session_id: "sess_2"
+        view_id: "v1.sess_2.1.4821"
+        view_generation: 1
+        ui_tree_revision: 4
+        captured_at_ms: 1_798_560_000_010
+        pid: FAKE_PID
+        window_id: FAKE_WINDOW
+        window_title: .Some("Note with cedar barn")
+        surface_kind: .NativeAppkit
+        truncated: false
+        budget: SnapshotOptions {}.budget()
+        elements: [
+            UIElement {
+                value: .Some(hidden_input.clone())
+                ..fake_element(10, "AXSecureTextField", "Login", [])
+            }
+            UIElement {
+                value: .Some("passcode plain")
+                ..fake_element(11, "PasswordInput", "PIN", [])
+            }
+            UIElement {
+                value: .Some(marked_input.clone())
+                value_redacted: .Some(true)
+                ..fake_element(12, "AXTextField", "Private", [])
+            }
+        ]
+    }
+    let .Some(snap_ev) = rec.record_snapshot(traj_now(10), snap, kept) else { fail std.NotFound {} }
+    assert snap_ev.kind == .Snapshot
+    assert snap_ev.redacted
+    assert snap_ev.image_sha256.is_none()
+
+    // Action with step.secret == true whose value is not even in `kept` yet.
+    let typed_entry = "copper lamp"
+    let step = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some(typed_entry.clone())
+        secret: true
+    }
+    let resp = make_confirmed(
+        ResponseBase { session_label: "qa", session_id: "sess_2", rung_used: .Accessibility, redacted: true }
+        Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+        .None
+        .Some("v1.sess_2.2.4821")
+    )?
+    let .Some(act_ev) = rec.record_action(traj_now(25), step, resp, kept) else { fail std.NotFound {} }
+    assert act_ev.kind == .Action
+    assert act_ev.outcome == .Some(.Confirmed)
+    assert act_ev.rung == .Some(.Accessibility)
+    assert act_ev.redacted
+
+    // Refusal containing the registered value in its reason string.
+    let .Some(ref_ev) = rec.record_refusal(
+        traj_now(40)
+        .Some(.FocusWindow)
+        .Some(.ForegroundHid)
+        .BackgroundOnlyViolation
+        "refused near cedar barn"
+        kept
+    ) else { fail std.NotFound {} }
+    assert ref_ev.kind == .Refusal
+    assert ref_ev.refusal_code == .Some(.BackgroundOnlyViolation)
+    assert ref_ev.redacted
+
+    let .Ok(jsonl) = rec.encode_jsonl(kept) else { fail std.NotFound {} }
+    assert jsonl.is_enabled()
+    assert jsonl.event_count() == 3
+    let raw_bytes = jsonl.as_str()
+    assert !raw_bytes.contains(sample_phrase)
+    assert !raw_bytes.contains(hidden_input)
+    assert !raw_bytes.contains("passcode plain")
+    assert !raw_bytes.contains(marked_input)
+    assert !raw_bytes.contains(typed_entry)
+    assert raw_bytes.contains(REDACTED)
+
+    let .Ok(decoded) = jsonl.decode_events() else { fail std.NotFound {} }
+    assert decoded.len() == 3
+    assert decoded[0].seq == 1
+    assert decoded[1].seq == 2
+    assert decoded[2].seq == 3
+}
+
+test "capture sha256 is recorded only when record_images is true and max_events bounds storage" {
+    let cap = CaptureInfo {
+        capture_id: "c1.s1.1.912"
+        mime_type: .ImageJpeg
+        width: 1280
+        height: 720
+        captured_at_ms: 1_798_560_000_050
+        window_geometry_at_capture: NormalizedRect {
+            x: 0.0, y: 0.0, width: 840.0, height: 620.0, coord_space: .LogicalScreen, display_id: "main"
+        }
+        pixel_to_logical_x: 0.5
+        pixel_to_logical_y: 0.5
+        coord_space: .CapturePixels
+        image_sha256: std.text.repeat("b", 64)
+        data_base64: .Some("RAW_IMAGE_BYTES_MUST_NEVER_APPEAR")
+    }
+
+    let no_img = TrajectoryRecorder.new(
+        TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 2 }
+        "qa", "s1", 5_000
+    )
+    let .Some(c1) = no_img.record_capture(traj_now(10), cap, []) else { fail std.NotFound {} }
+    assert c1.image_sha256.is_none()
+
+    let with_img = TrajectoryRecorder.new(
+        TrajectoryConfig { record_trajectory: true, record_images: true, max_events: 2 }
+        "qa", "s1", 5_000
+    )
+    let .Some(c2) = with_img.record_capture(traj_now(10), cap, []) else { fail std.NotFound {} }
+    assert c2.image_sha256 == .Some(std.text.repeat("b", 64))
+    assert with_img.record_capture(traj_now(20), cap, []).is_some()
+    // Third event exceeds max_events == 2 and is dropped.
+    assert with_img.record_capture(traj_now(30), cap, []).is_none()
+    assert with_img.len() == 2
+    assert with_img.dropped() == 1
+
+    let .Ok(jsonl) = with_img.encode_jsonl([]) else { fail std.NotFound {} }
+    assert !jsonl.as_str().contains("RAW_IMAGE_BYTES_MUST_NEVER_APPEAR")
+}
+
+test "property: no registered secret substring ever survives in serialized trajectory bytes" (seed: u64, mut t: std.Tape) {
+    let words: Vec<str> = ["click", " ", "\"", "{", "}", ":", ",", "\\", "\n", "Save", "field"]
+    let secret_a = "SecA${t.pick(1_000_000)}EndA"
+    let secret_b = "SecB${t.pick(1_000_000)}EndB"
+    let secrets: Vec<str> = [secret_a.clone(), secret_b.clone()]
+
+    let noisy = ""
+    for _ in 0..t.pick(8) { noisy.push(words[t.pick(words.len())]) }
+    noisy.push(secret_a)
+    for _ in 0..t.pick(6) { noisy.push(words[t.pick(words.len())]) }
+    noisy.push(secret_b)
+    for _ in 0..t.pick(6) { noisy.push(words[t.pick(words.len())]) }
+
+    let rec = TrajectoryRecorder.new(
+        TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 50 }
+        "qa-$secret_a"
+        "sess_prop"
+        5_000
+    )
+    let step = ActionStep {
+        op: .Type
+        element_id: .Some(2)
+        text: .Some(noisy.clone())
+        secret: t.pick(2) == 1
+    }
+    let resp = make_refused(
+        ResponseBase { session_label: "qa", session_id: "sess_prop", rung_used: .Accessibility }
+        .UnsupportedAction
+        .Policy
+        refusal_hint(.UnsupportedAction, "qa")
+    )
+    assert rec.record_action(traj_now(15), step, resp, secrets).is_some()
+    assert rec.record_refusal(traj_now(30), .Some(.Type), .Some(.Accessibility), .UnsupportedAction, noisy, secrets).is_some()
+
+    let .Ok(jsonl) = rec.encode_jsonl(secrets) else { fail std.NotFound {} }
+    let encoded = jsonl.as_str()
+    assert !encoded.contains(secret_a)
+    assert !encoded.contains(secret_b)
+    assert encoded.contains(REDACTED)
+    assert seed >= 0
+}
+
+test "deterministic replay passes on exact parity and emits structured diffs on regression" {
+    let manifest = CapabilityManifest { record_trajectory: true, ..fake_manifest("qa") }
+    let world = FakeWorld {
+        script: [
+            FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+            FakeStep { effect: .SetValue { element_id: 2, value: "birch leaf" } }
+        ]
+        ..fake_textedit()
+    }
+
+    let step1 = ActionStep { op: .AxPress, element_id: .Some(3) }
+    let step2 = ActionStep {
+        op: .SetValue
+        element_id: .Some(2)
+        value: .Some("birch leaf")
+        secret: true
+    }
+    let step3 = ActionStep { op: .FocusWindow }
+
+    // 1. Record a real session against FakeWorld + FakePlatform.
+    let recorded_jsonl: RedactedJsonl = provide {
+        FakeDesktop.Memory(world.clone()), FakePlatform
+    } {
+        let reg = TokenRegistry.new(traj_key())
+        let start = Ticker.now()
+        let ctx = SessionContext {
+            session_label: "qa", session_id: "sess_replay", manifest: manifest.clone()
+            last_activity_mono_ms: start.mono_ms
+        }
+        let rec = TrajectoryRecorder.from_session(ctx, start.mono_ms, DEFAULT_MAX_TRAJECTORY_EVENTS)
+
+        let .Ok(snap1) = take_snapshot(mut reg, ctx, traj_target(), SnapshotOptions {}) else { fail std.NotFound {} }
+        assert rec.record_snapshot(Ticker.now(), snap1, session_secrets(ctx)).is_some()
+        let r1 = execute_step(mut reg, mut ctx, .Some(snap1.view_id), step1)
+        assert r1.outcome == .Confirmed
+        assert rec.record_action(Ticker.now(), step1, r1, session_secrets(ctx)).is_some()
+
+        let r2 = execute_step(mut reg, mut ctx, r1.new_view_id, step2)
+        assert r2.outcome == .Confirmed
+        assert r2.redacted
+        assert rec.record_action(Ticker.now(), step2, r2, session_secrets(ctx)).is_some()
+
+        let r3 = execute_step(mut reg, mut ctx, r2.new_view_id, step3)
+        assert r3.outcome == .Refused
+        assert r3.refusal_code == .Some(.BackgroundOnlyViolation)
+        assert rec.record_action(Ticker.now(), step3, r3, session_secrets(ctx)).is_some()
+
+        match rec.encode_jsonl(session_secrets(ctx)) {
+            .Ok(j) => j,
+            .Err(_) => { fail std.NotFound {} }
+        }
+    }
+
+    assert !recorded_jsonl.as_str().contains("birch leaf")
+    let .Ok(events) = recorded_jsonl.decode_events() else { fail std.NotFound {} }
+    assert events.len() == 4
+
+    let replay_steps: Vec<ReplayStep> = [
+        ReplayStep { step: step1.clone(), refresh_snapshot: true }
+        ReplayStep { step: step2.clone(), refresh_snapshot: false }
+        ReplayStep { step: step3.clone(), refresh_snapshot: false }
+    ]
+
+    // 2. Exact replay against identical initial world must pass with zero diffs.
+    let ok_report = replay_trajectory(ReplayCase {
+        name: "textedit-parity"
+        session_label: "qa"
+        session_id: "sess_replay"
+        manifest: manifest.clone()
+        initial_world: world.clone()
+        target: traj_target()
+        steps: replay_steps.clone()
+        recorded_events: events.clone()
+        secrets: ["birch leaf"]
+    })
+    assert ok_report.passed
+    assert ok_report.diffs.is_empty()
+    assert ok_report.events_replayed == 3
+
+    // 3. Regressed world (first step no longer mutates UI -> SuspectedNoop instead of Confirmed)
+    //    must fail with a structured diff on event_index 0, field "outcome".
+    let broken_world = FakeWorld {
+        script: [
+            FakeStep { effect: .Nothing }
+            FakeStep { effect: .SetValue { element_id: 2, value: "birch leaf" } }
+        ]
+        ..fake_textedit()
+    }
+    let bad_report = replay_trajectory(ReplayCase {
+        name: "textedit-regression"
+        session_label: "qa"
+        session_id: "sess_replay"
+        manifest: manifest
+        initial_world: broken_world
+        target: traj_target()
+        steps: replay_steps
+        recorded_events: events
+        secrets: ["birch leaf"]
+    })
+    assert !bad_report.passed
+    assert !bad_report.diffs.is_empty()
+    let found_outcome_diff = false
+    for d in bad_report.diffs {
+        if d.event_index == 0 && d.field == "outcome" && d.expected == "confirmed" && d.actual == "suspected_noop" {
+            found_outcome_diff = true
+        }
+    }
+    assert found_outcome_diff
+}
+
+test "replay detects rung_used, refusal_code, redacted, and event_count regressions" {
+    let fg_manifest = CapabilityManifest {
+        background_only: false
+        rung_ceiling: .ForegroundHid
+        record_trajectory: true
+        foreground_grant: .Some(ForegroundGrantPolicy {
+            enabled: true, max_actions: 1, require_human_approval: true
+        })
+        ..fake_manifest("qa")
+    }
+    let canvas_world = FakeWorld {
+        traits_known: SurfaceTraits { surface_kind: .CanvasGpu }
+        script: [FakeStep { effect: .AddElement { element: fake_element(9, "AXStaticText", "Done", []) } }]
+        ..fake_textedit()
+    }
+    let fg_step = ActionStep { op: .Click, element_id: .Some(5) }
+    let steps: Vec<ReplayStep> = [
+        ReplayStep { step: fg_step, refresh_snapshot: true, issue_foreground_grant: true }
+    ]
+
+    // Baseline expectation: ForegroundHid Confirmed with redacted == false.
+    let expected = TrajectoryEvent {
+        seq: 1
+        monotonic_offset_ms: 0
+        wall_timestamp_ms: 1_798_560_000_000
+        session_label: "qa"
+        session_id: "sess_fg"
+        kind: .Action
+        step_summary: "action op=click element=5 outcome=confirmed"
+        op: .Some(.Click)
+        outcome: .Some(.Confirmed)
+        rung: .Some(.ForegroundHid)
+        redacted: false
+    }
+
+    let ok = replay_trajectory(ReplayCase {
+        name: "fg-parity"
+        session_label: "qa"
+        session_id: "sess_fg"
+        manifest: fg_manifest.clone()
+        initial_world: canvas_world.clone()
+        target: traj_target()
+        steps: steps.clone()
+        recorded_events: [expected.clone()]
+    })
+    assert ok.passed
+    assert ok.diffs.is_empty()
+
+    // Replaying against a background_only manifest triggers Refused + BackgroundOnlyViolation.
+    let blocked = replay_trajectory(ReplayCase {
+        name: "fg-blocked-diff"
+        session_label: "qa"
+        session_id: "sess_fg"
+        manifest: fake_manifest("qa")
+        initial_world: canvas_world.clone()
+        target: traj_target()
+        steps: steps.clone()
+        recorded_events: [expected.clone()]
+    })
+    assert !blocked.passed
+    let saw_outcome = false
+    let saw_refusal = false
+    for d in blocked.diffs {
+        if d.field == "outcome" && d.actual == "refused" { saw_outcome = true }
+        if d.field == "refusal_code" && d.actual == "background_only_violation" { saw_refusal = true }
+    }
+    assert saw_outcome
+    assert saw_refusal
+
+    // Tampered redacted flag and event_count mismatch are both reported.
+    let wrong_expected = TrajectoryEvent { redacted: true, rung: .Some(.Accessibility), ..expected.clone() }
+    let mismatch = replay_trajectory(ReplayCase {
+        name: "count-and-redacted-diff"
+        session_label: "qa"
+        session_id: "sess_fg"
+        manifest: fg_manifest
+        initial_world: canvas_world
+        target: traj_target()
+        steps: steps
+        recorded_events: [wrong_expected, expected]
+    })
+    assert !mismatch.passed
+    let saw_count = false
+    let saw_rung = false
+    let saw_redacted = false
+    for d in mismatch.diffs {
+        if d.field == "event_count" { saw_count = true }
+        if d.field == "rung_used" { saw_rung = true }
+        if d.field == "redacted" { saw_redacted = true }
+    }
+    assert saw_count
+    assert saw_rung
+    assert saw_redacted
+}
+
+test "decode_trajectory_jsonl rejects malformed JSON lines" {
+    assert decode_trajectory_jsonl("").is_ok()
+    assert decode_trajectory_jsonl("{\"not_valid_event\":true}\n").is_err()
+    assert decode_trajectory_jsonl("{broken json\n").is_err()
+}

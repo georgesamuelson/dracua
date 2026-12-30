@@ -1,0 +1,16 @@
+Package {
+    name: "dracua.cabi"
+    caps: []
+    deps: [Dep { name: "dracua.core", caps: [] }]
+    ffi: Ffi {
+        symbols: [
+            "dracua_abi_version"
+            "dracua_protocol_version"
+            "dracua_version_copy"
+            "dracua_outcome_exit_code"
+            "dracua_evaluate_policy_json"
+            "dracua_redact_json"
+            "dracua_validate_response_json"
+        ]
+    }
+}

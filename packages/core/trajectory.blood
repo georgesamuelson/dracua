@@ -1,0 +1,735 @@
+namespace dracua.core
+
+// In-memory secret-redacted trajectory recording and deterministic offline replay.
+// Every event is redacted in memory before it enters a `TrajectoryEvent` or leaves as
+// `RedactedJsonl`. No host capability or file I/O lives in this file.
+
+/// Default cap on events retained by one recorder.
+pub const DEFAULT_MAX_TRAJECTORY_EVENTS: u64 = 1_000
+
+/// Controls opt-in trajectory recording for one session.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrajectoryConfig {
+    pub record_trajectory: bool = false
+    pub record_images: bool = false
+    pub max_events: u64 = DEFAULT_MAX_TRAJECTORY_EVENTS
+}
+
+/// Builds a `TrajectoryConfig` from a session's `CapabilityManifest`.
+pub fn TrajectoryConfig.from_manifest(m: CapabilityManifest, max_events: u64) -> TrajectoryConfig {
+    TrajectoryConfig {
+        record_trajectory: m.record_trajectory
+        record_images: m.record_images != .None
+        max_events: max_events
+    }
+}
+
+/// Kind of recorded trajectory event.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TrajectoryEventKind {
+    Snapshot
+    Action
+    Capture
+    Refusal
+}
+
+/// Wire name for a `TrajectoryEventKind`.
+pub fn trajectory_event_kind_name(k: TrajectoryEventKind) -> str {
+    match k {
+        .Snapshot => "snapshot",
+        .Action => "action",
+        .Capture => "capture",
+        .Refusal => "refusal",
+    }
+}
+
+/// One redacted event in a session trajectory. Raw secrets never enter this struct.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrajectoryEvent {
+    pub seq: u64
+    pub monotonic_offset_ms: u64
+    pub wall_timestamp_ms: u64
+    pub session_label: str
+    pub session_id: str
+    pub kind: TrajectoryEventKind
+    pub step_summary: str
+    @std.Json(omit_empty) pub op: Option<ActionOp> = .None
+    @std.Json(omit_empty) pub outcome: Option<OutcomeStatus> = .None
+    @std.Json(omit_empty) pub rung: Option<Rung> = .None
+    @std.Json(omit_empty) pub refusal_code: Option<RefusalCode> = .None
+    @std.Json(omit_empty) pub image_sha256: Option<str> = .None
+    pub redacted: bool = false
+}
+
+/// Sealed newline-delimited JSON produced exclusively by `TrajectoryRecorder.encode_jsonl`.
+/// External packages cannot construct this type directly from unredacted strings.
+@derive(Eq, Show)
+pub struct RedactedJsonl {
+    priv content: str
+    priv event_count: u64
+    priv recording_enabled: bool
+}
+
+/// Returns the redacted JSONL text.
+pub fn RedactedJsonl.as_str(j: RedactedJsonl) -> str { j.content.clone() }
+
+/// Returns the redacted JSONL bytes.
+pub fn RedactedJsonl.as_bytes(j: RedactedJsonl) -> Vec<u8> { std.bytes.of_str(j.content) }
+
+/// Number of events encoded in this payload.
+pub fn RedactedJsonl.event_count(j: RedactedJsonl) -> u64 { j.event_count }
+
+/// Whether trajectory recording was enabled when this payload was produced.
+pub fn RedactedJsonl.is_enabled(j: RedactedJsonl) -> bool { j.recording_enabled }
+
+/// Whether the encoded payload has no bytes.
+pub fn RedactedJsonl.is_empty(j: RedactedJsonl) -> bool { j.content.is_empty() }
+
+/// Parses events back out of a `RedactedJsonl` payload.
+pub fn RedactedJsonl.decode_events(j: RedactedJsonl) -> Result<Vec<TrajectoryEvent>, std.json.Bad> {
+    decode_trajectory_jsonl(j.content)
+}
+
+/// Parses newline-delimited JSON trajectory events.
+pub fn decode_trajectory_jsonl(jsonl: str) -> Result<Vec<TrajectoryEvent>, std.json.Bad> {
+    let out: Vec<TrajectoryEvent> = []
+    if jsonl.is_empty() { return .Ok(out) }
+    for raw_line in jsonl.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        match try std.json.decode<TrajectoryEvent>(line) {
+            .Ok(ev) => { out.push(ev) }
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(out)
+}
+
+/// Extracts a session's registered secret strings for in-memory redaction passes.
+pub fn session_secrets(ctx: SessionContext) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in ctx.secrets { out.push(s.expose().to_owned()) }
+    out
+}
+
+/// Whether an element represents a password or already-redacted sensitive field.
+pub fn is_password_element(e: UIElement) -> bool {
+    if is_secure_field(e) || e.value_redacted == .Some(true) { return true }
+    let role_lower = std.text.ascii_lower_str(e.role)
+    if role_lower.contains("password") || role_lower.contains("secure") { return true }
+    if e.subrole is .Some(sub) {
+        let sub_lower = std.text.ascii_lower_str(sub)
+        if sub_lower.contains("password") || sub_lower.contains("secure") { return true }
+    }
+    false
+}
+
+priv fn redact_opt_str(value: Option<str>, secrets: [str]) -> (Option<str>, bool) {
+    let .Some(raw) = value else { return (.None, false) }
+    let safe = redact_text(raw, secrets)
+    (.Some(safe.clone()), safe != raw)
+}
+
+/// Sanitizes one `UIElement` in memory before trajectory serialization.
+pub fn redact_element_for_trajectory(e: UIElement, secrets: [str]) -> (UIElement, bool) {
+    let changed = false
+    let (title, c1) = redact_opt_str(e.title, secrets)
+    let (description, c2) = redact_opt_str(e.description, secrets)
+    let (help, c3) = redact_opt_str(e.help, secrets)
+    let (placeholder, c4) = redact_opt_str(e.placeholder, secrets)
+    changed = c1 || c2 || c3 || c4
+
+    let safe_value: Option<str> = .None
+    let value_redacted: Option<bool> = e.value_redacted
+    if is_password_element(e) {
+        if e.value.is_some() {
+            safe_value = .Some(REDACTED.clone())
+        }
+        value_redacted = .Some(true)
+        changed = true
+    } else if e.value is .Some(raw) {
+        let safe = redact_text(raw, secrets)
+        if safe != raw {
+            changed = true
+            value_redacted = .Some(true)
+        }
+        safe_value = .Some(safe)
+    }
+
+    let cleaned = UIElement {
+        title: title
+        description: description
+        help: help
+        placeholder: placeholder
+        value: safe_value
+        value_redacted: value_redacted
+        ..e.clone()
+    }
+    (cleaned, changed)
+}
+
+priv fn redact_predicate_for_trajectory(p: VerifyPredicate, secrets: [str]) -> (VerifyPredicate, bool) {
+    let (label_contains, c1) = redact_opt_str(p.label_contains, secrets)
+    let (value_equals, c2) = redact_opt_str(p.value_equals, secrets)
+    let (text_contains, c3) = redact_opt_str(p.text_contains, secrets)
+    (
+        VerifyPredicate {
+            label_contains: label_contains
+            value_equals: value_equals
+            text_contains: text_contains
+            ..p.clone()
+        },
+        c1 || c2 || c3
+    )
+}
+
+/// Sanitizes one `ActionStep` in memory, masking `text` and `value` when `step.secret == true`.
+pub fn redact_step_for_trajectory(step: ActionStep, secrets: [str]) -> (ActionStep, bool) {
+    let combined: Vec<str> = []
+    for s in secrets { if !s.is_empty() { combined.push(s.clone()) } }
+    if step.secret {
+        if step.text is .Some(t) { if !t.is_empty() { combined.push(t.clone()) } }
+        if step.value is .Some(v) { if !v.is_empty() { combined.push(v.clone()) } }
+    }
+
+    let changed = step.secret
+    let safe_text: Option<str> = if step.secret {
+        if step.text.is_some() { .Some(REDACTED.clone()) } else { .None }
+    } else {
+        let (t, c) = redact_opt_str(step.text, combined)
+        if c { changed = true }
+        t
+    }
+    let safe_value: Option<str> = if step.secret {
+        if step.value.is_some() { .Some(REDACTED.clone()) } else { .None }
+    } else {
+        let (v, c) = redact_opt_str(step.value, combined)
+        if c { changed = true }
+        v
+    }
+    let (safe_key, ck) = redact_opt_str(step.key, combined)
+    let (safe_action, ca) = redact_opt_str(step.action, combined)
+    let (safe_secret_ref, cr) = redact_opt_str(step.secret_ref, combined)
+    if ck || ca || cr { changed = true }
+
+    let safe_expect: Vec<VerifyPredicate> = []
+    for pred in step.expect {
+        let (sp, cp) = redact_predicate_for_trajectory(pred, combined)
+        if cp { changed = true }
+        safe_expect.push(sp)
+    }
+
+    let cleaned = ActionStep {
+        text: safe_text
+        value: safe_value
+        key: safe_key
+        action: safe_action
+        secret_ref: safe_secret_ref
+        expect: safe_expect
+        ..step.clone()
+    }
+    (cleaned, changed)
+}
+
+/// Checks whether any non-empty secret (raw or JSON-escaped) appears in `haystack`.
+priv fn contains_any_secret(haystack: str, secrets: [str]) -> bool {
+    for s in secrets {
+        if s.is_empty() { continue }
+        if haystack.contains(s) { return true }
+        let quoted = std.json.encode(s.clone())
+        if quoted.len() > 2 {
+            let escaped: view str = quoted[1..quoted.len() - 1]
+            if haystack.contains(escaped.to_owned()) { return true }
+        }
+    }
+    false
+}
+
+/// In-memory trajectory recorder that redacts every event before storage and serialization.
+pub struct TrajectoryRecorder {
+    priv config: TrajectoryConfig
+    priv session_label: str
+    priv session_id: str
+    priv start_mono_ms: u64
+    priv events: Vec<TrajectoryEvent>
+    priv dropped_events: u64
+    priv secrets_seen: Vec<std.Redacted<str>>
+}
+
+/// Creates a new recorder anchored at `start_mono_ms`.
+pub fn TrajectoryRecorder.new(
+    config: TrajectoryConfig,
+    session_label: str,
+    session_id: str,
+    start_mono_ms: u64
+) -> TrajectoryRecorder {
+    TrajectoryRecorder {
+        config: config
+        session_label: session_label.clone()
+        session_id: session_id.clone()
+        start_mono_ms: start_mono_ms
+        events: []
+        dropped_events: 0
+        secrets_seen: []
+    }
+}
+
+/// Creates a recorder configured from an active `SessionContext`.
+pub fn TrajectoryRecorder.from_session(
+    ctx: SessionContext,
+    start_mono_ms: u64,
+    max_events: u64
+) -> TrajectoryRecorder {
+    let rec = TrajectoryRecorder.new(
+        TrajectoryConfig.from_manifest(ctx.manifest, max_events)
+        ctx.session_label
+        ctx.session_id
+        start_mono_ms
+    )
+    for s in ctx.secrets { rec.secrets_seen.push(s.clone()) }
+    rec
+}
+
+pub fn TrajectoryRecorder.config(r: TrajectoryRecorder) -> TrajectoryConfig { r.config }
+
+pub fn TrajectoryRecorder.is_enabled(r: TrajectoryRecorder) -> bool { r.config.record_trajectory }
+
+pub fn TrajectoryRecorder.len(r: TrajectoryRecorder) -> u64 { r.events.len() }
+
+pub fn TrajectoryRecorder.dropped(r: TrajectoryRecorder) -> u64 { r.dropped_events }
+
+pub fn TrajectoryRecorder.events(r: TrajectoryRecorder) -> Vec<TrajectoryEvent> { r.events.clone() }
+
+priv fn TrajectoryRecorder.remember_all(mut r: TrajectoryRecorder, secrets: [str]) {
+    for s in secrets {
+        if s.is_empty() { continue }
+        let seen = false
+        for existing in r.secrets_seen { if existing.eq_str(s) { seen = true } }
+        if !seen { r.secrets_seen.push(std.Redacted.new(move s.clone())) }
+    }
+}
+
+priv fn TrajectoryRecorder.all_secrets(r: TrajectoryRecorder, extra: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in r.secrets_seen { out.push(s.expose().to_owned()) }
+    for s in extra { if !s.is_empty() && !out.contains(s) { out.push(s.clone()) } }
+    out
+}
+
+priv fn TrajectoryRecorder.push_event(mut r: TrajectoryRecorder, ev: TrajectoryEvent) -> Option<TrajectoryEvent> {
+    if !r.config.record_trajectory { return .None }
+    if r.events.len() >= r.config.max_events {
+        r.dropped_events += 1
+        return .None
+    }
+    r.events.push(ev.clone())
+    .Some(ev.clone())
+}
+
+/// Records a snapshot event after redacting window metadata, tree text, and every UI element.
+pub fn TrajectoryRecorder.record_snapshot(
+    mut r: TrajectoryRecorder,
+    now: Now,
+    snapshot: ViewSnapshot,
+    secrets: [str]
+) -> Option<TrajectoryEvent> {
+    if !r.config.record_trajectory { return .None }
+    r.remember_all(secrets)
+    let all = r.all_secrets(secrets)
+
+    let any_redacted = false
+    let (safe_title, title_changed) = redact_opt_str(snapshot.window_title, all)
+    if title_changed { any_redacted = true }
+
+    let elem_summaries: Vec<str> = []
+    for e in snapshot.elements {
+        let (safe_e, e_changed) = redact_element_for_trajectory(e, all)
+        if e_changed { any_redacted = true }
+        elem_summaries.push(element_line(safe_e))
+    }
+
+    let raw_summary = "snapshot window=${snapshot.window_id} rev=${snapshot.ui_tree_revision} title=${safe_title ?? ""} elements=[${std.text.join(elem_summaries, "; ")}]"
+    let safe_summary = redact_text(raw_summary, all)
+    if safe_summary != raw_summary { any_redacted = true }
+
+    let safe_label = redact_text(r.session_label, all)
+    if safe_label != r.session_label { any_redacted = true }
+
+    let sha: Option<str> = if r.config.record_images {
+        if snapshot.screenshot is .Some(cap) {
+            .Some(redact_text(cap.image_sha256, all))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let ev = TrajectoryEvent {
+        seq: r.events.len() + 1
+        monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
+        wall_timestamp_ms: now.wall_ms
+        session_label: safe_label
+        session_id: r.session_id.clone()
+        kind: .Snapshot
+        step_summary: safe_summary
+        image_sha256: sha
+        redacted: any_redacted
+    }
+    r.push_event(ev)
+}
+
+/// Records an action step and its honest outcome after masking secret fields and redacting text.
+pub fn TrajectoryRecorder.record_action(
+    mut r: TrajectoryRecorder,
+    now: Now,
+    step: ActionStep,
+    response: ActionResponse,
+    secrets: [str]
+) -> Option<TrajectoryEvent> {
+    if !r.config.record_trajectory { return .None }
+    r.remember_all(secrets)
+    if step.secret {
+        let extra: Vec<str> = []
+        if step.text is .Some(t) { extra.push(t.clone()) }
+        if step.value is .Some(v) { extra.push(v.clone()) }
+        r.remember_all(extra)
+    }
+    let all = r.all_secrets(secrets)
+    let (safe_step, step_redacted) = redact_step_for_trajectory(step, all)
+
+    let target_part = if safe_step.element_id is .Some(eid) {
+        " element=${eid}"
+    } else if safe_step.element_token is .Some(tok) {
+        " token=${redact_text(tok, all)}"
+    } else {
+        ""
+    }
+    let value_part = if safe_step.value is .Some(v) {
+        " value=${std.json.encode(v.clone())}"
+    } else if safe_step.text is .Some(t) {
+        " text=${std.json.encode(t.clone())}"
+    } else if safe_step.key is .Some(k) {
+        " key=${std.json.encode(k.clone())}"
+    } else {
+        ""
+    }
+    let warn_part = if !response.warnings.is_empty() {
+        let joined = std.text.join(response.warnings, "; ")
+        " warnings=${std.json.encode(redact_text(joined, all))}"
+    } else {
+        ""
+    }
+    let raw_summary = "action op=${action_op_name(safe_step.op)}$target_part$value_part outcome=${outcome_name(response.outcome)}$warn_part"
+    let safe_summary = redact_text(raw_summary, all)
+    let safe_label = redact_text(r.session_label, all)
+    let was_redacted = response.redacted || step_redacted || safe_summary != raw_summary
+        || safe_label != r.session_label
+
+    let ev = TrajectoryEvent {
+        seq: r.events.len() + 1
+        monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
+        wall_timestamp_ms: now.wall_ms
+        session_label: safe_label
+        session_id: r.session_id.clone()
+        kind: .Action
+        step_summary: safe_summary
+        op: .Some(safe_step.op)
+        outcome: .Some(response.outcome)
+        rung: .Some(response.rung_used)
+        refusal_code: response.refusal_code
+        redacted: was_redacted
+    }
+    r.push_event(ev)
+}
+
+/// Records a capture event. Image SHA-256 is included only when `record_images` is true; raw image
+/// bytes are never written into the trajectory.
+pub fn TrajectoryRecorder.record_capture(
+    mut r: TrajectoryRecorder,
+    now: Now,
+    capture: CaptureInfo,
+    secrets: [str]
+) -> Option<TrajectoryEvent> {
+    if !r.config.record_trajectory { return .None }
+    r.remember_all(secrets)
+    let all = r.all_secrets(secrets)
+
+    let raw_summary = "capture id=${capture.capture_id} ${capture.width}x${capture.height} ${image_mime_type_name(capture.mime_type)}"
+    let safe_summary = redact_text(raw_summary, all)
+    let safe_label = redact_text(r.session_label, all)
+    let sha: Option<str> = if r.config.record_images {
+        .Some(redact_text(capture.image_sha256, all))
+    } else {
+        .None
+    }
+
+    let was_redacted = safe_summary != raw_summary || safe_label != r.session_label
+    let ev = TrajectoryEvent {
+        seq: r.events.len() + 1
+        monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
+        wall_timestamp_ms: now.wall_ms
+        session_label: safe_label
+        session_id: r.session_id.clone()
+        kind: .Capture
+        step_summary: safe_summary
+        image_sha256: sha
+        redacted: was_redacted
+    }
+    r.push_event(ev)
+}
+
+/// Records a refusal event after redacting its explanation text.
+pub fn TrajectoryRecorder.record_refusal(
+    mut r: TrajectoryRecorder,
+    now: Now,
+    op: Option<ActionOp>,
+    rung: Option<Rung>,
+    code: RefusalCode,
+    reason: str,
+    secrets: [str]
+) -> Option<TrajectoryEvent> {
+    if !r.config.record_trajectory { return .None }
+    r.remember_all(secrets)
+    let all = r.all_secrets(secrets)
+
+    let safe_reason = redact_text(reason, all)
+    let raw_summary = "refusal code=${refusal_code_name(code)} reason=$safe_reason"
+    let safe_summary = redact_text(raw_summary, all)
+    let safe_label = redact_text(r.session_label, all)
+
+    let was_redacted = safe_reason != reason || safe_summary != raw_summary || safe_label != r.session_label
+    let ev = TrajectoryEvent {
+        seq: r.events.len() + 1
+        monotonic_offset_ms: now.mono_ms.saturating_sub(r.start_mono_ms)
+        wall_timestamp_ms: now.wall_ms
+        session_label: safe_label
+        session_id: r.session_id.clone()
+        kind: .Refusal
+        step_summary: safe_summary
+        op: op
+        outcome: .Some(.Refused)
+        rung: rung
+        refusal_code: .Some(code)
+        redacted: was_redacted
+    }
+    r.push_event(ev)
+}
+
+/// Encodes all recorded events as newline-delimited JSON wrapped in `RedactedJsonl`.
+/// Runs a final verification sweep over every serialized line and fails closed with
+/// `RefusalCode.RedactionFailed` if any registered secret substring could survive.
+pub fn TrajectoryRecorder.encode_jsonl(
+    r: TrajectoryRecorder,
+    secrets: [str]
+) -> Result<RedactedJsonl, RefusalCode> {
+    if !r.config.record_trajectory {
+        return .Ok(RedactedJsonl { content: "", event_count: 0, recording_enabled: false })
+    }
+    let all = r.all_secrets(secrets)
+    let out = std.bytes.Bytes.new()
+    for ev in r.events {
+        let encoded = std.json.encode(ev.clone())
+        let scrubbed = redact_text(encoded, all)
+        if contains_any_secret(scrubbed, all) { return .Err(.RedactionFailed) }
+        out.push_str(scrubbed)
+        out.push_byte('\n')
+    }
+    let text = match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => { return .Err(.RedactionFailed) }
+    }
+    if contains_any_secret(text, all) { return .Err(.RedactionFailed) }
+    .Ok(RedactedJsonl { content: text, event_count: r.events.len(), recording_enabled: true })
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic offline replay against FakeWorld / FakePlatform
+// ---------------------------------------------------------------------------
+
+/// One step to replay against a `FakeWorld`.
+@derive(Eq, Show)
+pub struct ReplayStep {
+    pub step: ActionStep
+    /// When true, takes a fresh snapshot before running the step.
+    pub refresh_snapshot: bool = true
+    /// Optional explicit view id (for replaying stale-view refusals).
+    pub override_view_id: Option<str> = .None
+    /// Mints a one-shot foreground grant and attaches it to the step before execution.
+    pub issue_foreground_grant: bool = false
+    /// Mints a one-shot destructive confirmation grant for this scope before execution.
+    pub issue_destructive_scope: Option<str> = .None
+}
+
+/// A self-contained deterministic replay case.
+@derive(Eq, Show)
+pub struct ReplayCase {
+    pub name: str
+    pub session_label: str
+    pub session_id: str
+    pub manifest: CapabilityManifest
+    pub initial_world: FakeWorld
+    pub target: TargetSelector
+    pub steps: Vec<ReplayStep>
+    pub recorded_events: Vec<TrajectoryEvent>
+    pub secrets: Vec<str> = []
+}
+
+/// Structured difference reported when a replayed event diverges from the recorded trajectory.
+@derive(Eq, Show, std.Json)
+pub struct ReplayDiff {
+    pub event_index: u64
+    pub field: str
+    pub expected: str
+    pub actual: str
+}
+
+/// Outcome of replaying a `ReplayCase`.
+@derive(Eq, Show)
+pub struct ReplayReport {
+    pub case_name: str
+    pub events_replayed: u64
+    pub passed: bool
+    pub diffs: Vec<ReplayDiff>
+    pub replayed_events: Vec<TrajectoryEvent>
+}
+
+priv fn opt_outcome_label(o: Option<OutcomeStatus>) -> str {
+    if o is .Some(v) { outcome_name(v) } else { "none" }
+}
+
+priv fn opt_rung_label(r: Option<Rung>) -> str {
+    if r is .Some(v) { rung_name(v) } else { "none" }
+}
+
+priv fn opt_refusal_label(c: Option<RefusalCode>) -> str {
+    if c is .Some(v) { refusal_code_name(v) } else { "none" }
+}
+
+priv fn bool_label(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn replay_hash_key() -> std.crypto.SipKey {
+    let fixed: [u8; 16] = b"replay-core-seed"
+    std.crypto.SipKey.from_bytes(fixed)
+}
+
+/// Replays `case.steps` deterministically against `case.initial_world` using `FakePlatform` and
+/// verifies parity (`outcome`, `rung_used`, `refusal_code`, and `redacted`) against the recorded
+/// action and refusal events in `case.recorded_events`.
+pub fn replay_trajectory(case: ReplayCase) -> ReplayReport {
+    let expected: Vec<TrajectoryEvent> = []
+    for ev in case.recorded_events {
+        if ev.kind == .Action || ev.kind == .Refusal { expected.push(ev.clone()) }
+    }
+
+    let replayed: Vec<TrajectoryEvent> = provide {
+        FakeDesktop.Memory(case.initial_world.clone()), FakePlatform
+    } {
+        let reg = TokenRegistry.new(replay_hash_key())
+        let start = Ticker.now()
+        let ctx = SessionContext {
+            session_label: case.session_label.clone()
+            session_id: case.session_id.clone()
+            manifest: case.manifest.clone()
+            last_activity_mono_ms: start.mono_ms
+        }
+        for s in case.secrets { ctx.remember_secret(s) }
+        let rec = TrajectoryRecorder.new(
+            TrajectoryConfig { record_trajectory: true, record_images: false, max_events: DEFAULT_MAX_TRAJECTORY_EVENTS }
+            case.session_label
+            case.session_id
+            start.mono_ms
+        )
+        let last_view_id: Option<str> = .None
+        for item in case.steps {
+            let view_id: Option<str> = if item.override_view_id.is_some() {
+                item.override_view_id.clone()
+            } else if item.refresh_snapshot {
+                match take_snapshot(mut reg, ctx, case.target, SnapshotOptions {}) {
+                    .Ok(snap) => .Some(snap.view_id.clone()),
+                    .Err(_) => .None,
+                }
+            } else {
+                last_view_id.clone()
+            }
+
+            let step = item.step.clone()
+            let now = Ticker.now()
+            if item.issue_foreground_grant {
+                let gid = reg.issue_grant(
+                    ctx.session_id, .Foreground, "", true, now.wall_ms.saturating_add(30_000)
+                )
+                step.foreground_grant_id = .Some(gid)
+            }
+            if item.issue_destructive_scope is .Some(scope) {
+                let cid = reg.issue_grant(
+                    ctx.session_id, .Destructive, scope, true, now.wall_ms.saturating_add(30_000)
+                )
+                step.confirm_token = .Some(cid)
+            }
+
+            let resp = execute_step(mut reg, mut ctx, view_id, step)
+            if resp.new_view_id.is_some() { last_view_id = resp.new_view_id.clone() }
+            let _ = rec.record_action(Ticker.now(), step, resp, session_secrets(ctx))
+        }
+        rec.events()
+    }
+
+    let diffs: Vec<ReplayDiff> = []
+    if expected.len() != replayed.len() {
+        diffs.push(ReplayDiff {
+            event_index: 0
+            field: "event_count"
+            expected: "${expected.len()}"
+            actual: "${replayed.len()}"
+        })
+    }
+    let count = std.num.min(expected.len(), replayed.len())
+    for i in 0..count {
+        let exp = expected[i].clone()
+        let act = replayed[i].clone()
+        if exp.outcome != act.outcome {
+            diffs.push(ReplayDiff {
+                event_index: i
+                field: "outcome"
+                expected: opt_outcome_label(exp.outcome)
+                actual: opt_outcome_label(act.outcome)
+            })
+        }
+        if exp.rung != act.rung {
+            diffs.push(ReplayDiff {
+                event_index: i
+                field: "rung_used"
+                expected: opt_rung_label(exp.rung)
+                actual: opt_rung_label(act.rung)
+            })
+        }
+        if exp.refusal_code != act.refusal_code {
+            diffs.push(ReplayDiff {
+                event_index: i
+                field: "refusal_code"
+                expected: opt_refusal_label(exp.refusal_code)
+                actual: opt_refusal_label(act.refusal_code)
+            })
+        }
+        if exp.redacted != act.redacted {
+            diffs.push(ReplayDiff {
+                event_index: i
+                field: "redacted"
+                expected: bool_label(exp.redacted)
+                actual: bool_label(act.redacted)
+            })
+        }
+    }
+
+    ReplayReport {
+        case_name: case.name.clone()
+        events_replayed: replayed.len()
+        passed: diffs.is_empty()
+        diffs: diffs
+        replayed_events: replayed
+    }
+}

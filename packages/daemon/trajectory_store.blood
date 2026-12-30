@@ -1,0 +1,95 @@
+namespace dracua.daemon
+
+// Opt-in trajectory persistence. The writer accepts ONLY `dracua.core.RedactedJsonl`, so raw
+// unredacted text cannot cross this API to disk. When recording is disabled (`record_trajectory`
+// is false), `write_redacted_trajectory` touches nothing on the filesystem.
+
+/// Summary returned by `write_redacted_trajectory`.
+@derive(Eq, Show)
+pub struct TrajectoryWriteResult {
+    pub written: bool
+    pub path: str
+    pub bytes_written: u64
+    pub events_written: u64
+}
+
+/// Errors returned by trajectory file persistence.
+@derive(Eq, Show)
+pub enum TrajectoryStoreError {
+    InvalidPath { path: str }
+    Io { error: std.sys.IoError }
+    Malformed { detail: str }
+}
+
+priv fn trajectory_parent_dir(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    let .Some(idx) = last_slash else { return "" }
+    if idx == 0 { return "/" }
+    let head: view str = path[0..idx]
+    head.to_owned()
+}
+
+/// Writes a pre-redacted trajectory payload to `path`.
+///
+/// Accepts ONLY `dracua.core.RedactedJsonl` so unredacted strings cannot reach disk via this API.
+/// When `trajectory.is_enabled()` is false (`record_trajectory == false`), writes nothing and
+/// creates no directories.
+pub fn write_redacted_trajectory(
+    path: str,
+    trajectory: dracua.core.RedactedJsonl
+) -> Result<TrajectoryWriteResult, TrajectoryStoreError> needs { std.sys.Fs } {
+    if !trajectory.is_enabled() {
+        return .Ok(TrajectoryWriteResult {
+            written: false
+            path: path.clone()
+            bytes_written: 0
+            events_written: 0
+        })
+    }
+    if path.trim().is_empty() {
+        return .Err(.InvalidPath { path: path.clone() })
+    }
+    let dir = trajectory_parent_dir(path)
+    if !dir.is_empty() && dir != "/" {
+        if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+            return .Err(.Io { error: e })
+        }
+    }
+    let bytes = trajectory.as_bytes()
+    let byte_count = bytes.len()
+    if (try std.sys.Fs.write(path, bytes)) is .Err(e) {
+        return .Err(.Io { error: e })
+    }
+    .Ok(TrajectoryWriteResult {
+        written: true
+        path: path.clone()
+        bytes_written: byte_count
+        events_written: trajectory.event_count()
+    })
+}
+
+/// Loads and decodes a redacted JSONL trajectory file from `path`.
+pub fn load_redacted_trajectory(
+    path: str
+) -> Result<Vec<dracua.core.TrajectoryEvent>, TrajectoryStoreError> needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return .Err(.InvalidPath { path: path.clone() })
+    }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.Io { error: e }) }
+    }
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes.view_of())
+    let raw = match try buf.to_str() {
+        .Ok(text) => text,
+        .Err(_) => { return .Err(.Malformed { detail: "invalid UTF-8 trajectory text in $path" }) }
+    }
+    match dracua.core.decode_trajectory_jsonl(raw) {
+        .Ok(events) => .Ok(events),
+        .Err(_) => .Err(.Malformed { detail: "invalid trajectory JSONL in $path" }),
+    }
+}

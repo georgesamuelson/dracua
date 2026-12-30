@@ -1,0 +1,110 @@
+namespace dracua.cabi
+
+test "abi and protocol versions match core" {
+    assert dracua_abi_version() == ABI_VERSION
+    assert dracua_protocol_version() == PROTOCOL_VERSION
+    assert PROTOCOL_VERSION == dracua.core.PROTOCOL.to_i32()
+}
+
+test "version copy reports needed length and fills caller buffer" {
+    let empty: Vec<u8> = []
+    let needed: u64 = 0
+    assert dracua_version_copy(mut empty, mut needed) == STATUS_ERR_BUFFER_TOO_SMALL
+    assert needed == CONTRACT_VERSION.len()
+
+    let buf: Vec<u8> = []
+    for _ in 0..needed { buf.push(0u8) }
+    let written: u64 = 0
+    assert dracua_version_copy(mut buf, mut written) == STATUS_OK
+    assert written == needed
+    assert std.slice.eq(buf.view_of(), std.bytes.of_str(CONTRACT_VERSION).view_of())
+}
+
+test "outcome exit codes match contract" {
+    assert outcome_exit_code_impl(std.bytes.of_str("confirmed").view_of()) == 0
+    assert outcome_exit_code_impl(std.bytes.of_str("refused").view_of()) == 2
+    assert outcome_exit_code_impl(std.bytes.of_str("partial").view_of()) == 3
+    assert outcome_exit_code_impl(std.bytes.of_str("unverifiable").view_of()) == 4
+    assert outcome_exit_code_impl(std.bytes.of_str("suspected_noop").view_of()) == 5
+    assert outcome_exit_code_impl(std.bytes.of_str("unknown_outcome").view_of()) == STATUS_ERR_INVALID_ARG
+}
+
+test "evaluate_policy_json refuses background_only foreground violation and allows safe Rung 1" {
+    let bg_req = PolicyEvalInput {
+        manifest: dracua.core.fake_manifest("qa")
+        app_bundle_id: "com.apple.TextEdit"
+        op: .FocusWindow
+        rung: .Some(.ForegroundHid)
+        now_ms: 1_798_560_000_000
+    }
+    let .Ok(refused_json) = evaluate_policy_json_impl(std.bytes.of_str(std.json.encode(bg_req)).view_of()) else {
+        fail std.NotFound {}
+    }
+    let refused: PolicyEvalOutput = std.json.decode(refused_json)?
+    assert !refused.allowed
+    assert refused.refusal_code == .Some(.BackgroundOnlyViolation)
+
+    let ok_req = PolicyEvalInput {
+        manifest: dracua.core.fake_manifest("qa")
+        app_bundle_id: "com.apple.TextEdit"
+        op: .AxPress
+        rung: .Some(.Accessibility)
+        now_ms: 1_798_560_000_000
+    }
+    let .Ok(ok_json) = evaluate_policy_json_impl(std.bytes.of_str(std.json.encode(ok_req)).view_of()) else {
+        fail std.NotFound {}
+    }
+    let ok: PolicyEvalOutput = std.json.decode(ok_json)?
+    assert ok.allowed
+    assert ok.refusal_code.is_none()
+
+    assert evaluate_policy_json_impl(std.bytes.of_str("{bad json").view_of()) == .Err(STATUS_ERR_INVALID_JSON)
+}
+
+test "redact_json hides registered secrets and credential shapes" {
+    let req = RedactInput {
+        text: "Typed maple leaf into login"
+        secrets: ["maple leaf"]
+        redact_shapes: true
+    }
+    let .Ok(out_json) = redact_json_impl(std.bytes.of_str(std.json.encode(req)).view_of()) else {
+        fail std.NotFound {}
+    }
+    let out: RedactOutput = std.json.decode(out_json)?
+    assert out.changed
+    assert !out.redacted_text.contains("maple leaf")
+    assert out.redacted_text.contains(dracua.core.REDACTED)
+}
+
+test "validate_response_json enforces contract outcome invariants" {
+    let valid_resp = dracua.core.make_confirmed(
+        dracua.core.ResponseBase { session_label: "qa", session_id: "s1", rung_used: .Accessibility }
+        dracua.core.Evidence { kind: .AxDiff, trustworthy: true, changed: true }
+        .None
+        .Some("v1.s1.1.4821")
+    )?
+    let .Ok(ok_pair) = validate_response_json_impl(std.bytes.of_str(std.json.encode(valid_resp)).view_of()) else {
+        fail std.NotFound {}
+    }
+    assert ok_pair.0 == STATUS_OK
+    let ok_out: ValidateResponseOutput = std.json.decode(ok_pair.1)?
+    assert ok_out.valid
+    assert ok_out.exit_code == .Some(0u8)
+
+    // Confirmed with changed == false violates contract outcome rules.
+    let bad_resp = dracua.core.ActionResponse {
+        session_label: "qa"
+        session_id: "s1"
+        outcome: .Confirmed
+        rung_used: .Accessibility
+        duration_ms: 1
+        evidence: dracua.core.Evidence { kind: .AxDiff, trustworthy: true, changed: false }
+    }
+    let .Ok(bad_pair) = validate_response_json_impl(std.bytes.of_str(std.json.encode(bad_resp)).view_of()) else {
+        fail std.NotFound {}
+    }
+    assert bad_pair.0 == STATUS_ERR_CONTRACT_VIOLATION
+    let bad_out: ValidateResponseOutput = std.json.decode(bad_pair.1)?
+    assert !bad_out.valid
+    assert bad_out.error.is_some()
+}

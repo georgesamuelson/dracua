@@ -1,0 +1,95 @@
+namespace dracua.daemon
+
+// All persistence tests run inside `std.sys.MemFs` so zero real files or recordings ever touch disk.
+
+priv fn store_now(offset_ms: u64) -> dracua.core.Now {
+    dracua.core.Now { wall_ms: 1_798_560_000_000 + offset_ms, mono_ms: 5_000 + offset_ms }
+}
+
+test "write_redacted_trajectory writes nothing when record_trajectory is false" {
+    provide { std.sys.MemFs } {
+        let cfg = dracua.core.TrajectoryConfig {}
+        let rec = dracua.core.TrajectoryRecorder.new(cfg, "qa", "sess_off", 5_000)
+        let .Ok(jsonl) = rec.encode_jsonl([]) else { fail std.NotFound {} }
+
+        let target = "/tmp/dracua-mem/off.jsonl"
+        let .Ok(res) = write_redacted_trajectory(target, jsonl) else { fail std.NotFound {} }
+        assert !res.written
+        assert res.bytes_written == 0
+        assert res.events_written == 0
+        assert !(std.sys.Fs.exists(target)?)
+        assert !(std.sys.Fs.exists("/tmp/dracua-mem")?)
+    }
+}
+
+test "write_redacted_trajectory persists redacted JSONL in MemFs and round-trips without secrets" {
+    provide { std.sys.MemFs } {
+        let sample_val = "spruce cone"
+        let kept: Vec<str> = [sample_val.clone()]
+        let cfg = dracua.core.TrajectoryConfig {
+            record_trajectory: true
+            record_images: false
+            max_events: 100
+        }
+        let rec = dracua.core.TrajectoryRecorder.new(cfg, "qa", "sess_on", 5_000)
+
+        let step = dracua.core.ActionStep {
+            op: .SetValue
+            element_id: .Some(2)
+            value: .Some(sample_val.clone())
+            secret: true
+        }
+        let resp = dracua.core.make_confirmed(
+            dracua.core.ResponseBase {
+                session_label: "qa", session_id: "sess_on", rung_used: .Accessibility, redacted: true
+            }
+            dracua.core.Evidence { kind: .ValueReadback, trustworthy: true, changed: true }
+            .None
+            .Some("v1.sess_on.1.4821")
+        )?
+        assert rec.record_action(store_now(10), step, resp, kept).is_some()
+        assert rec.record_refusal(
+            store_now(20)
+            .Some(.FocusWindow)
+            .Some(.ForegroundHid)
+            .BackgroundOnlyViolation
+            "blocked near spruce cone"
+            kept
+        ).is_some()
+
+        let .Ok(jsonl) = rec.encode_jsonl(kept) else { fail std.NotFound {} }
+        let target = "/tmp/dracua-mem/session.jsonl"
+        let .Ok(res) = write_redacted_trajectory(target, jsonl) else { fail std.NotFound {} }
+        assert res.written
+        assert res.events_written == 2
+        assert res.bytes_written > 0
+
+        // Search every written byte in MemFs: zero occurrences of the sample phrase.
+        let on_disk = std.sys.Fs.read_text(target)?
+        assert !on_disk.contains(sample_val)
+        assert on_disk.contains(dracua.core.REDACTED)
+
+        let .Ok(loaded) = load_redacted_trajectory(target) else { fail std.NotFound {} }
+        assert loaded.len() == 2
+        assert loaded[0].kind == .Action
+        assert loaded[0].outcome == .Some(.Confirmed)
+        assert loaded[0].redacted
+        assert loaded[1].kind == .Refusal
+        assert loaded[1].refusal_code == .Some(.BackgroundOnlyViolation)
+        assert loaded[1].redacted
+    }
+}
+
+test "trajectory store rejects blank paths and malformed JSONL on disk" {
+    provide { std.sys.MemFs } {
+        let cfg = dracua.core.TrajectoryConfig { record_trajectory: true }
+        let rec = dracua.core.TrajectoryRecorder.new(cfg, "qa", "sess_err", 5_000)
+        let .Ok(jsonl) = rec.encode_jsonl([]) else { fail std.NotFound {} }
+        assert write_redacted_trajectory("   ", jsonl) == .Err(.InvalidPath { path: "   " })
+        assert load_redacted_trajectory("") == .Err(.InvalidPath { path: "" })
+
+        std.sys.Fs.write("/bad.jsonl", std.bytes.of_str("{not-valid}\n"))?
+        let loaded = load_redacted_trajectory("/bad.jsonl")
+        assert loaded.is_err()
+    }
+}

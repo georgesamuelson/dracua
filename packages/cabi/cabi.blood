@@ -1,0 +1,246 @@
+namespace dracua.cabi
+
+// Exported versioned pure-C11 host-embedding ABI for dracua.
+// Every exported function uses caller-owned buffers (`(ptr, size_t)` + `uint64_t *out_len`) so
+// ownership is 100% leak-free with zero heap allocations crossing the C boundary and zero `std.Unsafe`.
+
+/// Exported C ABI version. Must match `DRACUA_ABI_VERSION` in `include/dracua_abi.h`.
+pub const ABI_VERSION: i32 = 1
+
+/// Contract protocol version. Must match `DRACUA_PROTOCOL_VERSION` in `include/dracua_abi.h` and
+/// `dracua.core.PROTOCOL`.
+pub const PROTOCOL_VERSION: i32 = 1
+
+/// Contract version string copied by `dracua_version_copy`.
+pub const CONTRACT_VERSION: str = "0.2.0-draft"
+
+pub const STATUS_OK: i32 = 0
+pub const STATUS_ERR_INVALID_ARG: i32 = -1
+pub const STATUS_ERR_BUFFER_TOO_SMALL: i32 = -2
+pub const STATUS_ERR_INVALID_JSON: i32 = -3
+pub const STATUS_ERR_CONTRACT_VIOLATION: i32 = -4
+
+/// JSON input for `dracua_evaluate_policy_json`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PolicyEvalInput {
+    pub manifest: dracua.core.CapabilityManifest
+    pub app_bundle_id: str
+    pub op: dracua.core.ActionOp
+    @std.Json(omit_empty) pub rung: Option<dracua.core.Rung> = .None
+    pub step_count: u64 = 1
+    pub session_id: str = "cabi_session"
+    pub idle_ms: u64 = 0
+    pub actions_last_minute: u64 = 0
+    pub now_ms: u64 = 0
+    pub destructive: bool = false
+    pub destructive_scope: str = ""
+    pub existing_profile: bool = false
+}
+
+/// JSON output for `dracua_evaluate_policy_json`.
+@derive(Eq, Show, std.Json)
+pub struct PolicyEvalOutput {
+    pub allowed: bool
+    @std.Json(omit_empty) pub refusal_code: Option<dracua.core.RefusalCode> = .None
+    @std.Json(omit_empty) pub manifest_problem: Option<str> = .None
+}
+
+/// JSON input for `dracua_redact_json`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RedactInput {
+    pub text: str
+    pub secrets: Vec<str> = []
+    pub redact_shapes: bool = true
+}
+
+/// JSON output for `dracua_redact_json`.
+@derive(Eq, Show, std.Json)
+pub struct RedactOutput {
+    pub redacted_text: str
+    pub changed: bool
+}
+
+/// JSON output for `dracua_validate_response_json`.
+@derive(Eq, Show, std.Json)
+pub struct ValidateResponseOutput {
+    pub valid: bool
+    @std.Json(omit_empty) pub exit_code: Option<u8> = .None
+    @std.Json(omit_empty) pub error: Option<str> = .None
+}
+
+priv fn bytes_to_str(input: [u8]) -> Option<str> {
+    let buf = std.bytes.Bytes.with_capacity(input.len())
+    buf.push_bytes(input)
+    match try buf.to_str() {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn copy_out(text: str, mut out_buf: [u8], mut out_len: u64) -> i32 {
+    let raw = std.bytes.of_str(text)
+    out_len = raw.len()
+    if out_buf.len() < raw.len() {
+        return STATUS_ERR_BUFFER_TOO_SMALL
+    }
+    let _ = std.slice.copy_bytes(mut out_buf, raw.view_of())
+    STATUS_OK
+}
+
+/// Plain Blood implementation of outcome exit-code mapping.
+pub fn outcome_exit_code_impl(outcome_utf8: [u8]) -> i32 {
+    let .Some(name) = bytes_to_str(outcome_utf8) else { return STATUS_ERR_INVALID_ARG }
+    let status: Option<dracua.core.OutcomeStatus> = match name {
+        "confirmed" => .Some(.Confirmed),
+        "refused" => .Some(.Refused),
+        "partial" => .Some(.Partial),
+        "unverifiable" => .Some(.Unverifiable),
+        "suspected_noop" => .Some(.SuspectedNoop),
+        _ => .None,
+    }
+    let .Some(o) = status else { return STATUS_ERR_INVALID_ARG }
+    dracua.core.outcome_exit_code(o).to_i32()
+}
+
+/// Plain Blood implementation of JSON policy evaluation.
+pub fn evaluate_policy_json_impl(req_json: [u8]) -> Result<str, i32> {
+    let .Some(text) = bytes_to_str(req_json) else { return .Err(STATUS_ERR_INVALID_JSON) }
+    let input = match try std.json.decode<PolicyEvalInput>(text) {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(STATUS_ERR_INVALID_JSON) }
+    }
+    if dracua.core.manifest_problem(input.manifest) is .Some(field) {
+        return .Ok(std.json.encode(PolicyEvalOutput {
+            allowed: false
+            manifest_problem: .Some(field.clone())
+        }))
+    }
+    let req = dracua.core.PolicyRequest {
+        app_bundle_id: input.app_bundle_id.clone()
+        op: input.op
+        rung: input.rung
+        step_count: input.step_count
+        destructive: input.destructive
+        destructive_scope: input.destructive_scope.clone()
+        existing_profile: input.existing_profile
+    }
+    let usage = dracua.core.SessionUsage {
+        session_id: input.session_id.clone()
+        idle_ms: input.idle_ms
+        actions_last_minute: input.actions_last_minute
+    }
+    let out = match dracua.core.evaluate_policy(input.manifest, req, usage, input.now_ms) {
+        .Ok(()) => PolicyEvalOutput { allowed: true },
+        .Err(code) => PolicyEvalOutput { allowed: false, refusal_code: .Some(code) },
+    }
+    .Ok(std.json.encode(out))
+}
+
+/// Plain Blood implementation of JSON secret redaction.
+pub fn redact_json_impl(req_json: [u8]) -> Result<str, i32> {
+    let .Some(text) = bytes_to_str(req_json) else { return .Err(STATUS_ERR_INVALID_JSON) }
+    let input = match try std.json.decode<RedactInput>(text) {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(STATUS_ERR_INVALID_JSON) }
+    }
+    let cleaned = if input.redact_shapes {
+        dracua.core.redact_text(input.text, input.secrets)
+    } else {
+        dracua.core.redact_registered(input.text, input.secrets)
+    }
+    let changed = cleaned != input.text
+    .Ok(std.json.encode(RedactOutput { redacted_text: cleaned, changed: changed }))
+}
+
+/// Plain Blood implementation of `ActionResponse` contract validation.
+/// Returns `(status, json_payload)` where `status` is `STATUS_OK` or `STATUS_ERR_CONTRACT_VIOLATION`.
+pub fn validate_response_json_impl(resp_json: [u8]) -> Result<(i32, str), i32> {
+    let .Some(text) = bytes_to_str(resp_json) else { return .Err(STATUS_ERR_INVALID_JSON) }
+    let resp = match try std.json.decode<dracua.core.ActionResponse>(text) {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(STATUS_ERR_INVALID_JSON) }
+    }
+    match try dracua.core.check_response(resp) {
+        .Ok(()) => {
+            let code = dracua.core.outcome_exit_code(resp.outcome)
+            let payload = std.json.encode(ValidateResponseOutput { valid: true, exit_code: .Some(code) })
+            .Ok((STATUS_OK, payload))
+        }
+        .Err(rule) => {
+            let payload = std.json.encode(ValidateResponseOutput { valid: false, error: .Some(rule.rule.clone()) })
+            .Ok((STATUS_ERR_CONTRACT_VIOLATION, payload))
+        }
+    }
+}
+
+/// Returns `DRACUA_ABI_VERSION` (`1`).
+@export("dracua_abi_version")
+pub fn dracua_abi_version() -> i32 {
+    ABI_VERSION
+}
+
+/// Returns `DRACUA_PROTOCOL_VERSION` (`1`).
+@export("dracua_protocol_version")
+pub fn dracua_protocol_version() -> i32 {
+    dracua.core.PROTOCOL.to_i32()
+}
+
+/// Copies the UTF-8 contract version string into caller-owned `out_buf` and writes its byte length
+/// to `*out_len`. Pass `(NULL, 0)` for a size query.
+@export("dracua_version_copy")
+pub fn dracua_version_copy(mut out_buf: [u8], mut out_len: u64) -> i32 {
+    copy_out(CONTRACT_VERSION, mut out_buf, mut out_len)
+}
+
+/// Maps a contract outcome string (`confirmed`, `refused`, `partial`, `unverifiable`, or
+/// `suspected_noop`) to its CLI exit code, or returns `DRACUA_ERR_INVALID_ARG`.
+@export("dracua_outcome_exit_code")
+pub fn dracua_outcome_exit_code(outcome_utf8: [u8]) -> i32 {
+    outcome_exit_code_impl(outcome_utf8)
+}
+
+/// Evaluates session policy for a JSON `PolicyEvalInput` payload and writes a JSON
+/// `PolicyEvalOutput` into `out_buf`.
+@export("dracua_evaluate_policy_json")
+pub fn dracua_evaluate_policy_json(req_json: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 {
+    match evaluate_policy_json_impl(req_json) {
+        .Ok(payload) => copy_out(payload, mut out_buf, mut out_len),
+        .Err(status) => {
+            out_len = 0
+            status
+        }
+    }
+}
+
+/// Redacts registered secrets and credential shapes from a JSON `RedactInput` payload and writes
+/// a JSON `RedactOutput` into `out_buf`.
+@export("dracua_redact_json")
+pub fn dracua_redact_json(req_json: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 {
+    match redact_json_impl(req_json) {
+        .Ok(payload) => copy_out(payload, mut out_buf, mut out_len),
+        .Err(status) => {
+            out_len = 0
+            status
+        }
+    }
+}
+
+/// Validates a JSON `ActionResponse` against contract outcome rules and writes a JSON
+/// `ValidateResponseOutput` into `out_buf`. Returns `DRACUA_OK` if valid,
+/// `DRACUA_ERR_CONTRACT_VIOLATION` if invalid, `DRACUA_ERR_BUFFER_TOO_SMALL` if `out_buf` is too
+/// small, or `DRACUA_ERR_INVALID_JSON` if JSON parsing fails.
+@export("dracua_validate_response_json")
+pub fn dracua_validate_response_json(resp_json: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 {
+    match validate_response_json_impl(resp_json) {
+        .Ok(pair) => {
+            let copy_status = copy_out(pair.1, mut out_buf, mut out_len)
+            if copy_status != STATUS_OK { copy_status } else { pair.0 }
+        }
+        .Err(status) => {
+            out_len = 0
+            status
+        }
+    }
+}
