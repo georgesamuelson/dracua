@@ -951,6 +951,133 @@ code {
   font-size: 0.94rem;
 }
 
+/* Live Stopwatch Benchmarks */
+.bench-stats {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 1.15rem;
+}
+
+.bench-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+  padding: 0.85rem 0.9rem;
+  border: 1px solid var(--ivory-faint);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+}
+
+.bench-stat-crimson {
+  border-color: var(--crimson-line);
+  background-image: linear-gradient(135deg, rgba(212, 8, 40, 0.14), transparent 62%);
+}
+
+.bench-stat-label {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--ivory-dim);
+}
+
+.bench-stat-val {
+  font-family: var(--font-display);
+  font-size: 1.7rem;
+  line-height: 1.05;
+  letter-spacing: 0.03em;
+  color: var(--ivory);
+}
+
+.bench-stat-crimson .bench-stat-val {
+  color: var(--crimson-lit);
+}
+
+.bench-stat-sub {
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  line-height: 1.4;
+  color: var(--ivory-soft);
+}
+
+.bench-table-wrap {
+  border: 1px solid var(--ivory-faint);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-panel);
+  overflow-x: auto;
+  max-width: 100%;
+  margin-bottom: 0.85rem;
+}
+
+.bench-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+  line-height: 1.48;
+  color: var(--ivory-soft);
+}
+
+.bench-table th,
+.bench-table td {
+  padding: 0.62rem 0.8rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--ivory-faint);
+}
+
+.bench-table thead th {
+  background-color: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ivory);
+}
+
+.bench-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.bench-table tbody tr:hover {
+  background-color: rgba(244, 233, 212, 0.03);
+}
+
+.bench-table td:first-child {
+  width: 28%;
+  font-weight: 600;
+  color: var(--ivory);
+}
+
+.bench-table td:last-child {
+  width: 22%;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ivory-dim);
+}
+
+.bench-table strong {
+  color: var(--ivory);
+}
+
+.bench-footnote {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+  margin: 0;
+  padding: 0.48rem 0.72rem;
+  border-left: 2px solid var(--crimson-line);
+  background-color: rgba(17, 15, 19, 0.65);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  line-height: 1.48;
+  color: var(--ivory-dim);
+}
+
 /* Capability Boundary Flow Rail */
 .flow-rail {
   display: flex;
@@ -1237,6 +1364,10 @@ code {
   .pkg-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
+  .bench-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 720px) {
@@ -1355,6 +1486,16 @@ code {
 
   .pkg-grid {
     grid-template-columns: 1fr;
+  }
+
+  .bench-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bench-table th,
+  .bench-table td {
+    padding: 0.5rem 0.6rem;
+    font-size: 0.76rem;
   }
 
   .wire-token-pill {

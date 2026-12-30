@@ -22,7 +22,7 @@
 > - Honest outcomes (`confirmed`, `refused`, `partial`, `unverifiable`, and `suspected_noop`) backed by fresh
 >   reads instead of echoed values
 > - 3 compact MCP tools under 18 KB and a pure C11 embedding ABI
-> - 398 Tier 1 deterministic tests, 16 blocking gate rows, and zero third-party dependencies (live OS app
+> - 423 Tier 1 deterministic tests, 17 blocking gate rows, and zero third-party dependencies (live OS app
 >   runs still pending Tier 2)
 >
 > Interactive 3D playground: https://georgesamuelson.github.io/dracua/
@@ -88,7 +88,7 @@ In this walkthrough:
 0:40 Text-first snapshots, single-use view tokens, and background accessibility actions
 1:15 Isolated Chrome DevTools (Rung 3 CDP) with in-memory secret redaction
 1:50 Interactive 3D 4-rung ladder site (simulated from static contract fixtures)
-2:25 Single blocking gate (16 rows, zero third-party packages)
+2:25 Single blocking gate (17 rows, zero third-party packages)
 
 Links:
 Interactive 3D showcase: https://georgesamuelson.github.io/dracua/
@@ -133,8 +133,8 @@ Phase 3 workspace foundation for `dracua`, written in Blood `0.0.26` under the M
 
 - **8 Blood packages:** `dracua.core` (`caps: []`), `dracua.daemon`, `dracua.mcp`, `dracua.cli`,
   `dracua.cabi`, `dracua.macos`, `dracua.windows`, and `dracua.linux`.
-- **Contract & MCP:** `contract/schema.json` `0.2.0-draft` (protocol `1`, `50` `$defs`, `16` valid and `18`
-  invalid fixtures), plus `3` compact stdio MCP tools (`apps`, `browser`, and `computer`) at `15,493` bytes
+- **Contract & MCP:** `contract/schema.json` `0.2.0-draft` (protocol `1`, `50` `$defs`, `18` valid and `20`
+  invalid fixtures), plus `3` compact stdio MCP tools (`apps`, `browser`, and `computer`) at `15,571` bytes
   under the `18 KB` `tools/list` budget.
 - **Daemon & isolation:** concurrent `std.sys.Poll` local Unix-socket (`0600`) daemon with inode-verified
   `flock` lockfile, isolated Chrome CDP lifecycle, in-memory redacted JSONL trajectories with offline
@@ -143,7 +143,7 @@ Phase 3 workspace foundation for `dracua`, written in Blood `0.0.26` under the M
   (`12` symbols, `167` C11 checks + `113` C++17 worker checks), Linux ABI `v1` (`14` symbols, `142` C11
   checks + `145` POSIX mock checks), and `include/dracua_abi.h` C embedding ABI `v1` (`7` symbols, staticlib
   and cdylib smoke verified).
-- **Single gate:** `398` Tier 1 Blood tests, `16` blocking gate rows (`FAILS: 0`), and `77` selftest cases
+- **Single gate:** `423` Tier 1 Blood tests, `17` blocking gate rows (`FAILS: 0`), and `85` selftest cases
   (`0` wrong).
 
 ### Honest verification limits

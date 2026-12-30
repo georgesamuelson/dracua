@@ -69,7 +69,7 @@
   <g transform="translate(56, 54)">
     <!-- Eyebrow telemetry line -->
     <text x="0" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="2.4" fill="#E0263F">// WRITTEN IN BLOOD 0.0.26</text>
-    <text x="244" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="2" fill="#D2B66F">· PROTOCOL 1 · MIT</text>
+    <text x="286" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="2" fill="#D2B66F">· PROTOCOL 1 · MIT</text>
 
     <!-- Unified Dracua obsidian squircle, crimson crescent, twin fangs, and nested warm-ivory diamond -->
     <g transform="translate(0, 42)">

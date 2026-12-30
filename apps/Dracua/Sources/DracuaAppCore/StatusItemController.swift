@@ -98,13 +98,13 @@ public enum BadgeState: Equatable, Sendable {
             case .idle:
                 break
             case .active:
-                // Upper-right filled active indicator dot with clear halo separation.
+                // Upper-right filled active indicator dot with clear halo wide enough to knock out the right crescent tip cleanly.
                 ctx.setBlendMode(.clear)
-                ctx.addEllipse(in: CGRect(x: 11.7, y: 11.7, width: 5.8, height: 5.8))
+                ctx.addEllipse(in: CGRect(x: 10.8, y: 11.3, width: 6.8, height: 6.8))
                 ctx.fillPath()
                 ctx.setBlendMode(.normal)
                 ctx.setFillColor(ink)
-                ctx.addEllipse(in: CGRect(x: 12.6, y: 12.6, width: 4.0, height: 4.0))
+                ctx.addEllipse(in: CGRect(x: 12.2, y: 12.7, width: 4.0, height: 4.0))
                 ctx.fillPath()
             case .approvalPending:
                 // Upper-right attention ring with center pip, distinct from the solid active dot.

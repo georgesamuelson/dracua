@@ -49,12 +49,12 @@
 
 | Beat | Time | Chapter Lower Third | Visual (Zoomed Proof) | Narrative & On-Screen Copy | Big Phrase (Exclusive) |
 |---|---|---|---|---|---|
-| 1 | `0:00–0:15` | *(None)* | Cold open: one-line "what is that?" title card (`dracua — Background-first desktop control for AI agents`) over zoomed 3-tool MCP schema metric (`15,493 / 18,000 bytes`) | "Most desktop drivers dump sixty tools and full screenshots into every prompt. Dracua ships three tools under eighteen kilobytes." | `THREE TOOLS.` (Hit 1) |
+| 1 | `0:00–0:15` | *(None)* | Cold open: one-line "what is that?" title card (`dracua — Background-first desktop control for AI agents`) over zoomed 3-tool MCP schema metric (`15,571 / 18,000 bytes`) | "Most desktop drivers dump sixty tools and full screenshots into every prompt. Dracua ships three tools under eighteen kilobytes." | `THREE TOOLS.` (Hit 1) |
 | 2 | `0:15–0:40` | `01 · READ-ONLY SETUP` | Zoomed terminal running `./dracua setup --json` (one line) and highlighting the clean MCP client JSON block | Show that `setup` and `doctor` change nothing and raise zero OS permission dialogs; show `DRACUA_TOKEN` guidance | *(None — captions only)* |
 | 3 | `0:40–1:15` | `02 · TEXT-FIRST SNAPSHOT` | Zoomed `apps` + `computer` snapshot JSON highlighting `"image_bytes": 0` and bounded element list, followed by background `ax_press` returning `confirmed` | Contrast short text element lists against screenshot-first loops; show `view_id` consumed atomically and replaced by `new_view_id` | *(None — captions only)* |
 | 4 | `1:15–1:50` | `03 · ISOLATED BROWSER CDP` | Zoomed Rung 3 CDP browser call against an isolated temporary Chrome profile (zero signed-in cookies) showing `dom_diff` and sensitive input masked as `[redacted]` | Explain why isolated profiles protect personal sessions and why signed-in browser profiles require a separate explicit grant | `NO COOKIES.` (Hit 2) |
 | 5 | `1:50–2:25` | `04 · INTERACTIVE 3D SITE` | Screen capture of `https://georgesamuelson.github.io/dracua/` with `"Simulated from static contract fixtures"` pill clearly visible; click Rung 1, Rung 4 shield rebound, and Poke takeover | Demonstrate the 4-rung ladder, the crimson `background_only` shield, and schema-valid JSON wire inspector on the live static site | *(None — captions only)* |
-| 6 | `2:25–2:48` | `05 · CONTRACT FIRST` | Zoomed `./scripts/check.sh` terminal run ending at `FAILS: 0` across all 16 rows | Show single-gate discipline: Blood `0.0.26` check, pure C11 headers, schema parity, and zero third-party packages | `FAILS: 0.` (Hit 3) |
+| 6 | `2:25–2:48` | `05 · CONTRACT FIRST` | Zoomed `./scripts/check.sh` terminal run ending at `FAILS: 0` across all 17 rows | Show single-gate discipline: Blood `0.0.26` check, pure C11 headers, schema parity, and zero third-party packages | `FAILS: 0.` (Hit 3) |
 | 7 | `2:48–2:50` | *(None)* | Wide Question Card: `WHAT SHOULD WE MAKE QUIT NEXT?` (~2.0 s) on `#0A0A0C` | *(Card hold)* | *(Approved question card)* |
 | 8 | `2:50–3:00` | *(None)* | **Wide B Ending:** Slow-blink wolf eyes during George's sign-off ("Always remember, I got your back. Once I do, I got it from here.") -> `Wolf - quick growl.wav` (hit at `0.55 s`) -> zero-gap slam to `Wide B - website.png` (~3.0 s) | Spoken sign-off (fade voice before trailing breath) | *(Approved `Wide B` artwork)* |
 
@@ -62,7 +62,7 @@
 
 | Beat | Time | Visual | Caption Line | Big Phrase (Exclusive) |
 |---|---|---|---|---|
-| 1 | `0.0–5.5 s` | Zoomed MCP `tools/list` byte readout (`15,493 bytes`, 3 tools: `apps`, `browser`, `computer`) | "Three MCP tools. Under eighteen kilobytes. Zero bloated tool lists." | `THREE TOOLS.` (Hit 1) |
+| 1 | `0.0–5.5 s` | Zoomed MCP `tools/list` byte readout (`15,571 bytes`, 3 tools: `apps`, `browser`, `computer`) | "Three MCP tools. Under eighteen kilobytes. Zero bloated tool lists." | `THREE TOOLS.` (Hit 1) |
 | 2 | `5.5–12.0 s` | Zoomed `computer` snapshot (`"image_bytes": 0`) + background `ax_press` (`confirmed`) | "Short text snapshots first, so your agent acts in the background without stealing focus." | *(Captions only)* |
 | 3 | `12.0–18.5 s` | Zoomed 3D site playground (`Simulated from static contract fixtures` visible) rebounding a Rung 4 click off the crimson shield | "Test the four-rung ladder and policy wall yourself in the browser." | `HARD WALL.` (Hit 2) |
 | 4 | `18.5–22.4 s` | Lowercase URL card `georgesamuelson.github.io/dracua` on `#0A0A0C` | "Built in Blood. Open source under MIT." | *(Captions only)* |
@@ -81,7 +81,7 @@
 | 1 | `0.0–5.5 s` | Zoomed `dracua ps --json` showing two isolated labeled sessions (`alpha` and `beta`) with separate allowlists | "Two agents, one Mac, separate allowlists, and separate caller tokens." | `ISOLATED.` (Hit 1) |
 | 2 | `5.5–11.5 s` | Zoomed refusal JSON when session `beta` tries to grab the live cursor held by `alpha`: `"refusal_code": "live_cursor_locked"`, exit `2` | "Only one session holds the live cursor at a time. Everyone else gets refused cleanly." | *(Captions only)* |
 | 3 | `11.5–18.5 s` | Split terminal: `--secret-stdin` piped into `dracua act` -> opt-in JSONL trajectory showing `"redacted": true` and `[redacted]` everywhere | "Secrets are scrubbed in memory before a single byte touches disk." -> *(captions hide)* | `REDACTED.` (Hit 2) |
-| 4 | `18.5–24.4 s` | Zoomed `./scripts/check.sh` summary showing `398` Tier 1 Blood tests, `16` gate rows, `FAILS: 0` (or live 3-OS CI checkmarks ONLY if green) | "Eight Blood packages, pure C11 headers, and zero third-party dependencies." | *(Captions only)* |
+| 4 | `18.5–24.4 s` | Zoomed `./scripts/check.sh` summary showing `423` Tier 1 Blood tests, `17` gate rows, `FAILS: 0` (or live 3-OS CI checkmarks ONLY if green) | "Eight Blood packages, pure C11 headers, and zero third-party dependencies." | *(Captions only)* |
 | 5 | `24.4–27.0 s` | **Tall B Ending:** `0.75 s` wolf stare + `Wolf - quick growl.wav` + `1.80 s` `Tall B - website.png` | *(None)* | *(Approved `Tall B` artwork)* |
 
 ---
