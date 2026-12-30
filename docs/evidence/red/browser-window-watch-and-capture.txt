@@ -1,0 +1,9 @@
+# 2026-12-29: before the fix, run_step did not re-check watch_window after Browser.read_page (so a window move, resize, close, or display layout change during the page read could still spend grants and dispatch Browser.send), and execute_batch did not clear scope.capture after SetWindowFrame (so stale pixel_to_logical_* capture ratios could be reused by a later CapturePixels step in the same batch).
+dracua.core.a window that moves or changes displays during a browser page read is refused before spending a grant (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.a window that moves or changes displays during a browser page read is refused before spending a grant (packages/core/ladder_tests.blood:753)
+
+  rerun: blood test 'dracua.core.a window that moves or changes displays during a browser page read is refused before spending a grant' --engine native
+dracua.core.SetWindowFrame in a batch invalidates capture coordinates for later steps (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.SetWindowFrame in a batch invalidates capture coordinates for later steps (packages/core/ladder_tests.blood:785)
+
+  rerun: blood test 'dracua.core.SetWindowFrame in a batch invalidates capture coordinates for later steps' --engine native

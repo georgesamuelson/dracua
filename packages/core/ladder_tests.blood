@@ -799,6 +799,69 @@ test "legitimate indirect changes like opening a dialog still confirm a targeted
     }
 }
 
+test "a window that moves or changes displays during a browser page read is refused before spending a grant" {
+    let page = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+    let allow_del = CapabilityManifest { allow_destructive: true, ..fake_manifest("qa") }
+    let cases: Vec<(FakeEffect, RefusalCode, FailureStage)> = [
+        (.MoveWindow { dx: 25.0, dy: 0.0 }, .WindowChanged, .WindowWatch)
+        (.ChangeDisplays, .DisplayLayoutChanged, .WindowWatch)
+        (.ReplaceApp { pid: 77 }, .WindowChanged, .WindowWatch)
+        (.CloseWindow, .WindowChanged, .Dispatch)
+    ]
+    for c in cases {
+        let w = world_on(page, [FakeStep { effect: .RemoveElement { element_id: 2 } }])
+        w.page_timeline = [FakeTiming { read: 1, effect: c.0.clone() }]
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry()
+            let ctx = context_for(allow_del)
+            let now = FakeDesktop.load().now.wall_ms
+            let scope = destructive_scope(.Click, FAKE_WINDOW, .Some(4))
+            let confirm = r.issue_grant("s1", .Destructive, scope, true, now + 10_000)
+            let view = look(mut r, ctx)
+            let a = execute_step(
+                mut r, mut ctx, view, ActionStep { confirm_token: .Some(confirm.clone()), ..on(.Click, 4) }
+            )
+            assert_honest(a)
+            assert a.outcome == .Refused
+            assert a.refusal_code == .Some(c.1)
+            assert a.failure_stage == .Some(c.2)
+            let .Some(g) = r.peek_grant(confirm) else { fail std.NotFound {} }
+            assert !g.consumed
+            assert FakeDesktop.load().page_reads == 1
+            assert FakeDesktop.load().sent.is_empty()
+        }
+    }
+}
+
+test "SetWindowFrame in a batch invalidates capture coordinates for later steps" {
+    let start = fake_textedit()
+    let .Some(old) = start.window else { fail std.NotFound {} }
+    let there = NormalizedRect { x: old.window_bounds.x + 10.0, ..old.window_bounds.clone() }
+    let move_step = ActionStep { op: .SetWindowFrame, window_frame: .Some(there) }
+    let click_capture = ActionStep { op: .Click, x: .Some(50.0), y: .Some(50.0), coord_space: .Some(.CapturePixels) }
+    let w = world_with([
+        FakeStep { effect: .MoveWindow { dx: 10.0, dy: 0.0 } }
+        FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+    ])
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let .Ok(cap) = take_window_capture(mut r, ctx, the_window(), 1280) else { fail std.NotFound {} }
+        let a = execute_batch(mut r, mut ctx, ActionCall {
+            steps: [move_step, click_capture]
+            view_id: view
+            capture_id: .Some(cap.capture_id)
+        })
+        assert_honest(a)
+        assert a.outcome == .Partial
+        assert a.completed_steps == .Some(1)
+        assert a.failed_step_index == .Some(1)
+        assert a.refusal_code == .Some(.StaleCaptureId)
+        assert FakeDesktop.load().sent.len() == 1
+    }
+}
+
 // ---------------------------------------------------------------- properties
 
 priv fn random_effect(mut t: std.Tape) -> FakeEffect {

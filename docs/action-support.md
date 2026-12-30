@@ -90,6 +90,19 @@ app row above stays "Untested".
   Data Access", and the capture page is "Screen & System Audio Recording". Nobody has checked the screen
   itself. "System & App Protection Override" is expected from macOS 27.3 and has not been seen here.
 
+### Rung 3 browser CDP (Untested)
+
+2026-12-29, dracua 0.1.0-dev. **Untested** against a live browser. Tier 1 deterministic tests cover the pure
+CDP JSON-RPC framing, ARIA tree redaction, loopback-only RFC 6455 WebSocket handshake, isolated job-root
+launch policy, and marker-verified profile cleanup.
+
+- **Isolated launches** require loopback-only debugging (`127.0.0.1` or `::1`), all safe flags (`headless`,
+  `mute_audio`, `use_mock_keychain`, and `password_store_basic`), and a normalized path strictly inside a
+  `dracua-cdp-job-*` directory with a `.dracua-isolated-job` marker and no symlinks escaping the root.
+- **Coordinates:** element-targeted actions resolve viewport centers via `DOM.getBoxModel`. Unmapped
+  screen-point coordinates and drags are refused with `invalid_coordinates` until screen-to-viewport
+  mapping is implemented and measured. All live Chromium and Electron behavior remains Untested.
+
 ### macOS 27 behavior to test first
 
 - Accessibility permission can apply app by app on newer 27 releases (`ax_not_authorized_for_target`). A

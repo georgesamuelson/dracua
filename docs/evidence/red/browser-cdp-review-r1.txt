@@ -1,0 +1,30 @@
+query-v2 test scope=workspace
+dracua.core.CdpBrowserLayer refuses unmapped screen-point coordinates without sending CDP mouse events (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.CdpBrowserLayer refuses unmapped screen-point coordinates without sending CDP mouse events (packages/core/browser_cdp_tests.blood:406)
+
+  rerun: blood test 'dracua.core.CdpBrowserLayer refuses unmapped screen-point coordinates without sending CDP mouse events' --engine native
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.isolated browser launch refuses non-job paths and unsafe launch flags (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.isolated browser launch refuses non-job paths and unsafe launch flags (packages/core/browser_cdp_tests.blood:373)
+
+  rerun: blood test 'dracua.core.isolated browser launch refuses non-job paths and unsafe launch flags' --engine native
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.cleanup_isolated_profile refuses user directories, out-of-root targets, shared /tmp, and symlinks (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.cleanup_isolated_profile refuses user directories, out-of-root targets, shared /tmp, and symlinks (packages/daemon/browser_cdp_client_tests.blood:180)
+
+  rerun: blood test 'dracua.daemon.cleanup_isolated_profile refuses user directories, out-of-root targets, shared /tmp, and symlinks' --engine native
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=271 executed=130 passed=268 failed=3 skipped=0 refused=0 cached=141

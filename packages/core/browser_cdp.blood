@@ -1,0 +1,779 @@
+namespace dracua.core
+
+// Pure Rung 3 Browser DevTools Protocol (CDP) policy, command framing, ARIA snapshot builder, and
+// `Browser` layer. Stays strictly pure (`caps: []`, zero `ffi:`, zero host `needs`).
+
+/// Whether a browser session launches an isolated temporary profile or attaches to an existing signed-in one.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum BrowserProfileMode {
+    Isolated
+    ExistingSignedIn
+}
+
+/// Launch configuration for a Rung 3 browser target. Defaults to headless, muted, mock keychain, basic
+/// password store, and loopback-only remote debugging.
+@derive(Eq, Show, std.Json)
+pub struct BrowserLaunchSpec {
+    pub profile_mode: BrowserProfileMode = .Isolated
+    pub user_data_dir: str = ""
+    pub headless: bool = true
+    pub mute_audio: bool = true
+    pub use_mock_keychain: bool = true
+    pub password_store_basic: bool = true
+    pub remote_debugging_host: str = "127.0.0.1"
+    pub remote_debugging_port: u64 = 0
+    @std.Json(omit_empty) pub profile_grant_id: Option<str> = .None
+}
+
+/// Human-approved, expiring grant required before any session may open an existing signed-in profile.
+@derive(Eq, Show, std.Json)
+pub struct ProfileGrant {
+    pub grant_id: str
+    pub profile_dir: str
+    pub session_id: str
+    pub expires_at_ms: u64
+    pub human_approved: bool
+}
+
+/// Returns `true` only for literal loopback addresses (`127.0.0.1`, `::1`, or `[::1]`).
+pub fn is_loopback_host(host: str) -> bool {
+    let trimmed = host.trim()
+    trimmed == "127.0.0.1" || trimmed == "::1" || trimmed == "[::1]"
+}
+
+/// Validates and splits a loopback-only `ws://` DevTools WebSocket URL into `(host, port, path)`.
+/// Refuses non-loopback hosts, non-`ws://` schemes, missing ports, and malformed paths.
+pub fn validate_cdp_ws_url(url: str) -> Result<(str, u64, str), RefusalCode> {
+    if !url.starts_with("ws://") { return .Err(.BrowserEndpointMismatch) }
+    let rest = url[5..url.len()].clone()
+    let slash: Option<u64> = .None
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' {
+            slash = .Some(i)
+            break
+        }
+    }
+    let .Some(path_start) = slash else { return .Err(.BrowserEndpointMismatch) }
+    let authority = rest[0..path_start].clone()
+    let path = rest[path_start..rest.len()].clone()
+    if authority.is_empty() || path.is_empty() { return .Err(.BrowserEndpointMismatch) }
+
+    let host = ""
+    let port_str = ""
+    if authority.starts_with("[") {
+        let close: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == ']' {
+                close = .Some(i)
+                break
+            }
+        }
+        let .Some(end_bracket) = close else { return .Err(.BrowserEndpointMismatch) }
+        host = authority[0..end_bracket + 1].clone()
+        if end_bracket + 2 >= authority.len() || authority.byte(end_bracket + 1) != ':' {
+            return .Err(.BrowserEndpointMismatch)
+        }
+        port_str = authority[end_bracket + 2..authority.len()].clone()
+    } else {
+        let colon: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == ':' {
+                colon = .Some(i)
+                break
+            }
+        }
+        let .Some(sep) = colon else { return .Err(.BrowserEndpointMismatch) }
+        host = authority[0..sep].clone()
+        port_str = authority[sep + 1..authority.len()].clone()
+    }
+    if !is_loopback_host(host) { return .Err(.BrowserEndpointMismatch) }
+    let maybe_port: Option<u64> = try std.num.parse_u64(port_str)
+    let .Some(port) = maybe_port else { return .Err(.BrowserEndpointMismatch) }
+    if port == 0 || port > 65535 { return .Err(.BrowserEndpointMismatch) }
+    let normalized_host = if host == "[::1]" { "::1" } else { host }
+    .Ok((normalized_host, port, path))
+}
+
+/// Required directory name prefix for isolated Rung 3 browser job roots.
+pub const ISOLATED_JOB_PREFIX: str = "dracua-cdp-job-"
+
+priv fn has_parent_traversal(path: str) -> bool {
+    path == ".." || path.starts_with("../") || path.ends_with("/..") || path.contains("/../")
+}
+
+priv fn is_ascii_job_id_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn is_valid_job_id_suffix(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        if !is_ascii_job_id_char(id.byte(i)) { return false }
+    }
+    true
+}
+
+/// Returns `true` only when `path` is a normalized absolute path (no `..`, `.`, `//`, or trailing `/`)
+/// strictly inside a `dracua-cdp-job-<id>` directory (with at least one child segment after the job root).
+pub fn is_valid_isolated_profile_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") { return false }
+    let tail = path[1..path.len()].clone()
+    let segs = tail.split("/")
+    if segs.len() < 2 { return false }
+    let job_idx: Option<u64> = .None
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("\0") { return false }
+        if seg.starts_with(ISOLATED_JOB_PREFIX) {
+            let suffix = seg[ISOLATED_JOB_PREFIX.len()..seg.len()].clone()
+            if is_valid_job_id_suffix(suffix) { job_idx = .Some(i) }
+        }
+    }
+    let .Some(idx) = job_idx else { return false }
+    // Must be strictly inside the job root, never the bare job root itself.
+    idx + 1 < segs.len()
+}
+
+/// Enforces deny-by-default Rung 3 launch policy:
+/// - Remote debugging host must be loopback-only (`127.0.0.1` or `::1`).
+/// - Isolated profiles require all safe flags (`headless`, `mute_audio`, `use_mock_keychain`,
+///   and `password_store_basic`) and a normalized absolute `user_data_dir` strictly inside a
+///   `dracua-cdp-job-<id>` directory.
+/// - Existing signed-in profiles are refused with `ProfileGrantRequired` unless the manifest enables them,
+///   its grant window is unexpired, and a matching, unexpired, human-approved `ProfileGrant` is supplied.
+pub fn validate_browser_launch(
+    manifest: CapabilityManifest,
+    session_id: str,
+    spec: BrowserLaunchSpec,
+    grant: Option<ProfileGrant>,
+    now_ms: u64
+) -> Result<(), RefusalCode> {
+    if !is_loopback_host(spec.remote_debugging_host) { return .Err(.BrowserEndpointMismatch) }
+    if spec.remote_debugging_port > 65535 { return .Err(.BrowserEndpointMismatch) }
+    let dir = spec.user_data_dir.trim()
+    if dir.is_empty() || has_parent_traversal(dir) { return .Err(.BrowserEndpointMismatch) }
+
+    match spec.profile_mode {
+        .Isolated => {
+            if !spec.headless || !spec.mute_audio || !spec.use_mock_keychain || !spec.password_store_basic {
+                return .Err(.ProfileGrantRequired)
+            }
+            if !is_valid_isolated_profile_path(dir) {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            .Ok(())
+        }
+        .ExistingSignedIn => {
+            let manifest_until = manifest.profile_grant_expires_at_ms ?? 0
+            if !manifest.grant_existing_browser_profile || now_ms >= manifest_until {
+                return .Err(.ProfileGrantRequired)
+            }
+            let .Some(req_id) = spec.profile_grant_id else { return .Err(.ProfileGrantRequired) }
+            if req_id.is_empty() { return .Err(.ProfileGrantRequired) }
+            let .Some(g) = grant else { return .Err(.ProfileGrantRequired) }
+            if !g.human_approved || g.grant_id != req_id || g.session_id != session_id {
+                return .Err(.ProfileGrantRequired)
+            }
+            if g.profile_dir.trim() != dir || now_ms >= g.expires_at_ms {
+                return .Err(.ProfileGrantRequired)
+            }
+            .Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- CDP JSON-RPC framing
+
+/// One typed CDP JSON-RPC command sent over the DevTools channel.
+@derive(Eq, Show, std.Json)
+pub struct CdpCommand {
+    pub id: u64
+    pub method: str
+    @std.Json(omit_empty, raw) pub params: str = ""
+}
+
+/// Error object returned inside a CDP JSON-RPC reply.
+@derive(Eq, Show, std.Json)
+pub struct CdpError {
+    pub code: i64
+    pub message: str
+}
+
+/// One CDP JSON-RPC reply received from the DevTools channel.
+@derive(Eq, Show, std.Json)
+pub struct CdpReply {
+    pub id: u64
+    @std.Json(omit_empty, raw) pub result: str = ""
+    @std.Json(omit_empty) pub error: Option<CdpError> = .None
+}
+
+/// Encodes a `CdpCommand` as JSON text.
+pub fn encode_cdp_command(cmd: CdpCommand) -> str {
+    std.json.encode(cmd)
+}
+
+/// Decodes a `CdpReply` from JSON text.
+pub fn decode_cdp_reply(raw: str) -> Result<CdpReply, RefusalCode> {
+    let .Ok(reply) = try std.json.decode<CdpReply>(raw) else { return .Err(.BrowserCdpUnavailable) }
+    .Ok(reply)
+}
+
+/// Converts dracua modifier keys into CDP's `Input` modifier bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8).
+pub fn cdp_modifier_bits(mods: Vec<Modifier>) -> u64 {
+    let bits: u64 = 0
+    for m in mods {
+        match m {
+            .Option => { bits = bits | 1 }
+            .Ctrl => { bits = bits | 2 }
+            .Cmd => { bits = bits | 4 }
+            .Shift => { bits = bits | 8 }
+        }
+    }
+    bits
+}
+
+priv fn cdp_mouse_button(b: MouseButton) -> str {
+    match b {
+        .Left => "left",
+        .Right => "right",
+        .Middle => "middle",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NavigateParams { url: str }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct AxTreeParams { @std.Json(omit_empty) depth: Option<u64> = .None }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct GetDocumentParams { depth: i64 }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct BackendNodeParams { backendNodeId: u64 }
+
+@derive(Eq, Show, std.Json)
+priv struct MouseEventParams {
+    @std.Json(rename: "type") event_type: str
+    x: f64
+    y: f64
+    @std.Json(omit_empty) button: Option<str> = .None
+    @std.Json(omit_empty) clickCount: Option<u64> = .None
+    modifiers: u64 = 0
+    @std.Json(omit_empty) deltaX: Option<f64> = .None
+    @std.Json(omit_empty) deltaY: Option<f64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct KeyEventParams {
+    @std.Json(rename: "type") event_type: str
+    key: str
+    modifiers: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+priv struct InsertTextParams { text: str }
+
+@derive(Eq, Show, std.Json)
+priv struct RuntimeEvaluateParams {
+    expression: str
+    returnByValue: bool = true
+    awaitPromise: bool = false
+    userGesture: bool = false
+    silent: bool = true
+}
+
+/// Builds a `Page.navigate` command.
+pub fn cdp_page_navigate(id: u64, url: str) -> CdpCommand {
+    CdpCommand { id: id, method: "Page.navigate", params: std.json.encode(NavigateParams { url: url.clone() }) }
+}
+
+/// Builds an `Accessibility.getFullAXTree` command.
+pub fn cdp_get_full_ax_tree(id: u64, max_depth: Option<u64>) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "Accessibility.getFullAXTree"
+        params: std.json.encode(AxTreeParams { depth: max_depth })
+    }
+}
+
+/// Builds a `DOM.getDocument` command.
+pub fn cdp_dom_get_document(id: u64, depth: i64) -> CdpCommand {
+    CdpCommand { id: id, method: "DOM.getDocument", params: std.json.encode(GetDocumentParams { depth: depth }) }
+}
+
+/// Builds a `DOM.getBoxModel` command for a `backendDOMNodeId`.
+pub fn cdp_dom_get_box_model(id: u64, backend_node_id: u64) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "DOM.getBoxModel"
+        params: std.json.encode(BackendNodeParams { backendNodeId: backend_node_id })
+    }
+}
+
+/// Builds a `DOM.focus` command for a `backendDOMNodeId`.
+pub fn cdp_dom_focus(id: u64, backend_node_id: u64) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "DOM.focus"
+        params: std.json.encode(BackendNodeParams { backendNodeId: backend_node_id })
+    }
+}
+
+/// Builds an `Input.dispatchMouseEvent` command.
+pub fn cdp_dispatch_mouse_event(
+    id: u64,
+    event_type: str,
+    x: f64,
+    y: f64,
+    button: MouseButton,
+    click_count: u64,
+    modifiers: u64,
+    delta_x: f64,
+    delta_y: f64
+) -> CdpCommand {
+    let is_wheel = event_type == "mouseWheel"
+    let is_move = event_type == "mouseMoved"
+    let params = MouseEventParams {
+        event_type: event_type.clone()
+        x: x
+        y: y
+        button: if is_wheel || is_move { .None } else { .Some(cdp_mouse_button(button)) }
+        clickCount: if is_wheel || is_move { .None } else { .Some(click_count) }
+        modifiers: modifiers
+        deltaX: if is_wheel { .Some(delta_x) } else { .None }
+        deltaY: if is_wheel { .Some(delta_y) } else { .None }
+    }
+    CdpCommand { id: id, method: "Input.dispatchMouseEvent", params: std.json.encode(params) }
+}
+
+/// Builds an `Input.dispatchKeyEvent` command.
+pub fn cdp_dispatch_key_event(id: u64, event_type: str, key: str, modifiers: u64) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "Input.dispatchKeyEvent"
+        params: std.json.encode(KeyEventParams { event_type: event_type.clone(), key: key.clone(), modifiers: modifiers })
+    }
+}
+
+/// Builds an `Input.insertText` command.
+pub fn cdp_insert_text(id: u64, text: str) -> CdpCommand {
+    CdpCommand { id: id, method: "Input.insertText", params: std.json.encode(InsertTextParams { text: text.clone() }) }
+}
+
+/// Builds a strictly read-only, non-user-gesture `Runtime.evaluate` command.
+pub fn cdp_runtime_evaluate_readonly(id: u64, expression: str) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "Runtime.evaluate"
+        params: std.json.encode(RuntimeEvaluateParams { expression: expression.clone() })
+    }
+}
+
+// ---------------------------------------------------------------- DOM box model parsing
+
+@derive(Eq, Show, std.Json)
+priv struct BoxModelBody {
+    content: Vec<f64> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv struct BoxModelResponse {
+    model: Option<BoxModelBody> = .None
+}
+
+/// Computes the center point `(x, y)` of a `DOM.getBoxModel` result's content quad.
+pub fn parse_box_model_center(result_json: str) -> Option<(f64, f64)> {
+    let .Ok(resp) = try std.json.decode<BoxModelResponse>(result_json) else { return .None }
+    let .Some(model) = resp.model else { return .None }
+    if model.content.len() < 8 { return .None }
+    let cx = (model.content[0] + model.content[2] + model.content[4] + model.content[6]) / 4.0
+    let cy = (model.content[1] + model.content[3] + model.content[5] + model.content[7]) / 4.0
+    if !cx.is_finite() || !cy.is_finite() { return .None }
+    .Some((cx, cy))
+}
+
+// ---------------------------------------------------------------- CDP AXTree -> TreeRead snapshot builder
+
+@derive(Eq, Show, std.Json)
+priv struct CdpAxValue {
+    @std.Json(rename: "type") value_type: str = ""
+    @std.Json(omit_empty, raw) value: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpAxProperty {
+    name: str = ""
+    value: CdpAxValue = CdpAxValue {}
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpAxNode {
+    nodeId: str = ""
+    ignored: bool = false
+    role: Option<CdpAxValue> = .None
+    name: Option<CdpAxValue> = .None
+    description: Option<CdpAxValue> = .None
+    value: Option<CdpAxValue> = .None
+    properties: Vec<CdpAxProperty> = []
+    parentId: Option<str> = .None
+    childIds: Vec<str> = []
+    backendDOMNodeId: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpAxTreeResponse {
+    nodes: Vec<CdpAxNode> = []
+}
+
+priv fn ax_str(v: Option<CdpAxValue>) -> Option<str> {
+    let .Some(val) = v else { return .None }
+    if val.value.is_empty() || val.value == "null" { return .None }
+    if (try std.json.decode<str>(val.value)) is .Ok(s) {
+        if s.is_empty() { .None } else { .Some(s) }
+    } else {
+        .Some(val.value.clone())
+    }
+}
+
+priv fn ax_bool(v: CdpAxValue) -> Option<bool> {
+    if v.value == "true" { return .Some(true) }
+    if v.value == "false" { return .Some(false) }
+    .None
+}
+
+priv fn ax_check_state(v: CdpAxValue) -> Option<CheckState> {
+    if v.value == "true" || v.value == "\"true\"" { return .Some(.Checked) }
+    if v.value == "false" || v.value == "\"false\"" { return .Some(.Unchecked) }
+    if v.value == "\"mixed\"" { return .Some(.Mixed) }
+    .None
+}
+
+priv fn cdp_role_is_interactive(role: str) -> bool {
+    let lower = std.text.ascii_lower_str(role)
+    lower == "button" || lower == "link" || lower == "textbox" || lower == "searchbox"
+        || lower == "checkbox" || lower == "radio" || lower == "combobox" || lower == "listbox"
+        || lower == "menuitem" || lower == "menuitemcheckbox" || lower == "menuitemradio"
+        || lower == "tab" || lower == "switch" || lower == "slider" || lower == "spinbutton"
+        || lower == "option"
+}
+
+priv fn cdp_role_actions(role: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(role)
+    if lower == "button" || lower == "link" || lower == "checkbox" || lower == "radio"
+        || lower == "menuitem" || lower == "menuitemcheckbox" || lower == "menuitemradio"
+        || lower == "tab" || lower == "switch" || lower == "option" {
+        ["AXPress"]
+    } else {
+        []
+    }
+}
+
+priv fn is_password_node(node: CdpAxNode, role: str, title: Option<str>, desc: Option<str>) -> bool {
+    let lower_role = std.text.ascii_lower_str(role)
+    if lower_role == "password" || lower_role == "passwordtext" { return true }
+    for prop in node.properties {
+        let pname = std.text.ascii_lower_str(prop.name)
+        let pval = std.text.ascii_lower_str(ax_str(.Some(prop.value.clone())) ?? "")
+        if pname == "type" && pval == "password" { return true }
+        if pname == "inputtype" && pval == "password" { return true }
+        if pname == "autocomplete" && pval.contains("password") { return true }
+    }
+    if lower_role == "textbox" {
+        let hint = std.text.ascii_lower_str("${title ?? ""} ${desc ?? ""}")
+        if hint.contains("password") || hint.contains("passcode") || hint.contains("passphrase") {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic 64-bit FNV-1a digest for computing a stable revision from parsed elements.
+priv fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037u64
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = h.wrapping_mul(1_099_511_628_211u64)
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Converts a CDP `Accessibility.getFullAXTree` JSON payload into a `TreeRead`:
+/// - Uses stable `backendDOMNodeId`-derived `element_id` values.
+/// - Automatically redacts password fields (`value_redacted = true`, value replaced with `[redacted]`)
+///   and runs `redact_text` on all element text fields.
+/// - Respects `budget.node_budget` and `budget.depth_budget`.
+pub fn parse_cdp_ax_tree(
+    result_json: str,
+    budget: SnapshotBudget,
+    secrets: [str]
+) -> Result<TreeRead, RefusalCode> {
+    let .Ok(raw) = try std.json.decode<CdpAxTreeResponse>(result_json) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let depths = Map.new<str, u64>()
+    let id_map = Map.new<str, u64>()
+    let next_fallback: u64 = 900_000_000
+
+    for node in raw.nodes {
+        let eid: u64 = if node.backendDOMNodeId is .Some(bid) {
+            if bid > 0 { bid } else {
+                next_fallback += 1
+                next_fallback
+            }
+        } else {
+            let parsed_id: Option<u64> = try std.num.parse_u64(node.nodeId)
+            if parsed_id is .Some(parsed) {
+                if parsed > 0 { parsed } else {
+                    next_fallback += 1
+                    next_fallback
+                }
+            } else {
+                next_fallback += 1
+                next_fallback
+            }
+        }
+        id_map.insert(node.nodeId.clone(), eid)
+        let d: u64 = if node.parentId is .Some(pid) {
+            (depths.lookup(pid) ?? 0) + 1
+        } else {
+            0
+        }
+        depths.insert(node.nodeId.clone(), d)
+    }
+
+    let elements: Vec<UIElement> = []
+    let focus_id: Option<u64> = .None
+    let visited: u64 = 0
+    let truncated = false
+    let truncation_reason: Option<TruncationReason> = .None
+
+    for node in raw.nodes {
+        if node.ignored { continue }
+        let d = depths.lookup(node.nodeId) ?? 0
+        if d > budget.depth_budget {
+            truncated = true
+            if truncation_reason.is_none() { truncation_reason = .Some(.DepthBudget) }
+            continue
+        }
+        if visited >= budget.node_budget {
+            truncated = true
+            truncation_reason = .Some(.NodeBudget)
+            break
+        }
+        visited += 1
+
+        let role = ax_str(node.role.clone()) ?? "unknown"
+        let raw_title = ax_str(node.name.clone())
+        let raw_desc = ax_str(node.description.clone())
+        let raw_val = ax_str(node.value.clone())
+        let eid = id_map.lookup(node.nodeId) ?? visited
+        let parent_eid: Option<u64> = if node.parentId is .Some(pid) { id_map.lookup(pid) } else { .None }
+
+        let enabled: Option<bool> = .Some(true)
+        let focused: Option<bool> = .None
+        let selected: Option<bool> = .None
+        let checked: Option<CheckState> = .None
+        let expanded: Option<bool> = .None
+
+        for prop in node.properties {
+            let pname = std.text.ascii_lower_str(prop.name)
+            if pname == "disabled" {
+                if ax_bool(prop.value.clone()) == .Some(true) { enabled = .Some(false) }
+            } else if pname == "focused" {
+                if ax_bool(prop.value.clone()) is .Some(f) {
+                    focused = .Some(f)
+                    if f { focus_id = .Some(eid) }
+                }
+            } else if pname == "selected" {
+                selected = ax_bool(prop.value.clone())
+            } else if pname == "checked" {
+                checked = ax_check_state(prop.value.clone())
+            } else if pname == "expanded" {
+                expanded = ax_bool(prop.value.clone())
+            }
+        }
+
+        let password = is_password_node(node.clone(), role, raw_title, raw_desc)
+        let final_title: Option<str> = if raw_title is .Some(t) { .Some(redact_text(t, secrets)) } else { .None }
+        let final_desc: Option<str> = if raw_desc is .Some(s) { .Some(redact_text(s, secrets)) } else { .None }
+        let final_val: Option<str> = .None
+        let val_redacted: Option<bool> = .None
+        if password {
+            final_val = .Some(REDACTED)
+            val_redacted = .Some(true)
+        } else if raw_val is .Some(v) {
+            let clean = redact_text(v, secrets)
+            if clean != v { val_redacted = .Some(true) }
+            final_val = .Some(clean)
+        }
+
+        elements.push(UIElement {
+            element_token: ""
+            element_id: eid
+            parent_id: parent_eid
+            depth: .Some(d)
+            role: role.clone()
+            title: final_title
+            description: final_desc
+            value: final_val
+            value_redacted: val_redacted
+            enabled: enabled
+            focused: focused
+            selected: selected
+            checked: checked
+            expanded: expanded
+            interactive: .Some(cdp_role_is_interactive(role))
+            bounds_known: false
+            echo_risk: false
+            actions: cdp_role_actions(role)
+        })
+    }
+
+    let rev_buf = std.bytes.Bytes.new()
+    rev_buf.push_str(std.json.encode(elements))
+    if focus_id is .Some(fid) {
+        rev_buf.push_str("|focus:")
+        rev_buf.push_u64(fid)
+    }
+    let revision = fnv1a_64(rev_buf.view_of())
+
+    .Ok(TreeRead {
+        revision: revision
+        elements: elements
+        budget: SnapshotBudget { nodes_visited: visited, ..budget }
+        ax_coverage: 1.0
+        truncated: truncated
+        truncation_reason: truncation_reason
+        focus_element_id: focus_id
+    })
+}
+
+// ---------------------------------------------------------------- Pure CdpTransport & CdpBrowserLayer
+
+/// Pure DevTools transport service. Implementations live in `dracua.daemon` (loopback WebSocket) or tests.
+pub service CdpTransport {
+    fn send_cdp(target_id: str, method: str, params_json: str) -> Result<str, RefusalCode>;
+}
+
+priv fn cdp_send_cmd(
+    target_id: str,
+    cmd: CdpCommand
+) -> Result<str, RefusalCode> needs { CdpTransport } {
+    CdpTransport.send_cdp(target_id, cmd.method, cmd.params)
+}
+
+priv fn cdp_resolve_element_coords(
+    target_id: str,
+    backend_node_id: u64
+) -> Result<(f64, f64), RefusalCode> needs { CdpTransport } {
+    let box_json = cdp_send_cmd(target_id, cdp_dom_get_box_model(1, backend_node_id))?
+    let .Some(center) = parse_box_model_center(box_json) else { return .Err(.InvalidCoordinates) }
+    .Ok(center)
+}
+
+priv fn cdp_dispatch_error(events_sent: u64, code: RefusalCode) -> Dispatch {
+    if events_sent == 0 {
+        Dispatch { route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(code) }
+    } else {
+        Dispatch { route: .CdpInput, delivered: .Unknown, events_sent: events_sent }
+    }
+}
+
+/// Pure `Browser` layer backed by `CdpTransport` for one DevTools target.
+pub layer CdpBrowserLayer(target_id: str): Browser needs { CdpTransport } {
+    fn read_page(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode> {
+        if window_id == 0 { return .Err(.WindowChanged) }
+        let cmd = cdp_get_full_ax_tree(1, .Some(budget.depth_budget))
+        let json = cdp_send_cmd(target_id, cmd)?
+        parse_cdp_ax_tree(json, budget, [])
+    }
+
+    fn send(window_id: u64, element_id: Option<u64>, action: InputAction) -> Dispatch {
+        if window_id == 0 { return cdp_dispatch_error(0, .WindowChanged) }
+        // Refuse unmapped screen-point coordinates before sending any CDP event.
+        if action.at.is_some() || action.to.is_some() {
+            return cdp_dispatch_error(0, .InvalidCoordinates)
+        }
+        let mods = cdp_modifier_bits(action.modifiers)
+        let sent: u64 = 0
+
+        if action.op == .Type || action.op == .SetValue || action.op == .AxSetValue {
+            if element_id is .Some(bid) {
+                if cdp_send_cmd(target_id, cdp_dom_focus(1, bid)) is .Err(code) {
+                    return cdp_dispatch_error(sent, code)
+                }
+            }
+            if cdp_send_cmd(target_id, cdp_insert_text(2, action.text)) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
+        }
+
+        if action.op == .Key || action.op == .KeyCombo {
+            if cdp_send_cmd(target_id, cdp_dispatch_key_event(1, "keyDown", action.text, mods)) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            if cdp_send_cmd(target_id, cdp_dispatch_key_event(2, "keyUp", action.text, mods)) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
+        }
+
+        if action.op is .Click | .DoubleClick | .RightClick | .Hover | .Scroll | .Drag | .AxPress | .Select {
+            // Drag requires a destination point; screen-to-viewport mapping is not implemented yet.
+            if action.op == .Drag {
+                return cdp_dispatch_error(0, .InvalidCoordinates)
+            }
+            let .Some(bid) = element_id else {
+                return cdp_dispatch_error(0, .InvalidCoordinates)
+            }
+            let pt = match cdp_resolve_element_coords(target_id, bid) {
+                .Ok(p) => p,
+                .Err(code) => { return cdp_dispatch_error(sent, code) }
+            }
+            if action.op == .Hover {
+                if cdp_send_cmd(
+                    target_id, cdp_dispatch_mouse_event(1, "mouseMoved", pt.0, pt.1, .Left, 0, mods, 0.0, 0.0)
+                ) is .Err(code) {
+                    return cdp_dispatch_error(sent, code)
+                }
+                sent += 1
+                return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
+            }
+            if action.op == .Scroll {
+                if cdp_send_cmd(
+                    target_id
+                    cdp_dispatch_mouse_event(
+                        1, "mouseWheel", pt.0, pt.1, .Left, 0, mods, action.delta_x, action.delta_y
+                    )
+                ) is .Err(code) {
+                    return cdp_dispatch_error(sent, code)
+                }
+                sent += 1
+                return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
+            }
+            let btn: MouseButton = if action.op == .RightClick { .Right } else { action.button }
+            let clicks = if action.op == .DoubleClick { 2 } else { std.num.max(action.count, 1) }
+            if cdp_send_cmd(
+                target_id, cdp_dispatch_mouse_event(1, "mousePressed", pt.0, pt.1, btn, clicks, mods, 0.0, 0.0)
+            ) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            if cdp_send_cmd(
+                target_id, cdp_dispatch_mouse_event(2, "mouseReleased", pt.0, pt.1, btn, clicks, mods, 0.0, 0.0)
+            ) is .Err(code) {
+                return cdp_dispatch_error(sent, code)
+            }
+            sent += 1
+            return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
+        }
+
+        cdp_dispatch_error(0, .UnsupportedAction)
+    }
+}

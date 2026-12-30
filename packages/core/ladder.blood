@@ -448,6 +448,10 @@ priv fn run_step(
             .Ok(t) => { page_before = .Some(t.clone()) }
             .Err(code) => { return refuse(code, .Dispatch, rung, surface, label) }
         }
+        let live_after_page = Windows.find(window_id)
+        if watch_window(bound.window, bound.display_generation, live_after_page, Displays.generation()) is .Err(code) {
+            return refuse(code, .WindowWatch, rung, surface, label)
+        }
         // Re-check policy with a fresh clock so a grant that expired during the page read is never spent.
         check_now = Ticker.now()
         if evaluate_policy(ctx.manifest, full, ctx.usage(check_now.mono_ms), check_now.wall_ms) is .Err(code) {
@@ -994,6 +998,9 @@ pub fn execute_batch(
         if run.after is .Some(t) { scope.bound.tree_revision = t.revision }
         if step.op == .SetWindowFrame {
             if Windows.find(scope.bound.window.window_id) is .Some(w) { scope.bound.window = w.clone() }
+            scope.capture = .None
+        } else if Windows.find(scope.bound.window.window_id) is .Some(w) {
+            if !same_bounds(w.window_bounds, scope.bound.window.window_bounds) { scope.capture = .None }
         }
     }
     let .Some(run) = last else { return refuse_call(ctx, call, .BatchLimitExceeded, .Budget, start) }
