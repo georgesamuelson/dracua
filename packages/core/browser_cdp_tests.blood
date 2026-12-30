@@ -43,7 +43,7 @@ test "loopback host and ws url checks reject non-loopback endpoints" {
 test "isolated browser launch requires temp user_data_dir and loopback host" {
     let m = cdp_manifest("web")
     let now: u64 = 1_798_560_000_000
-    let ok_spec = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-chrome-test" }
+    let ok_spec = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-cdp-job-test/profile" }
     assert ok_spec.headless
     assert ok_spec.mute_audio
     assert ok_spec.use_mock_keychain
@@ -51,16 +51,20 @@ test "isolated browser launch requires temp user_data_dir and loopback host" {
     assert ok_spec.remote_debugging_host == "127.0.0.1"
     assert validate_browser_launch(m, "s1", ok_spec, .None, now) == .Ok(())
 
-    let ipv6_spec = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-chrome-v6", remote_debugging_host: "::1" }
+    let ipv6_spec = BrowserLaunchSpec {
+        user_data_dir: "/tmp/dracua-cdp-job-v6/profile", remote_debugging_host: "::1"
+    }
     assert validate_browser_launch(m, "s1", ipv6_spec, .None, now) == .Ok(())
 
-    let bad_host = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-chrome-test", remote_debugging_host: "0.0.0.0" }
+    let bad_host = BrowserLaunchSpec {
+        user_data_dir: "/tmp/dracua-cdp-job-test/profile", remote_debugging_host: "0.0.0.0"
+    }
     assert validate_browser_launch(m, "s1", bad_host, .None, now) == .Err(.BrowserEndpointMismatch)
 
     let empty_dir = BrowserLaunchSpec { user_data_dir: "" }
     assert validate_browser_launch(m, "s1", empty_dir, .None, now) == .Err(.BrowserEndpointMismatch)
 
-    let traversal_dir = BrowserLaunchSpec { user_data_dir: "/tmp/../etc/chrome" }
+    let traversal_dir = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-cdp-job-1/../etc/chrome" }
     assert validate_browser_launch(m, "s1", traversal_dir, .None, now) == .Err(.BrowserEndpointMismatch)
 }
 
@@ -359,5 +363,72 @@ test "execute_step dispatches Rung 3 click, type, and key through CdpBrowserLaye
             if c.contains("Input.dispatchKeyEvent") { saw_key = true }
         }
         assert saw_box && saw_mouse && saw_insert && saw_key
+    }
+}
+
+test "isolated browser launch refuses non-job paths and unsafe launch flags" {
+    let m = cdp_manifest("web")
+    let now: u64 = 1_798_560_000_000
+
+    // Real signed-in profile, root, home, bare job root, and relative paths must be refused in Isolated mode.
+    let chrome_dir = BrowserLaunchSpec {
+        user_data_dir: "/Users/example/Library/Application Support/Google/Chrome/Default"
+    }
+    assert validate_browser_launch(m, "s1", chrome_dir, .None, now).is_err()
+    assert validate_browser_launch(m, "s1", BrowserLaunchSpec { user_data_dir: "/" }, .None, now).is_err()
+    assert validate_browser_launch(m, "s1", BrowserLaunchSpec { user_data_dir: "/Users/me" }, .None, now).is_err()
+    assert validate_browser_launch(m, "s1", BrowserLaunchSpec { user_data_dir: "profile/dir" }, .None, now).is_err()
+    assert validate_browser_launch(
+        m, "s1", BrowserLaunchSpec { user_data_dir: "/tmp/dracua-cdp-job-1" }, .None, now
+    ).is_err()
+
+    // Disabling any isolated safety flag must be refused with ProfileGrantRequired.
+    let base = BrowserLaunchSpec { user_data_dir: "/tmp/dracua-cdp-job-1/profile" }
+    assert validate_browser_launch(m, "s1", BrowserLaunchSpec { headless: false, ..base.clone() }, .None, now)
+        == .Err(.ProfileGrantRequired)
+    assert validate_browser_launch(m, "s1", BrowserLaunchSpec { mute_audio: false, ..base.clone() }, .None, now)
+        == .Err(.ProfileGrantRequired)
+    assert validate_browser_launch(m, "s1", BrowserLaunchSpec { use_mock_keychain: false, ..base.clone() }, .None, now)
+        == .Err(.ProfileGrantRequired)
+    assert validate_browser_launch(
+        m, "s1", BrowserLaunchSpec { password_store_basic: false, ..base.clone() }, .None, now
+    ) == .Err(.ProfileGrantRequired)
+}
+
+test "CdpBrowserLayer refuses unmapped screen-point coordinates without sending CDP mouse events" {
+    let bus = FakeCdpState { ax_json: "{\"nodes\":[]}" }
+    provide {
+        FakeCdpBus.Memory(bus)
+        CdpTransport.Fake
+        CdpBrowserLayer("page-1")
+    } {
+        let click_disp = Browser.send(
+            FAKE_WINDOW
+            .None
+            InputAction { op: .Click, at: .Some((-1230.0, 100.0)) }
+        )
+        assert click_disp.delivered == .NotDelivered
+        assert click_disp.refusal == .Some(.InvalidCoordinates)
+        assert click_disp.events_sent == 0
+
+        let drag_disp = Browser.send(
+            FAKE_WINDOW
+            .None
+            InputAction { op: .Drag, at: .Some((-1230.0, 100.0)), to: .Some((-1100.0, 150.0)) }
+        )
+        assert drag_disp.delivered == .NotDelivered
+        assert drag_disp.refusal == .Some(.InvalidCoordinates)
+        assert drag_disp.events_sent == 0
+
+        let elem_drag = Browser.send(
+            FAKE_WINDOW
+            .Some(103)
+            InputAction { op: .Drag, to: .Some((-1100.0, 150.0)) }
+        )
+        assert elem_drag.delivered == .NotDelivered
+        assert elem_drag.refusal == .Some(.InvalidCoordinates)
+        assert elem_drag.events_sent == 0
+
+        assert FakeCdpBus.load().calls.is_empty()
     }
 }

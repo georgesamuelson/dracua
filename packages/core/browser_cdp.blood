@@ -95,13 +95,51 @@ pub fn validate_cdp_ws_url(url: str) -> Result<(str, u64, str), RefusalCode> {
     .Ok((normalized_host, port, path))
 }
 
+/// Required directory name prefix for isolated Rung 3 browser job roots.
+pub const ISOLATED_JOB_PREFIX: str = "dracua-cdp-job-"
+
 priv fn has_parent_traversal(path: str) -> bool {
     path == ".." || path.starts_with("../") || path.ends_with("/..") || path.contains("/../")
 }
 
+priv fn is_ascii_job_id_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn is_valid_job_id_suffix(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        if !is_ascii_job_id_char(id.byte(i)) { return false }
+    }
+    true
+}
+
+/// Returns `true` only when `path` is a normalized absolute path (no `..`, `.`, `//`, or trailing `/`)
+/// strictly inside a `dracua-cdp-job-<id>` directory (with at least one child segment after the job root).
+pub fn is_valid_isolated_profile_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") { return false }
+    let tail = path[1..path.len()].clone()
+    let segs = tail.split("/")
+    if segs.len() < 2 { return false }
+    let job_idx: Option<u64> = .None
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("\0") { return false }
+        if seg.starts_with(ISOLATED_JOB_PREFIX) {
+            let suffix = seg[ISOLATED_JOB_PREFIX.len()..seg.len()].clone()
+            if is_valid_job_id_suffix(suffix) { job_idx = .Some(i) }
+        }
+    }
+    let .Some(idx) = job_idx else { return false }
+    // Must be strictly inside the job root, never the bare job root itself.
+    idx + 1 < segs.len()
+}
+
 /// Enforces deny-by-default Rung 3 launch policy:
 /// - Remote debugging host must be loopback-only (`127.0.0.1` or `::1`).
-/// - Isolated profiles always require a non-empty temp `user_data_dir`.
+/// - Isolated profiles require all safe flags (`headless`, `mute_audio`, `use_mock_keychain`,
+///   and `password_store_basic`) and a normalized absolute `user_data_dir` strictly inside a
+///   `dracua-cdp-job-<id>` directory.
 /// - Existing signed-in profiles are refused with `ProfileGrantRequired` unless the manifest enables them,
 ///   its grant window is unexpired, and a matching, unexpired, human-approved `ProfileGrant` is supplied.
 pub fn validate_browser_launch(
@@ -117,7 +155,15 @@ pub fn validate_browser_launch(
     if dir.is_empty() || has_parent_traversal(dir) { return .Err(.BrowserEndpointMismatch) }
 
     match spec.profile_mode {
-        .Isolated => .Ok(()),
+        .Isolated => {
+            if !spec.headless || !spec.mute_audio || !spec.use_mock_keychain || !spec.password_store_basic {
+                return .Err(.ProfileGrantRequired)
+            }
+            if !is_valid_isolated_profile_path(dir) {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            .Ok(())
+        }
         .ExistingSignedIn => {
             let manifest_until = manifest.profile_grant_expires_at_ms ?? 0
             if !manifest.grant_existing_browser_profile || now_ms >= manifest_until {
@@ -618,14 +664,11 @@ priv fn cdp_send_cmd(
     CdpTransport.send_cdp(target_id, cmd.method, cmd.params)
 }
 
-priv fn cdp_resolve_coords(
+priv fn cdp_resolve_element_coords(
     target_id: str,
-    element_id: Option<u64>,
-    action: InputAction
+    backend_node_id: u64
 ) -> Result<(f64, f64), RefusalCode> needs { CdpTransport } {
-    if action.at is .Some(pt) { return .Ok(pt) }
-    let .Some(bid) = element_id else { return .Err(.InvalidCoordinates) }
-    let box_json = cdp_send_cmd(target_id, cdp_dom_get_box_model(1, bid))?
+    let box_json = cdp_send_cmd(target_id, cdp_dom_get_box_model(1, backend_node_id))?
     let .Some(center) = parse_box_model_center(box_json) else { return .Err(.InvalidCoordinates) }
     .Ok(center)
 }
@@ -649,6 +692,10 @@ pub layer CdpBrowserLayer(target_id: str): Browser needs { CdpTransport } {
 
     fn send(window_id: u64, element_id: Option<u64>, action: InputAction) -> Dispatch {
         if window_id == 0 { return cdp_dispatch_error(0, .WindowChanged) }
+        // Refuse unmapped screen-point coordinates before sending any CDP event.
+        if action.at.is_some() || action.to.is_some() {
+            return cdp_dispatch_error(0, .InvalidCoordinates)
+        }
         let mods = cdp_modifier_bits(action.modifiers)
         let sent: u64 = 0
 
@@ -678,7 +725,14 @@ pub layer CdpBrowserLayer(target_id: str): Browser needs { CdpTransport } {
         }
 
         if action.op is .Click | .DoubleClick | .RightClick | .Hover | .Scroll | .Drag | .AxPress | .Select {
-            let pt = match cdp_resolve_coords(target_id, element_id, action) {
+            // Drag requires a destination point; screen-to-viewport mapping is not implemented yet.
+            if action.op == .Drag {
+                return cdp_dispatch_error(0, .InvalidCoordinates)
+            }
+            let .Some(bid) = element_id else {
+                return cdp_dispatch_error(0, .InvalidCoordinates)
+            }
+            let pt = match cdp_resolve_element_coords(target_id, bid) {
                 .Ok(p) => p,
                 .Err(code) => { return cdp_dispatch_error(sent, code) }
             }
@@ -711,22 +765,6 @@ pub layer CdpBrowserLayer(target_id: str): Browser needs { CdpTransport } {
                 return cdp_dispatch_error(sent, code)
             }
             sent += 1
-            if action.op == .Drag {
-                let .Some(to_pt) = action.to else { return cdp_dispatch_error(sent, .InvalidCoordinates) }
-                if cdp_send_cmd(
-                    target_id, cdp_dispatch_mouse_event(2, "mouseMoved", to_pt.0, to_pt.1, btn, 0, mods, 0.0, 0.0)
-                ) is .Err(code) {
-                    return cdp_dispatch_error(sent, code)
-                }
-                sent += 1
-                if cdp_send_cmd(
-                    target_id, cdp_dispatch_mouse_event(3, "mouseReleased", to_pt.0, to_pt.1, btn, 1, mods, 0.0, 0.0)
-                ) is .Err(code) {
-                    return cdp_dispatch_error(sent, code)
-                }
-                sent += 1
-                return Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: sent }
-            }
             if cdp_send_cmd(
                 target_id, cdp_dispatch_mouse_event(2, "mouseReleased", pt.0, pt.1, btn, clicks, mods, 0.0, 0.0)
             ) is .Err(code) {

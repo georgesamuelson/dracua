@@ -517,6 +517,12 @@ pub fn chrome_launch_args(
     .Ok(args)
 }
 
+/// Required directory name prefix for isolated Rung 3 browser job roots.
+pub const ISOLATED_JOB_PREFIX: str = "dracua-cdp-job-"
+
+/// Marker file created inside every dracua-owned isolated job root.
+pub const ISOLATED_JOB_MARKER: str = ".dracua-isolated-job"
+
 /// Summary of cleaned temporary profile and Chromium temp-folder artifacts.
 @derive(Copy, Eq, Show)
 pub struct ProfileCleanupReport {
@@ -529,39 +535,197 @@ pub fn is_chrome_temp_artifact(name: str) -> bool {
     name.starts_with("com.google.Chrome.") || name.starts_with("scoped_dir")
 }
 
-priv fn safe_cleanup_path(path: str) -> bool {
-    let p = path.trim()
-    if p.is_empty() || p == "/" || p == "." || p == ".." { return false }
-    if p.starts_with("../") || p.ends_with("/..") || p.contains("/../") { return false }
+priv fn is_valid_job_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_'
+        if !ok { return false }
+    }
     true
 }
 
+priv fn is_normalized_abs_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") { return false }
+    let tail = path[1..path.len()].clone()
+    let segs = tail.split("/")
+    if segs.is_empty() { return false }
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("\0") { return false }
+    }
+    true
+}
+
+priv fn is_forbidden_shared_root(path: str) -> bool {
+    path == "/" || path == "/tmp" || path == "/private/tmp" || path == "/var/tmp"
+        || path == "/private/var/tmp" || path == "/Users" || path == "/private" || path == "/var"
+}
+
+priv fn is_valid_job_root_path(job_root: str) -> bool {
+    if !is_normalized_abs_path(job_root) || is_forbidden_shared_root(job_root) { return false }
+    let tail = job_root[1..job_root.len()].clone()
+    let segs = tail.split("/")
+    let last = segs[segs.len() - 1]
+    if !last.starts_with(ISOLATED_JOB_PREFIX) { return false }
+    let suffix = last[ISOLATED_JOB_PREFIX.len()..last.len()].clone()
+    is_valid_job_id(suffix)
+}
+
+priv fn is_macos_system_tmp_alias(prefix: str) -> bool needs { std.sys.Fs } {
+    if prefix != "/tmp" && prefix != "/var" { return false }
+    let .Ok(resolved) = try std.sys.Fs.resolve(prefix) else { return false }
+    (prefix == "/tmp" && resolved == "/private/tmp") || (prefix == "/var" && resolved == "/private/var")
+}
+
+priv fn verify_job_root_fs(job_root: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    if !is_valid_job_root_path(job_root) {
+        return .Err(std.sys.IoError { kind: .Invalid, path: job_root.clone() })
+    }
+    // Check every parent prefix of job_root for symlinks (allowing only standard macOS /tmp and /var aliases).
+    let root_tail = job_root[1..job_root.len()].clone()
+    let segs = root_tail.split("/")
+    let cur = ""
+    for i in 0..segs.len() {
+        cur = "$cur/${segs[i]}"
+        let .Ok(st) = try std.sys.Fs.lstat(cur) else {
+            return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
+        }
+        let is_last = i + 1 == segs.len()
+        if st.kind == .Symlink {
+            if is_last || !is_macos_system_tmp_alias(cur) {
+                return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
+            }
+        } else if st.kind != .Dir {
+            return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
+        }
+    }
+
+    // Marker file must exist as a regular file (never a symlink) directly inside job_root.
+    let marker = std.path.join(job_root, ISOLATED_JOB_MARKER)
+    let .Ok(mst) = try std.sys.Fs.lstat(marker) else {
+        return .Err(std.sys.IoError { kind: .Invalid, path: marker.clone() })
+    }
+    if mst.kind != .File {
+        return .Err(std.sys.IoError { kind: .Invalid, path: marker.clone() })
+    }
+
+    // Canonical path of job_root must still end with the exact dracua-cdp-job-<id> segment.
+    let .Ok(resolved_root) = try std.sys.Fs.resolve(job_root) else {
+        return .Err(std.sys.IoError { kind: .Invalid, path: job_root.clone() })
+    }
+    if !is_valid_job_root_path(resolved_root) {
+        return .Err(std.sys.IoError { kind: .Invalid, path: job_root.clone() })
+    }
+    .Ok(resolved_root)
+}
+
+priv fn verify_profile_inside_job_root(
+    profile_dir: str,
+    job_root: str,
+    resolved_root: str
+) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    if !is_normalized_abs_path(profile_dir) {
+        return .Err(std.sys.IoError { kind: .Invalid, path: profile_dir.clone() })
+    }
+    let prefix = "$job_root/"
+    if !profile_dir.starts_with(prefix) {
+        return .Err(std.sys.IoError { kind: .Invalid, path: profile_dir.clone() })
+    }
+    let rel = profile_dir[prefix.len()..profile_dir.len()].clone()
+    let rel_segs = rel.split("/")
+    let cur = job_root.clone()
+    for seg in rel_segs {
+        cur = "$cur/$seg"
+        if (try std.sys.Fs.lstat(cur)) is .Ok(st) {
+            if st.kind == .Symlink || st.kind != .Dir {
+                return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
+            }
+            let .Ok(res) = try std.sys.Fs.resolve(cur) else {
+                return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
+            }
+            if !res.starts_with("$resolved_root/") {
+                return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Creates a dracua-owned isolated browser job root `<base_temp_dir>/dracua-cdp-job-<job_id>`
+/// and writes the `.dracua-isolated-job` marker file inside it.
+pub fn create_isolated_job_root(
+    base_temp_dir: str,
+    job_id: str
+) -> Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    if !is_normalized_abs_path(base_temp_dir) || !is_valid_job_id(job_id) {
+        return .Err(std.sys.IoError { kind: .Invalid, path: base_temp_dir.clone() })
+    }
+    let job_root = std.path.join(base_temp_dir, "$ISOLATED_JOB_PREFIX$job_id")
+    if (try std.sys.Fs.make_dir_all(job_root)) is .Err(e) { return .Err(e) }
+    let .Ok(st) = try std.sys.Fs.lstat(job_root) else {
+        return .Err(std.sys.IoError { kind: .Invalid, path: job_root.clone() })
+    }
+    if st.kind != .Dir {
+        return .Err(std.sys.IoError { kind: .Invalid, path: job_root.clone() })
+    }
+    let marker = std.path.join(job_root, ISOLATED_JOB_MARKER)
+    if (try std.sys.write_text(marker, "dracua-isolated-job\n")) is .Err(e) { return .Err(e) }
+    let _ = verify_job_root_fs(job_root)?
+    .Ok(job_root)
+}
+
+/// Verifies on the filesystem that `profile_dir` is strictly inside a real, marker-bearing
+/// `dracua-cdp-job-<id>` `job_root` with no symlinks redirecting outside `job_root`.
+pub fn verify_isolated_launch_dir(
+    profile_dir: str,
+    job_root: str
+) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let .Ok(resolved_root) = verify_job_root_fs(job_root) else {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    if verify_profile_inside_job_root(profile_dir, job_root, resolved_root).is_err() {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    .Ok(())
+}
+
 /// Removes an isolated browser profile directory and any job-scoped `com.google.Chrome.*` or
-/// `scoped_dir*` leftover directories inside `temp_root`.
+/// `scoped_dir*` leftover entries directly inside `job_root`. Refuses immediately without deleting
+/// anything if `job_root` is missing the marker, is a shared temp directory, contains symlinks
+/// escaping `job_root`, or `profile_dir` is not strictly inside `job_root`.
 pub fn cleanup_isolated_profile(
     profile_dir: str,
-    temp_root: Option<str>
+    job_root: str
 ) -> ProfileCleanupReport needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !safe_cleanup_path(profile_dir) {
-        fail std.sys.IoError { kind: .Invalid, path: profile_dir.clone() }
+    let resolved_root = match verify_job_root_fs(job_root) {
+        .Ok(r) => r,
+        .Err(e) => { fail e }
     }
+    if verify_profile_inside_job_root(profile_dir, job_root, resolved_root) is .Err(e) {
+        fail e
+    }
+
     let report = ProfileCleanupReport {}
-    if (try std.sys.Fs.exists(profile_dir)).unwrap_or(false) {
+    if (try std.sys.Fs.lstat(profile_dir)) is .Ok(pst) {
+        if pst.kind == .Symlink {
+            fail std.sys.IoError { kind: .Invalid, path: profile_dir.clone() }
+        }
         std.sys.Fs.remove_tree(profile_dir)?
         report.removed_profile = true
     }
-    if temp_root is .Some(root) {
-        if !safe_cleanup_path(root) {
-            fail std.sys.IoError { kind: .Invalid, path: root.clone() }
-        }
-        if (try std.sys.Fs.exists(root)).unwrap_or(false) {
-            let entries = std.sys.Fs.list(root)?
-            for entry in entries {
-                if is_chrome_temp_artifact(entry.name) {
-                    let full = std.path.join(root, entry.name)
+
+    let entries = std.sys.Fs.list(job_root)?
+    for entry in entries {
+        if is_chrome_temp_artifact(entry.name) {
+            let full = std.path.join(job_root, entry.name)
+            if (try std.sys.Fs.lstat(full)) is .Ok(est) {
+                if est.kind == .Symlink || est.kind == .File {
+                    std.sys.Fs.remove(full)?
+                } else {
                     std.sys.Fs.remove_tree(full)?
-                    report.removed_temp_entries += 1
                 }
+                report.removed_temp_entries += 1
             }
         }
     }

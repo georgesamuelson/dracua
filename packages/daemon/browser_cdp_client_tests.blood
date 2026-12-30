@@ -99,7 +99,7 @@ test "RFC 6455 handshake matches standard SHA-1 accept vector and enforces loopb
 test "chrome_launch_args enforces isolated hidden Chrome defaults and profile grants" {
     let m = browser_test_manifest()
     let now: u64 = 1_798_560_000_000
-    let spec = dracua.core.BrowserLaunchSpec { user_data_dir: "/tmp/dracua-chrome-iso-1" }
+    let spec = dracua.core.BrowserLaunchSpec { user_data_dir: "/tmp/dracua-cdp-job-iso1/profile" }
     let .Ok(args) = chrome_launch_args(m, "s1", spec, .None, now) else { fail std.NotFound {} }
     assert args.contains("--headless=new")
     assert args.contains("--mute-audio")
@@ -107,13 +107,13 @@ test "chrome_launch_args enforces isolated hidden Chrome defaults and profile gr
     assert args.contains("--password-store=basic")
     assert args.contains("--remote-debugging-address=127.0.0.1")
     assert args.contains("--remote-debugging-port=0")
-    assert args.contains("--user-data-dir=/tmp/dracua-chrome-iso-1")
+    assert args.contains("--user-data-dir=/tmp/dracua-cdp-job-iso1/profile")
     assert args.contains("--no-first-run")
     assert args.contains("--no-default-browser-check")
 
     // Non-loopback remote debugging host is refused.
     let bad_host = dracua.core.BrowserLaunchSpec {
-        user_data_dir: "/tmp/dracua-chrome-iso-1", remote_debugging_host: "0.0.0.0"
+        user_data_dir: "/tmp/dracua-cdp-job-iso1/profile", remote_debugging_host: "0.0.0.0"
     }
     assert chrome_launch_args(m, "s1", bad_host, .None, now) == .Err(.BrowserEndpointMismatch)
 
@@ -145,24 +145,109 @@ test "chrome_launch_args enforces isolated hidden Chrome defaults and profile gr
 
 test "cleanup_isolated_profile removes temp profile and Chrome temp folders while keeping unrelated files" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/tmp/job1/profile/Default")?
-        std.sys.write_text("/tmp/job1/profile/Default/Preferences", "{}")?
-        std.sys.Fs.make_dir_all("/tmp/job1/com.google.Chrome.abc123")?
-        std.sys.write_text("/tmp/job1/com.google.Chrome.abc123/SingletonLock", "1")?
-        std.sys.Fs.make_dir_all("/tmp/job1/scoped_dir4567")?
-        std.sys.write_text("/tmp/job1/scoped_dir4567/tmp", "2")?
-        std.sys.write_text("/tmp/job1/keep-me.txt", "safe")?
+        let .Ok(job_root) = create_isolated_job_root("/tmp", "job1") else { fail std.NotFound {} }
+        assert job_root == "/tmp/dracua-cdp-job-job1"
+        assert (try std.sys.Fs.exists("/tmp/dracua-cdp-job-job1/.dracua-isolated-job")).unwrap_or(false)
+        assert create_isolated_job_root("/tmp", "../escape").is_err()
+        assert create_isolated_job_root("/tmp", "").is_err()
 
-        let report = cleanup_isolated_profile("/tmp/job1/profile", .Some("/tmp/job1"))?
+        std.sys.Fs.make_dir_all("/tmp/dracua-cdp-job-job1/profile/Default")?
+        std.sys.write_text("/tmp/dracua-cdp-job-job1/profile/Default/Preferences", "{}")?
+        std.sys.Fs.make_dir_all("/tmp/dracua-cdp-job-job1/com.google.Chrome.abc123")?
+        std.sys.write_text("/tmp/dracua-cdp-job-job1/com.google.Chrome.abc123/SingletonLock", "1")?
+        std.sys.Fs.make_dir_all("/tmp/dracua-cdp-job-job1/scoped_dir4567")?
+        std.sys.write_text("/tmp/dracua-cdp-job-job1/scoped_dir4567/tmp", "2")?
+        std.sys.write_text("/tmp/dracua-cdp-job-job1/keep-me.txt", "safe")?
+
+        let report = cleanup_isolated_profile("/tmp/dracua-cdp-job-job1/profile", job_root)?
         assert report.removed_profile
         assert report.removed_temp_entries == 2
-        assert !(try std.sys.Fs.exists("/tmp/job1/profile")).unwrap_or(true)
-        assert !(try std.sys.Fs.exists("/tmp/job1/com.google.Chrome.abc123")).unwrap_or(true)
-        assert !(try std.sys.Fs.exists("/tmp/job1/scoped_dir4567")).unwrap_or(true)
-        assert (try std.sys.Fs.exists("/tmp/job1/keep-me.txt")).unwrap_or(false)
+        assert !(try std.sys.Fs.exists("/tmp/dracua-cdp-job-job1/profile")).unwrap_or(true)
+        assert !(try std.sys.Fs.exists("/tmp/dracua-cdp-job-job1/com.google.Chrome.abc123")).unwrap_or(true)
+        assert !(try std.sys.Fs.exists("/tmp/dracua-cdp-job-job1/scoped_dir4567")).unwrap_or(true)
+        assert (try std.sys.Fs.exists("/tmp/dracua-cdp-job-job1/keep-me.txt")).unwrap_or(false)
 
         // Unsafe root or traversal paths are refused.
-        assert (try cleanup_isolated_profile("/", .None)).is_err()
-        assert (try cleanup_isolated_profile("/tmp/../etc", .None)).is_err()
+        assert (try cleanup_isolated_profile("/", job_root)).is_err()
+        assert (try cleanup_isolated_profile("/tmp/../etc", job_root)).is_err()
+        assert (try cleanup_isolated_profile(job_root, job_root)).is_err()
+    }
+}
+
+test "cleanup_isolated_profile refuses user directories, out-of-root targets, shared /tmp, and symlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/me/Library/Application Support/Google/Chrome")?
+        std.sys.Fs.make_dir_all("/Users/me/Documents")?
+        std.sys.write_text("/Users/me/Documents/important.txt", "keep")?
+        std.sys.Fs.make_dir_all("/tmp/com.google.Chrome.LIVE")?
+        std.sys.write_text("/tmp/com.google.Chrome.LIVE/lock", "live")?
+        let .Ok(job_root) = create_isolated_job_root("/tmp", "1") else { fail std.NotFound {} }
+        std.sys.Fs.make_dir_all("/tmp/dracua-cdp-job-1/profile")?
+
+        // Must refuse user home and real Chrome profile directories without deleting them.
+        assert (try cleanup_isolated_profile("/Users/me", job_root)).is_err()
+        assert (try std.sys.Fs.exists("/Users/me/Documents/important.txt")).unwrap_or(false)
+        assert (try cleanup_isolated_profile("/Users/me/", job_root)).is_err()
+        assert (try cleanup_isolated_profile("/Users", job_root)).is_err()
+        assert (try cleanup_isolated_profile(
+            "/Users/me/Library/Application Support/Google/Chrome"
+            job_root
+        )).is_err()
+        assert (try std.sys.Fs.exists("/Users/me/Library/Application Support/Google/Chrome")).unwrap_or(false)
+
+        // Must refuse a target outside job_root without deleting it.
+        assert (try cleanup_isolated_profile("/Users/me/Documents", job_root)).is_err()
+        assert (try std.sys.Fs.exists("/Users/me/Documents/important.txt")).unwrap_or(false)
+
+        // Must refuse shared /tmp as job_root and leave live Chrome temp folders untouched.
+        assert (try cleanup_isolated_profile("/tmp/dracua-cdp-job-1/profile", "/tmp")).is_err()
+        assert (try std.sys.Fs.exists("/tmp/com.google.Chrome.LIVE/lock")).unwrap_or(false)
+
+        // Must refuse a job_root missing the .dracua-isolated-job marker.
+        std.sys.Fs.make_dir_all("/tmp/dracua-cdp-job-nomarker/profile")?
+        assert (try cleanup_isolated_profile(
+            "/tmp/dracua-cdp-job-nomarker/profile", "/tmp/dracua-cdp-job-nomarker"
+        )).is_err()
+        assert (try std.sys.Fs.exists("/tmp/dracua-cdp-job-nomarker/profile")).unwrap_or(false)
+
+        // Must refuse a symlinked job_root and symlinked parent folder without deleting target.
+        std.sys.Fs.symlink("/Users/me", "/tmp/dracua-cdp-job-link")?
+        assert (try cleanup_isolated_profile(
+            "/tmp/dracua-cdp-job-link/Documents", "/tmp/dracua-cdp-job-link"
+        )).is_err()
+        assert (try std.sys.Fs.exists("/Users/me/Documents/important.txt")).unwrap_or(false)
+
+        std.sys.Fs.symlink("/Users/me", "/tmp/dracua-cdp-job-1/linked-parent")?
+        assert (try cleanup_isolated_profile(
+            "/tmp/dracua-cdp-job-1/linked-parent/Documents", job_root
+        )).is_err()
+        assert (try std.sys.Fs.exists("/Users/me/Documents/important.txt")).unwrap_or(false)
+    }
+}
+
+test "verify_isolated_launch_dir allows real job profile and refuses symlinks escaping job_root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/me/Library/Application Support/Google/Chrome/Default")?
+        let .Ok(job_root) = create_isolated_job_root("/tmp", "verify1") else { fail std.NotFound {} }
+        std.sys.Fs.make_dir_all("/tmp/dracua-cdp-job-verify1/profile")?
+
+        assert verify_isolated_launch_dir("/tmp/dracua-cdp-job-verify1/profile", job_root) == .Ok(())
+        assert verify_isolated_launch_dir("/tmp/dracua-cdp-job-verify1/fresh-profile", job_root) == .Ok(())
+
+        // A symlink inside dracua-cdp-job-* pointing outside to a signed-in profile must be refused.
+        std.sys.Fs.symlink(
+            "/Users/me/Library/Application Support/Google/Chrome/Default"
+            "/tmp/dracua-cdp-job-verify1/evil-profile"
+        )?
+        assert verify_isolated_launch_dir("/tmp/dracua-cdp-job-verify1/evil-profile", job_root)
+            == .Err(.BrowserEndpointMismatch)
+
+        // A symlinked parent directory inside job_root must also be refused.
+        std.sys.Fs.symlink(
+            "/Users/me/Library/Application Support/Google/Chrome"
+            "/tmp/dracua-cdp-job-verify1/evil-parent"
+        )?
+        assert verify_isolated_launch_dir("/tmp/dracua-cdp-job-verify1/evil-parent/Default", job_root)
+            == .Err(.BrowserEndpointMismatch)
     }
 }
