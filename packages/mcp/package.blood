@@ -1,6 +1,7 @@
 Package {
     name: "dracua.mcp"
     caps: [.Clock]
+    test_caps: [.Stdio, .Fs, .Env, .Random, .Net]
     deps: [
         Dep { name: "dracua.core", caps: [] }
         Dep { name: "dracua.daemon", caps: [.Clock] }

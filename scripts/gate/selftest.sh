@@ -37,6 +37,7 @@ catches() { # NAME EXPECTED-TEXT COMMAND...
 
 FFI="bash scripts/gate/ffi-macos.sh"
 SCHEMA="node scripts/gate/schema-check.mjs"
+MCP_SCHEMA="node scripts/gate/mcp-schema-check.mjs"
 TALLY="bash scripts/gate/tally-blood-tests.sh"
 LIC="node scripts/gate/licenses.mjs"
 SCAN="node scripts/gate/keyscan.mjs"
@@ -46,6 +47,7 @@ SITE="node scripts/gate/site-check.mjs"
 fresh
 passes G2-FFI-MACOS $FFI
 passes G3-SCHEMA $SCHEMA
+passes G3-MCP-SCHEMA $MCP_SCHEMA
 passes X1-LICENSES $LIC
 passes X2-KEYS $SCAN
 for mode in us-english oxford hygiene stale; do passes "doc-hygiene $mode" $DOC $mode; done
@@ -74,6 +76,12 @@ fresh; node -e 'const fs = require("node:fs"); const f = "contract/fixtures/inva
 catches "invalid fixture unexpectedly passing" "invalid fixture unexpectedly passed" $SCHEMA
 fresh; node -e 'const fs = require("node:fs"); const f = "contract/fixtures/invalid/CapabilityManifest.missing_required.json"; const d = JSON.parse(fs.readFileSync(f,"utf8")); d.expect_fail.keyword = "enum"; fs.writeFileSync(f, JSON.stringify(d, null, 2));'
 catches "invalid fixture failing for wrong reason" "failed for unexpected reason" $SCHEMA
+
+# G3-MCP-SCHEMA
+fresh; sed -i '' 's/"session_status"/"session_status","drifted_action"/' packages/mcp/catalog.blood
+catches "drifted enum in MCP catalog" "length mismatch" $MCP_SCHEMA
+fresh; node -e 'const fs = require("node:fs"); const f = "packages/mcp/catalog.blood"; const s = fs.readFileSync(f, "utf8"); fs.writeFileSync(f, s.replace("List, launch, and inspect", "x".repeat(2000) + " List, launch, and inspect"));'
+catches "over-budget description in MCP catalog" "exceeds description budget" $MCP_SCHEMA
 
 # BLOOD-TESTS
 printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n' > "$TMP/good.log"

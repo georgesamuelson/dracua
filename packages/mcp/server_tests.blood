@@ -1,0 +1,201 @@
+namespace dracua.mcp
+
+// Deterministic Tier 1 unit tests for the stdio JSON-RPC 2.0 MCP server.
+// Runs strictly in memory with FakeDesktop, Stdio.Capture, and SessionStore.
+
+priv const TEST_CALLER: str = "mcp-test-caller-token"
+priv const TEST_APP: str = "com.apple.TextEdit"
+
+priv fn mcp_test_store() -> dracua.daemon.SessionStore {
+    let fixed: [u8; 16] = b"mcp-server-seed!"
+    dracua.daemon.SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+}
+
+priv fn open_test_session(mut st: dracua.daemon.SessionStore, label: str) needs { std.sys.Clock } {
+    assert st.create_session(dracua.core.fake_manifest(label), TEST_CALLER).is_ok()
+}
+
+priv bundle McpTestDesk = {
+    std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+    std.sys.Unix.Live, std.sys.SystemFs, dracua.core.FakePlatform
+}
+
+priv fn local_cfg(session: Option<str>) -> McpServerConfig {
+    McpServerConfig { session_label: session.clone(), caller_token: TEST_CALLER.clone(), transport: .Local }
+}
+
+test "initialize, notifications/initialized, ping, tools/list, and resources/list work over stdio" {
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store()
+        let lines: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}"
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}"
+        ]
+        std.sys.Stdio.Capture.feed_text("${std.text.join(lines, "\n")}\n")
+        serve_stdio(local_cfg(.Some("qa")), mut st)?
+
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let replies: Vec<str> = []
+        for l in out.lines() { if !l.is_empty() { replies.push(l.clone()) } }
+        // 5 input frames, 1 notification -> exactly 4 output lines.
+        assert replies.len() == 4
+
+        let init = std.json.Value.parse(replies[0])?
+        assert init.encode().contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init.encode().contains("\"name\":\"dracua\"")
+        assert init.encode().contains("\"tools\":{}")
+        assert init.encode().contains("\"resources\":{}")
+
+        assert replies[1] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+        assert replies[2].contains("\"apps\"")
+        assert replies[2].contains("\"browser\"")
+        assert replies[2].contains("\"computer\"")
+        assert replies[3].contains("skill://dracua/SKILL.md")
+        assert replies[3].contains("skill://dracua/action-support.md")
+    }
+}
+
+test "resources/read serves SKILL.md and action-support.md and rejects unknown URIs" {
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store()
+        let cfg = local_cfg(.Some("qa"))
+
+        let .Some(r1) = handle_line(
+            cfg, mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://dracua/SKILL.md\"}}"
+        ) else { fail std.NotFound {} }
+        assert r1.contains("skill://dracua/SKILL.md")
+        assert r1.contains("dracua playbook")
+
+        let .Some(r2) = handle_line(
+            cfg, mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://dracua/action-support.md\"}}"
+        ) else { fail std.NotFound {} }
+        assert r2.contains("skill://dracua/action-support.md")
+        assert r2.contains("4-rung") || r2.contains("Rung 1")
+
+        let .Some(r3) = handle_line(
+            cfg, mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://dracua/unknown.md\"}}"
+        ) else { fail std.NotFound {} }
+        assert r3.contains("\"code\":-32002")
+        assert r3.contains("unknown resource URI")
+    }
+}
+
+test "tools/call enforces strict session binding and refuses cross-session calls" {
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "qa")
+        let cfg = local_cfg(.Some("qa"))
+
+        let cross = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"other\",\"action\":\"session\"}}}"
+        let .Some(reply) = handle_line(cfg, mut st, cross) else { fail std.NotFound {} }
+        assert reply.contains("\"isError\":true")
+        assert reply.contains("session_label_mismatch")
+    }
+}
+
+test "tools/call blocks grant_foreground_once and grant_destructive_once hard wall" {
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "qa")
+        let cfg = local_cfg(.Some("qa"))
+
+        let fg = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"grant_foreground_once\"}}}"
+        let .Some(r_fg) = handle_line(cfg, mut st, fg) else { fail std.NotFound {} }
+        assert r_fg.contains("\"isError\":true")
+        assert r_fg.contains("foreground_grant_required")
+
+        let dest = "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"grant_destructive_once\"}}}"
+        let .Some(r_dest) = handle_line(cfg, mut st, dest) else { fail std.NotFound {} }
+        assert r_dest.contains("\"isError\":true")
+        assert r_dest.contains("destructive_confirmation_required")
+    }
+}
+
+test "tools/call dispatches computer snapshot and step through FakeDesktop" {
+    let check = dracua.core.FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+    let world = dracua.core.FakeWorld { script: [check], ..dracua.core.fake_textedit() }
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(world) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "qa")
+        let cfg = local_cfg(.Some("qa"))
+
+        let snap_req = "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(snap_reply) = handle_line(cfg, mut st, snap_req) else { fail std.NotFound {} }
+        assert snap_reply.contains("\"isError\":false")
+        let snap_frame = std.json.Value.parse(snap_reply)?
+        let snap_text = snap_frame.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let view: dracua.core.ViewSnapshot = std.json.decode(snap_text)?
+        assert view.session_label == "qa"
+        assert view.elements.len() == 5
+
+        let tok = ""
+        for e in view.elements { if e.element_id == 3 { tok = e.element_token.clone() } }
+        assert !tok.is_empty()
+
+        let step_req = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_token\":\"$tok\"}}}}"
+        let .Some(step_reply) = handle_line(cfg, mut st, step_req) else { fail std.NotFound {} }
+        assert step_reply.contains("\"isError\":false")
+        let step_frame = std.json.Value.parse(step_reply)?
+        let step_text = step_frame.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let ans: dracua.core.ActionResponse = std.json.decode(step_text)?
+        assert ans.outcome == .Confirmed
+        assert dracua.core.FakeDesktop.load().sent == ["ax 912:3 AXPress"]
+    }
+}
+
+test "tools/call routes apps session_status and browser honest refusal" {
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "qa")
+        let cfg = local_cfg(.Some("qa"))
+
+        let apps_req = "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session_status\"}}}"
+        let .Some(apps_reply) = handle_line(cfg, mut st, apps_req) else { fail std.NotFound {} }
+        assert apps_reply.contains("\"isError\":true")
+        assert apps_reply.contains("unsupported_action")
+
+        let br_req = "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"open\",\"url\":\"https://example.com\"}}}"
+        let .Some(br_reply) = handle_line(cfg, mut st, br_req) else { fail std.NotFound {} }
+        assert br_reply.contains("\"isError\":true")
+        assert br_reply.contains("browser_cdp_unavailable")
+
+        let br_prof = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"open\",\"profile_strategy\":\"existing_profile_granted\"}}}"
+        let .Some(br_prof_reply) = handle_line(cfg, mut st, br_prof) else { fail std.NotFound {} }
+        assert br_prof_reply.contains("\"isError\":true")
+        assert br_prof_reply.contains("profile_grant_required")
+    }
+}
+
+test "tools/call refuses apps list, apps session_status, and computer session without cross-session leak" {
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "qa")
+        open_test_session(mut st, "private-billing")
+
+        let valid_cfg = local_cfg(.Some("qa"))
+        let wrong_cfg = McpServerConfig {
+            session_label: .Some("qa")
+            caller_token: "wrong-caller-token"
+            transport: .Local
+        }
+        let frames: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"list\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session_status\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session\"}}}"
+        ]
+        for cfg in [valid_cfg, wrong_cfg] {
+            for frame in frames {
+                let .Some(reply) = handle_line(cfg, mut st, frame) else { fail std.NotFound {} }
+                assert !reply.contains("private-billing")
+                assert reply.contains("\"isError\":true")
+                assert reply.contains("unsupported_action")
+            }
+        }
+    }
+}
