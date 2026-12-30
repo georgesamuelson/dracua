@@ -125,7 +125,7 @@ func renderIcon(pixels: Int, to url: URL) throws {
         ctx.drawRadialGradient(
             aura,
             startCenter: CGPoint(x: 512, y: 500),
-            startRadius: 24,
+            startRadius: 0,
             endCenter: CGPoint(x: 512, y: 500),
             endRadius: 430,
             options: []
@@ -189,12 +189,12 @@ func renderIcon(pixels: Int, to url: URL) throws {
     ctx.addPath(crownEdge)
     ctx.strokePath()
 
-    // Registration diamond anchored at the center of the crescent base.
+    // Registration diamond nested cleanly inside the bottom band of the crimson crescent (y = 224..344, midpoint y = 284).
     let diamond = CGMutablePath()
-    diamond.move(to: CGPoint(x: 512, y: 368))
-    diamond.addLine(to: CGPoint(x: 548, y: 318))
-    diamond.addLine(to: CGPoint(x: 512, y: 268))
-    diamond.addLine(to: CGPoint(x: 476, y: 318))
+    diamond.move(to: CGPoint(x: 512, y: 318))
+    diamond.addLine(to: CGPoint(x: 544, y: 284))
+    diamond.addLine(to: CGPoint(x: 512, y: 250))
+    diamond.addLine(to: CGPoint(x: 480, y: 284))
     diamond.closeSubpath()
     ctx.setFillColor(Palette.ivory)
     ctx.addPath(diamond)

@@ -1,0 +1,13 @@
+# 2026-12-30: before the #88 item 2 fix, traits_for_bundle marked untested com.apple.Notes and
+# com.apple.mail as echo_risk: false even though neither has been empirically verified live (and Mail
+# embeds WebKit web content like Safari).
+query-v2 test scope=reaching
+dracua.macos.Notes and Mail stay echo_risk true and unverifiable until verified live (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.Notes and Mail stay echo_risk true and unverifiable until verified live (ffi/macos/platform_tests.blood:526)
+
+  rerun: blood test 'dracua.macos.Notes and Mail stay echo_risk true and unverifiable until verified live' --engine native
+dracua.macos.traits_for_bundle classifies native AppKit, Safari, Chromium, Electron, and unknown bundles (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.traits_for_bundle classifies native AppKit, Safari, Chromium, Electron, and unknown bundles (ffi/macos/platform_tests.blood:552)
+
+  rerun: blood test 'dracua.macos.traits_for_bundle classifies native AppKit, Safari, Chromium, Electron, and unknown bundles' --engine native
+listed=0 picked=2 executed=2 passed=0 failed=2 skipped=0 refused=0

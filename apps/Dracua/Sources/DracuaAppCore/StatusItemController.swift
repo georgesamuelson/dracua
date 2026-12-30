@@ -11,15 +11,6 @@ public enum BadgeState: Equatable, Sendable {
         return running > 0 ? .active(running) : .idle
     }
 
-    public var symbol: String {
-        switch self {
-        case .idle: "moon"
-        case .active: "moon.fill"
-        case .approvalPending: "questionmark.circle.fill"
-        case .panic: "stop.circle.fill"
-        }
-    }
-
     public var label: String {
         switch self {
         case .idle: "Dracua: idle"
@@ -27,6 +18,132 @@ public enum BadgeState: Equatable, Sendable {
         case .approvalPending(let n): "Dracua: \(n) waiting for you"
         case .panic: "Dracua: panic stop"
         }
+    }
+
+    /// Renders the custom monochrome Dracua crescent, twin fangs, and nested cutout diamond template image.
+    /// Adapts automatically to Light and Dark Mode macOS menu bars via `isTemplate = true`.
+    public func makeMenuBarImage() -> NSImage {
+        let state = self
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.saveGState()
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            ctx.translateBy(x: rect.minX, y: rect.minY)
+            ctx.scaleBy(x: rect.width / 18.0, y: rect.height / 18.0)
+
+            let ink = NSColor.black.cgColor
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+
+            // 1. Geometric crescent cradle with nested diamond cutout in its lower band.
+            let isBold: Bool
+            switch state {
+            case .active: isBold = true
+            case .idle, .approvalPending, .panic: isBold = false
+            }
+
+            ctx.setFillColor(ink)
+            ctx.addEllipse(in: CGRect(x: 1.8, y: 1.4, width: 14.4, height: 14.4))
+            ctx.fillPath()
+
+            ctx.setBlendMode(.clear)
+            if isBold {
+                ctx.addEllipse(in: CGRect(x: 3.9, y: 5.8, width: 10.2, height: 10.2))
+            } else {
+                ctx.addEllipse(in: CGRect(x: 3.5, y: 5.2, width: 11.0, height: 11.0))
+            }
+            ctx.fillPath()
+
+            let diamond = CGMutablePath()
+            let diamondY: CGFloat = isBold ? 3.6 : 3.3
+            let diamondHalfW: CGFloat = isBold ? 1.2 : 1.05
+            let diamondHalfH: CGFloat = isBold ? 1.15 : 1.05
+            diamond.move(to: CGPoint(x: 9.0, y: diamondY + diamondHalfH))
+            diamond.addLine(to: CGPoint(x: 9.0 + diamondHalfW, y: diamondY))
+            diamond.addLine(to: CGPoint(x: 9.0, y: diamondY - diamondHalfH))
+            diamond.addLine(to: CGPoint(x: 9.0 - diamondHalfW, y: diamondY))
+            diamond.closeSubpath()
+            ctx.addPath(diamond)
+            ctx.fillPath()
+
+            // 2. Twin-fang crown silhouette centered inside the crescent cradle.
+            ctx.setBlendMode(.normal)
+            ctx.setFillColor(ink)
+            let fangs = CGMutablePath()
+            if isBold {
+                fangs.move(to: CGPoint(x: 4.9, y: 13.7))
+                fangs.addLine(to: CGPoint(x: 13.1, y: 13.7))
+                fangs.addLine(to: CGPoint(x: 11.3, y: 7.0))
+                fangs.addLine(to: CGPoint(x: 9.8, y: 11.3))
+                fangs.addLine(to: CGPoint(x: 9.0, y: 10.6))
+                fangs.addLine(to: CGPoint(x: 8.2, y: 11.3))
+                fangs.addLine(to: CGPoint(x: 6.7, y: 7.0))
+                fangs.closeSubpath()
+            } else {
+                fangs.move(to: CGPoint(x: 5.2, y: 13.5))
+                fangs.addLine(to: CGPoint(x: 12.8, y: 13.5))
+                fangs.addLine(to: CGPoint(x: 11.2, y: 7.3))
+                fangs.addLine(to: CGPoint(x: 9.7, y: 11.5))
+                fangs.addLine(to: CGPoint(x: 9.0, y: 10.9))
+                fangs.addLine(to: CGPoint(x: 8.3, y: 11.5))
+                fangs.addLine(to: CGPoint(x: 6.8, y: 7.3))
+                fangs.closeSubpath()
+            }
+            ctx.addPath(fangs)
+            ctx.fillPath()
+
+            // 3. State-specific monochrome indicator overlays.
+            switch state {
+            case .idle:
+                break
+            case .active:
+                // Upper-right filled active indicator dot with clear halo wide enough to knock out the right crescent tip cleanly.
+                ctx.setBlendMode(.clear)
+                ctx.addEllipse(in: CGRect(x: 10.8, y: 11.3, width: 6.8, height: 6.8))
+                ctx.fillPath()
+                ctx.setBlendMode(.normal)
+                ctx.setFillColor(ink)
+                ctx.addEllipse(in: CGRect(x: 12.2, y: 12.7, width: 4.0, height: 4.0))
+                ctx.fillPath()
+            case .approvalPending:
+                // Upper-right attention ring with center pip, distinct from the solid active dot.
+                ctx.setBlendMode(.clear)
+                ctx.addEllipse(in: CGRect(x: 10.7, y: 10.7, width: 7.2, height: 7.2))
+                ctx.fillPath()
+                ctx.setBlendMode(.normal)
+                ctx.setStrokeColor(ink)
+                ctx.setLineWidth(1.15)
+                ctx.addEllipse(in: CGRect(x: 11.85, y: 11.85, width: 4.9, height: 4.9))
+                ctx.strokePath()
+                ctx.setFillColor(ink)
+                ctx.addEllipse(in: CGRect(x: 13.65, y: 13.65, width: 1.3, height: 1.3))
+                ctx.fillPath()
+            case .panic:
+                // Crisp diagonal stop/slash overlay across the mark with clear trench separation.
+                ctx.setBlendMode(.clear)
+                ctx.setLineWidth(3.2)
+                ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: 2.4, y: 2.4))
+                ctx.addLine(to: CGPoint(x: 15.6, y: 15.6))
+                ctx.strokePath()
+
+                ctx.setBlendMode(.normal)
+                ctx.setStrokeColor(ink)
+                ctx.setLineWidth(1.7)
+                ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: 2.4, y: 2.4))
+                ctx.addLine(to: CGPoint(x: 15.6, y: 15.6))
+                ctx.strokePath()
+            }
+
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = label
+        return image
     }
 }
 
@@ -109,7 +226,7 @@ public enum BadgeState: Equatable, Sendable {
 
     private func changed() {
         guard let button = item?.button else { return }
-        button.image = NSImage(systemSymbolName: badge.symbol, accessibilityDescription: badge.label)
+        button.image = badge.makeMenuBarImage()
         button.toolTip = badge.label
         // Redraw only when the text changed, so a refresh does not close a menu someone is using.
         if popover.value.isShown, summary != drawn { draw() }

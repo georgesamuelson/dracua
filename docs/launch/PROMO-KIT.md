@@ -104,10 +104,26 @@ bottom-right quadrant clear for platform duration badges, and **must remain read
 | YouTube Thumbnail B | `1280x720` | Alternate A/B candidate | Cropped finished Slim wolf (`r17` or `r26`, never redrawn/recolored/stretched) + 2-line hook + real dracua crop |
 | Chapter Lower Thirds | `1920x1080` | M2 & M4 wide chapters | Transparent overlay, bottom-left `#171418` pill with `2 px` `#D40828` left bar, Inter Medium (`17%` tracking) chapter tag + ivory title |
 
-## 5. Wolf Mark & Wide B / Tall B Ending Timings
+## 5. Unified Dracua App & Web Mark vs. George's Slim Wolf Brand Files
 
-Use only George's finished Slim wolf files (`r17` or `r26`) with ivory eyes. **Never redraw, recolor, or
-stretch the wolf.**
+Dracua ships two distinct visual marks with clear, non-overlapping roles:
+
+1. **Dracua App & Web Mark (product emblem):** An obsidian squircle (`#0A0A0C` to `#171418` with a
+   centered `startRadius: 0` crimson aura), a blood-crimson (`#D40828`) crescent cradle, warm-ivory
+   (`#F4E9D4`) twin fangs crowned by a crimson bridge and warm-ivory top edge, and a centered nested
+   warm-ivory diamond inside the bottom band of the crescent. This single unified product mark ships across:
+   - **`Dracua.icns` (`apps/Dracua/Scripts/make-icon.swift`):** Build-time CoreGraphics and `iconutil` app
+     icon for `Dracua.app`.
+   - **macOS menu-bar template icon (`apps/Dracua/Sources/DracuaAppCore/StatusItemController.swift`):**
+     Custom `18x18 pt` monochrome template `NSImage` (`isTemplate = true`) of the crescent, twin fangs, and
+     nested cutout diamond with four visually distinct badge states (`.idle`, `.active`, `.approvalPending`,
+     and `.panic`) adapting cleanly to Light and Dark Mode menu bars.
+   - **Web surfaces (`site/assets/favicon.svg`, `site/index.html`, and `site/assets/dracua-hero.svg`):**
+     Exact SVG parity using the locked v3 palette with zero pure white and zero external URLs.
+2. **George's Slim Wolf Brand Files (creator mark):** Use only George's finished Slim wolf files (`r17` or
+   `r26` with ivory eyes), `Wide B - website.png`, and `Tall B - website.png` for George's brand endings
+   and YouTube Thumbnail B. **Never redraw, recolor, or stretch the wolf, and never replace or merge it
+   with the Dracua product mark.**
 
 ### Full Wide Videos (`1920x1080` — `Wide B - website.png`)
 

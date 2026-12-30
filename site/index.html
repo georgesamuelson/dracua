@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'">
   <title>Dracua — Written in Blood · Background-First Desktop Control</title>
   <meta name="description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -15,15 +16,22 @@
     <div class="container header-inner">
       <a class="brand-mark" href="#top" aria-label="Dracua home">
         <svg class="brand-emblem" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
-          <path d="M3 7 L3 3 L10 3 M18 3 L25 3 L25 7 M3 21 L3 25 L10 25 M18 25 L25 25 L25 21" fill="none" stroke="#F4E9D4" stroke-width="1.6" stroke-linecap="square"/>
-          <path d="M8 7 L11 19 L14 11 L17 19 L20 7" fill="none" stroke="#D40828" stroke-width="2.2" stroke-linejoin="miter"/>
-          <circle cx="14" cy="21.5" r="1.4" fill="#E0263F"/>
+          <rect x="1" y="1" width="26" height="26" rx="6" fill="#0A0A0C" stroke="#D40828" stroke-opacity="0.62" stroke-width="1"/>
+          <g transform="translate(14 14) scale(0.032) translate(-512 -512)">
+            <path d="M 390.99 267.5 A 280 280 0 1 0 633.01 267.5 A 224 224 0 1 1 390.99 267.5 Z" fill="#D40828"/>
+            <polygon points="346,328 472,328 416,620" fill="#F4E9D4"/>
+            <polygon points="552,328 678,328 608,620" fill="#F4E9D4"/>
+            <polygon points="346,328 678,328 644,378 512,438 380,378" fill="#D40828"/>
+            <line x1="356" y1="328" x2="668" y2="328" stroke="#F4E9D4" stroke-width="14" stroke-linecap="butt"/>
+            <polygon points="512,706 544,740 512,774 480,740" fill="#F4E9D4"/>
+          </g>
         </svg>
         <span class="brand-word">DRACUA</span>
         <span class="brand-ver">0.1.0-dev</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
         <a href="#playground">3D Playground</a>
+        <a href="#benchmarks">Benchmarks</a>
         <a href="#architecture">Architecture</a>
         <a href="#quickstart">Quickstart</a>
         <a class="nav-cta" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">GitHub</a>
@@ -58,7 +66,7 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Deterministic Suite</span>
-            <span class="telemetry-value">398 Tier 1 Tests</span>
+            <span class="telemetry-value">423 Tier 1 Tests</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">ASan / UBSan</span>
@@ -74,13 +82,13 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">MCP Surface</span>
-            <span class="telemetry-value">3 MCP Tools · 15.5 KB</span>
+            <span class="telemetry-value">3 MCP Tools · 15.6 KB</span>
           </div>
         </div>
 
         <p class="telemetry-status-note">
           <span class="status-tag">Verification status</span>
-          Tier 1 deterministic tests pass (398 Blood tests and 547 macOS C shim checks across 16 gate rows); live OS app rows in <code>docs/action-support.md</code> remain <code>Untested</code> pending Tier 2.
+          Tier 1 deterministic tests pass (423 Blood tests and 547 macOS C shim checks across 17 gate rows), and 2026-12-30 live macOS 27.2.1 Tier 2 runs are logged below and in <code>docs/action-support.md</code>; Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code>.
         </p>
 
         <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground">
@@ -207,6 +215,120 @@
       </div>
     </section>
 
+    <section id="benchmarks" class="section" aria-labelledby="benchmarks-heading">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-kicker">Measured on macOS 27.2.1 (26B131, arm64) · Dracua.app · background_only: true</p>
+          <h2 id="benchmarks-heading">Live macOS 27.2.1 Stopwatch Benchmarks (2026-12-30)</h2>
+          <p class="section-desc">
+            Real Tier 2 timings recorded through <code>Dracua.app</code>'s bundled <code>Contents/Helpers/dracua</code> with zero focus steals. Rows without a paired baseline measurement stay honestly marked <code>Pending paired run</code>.
+          </p>
+        </div>
+
+        <div class="bench-stats" role="list" aria-label="Headline live stopwatch metrics">
+          <div class="bench-stat bench-stat-crimson" role="listitem">
+            <span class="bench-stat-label">MCP Cold Boot (5 Runs)</span>
+            <span class="bench-stat-val">9.0 ms</span>
+            <span class="bench-stat-sub">3 tools · 15.6–17.1 KB (~4.3k tokens) · ~13× smaller context tax, ~4.9× faster vs. ~222 KB / 60+ tools</span>
+          </div>
+          <div class="bench-stat" role="listitem">
+            <span class="bench-stat-label">100-Call Mixed Soak</span>
+            <span class="bench-stat-val">69.4 ms p50</span>
+            <span class="bench-stat-sub">50/50 (100%) confirmed · p95 128.0 ms · p99 152.7 ms · 0 focus steals · +2.28 MB RSS</span>
+          </div>
+          <div class="bench-stat" role="listitem">
+            <span class="bench-stat-label">JPEG Capture (5 Runs)</span>
+            <span class="bench-stat-val">103.1 ms</span>
+            <span class="bench-stat-sub">80.0 ms min · 32.9 KB JPEG (1280 px max edge) · 0 focus steals</span>
+          </div>
+          <div class="bench-stat" role="listitem">
+            <span class="bench-stat-label">Secret Redaction</span>
+            <span class="bench-stat-val">112.2 ms</span>
+            <span class="bench-stat-sub"><code>--secret-stdin</code> confirmed · 0 leaked bytes in JSON output</span>
+          </div>
+          <div class="bench-stat" role="listitem">
+            <span class="bench-stat-label">Idle Footprint</span>
+            <span class="bench-stat-val">40.2 MB</span>
+            <span class="bench-stat-sub">32.4 MB AppKit UI + 7.8 MB Blood daemon at 0.0% CPU</span>
+          </div>
+        </div>
+
+        <div class="bench-table-wrap">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th scope="col">Benchmark Scenario</th>
+                <th scope="col"><code>dracua</code> (Live 2026-12-30)</th>
+                <th scope="col">Legacy Screenshot-First Baseline</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>MCP cold boot (<code>initialize</code> + <code>tools/list</code>, 5 runs)</td>
+                <td><strong>9.0 ms</strong> median (10.0 ms earlier run with <code>resources/list</code>), 3 tools (15,571-byte schema; 15.6–17.1 KB response, ~4.3k tokens)</td>
+                <td>~222 KB / 60+ tools (~13× smaller context tax, ~4.9× faster cold boot)</td>
+              </tr>
+              <tr>
+                <td>Cold-to-first-confirmed E2E (<code>start</code> + <code>inspect</code> + <code>ax_set_value</code>)</td>
+                <td><strong>235.4 ms</strong>, <code>outcome: confirmed</code>, 0 focus steals</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Finder <code>Downloads</code> compact <code>inspect</code> (5 runs, no screenshot)</td>
+                <td><strong>135.9 ms</strong> median (5.5–9.1 KB compact vs. 32.3 KB verbose; earlier single verbose/uncompacted run 177.4 ms, 15 elements), <code>native_appkit</code>, <code>echo_risk: false</code>, 0 focus steals</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Screenshot capture (<code>dracua capture</code>, 5 runs, 1280 px max edge)</td>
+                <td><strong>103.1 ms</strong> median (80.0 ms min), 32.9 KB JPEG, 0 focus steals (earlier cold single capture 374.6 ms, 32.5 KB JPEG)</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>4-App background ping-pong (12 interleaved ops: <code>TextEdit</code>, <code>Calculator</code> <code>AXPress</code>, <code>Finder</code>, and <code>Outlook</code>)</td>
+                <td><strong>2.46 s</strong> total, 12/12 OK, 0 focus steals</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>5-Step background <code>TextEdit</code> edit</td>
+                <td><strong>940.1 ms</strong> total (163.3 ms median/step), 0 focus steals (earlier pre-rebuild 5-step run 679.6 ms total / 126.3 ms median/step)</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>100-Call mixed soak (<code>50 inspect</code> + <code>50 act</code> on <code>TextEdit</code>)</td>
+                <td><strong>50/50 (100%) confirmed</strong>, p50 69.4 ms, p95 128.0 ms, p99 152.7 ms, 0 focus steals, Blood daemon RSS 12.02 MB -> 14.30 MB (+2.28 MB) (earlier 50-step soak 49/50 confirmed, 11.07 s, 192.9 ms p50, 382.9 ms p95)</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>In-memory <code>--secret-stdin</code> redaction</td>
+                <td><strong>confirmed in 112.2 ms</strong>, 0 leaked bytes in JSON output</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>10-Cycle isolated Chrome CDP churn (<code>open</code> + <code>dom_snapshot</code> + <code>type</code> + <code>submit</code> + <code>eval_readonly</code> + <code>close</code> × 10)</td>
+                <td><strong>10/10 (100%) OK</strong>, 1,546.5 ms median (1,215.4 ms min), 2.9 KB DOM payload, 0 leaked temp dirs, 0 leaked Chrome processes; destructive <code>"Submit Order"</code> refused (54.4 ms, <code>destructive_confirmation_required</code>); form timings: <code>type</code> #1 151.2 ms, <code>type</code> #2 95.5 ms, <code>click 'Apply Note'</code> 128.6 ms, <code>eval_readonly</code> 19.5 ms</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Idle footprint (<code>Dracua.app</code> + embedded Blood daemon)</td>
+                <td><strong>40.2 MB</strong> combined RSS (32.4 MB AppKit UI + 7.8 MB Blood daemon at 0.0% CPU)</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Policy and token guardrails (5 verified live refusals)</td>
+                <td><code>stale_view_id</code> 16.2 ms, <code>app_not_allowlisted</code> 11.5 ms, <code>background_unavailable</code> 33.2 ms, <code>screen_recording_missing</code> 17.0 ms, <code>destructive_confirmation_required</code> 54.4 ms</td>
+                <td>Pending paired run</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="bench-footnote">
+          <span class="status-tag">Honest limits</span>
+          Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code> (<code>Notes</code>, <code>Mail</code>, <code>Safari</code>, <code>System Settings</code>, Electron, Catalyst, Rung 2, Rung 4, mid-flight window move <code>window_changed</code>, and human takeover <code>user_interference</code>). Full evidence lives in <code>docs/action-support.md</code>.
+        </p>
+      </div>
+    </section>
+
     <section id="architecture" class="section" aria-labelledby="arch-heading">
       <div class="container">
         <div class="section-head">
@@ -259,9 +381,9 @@
           <article class="pkg-card" role="listitem">
             <div class="pkg-head">
               <h3 class="pkg-name">dracua.mcp</h3>
-              <span class="pkg-cap">3 tools · 15.5 KB</span>
+              <span class="pkg-cap">3 tools · 15.6 KB</span>
             </div>
-            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 15,493 bytes (under the 18 KB ceiling).</p>
+            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 15,571 bytes (under the 18 KB ceiling).</p>
           </article>
 
           <article class="pkg-card" role="listitem">

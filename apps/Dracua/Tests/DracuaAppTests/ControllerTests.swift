@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import DracuaAppCore
@@ -327,6 +328,60 @@ private func summary(_ id: String, state: String = "active") -> SessionSummary {
             daemon.stop()
             await status.monitor.refresh()
             #expect(status.selected == nil && status.badge == .idle)
+        }
+    }
+
+    private func rasterizeMenuBarIcon(_ image: NSImage) -> [UInt8] {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 36,
+            pixelsHigh: 36,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        rep.size = NSSize(width: 18, height: 18)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        image.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
+        NSGraphicsContext.restoreGraphicsState()
+        let byteCount = rep.bytesPerRow * rep.pixelsHigh
+        return Array(UnsafeBufferPointer(start: rep.bitmapData!, count: byteCount))
+    }
+
+    @Test func customMenuBarTemplateIconsAreValidAndPairwiseDistinct() {
+        let states: [BadgeState] = [.idle, .active(1), .approvalPending(1), .panic]
+        var buffers: [[UInt8]] = []
+
+        for state in states {
+            let image = state.makeMenuBarImage()
+            #expect(image.size == NSSize(width: 18, height: 18))
+            #expect(image.isTemplate)
+            #expect(image.accessibilityDescription == state.label)
+
+            let pixels = rasterizeMenuBarIcon(image)
+            var opaqueCount = 0
+            var transparentCount = 0
+            for offset in stride(from: 3, to: pixels.count, by: 4) {
+                if pixels[offset] > 0 { opaqueCount += 1 }
+                else { transparentCount += 1 }
+            }
+            #expect(opaqueCount > 0, "rendered icon for \(state.label) must draw visible template ink")
+            #expect(transparentCount > 0, "rendered icon for \(state.label) must preserve transparent cutouts")
+            buffers.append(pixels)
+        }
+
+        for i in 0..<buffers.count {
+            for j in (i + 1)..<buffers.count {
+                #expect(
+                    buffers[i] != buffers[j],
+                    "menu-bar icons for \(states[i].label) and \(states[j].label) must be visually distinct"
+                )
+            }
         }
     }
 }

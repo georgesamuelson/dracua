@@ -5,11 +5,18 @@ from facts.
 
 > **Empirical status (updated 2026-12-30 on macOS 27.2.1 / 26B131, `arm64`).**
 > Tier 2 background runs have been verified via `Dracua.app`'s bundled `Contents/Helpers/dracua` for
-> Calculator Rung 1 `ax_press`, TextEdit background `inspect` and `ax_set_value`, Finder and Outlook
-> read-only `inspect`, core policy guardrails, `Dracua.app` TCC inheritance and idle footprint, `dracua mcp`
-> cold boot, and 5-cycle isolated Chrome CDP lifecycle churn. Every other macOS app, Rung 2, Rung 4,
-> Windows, and Linux row remains **`Untested`** (or **`Not implemented`** where noted). "Expected" means
-> research points that way; never copy an expected value into code as if it were proven.
+> `dracua mcp` cold boot (5 runs), cold-to-first-confirmed E2E (`start` + `inspect` + `ax_set_value`),
+> Calculator Rung 1 `ax_press`, 4-app background ping-pong (12 interleaved ops across `TextEdit`,
+> `Calculator`, `Finder`, and `Outlook`), 5-step `TextEdit` edits, a 100-call mixed `TextEdit` soak
+> (alongside an earlier 50-step soak), 5-run live background `dracua capture` (JPEG), 5-run Finder
+> `Downloads` compact `inspect`, Microsoft Outlook background `New Mail` `ax_press` and Subject
+> `ax_set_value`, in-memory `--secret-stdin` redaction, five live policy/token/destructive refusals,
+> `Dracua.app` TCC inheritance and idle footprint, end-to-end isolated Chrome CDP web-form fill and
+> submit, and 10-cycle isolated Chrome CDP lifecycle churn (plus earlier 5-cycle read-only churn). Every
+> other macOS app (`Notes`, `Mail`, `Safari`, `System Settings`, Electron, and Catalyst), Rung 2, Rung 4,
+> mid-flight window move, human takeover interruption, and Windows rows remain **`Untested`**, while live
+> Linux runtime rows remain **`Not implemented`** (fail closed). "Expected" means research points that
+> way; never copy an expected value into code as if it were proven.
 
 ## Words used in the tables
 
@@ -30,13 +37,15 @@ from facts.
 
 | App or framework | Rung 1 accessibility | Rung 2 background event | Rung 3 browser | Rung 4 foreground | Surface kind | Best route | Notes | Verified |
 |---|---|---|---|---|---|---|---|---|
-| Calculator (`com.apple.calculator`) | Confirmed (`ax_press`) | Untested | N/A | Untested | `native_appkit` | 1 | `Multiply`, `6`, and `Equals` confirmed in 75.6–151.5 ms, 0 focus steals, live `AXStaticText` readback verified; macOS 27.2.1 (`26B131`), `arm64` | 2026-12-30, 0.1.0-dev |
-| TextEdit (`com.apple.TextEdit`) | Verified readback (`inspect` + `ax_set_value`; expected `confirmed` after rebuild) | Untested | N/A | Untested | `native_appkit` | 1 | 5-step `inspect` + `ax_set_value` in 679.6 ms total (126.3 ms median/step), 33.4 KB payload, 0 focus steals; returned `unverifiable` before native AppKit `echo_risk: false` trait classification, re-test after rebuild expected `confirmed` | 2026-12-30, 0.1.0-dev |
-| Finder (`com.apple.finder`) | Read-only `inspect` verified; actions Untested | Untested | N/A | Untested | `native_appkit` | 1 | Background `inspect` returned 15 elements in 177.4 ms with 0 focus steals; all mutating actions stay Untested | 2026-12-30, 0.1.0-dev |
-| Microsoft Outlook (`com.microsoft.Outlook`) | Read-only `inspect` verified; write actions Untested | Untested | N/A | Untested | `unknown` | 1 | Background read-only `inspect` returned 16 elements (`New Mail` `AXButton`, `AXTextField`) in 172.8 ms with 0 focus steals; draft and write actions remain Untested and `surface_kind` stays `unknown` | 2026-12-30, 0.1.0-dev |
+| Calculator (`com.apple.calculator`) | Confirmed (`ax_press`) | Untested | N/A | Untested | `native_appkit` | 1 | `Multiply`, `6`, and `Equals` confirmed in 75.6–151.5 ms, 0 focus steals, live `AXStaticText` readback verified (prior to `#83`, the first two presses refused with `stale_element_token` on unrelated sibling and truncation churn); also verified inside 4-app background ping-pong (12/12 OK in 2.46 s total, 0 focus steals); macOS 27.2.1 (`26B131`), `arm64` | 2026-12-30, 0.1.0-dev |
+| TextEdit (`com.apple.TextEdit`) | Confirmed (`inspect`, `ax_set_value`, `--secret-stdin`, and `capture`) | Untested | N/A | Untested | `native_appkit` | 1 | Cold-to-first-confirmed E2E (`start` + `inspect` + `ax_set_value`): 235.4 ms (`confirmed`, 0 focus steals); 5-step background edit: 940.1 ms total (163.3 ms median/step, 0 focus steals; earlier pre-rebuild 5-step run 679.6 ms total / 126.3 ms median/step); 100-call mixed soak (`50 inspect` + `50 act`): 50/50 (100%) `confirmed`, p50 69.4 ms, p95 128.0 ms, p99 152.7 ms, 0 focus steals, Blood daemon RSS 12.02 MB -> 14.30 MB (+2.28 MB) (earlier 50-step soak: 49/50 [98%] `confirmed`, 1 `unverifiable`, 0 errors, 11.07 s total, 192.9 ms p50, 382.9 ms p95); 5-run `dracua capture` (1280 px max edge): 103.1 ms median (80.0 ms min), 32.9 KB JPEG, 0 focus steals (earlier cold single capture 374.6 ms, 32.5 KB JPEG); in-memory `--secret-stdin` redaction: `confirmed` in 112.2 ms, 0 leaked bytes in JSON output; 4-app ping-pong participant (12/12 OK, 2.46 s total, 0 focus steals); macOS 27.2.1 (`26B131`), `arm64` | 2026-12-30, 0.1.0-dev |
+| Finder (`com.apple.finder`) | Read-only `inspect` verified; actions Untested | Untested | N/A | Untested | `native_appkit` | 1 | 5-run `Downloads` compact background `inspect` (no screenshot): 135.9 ms median, 5.5–9.1 KB compact vs. 32.3 KB verbose (`surface_kind: native_appkit`, `echo_risk: false`, 0 focus steals); earlier single verbose/uncompacted Finder `inspect` run: 177.4 ms, 15 elements, 32,250 bytes verbose vs. 5,458 bytes compact; 4-app ping-pong participant (12/12 OK, 2.46 s total, 0 focus steals); all mutating actions stay Untested | 2026-12-30, 0.1.0-dev |
+| Microsoft Outlook (`com.microsoft.Outlook`) | Partial (`inspect`, `ax_press`, and `ax_set_value` readback) | Untested | N/A | Untested | `unknown` | 1 | Background `New Mail` `ax_press` spawned compose window `Untitled` with 0 focus steals (prior to `#83`, `New Mail` refused in 129.6 ms before live-tree resolution landed); `ax_set_value` wrote Subject in 245 ms (`changed: true`, honestly reported `unverifiable` on unverified `unknown` bundle); 4-app ping-pong participant (12/12 OK, 2.46 s total, 0 focus steals); `surface_kind` stays `unknown` | 2026-12-30, 0.1.0-dev |
+| Notes (`com.apple.Notes`) | Untested | Untested | N/A | Untested | `native_appkit` | 1 | `echo_risk` stays `true` until empirically verified live (`#88`) | Untested |
+| Mail (`com.apple.mail`) | Untested | Untested | N/A | Untested | `native_appkit` | 1 | Embeds WebKit web content like Safari; `echo_risk` stays `true` until empirically verified live (`#88`) | Untested |
 | System Settings | Expected: Confirmed | Untested | N/A | Untested | `native_appkit` | 1 | Check that set values stick | Untested |
 | Safari | Expected: Confirmed for its toolbar | Untested | N/A | Untested | `native_appkit` | 1 | Web content needs its own test; `echo_risk` stays `true` | Untested |
-| Chromium browsers | Expected: sparse until asked twice | Expected: unreliable in web content | Verified lifecycle + read (`open`, `dom_snapshot`, `eval_readonly`, `close`); input Untested | Expected: Confirmed | `chromium` | 3 | 5-cycle isolated Chrome CDP churn: 867.8 ms median (1,924.7 ms cold cycle 1, 827.7 ms min), 0 leftover temp profiles, 0 leftover Chrome processes; Rung 1, Rung 2, Rung 4, and CDP input remain Untested | 2026-12-30, 0.1.0-dev |
+| Chromium browsers | Expected: sparse until asked twice | Expected: unreliable in web content | Verified lifecycle, read, and web-form input (`open`, `dom_snapshot`, `type`, `click`, `eval_readonly`, and `close`) | Expected: Confirmed | `chromium` | 3 | 10-cycle isolated Chrome CDP churn (`open` + `dom_snapshot` + `type` + `submit` + `eval_readonly` + `close` × 10): 10/10 (100%) OK, 1,546.5 ms median (1,215.4 ms min), 2.9 KB DOM payload, 0 leaked temp dirs, 0 leaked Chrome processes; automatic destructive refusal on `"Submit Order"` (54.4 ms, `destructive_confirmation_required`); individual web-form timings: `type` #1 `confirmed` (151.2 ms), `type` #2 `confirmed` (95.5 ms), non-destructive `click 'Apply Note'` `confirmed` (128.6 ms), `eval_readonly` verified submitted DOM output (19.5 ms); earlier 5-cycle read-only churn 867.8 ms median (1,924.7 ms cold cycle 1, 827.7 ms min), 0 leftover profiles/processes; Rung 1, Rung 2, and Rung 4 remain Untested | 2026-12-30, 0.1.0-dev |
 | Electron apps | Expected: Echo-risk | Expected: unreliable | Only with a debug port | Expected: Confirmed | `electron` | 3, then 1 | The tree can pause while the window is covered | Untested |
 | Catalyst apps | Expected: Echo-risk | Untested | N/A | Untested | `catalyst` | 1 | A placeholder can look like a value | Untested |
 | Spreadsheet cells in office suites | Expected: No-op on direct value writes | Untested | N/A | Untested | `sparse` | 1, then keys | Only visible cells may be listed | Untested |
@@ -68,9 +77,9 @@ were also looked up directly, outside dracua.
 
 ### What macOS ABI 4 can do
 
-2026-12-30, macOS 27.2.1 (26B131), `arm64`, dracua 0.1.0-dev. This is what the code does. The checks
-used made-up elements, windows, and counters. Events were built but never sent. No app has received any of it, so every
-app row above stays "Untested".
+2026-12-30, macOS 27.2.1 (26B131), `arm64`, dracua 0.1.0-dev. These bullets describe the ABI 4 shim unit
+checks, which used made-up elements, windows, and counters without sending live events; verified Tier 2
+live macOS rows are recorded separately in the macOS table above and the Tier 2 section below.
 
 - **A click names its window.** `window_id` picks the window, so two windows of one app that overlap are no
   longer refused. The window must belong to the process, be on screen on the normal layer, and contain the
@@ -120,46 +129,78 @@ app row above stays "Untested".
 (dracua `0.1.0-dev`, macOS ABI `v4`). All app checks ran under `background_only: true` with `0` focus
 steals.
 
-- **`Dracua.app` TCC inheritance and idle footprint:** Verified at `41.8 MB` combined RSS (`28.7 MB`
-  AppKit UI at `0.0%` CPU plus `13.1 MB` Blood daemon), confirming child-process TCC attribution under the
+- **`Dracua.app` TCC inheritance and idle footprint:** Verified at `40.2 MB` combined RSS (`32.4 MB`
+  AppKit UI plus `7.8 MB` Blood daemon at `0.0%` CPU), confirming child-process TCC attribution under the
   app bundle's identity.
-- **`dracua mcp` cold boot (`initialize` + `tools/list` + `resources/list`):** `10.0 ms` median
-  (`8.8 ms` min), exposing `3` tools (`apps`, `browser`, and `computer`) in `16,974 bytes` (`~4.2k`
-  tokens).
-- **`com.apple.finder` background `inspect`:** `177.4 ms`, `15` elements returned, and `0` focus steals.
-  All actions other than `inspect` stay `Untested`.
-- **`com.apple.TextEdit` 5-step background `inspect` + `ax_set_value`:** `679.6 ms` total (`126.3 ms`
-  median per step), `33.4 KB` total payload, `0` focus steals, and live value readback verified. Prior to
-  this PR's native AppKit trait classification (`surface_kind: .NativeAppkit`, `echo_risk: false`),
-  `ax_set_value` returned `unverifiable`; re-test after rebuild is expected to return `confirmed`.
+- **`dracua mcp` cold boot (`initialize` + `tools/list`, 5 runs):** `9.0 ms` median (`10.0 ms` earlier run
+  including `resources/list`, `8.8 ms` min), exposing `3` tools (`apps`, `browser`, and `computer`) with a
+  `15,571`-byte `tools/list` schema (`15.6–17.1 KB` full cold-boot response, `~4.3k` tokens), paired
+  against `~222 KB` / `60+` tools for a legacy screenshot-first baseline driver (`~13×` smaller context
+  tax, `~4.9×` faster cold boot).
+- **Cold-to-first-confirmed E2E (`start` + `inspect` + `ax_set_value`):** `235.4 ms`, `outcome:
+  confirmed`, and `0` focus steals.
+- **Finder `Downloads` compact `inspect` (5 runs, no screenshot):** `135.9 ms` median (`5.5–9.1 KB`
+  compact vs. `32.3 KB` verbose; earlier single verbose/uncompacted Finder `inspect` run: `177.4 ms`,
+  `15` elements, `32,250 bytes` verbose vs. `5,458 bytes` compact), `surface_kind: native_appkit`,
+  `echo_risk: false`, and `0` focus steals. All actions other than `inspect` stay `Untested`.
+- **Screenshot capture (`dracua capture`, 5 runs, 1280 px max edge):** `103.1 ms` median (`80.0 ms` min),
+  `32.9 KB` JPEG payload, and `0` focus steals (noting earlier cold single capture `374.6 ms`, `32.5 KB`
+  JPEG).
+- **4-App background ping-pong (12 interleaved ops across `TextEdit`, `Calculator` `AXPress`, `Finder`,
+  and `Outlook`):** `2.46 s` total, `12/12` OK, and `0` focus steals.
+- **5-Step background `TextEdit` edit:** `940.1 ms` total (`163.3 ms` median/step) and `0` focus steals
+  (noting earlier pre-rebuild 5-step run `679.6 ms` total / `126.3 ms` median/step).
+- **100-Call mixed `TextEdit` soak (`50 inspect` + `50 act`):** `50/50` (`100%`) `confirmed`, `p50 =
+  69.4 ms`, `p95 = 128.0 ms`, `p99 = 152.7 ms`, `0` focus steals, and Blood daemon RSS `12.02 MB ->
+  14.30 MB` (`+2.28 MB`), alongside the earlier 50-step soak (`49/50` `98%` `confirmed`, `1` `unverifiable`,
+  `0` errors, `11.07 s` total, `192.9 ms` p50, `382.9 ms` p95).
+- **In-memory `--secret-stdin` redaction:** `confirmed` in `112.2 ms` with `0` leaked bytes in JSON
+  output.
 - **`com.apple.calculator` background Rung 1 `ax_press` (`Multiply`, `6`, and `Equals`):** `75.6–151.5 ms`,
-  `outcome: confirmed`, `0` focus steals, and live `AXStaticText` readback verified.
-- **`com.microsoft.Outlook` background read-only `inspect`:** `172.8 ms`, `16` elements (`New Mail`
-  `AXButton` and `AXTextField`), and `0` focus steals. Draft and write actions explicitly remain
-  `Untested`.
-- **Policy and token guardrails:** stale `view_id` replay refused in `16.2 ms` (`stale_view_id`),
-  disallowed app refused in `11.5 ms` (`app_not_allowlisted`), Rung 4 coordinate click under
-  `background_only: true` refused in `33.2 ms` (`background_unavailable`), and `capture` without Screen
-  Recording refused in `17.0 ms` (`screen_recording_missing`).
-- **5-cycle isolated Chrome CDP churn (`open` + `dom_snapshot` + `eval_readonly` + `close`):** `867.8 ms`
-  median (`1,924.7 ms` cold cycle 1, `827.7 ms` min), `0` leftover temp profiles, and `0` leftover Chrome
-  processes.
+  `outcome: confirmed`, `0` focus steals, and live `AXStaticText` readback verified. Prior to `#83`, the
+  first two Calculator presses refused with `stale_element_token` on unrelated sibling and truncation churn.
+- **`com.microsoft.Outlook` background `New Mail` `ax_press` and Subject `ax_set_value`:** `New Mail`
+  `ax_press` spawned compose window `Untitled` with `0` focus steals (prior to `#83`, `New Mail` refused
+  in `129.6 ms` before live-tree resolution landed); `ax_set_value` wrote Subject in `245 ms`
+  (`changed: true`, honestly reported `unverifiable` on unverified `unknown` bundle).
+- **10-Cycle isolated Chrome CDP churn (`open` + `dom_snapshot` + `type` + `submit` + `eval_readonly` +
+  `close` × 10):** `10/10` (`100%`) OK, `1,546.5 ms` median (`1,215.4 ms` min), `2.9 KB` DOM payload, `0`
+  leaked temp dirs, and `0` leaked Chrome processes, plus automatic destructive-button refusal on
+  `"Submit Order"` in `54.4 ms` (`destructive_confirmation_required`), individual web-form timings
+  (`type` #1 `confirmed` in `151.2 ms`, `type` #2 `confirmed` in `95.5 ms`, non-destructive `click 'Apply
+  Note'` `confirmed` in `128.6 ms`, and `eval_readonly` in `19.5 ms`), and the earlier 5-cycle read-only
+  churn (`867.8 ms` median, `1,924.7 ms` cold cycle 1, `827.7 ms` min).
+- **Policy and token guardrails (five verified live refusals, `#88`):** stale `view_id` replay refused in
+  `16.2 ms` (`stale_view_id`), disallowed app refused in `11.5 ms` (`app_not_allowlisted`), Rung 4
+  coordinate click under `background_only: true` refused in `33.2 ms` (`background_unavailable`),
+  `capture` without Screen Recording refused in `17.0 ms` (`screen_recording_missing`), and destructive
+  Chrome CDP `click 'Submit Order'` refused automatically in `54.4 ms`
+  (`destructive_confirmation_required`).
+- **Untested and unimplemented surfaces:** `Notes` (`com.apple.Notes`), `Mail` (`com.apple.mail`),
+  `Safari`, `System Settings`, Electron, Catalyst, Rung 2, Rung 4, mid-flight window move (`window_changed`
+  halt), human takeover interruption (`user_interference`), and Windows rows remain `Untested`; live Linux
+  runtime rows remain `Not implemented` (fail closed).
 
-### Rung 3 browser CDP (Lifecycle and read verified; input Untested)
+### Rung 3 browser CDP (Lifecycle, read, and web-form input verified; Electron and screen-point mapping Untested)
 
-2026-12-30, dracua 0.1.0-dev on macOS 27.2.1 (`26B131`), `arm64`. Live 5-cycle isolated Chrome CDP churn
-(`open`, `dom_snapshot`, `eval_readonly`, and `close`) verified at `867.8 ms` median (`1,924.7 ms` cold
-cycle 1, `827.7 ms` min) with `0` leftover temp profiles and `0` leftover Chrome processes. Tier 1
-deterministic tests also cover pure CDP JSON-RPC framing, ARIA tree redaction, loopback-only RFC 6455
-WebSocket handshake, isolated job-root launch policy, and marker-verified profile cleanup.
+2026-12-30, dracua 0.1.0-dev on macOS 27.2.1 (`26B131`), `arm64`. Live 10-cycle isolated Chrome CDP churn
+(`open`, `dom_snapshot`, `type`, `submit`, `eval_readonly`, and `close` × 10) verified `10/10` (`100%`) OK
+at `1,546.5 ms` median (`1,215.4 ms` min), `2.9 KB` DOM payload, `0` leaked temp dirs, and `0` leaked
+Chrome processes. End-to-end web-form fill and submit verified `type` #1 `confirmed` (`151.2 ms`), `type`
+#2 `confirmed` (`95.5 ms`), automatic destructive refusal on `click 'Submit Order'` (`54.4 ms`,
+`destructive_confirmation_required`), non-destructive `click 'Apply Note'` `confirmed` (`128.6 ms`), and
+`eval_readonly` output verification (`19.5 ms`), alongside the earlier 5-cycle read-only churn (`867.8 ms`
+median, `1,924.7 ms` cold cycle 1, `827.7 ms` min). Tier 1 deterministic tests also cover pure CDP JSON-RPC
+framing, ARIA tree redaction, loopback-only RFC 6455 WebSocket handshake, isolated job-root launch policy,
+and marker-verified profile cleanup.
 
 - **Isolated launches** require loopback-only debugging (`127.0.0.1` or `::1`), all safe flags (`headless`,
   `mute_audio`, `use_mock_keychain`, and `password_store_basic`), and a normalized path strictly inside a
   `dracua-cdp-job-*` directory with a `.dracua-isolated-job` marker and no symlinks escaping the root.
-- **Coordinates and input:** element-targeted actions resolve viewport centers via `DOM.getBoxModel`.
-  Unmapped screen-point coordinates and drags are refused with `invalid_coordinates` until
-  screen-to-viewport mapping is implemented and measured. Live CDP click, type, and Electron web-content
-  actions remain `Untested`.
+- **Coordinates and input:** element-targeted actions resolve viewport centers via `DOM.getBoxModel` with
+  scroll-into-view and `DOM.getContentQuads` fallback (`#85`). Unmapped screen-point coordinates and drags
+  are refused with `invalid_coordinates` until screen-to-viewport mapping is implemented and measured.
+  Electron web-content actions remain `Untested`.
 
 ### macOS 27 behavior to test first
 

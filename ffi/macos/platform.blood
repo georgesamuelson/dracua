@@ -214,20 +214,22 @@ priv fn untested_traits() -> dracua.core.SurfaceTraits {
 
 /// Classifies a macOS bundle identifier into conservative surface traits.
 ///
-/// Verified native Apple AppKit apps mark `echo_risk: false` so readback of `ax_set_value` can confirm.
-/// Safari stays `echo_risk: true` because its windows mix native chrome with WebKit web content.
-/// Chromium, Electron, and unknown bundles (including Outlook until write verification runs) stay
-/// conservative with `echo_risk: true`, and `accepts_background_events` remains `false` on all bundles
-/// until Rung 2 is empirically proven.
+/// Only the three live-tested native Apple AppKit bundles (`com.apple.TextEdit`, `com.apple.finder`, and
+/// `com.apple.calculator`) mark `echo_risk: false` so readback of `ax_set_value` can confirm.
+/// `com.apple.Safari`, `com.apple.Notes`, and `com.apple.mail` stay `echo_risk: true` because Safari and
+/// Mail embed WebKit web content alongside native chrome and none of the three has been empirically
+/// verified live. Chromium, Electron, and unknown bundles (including Outlook) stay conservative with
+/// `echo_risk: true`, and `accepts_background_events` remains `false` on all bundles until Rung 2 is
+/// empirically proven.
 pub fn traits_for_bundle(bundle_id: str) -> dracua.core.SurfaceTraits {
     if bundle_id == "com.apple.TextEdit"
         || bundle_id == "com.apple.finder"
-        || bundle_id == "com.apple.calculator"
-        || bundle_id == "com.apple.Notes"
-        || bundle_id == "com.apple.mail" {
+        || bundle_id == "com.apple.calculator" {
         return dracua.core.SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: false }
     }
-    if bundle_id == "com.apple.Safari" {
+    if bundle_id == "com.apple.Safari"
+        || bundle_id == "com.apple.Notes"
+        || bundle_id == "com.apple.mail" {
         return dracua.core.SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: true }
     }
     if bundle_id == "com.google.Chrome"

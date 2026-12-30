@@ -29,6 +29,16 @@
       <stop offset="0%" stop-color="#171418"/>
       <stop offset="100%" stop-color="#100E12"/>
     </linearGradient>
+    <linearGradient id="icon-plate-bg" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#0A0A0C"/>
+      <stop offset="58%" stop-color="#171418"/>
+      <stop offset="100%" stop-color="#0A0A0C"/>
+    </linearGradient>
+    <radialGradient id="icon-plate-aura" cx="50%" cy="51.2%" r="48%">
+      <stop offset="0%" stop-color="#D40828" stop-opacity="0.28"/>
+      <stop offset="52%" stop-color="#D40828" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0A0A0C" stop-opacity="0"/>
+    </radialGradient>
     <pattern id="grid-lines" width="40" height="40" patternUnits="userSpaceOnUse">
       <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#F4E9D4" stroke-opacity="0.045" stroke-width="1"/>
     </pattern>
@@ -59,16 +69,22 @@
   <g transform="translate(56, 54)">
     <!-- Eyebrow telemetry line -->
     <text x="0" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="2.4" fill="#E0263F">// WRITTEN IN BLOOD 0.0.26</text>
-    <text x="244" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="2" fill="#D2B66F">· PROTOCOL 1 · MIT</text>
+    <text x="286" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="2" fill="#D2B66F">· PROTOCOL 1 · MIT</text>
 
-    <!-- Geometric fang-shield emblem (architectural motif, no wolf) -->
-    <g transform="translate(0, 38)">
-      <polygon points="34,0 68,16 68,62 34,86 0,62 0,16" fill="#171418" stroke="url(#gold-edge)" stroke-width="1.6"/>
-      <polygon points="34,8 60,21 60,57 34,76 8,57 8,21" fill="#100E12" stroke="#D40828" stroke-opacity="0.7" stroke-width="1.2"/>
-      <!-- Architectural twin-fang chevron -->
-      <path d="M 16 25 L 25 58 L 34 36 L 43 58 L 52 25" fill="none" stroke="#D40828" stroke-width="4.2" stroke-linejoin="miter" stroke-linecap="square"/>
-      <path d="M 16 25 L 25 58 L 34 36 L 43 58 L 52 25" fill="none" stroke="#E0263F" stroke-width="1.6" stroke-linejoin="miter" stroke-linecap="square"/>
-      <circle cx="34" cy="64" r="3.2" fill="#F4E9D4"/>
+    <!-- Unified Dracua obsidian squircle, crimson crescent, twin fangs, and nested warm-ivory diamond -->
+    <g transform="translate(0, 42)">
+      <rect x="0" y="0" width="76" height="76" rx="17.5" fill="url(#icon-plate-bg)"/>
+      <rect x="0" y="0" width="76" height="76" rx="17.5" fill="url(#icon-plate-aura)"/>
+      <g transform="translate(38 38) scale(0.089) translate(-512 -512)">
+        <path d="M 390.99 267.5 A 280 280 0 1 0 633.01 267.5 A 224 224 0 1 1 390.99 267.5 Z" fill="#D40828"/>
+        <polygon points="346,328 472,328 416,620" fill="#F4E9D4"/>
+        <polygon points="552,328 678,328 608,620" fill="#F4E9D4"/>
+        <polygon points="346,328 678,328 644,378 512,438 380,378" fill="#D40828"/>
+        <line x1="356" y1="328" x2="668" y2="328" stroke="#F4E9D4" stroke-width="14" stroke-linecap="butt"/>
+        <polygon points="512,706 544,740 512,774 480,740" fill="#F4E9D4"/>
+      </g>
+      <rect x="0" y="0" width="76" height="76" rx="17.5" fill="none" stroke="#D40828" stroke-opacity="0.58" stroke-width="1.3"/>
+      <rect x="1.4" y="1.4" width="73.2" height="73.2" rx="16.2" fill="none" stroke="#F4E9D4" stroke-opacity="0.18" stroke-width="0.6"/>
     </g>
 
     <!-- Monumental DRACUA wordmark -->
@@ -88,7 +104,7 @@
       <text x="72" y="19" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="1.2" fill="#F4E9D4">4-RUNG LADDER</text>
 
       <rect x="156" y="0" width="178" height="30" rx="3" fill="#171418" stroke="#B08A46" stroke-width="1.1"/>
-      <text x="245" y="19" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="1.1" fill="#D2B66F">3 MCP TOOLS · 15.5 KB</text>
+      <text x="245" y="19" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="1.1" fill="#D2B66F">3 MCP TOOLS · 15.6 KB</text>
 
       <rect x="346" y="0" width="166" height="30" rx="3" fill="#171418" stroke="#F4E9D4" stroke-opacity="0.32" stroke-width="1.1"/>
       <text x="429" y="19" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="1.1" fill="#D7C5A4">PURE C11 ABI · 8 PKGS</text>

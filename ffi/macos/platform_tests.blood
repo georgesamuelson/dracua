@@ -519,9 +519,26 @@ test "Safari, Electron, and unknown bundles stay unverifiable on ax_set_value" {
     assert unknown.evidence.surface_kind == .Some(.Unknown)
 }
 
+test "Notes and Mail stay echo_risk true and unverifiable until verified live" {
+    for untested_apple in ["com.apple.Notes", "com.apple.mail"] {
+        let t = traits_for_bundle(untested_apple)
+        assert t.surface_kind == .NativeAppkit
+        assert t.echo_risk
+        assert !t.accepts_background_events
+    }
+
+    let mail = run_set_value_for_bundle("com.apple.mail", "hello dracua")?
+    assert mail.outcome == .Unverifiable
+    assert mail.evidence.surface_kind == .Some(.NativeAppkit)
+
+    let notes = run_set_value_for_bundle("com.apple.Notes", "hello dracua")?
+    assert notes.outcome == .Unverifiable
+    assert notes.evidence.surface_kind == .Some(.NativeAppkit)
+}
+
 test "traits_for_bundle classifies native AppKit, Safari, Chromium, Electron, and unknown bundles" {
     for native in [
-        "com.apple.TextEdit", "com.apple.finder", "com.apple.calculator", "com.apple.Notes", "com.apple.mail"
+        "com.apple.TextEdit", "com.apple.finder", "com.apple.calculator"
     ] {
         let t = traits_for_bundle(native)
         assert t.surface_kind == .NativeAppkit
@@ -529,10 +546,12 @@ test "traits_for_bundle classifies native AppKit, Safari, Chromium, Electron, an
         assert !t.accepts_background_events
     }
 
-    let safari = traits_for_bundle("com.apple.Safari")
-    assert safari.surface_kind == .NativeAppkit
-    assert safari.echo_risk
-    assert !safari.accepts_background_events
+    for conservative_apple in ["com.apple.Safari", "com.apple.Notes", "com.apple.mail"] {
+        let t = traits_for_bundle(conservative_apple)
+        assert t.surface_kind == .NativeAppkit
+        assert t.echo_risk
+        assert !t.accepts_background_events
+    }
 
     for browser in [
         "com.google.Chrome", "com.google.Chrome.canary", "org.chromium.Chromium"
