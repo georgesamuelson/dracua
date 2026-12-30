@@ -12,6 +12,7 @@ Package {
             "dracua_macos_ax_snapshot_json"
             "dracua_macos_ax_perform"
             "dracua_macos_bg_event"
+            "dracua_macos_human_events"
             "dracua_macos_capture_window_jpeg"
         ]
         macos: Link {

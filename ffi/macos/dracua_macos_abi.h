@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_MACOS_ABI_VERSION 2
+#define DRACUA_MACOS_ABI_VERSION 3
 
 /* Status codes. */
 #define DRACUA_MACOS_OK 0
@@ -43,6 +43,7 @@ extern "C" {
 #define DRACUA_MACOS_ERR_DISPLAY_ASLEEP (-10)
 #define DRACUA_MACOS_ERR_DIRECT_CAPTURE_CONSENT (-11)
 #define DRACUA_MACOS_ERR_ACTION_FAILED (-12)
+#define DRACUA_MACOS_ERR_ELEMENT_STALE (-13)
 #define DRACUA_MACOS_ERR_INTERNAL (-99)
 
 /* dracua_macos_ax_stats_t.truncation_reason */
@@ -60,6 +61,12 @@ extern "C" {
 #define DRACUA_MACOS_EVENT_MOUSE_CLICK 1
 #define DRACUA_MACOS_EVENT_TEXT_UNICODE 2
 #define DRACUA_MACOS_EVENT_KEY_CODE 3
+
+/* dracua_macos_bg_event modifiers. Add them to combine them. */
+#define DRACUA_MACOS_MODIFIER_COMMAND 1
+#define DRACUA_MACOS_MODIFIER_SHIFT 2
+#define DRACUA_MACOS_MODIFIER_OPTION 4
+#define DRACUA_MACOS_MODIFIER_CONTROL 8
 
 typedef struct dracua_macos_doctor {
     int32_t accessibility_scope;    /* 0 none, 1 per_app, 2 all_apps */
@@ -142,21 +149,30 @@ int32_t dracua_macos_list_windows_json(uint32_t include_offscreen, uint8_t *json
 int32_t dracua_macos_frontmost_pid(int32_t *out_pid);
 
 /*
- * Walks one app or window breadth-first. Keys: index, parent, depth, role, and, when
- * known, subrole, title, description, identifier, enabled, focused, selected, x, y, width,
- * height, value, value_truncated, value_redacted, actions. Text is capped at 512 bytes.
- * Password fields report "[redacted]", and their value is never read.
- * The shim keeps the elements of recent snapshots so dracua_macos_ax_perform can name one.
+ * Walks one app or window breadth-first. Keys: index, parent, element_id, depth, role, and,
+ * when known, subrole, title, description, identifier, enabled, focused, selected, x, y,
+ * width, height, value, value_truncated, value_redacted, actions. Text is capped at 512
+ * bytes. Password fields report "[redacted]", and their value is never read.
+ *
+ * index and parent describe this one read. element_id names the element across reads of the
+ * same pid and window_id. It is 1 to 2^53 - 1, and it is a fingerprint of the parent's
+ * element_id, the role, the subrole, the identifier (or the title if there is none), and a
+ * number that tells twins apart: elements for which all of those are equal. An element keeps
+ * its element_id while it stays the same element with the same fingerprint, wherever its
+ * index moves, and a new element gets an id that was never used. The one exception is a read
+ * that is the same as the last one in everything it reports: ids then stay in place even if
+ * the app built new elements, because new ids would look like a change.
  */
 int32_t dracua_macos_ax_snapshot_json(const dracua_macos_ax_req_t *req,
                                       dracua_macos_ax_stats_t *stats, uint8_t *json_buf,
                                       size_t json_cap);
 
 /*
- * Runs one accessibility action on the element with this index in the newest snapshot that
- * this process took of the same pid and window_id. It never walks the tree again, so an
- * index cannot slide to another element. With no such snapshot it returns
- * DRACUA_MACOS_ERR_INVALID_ARG.
+ * Runs one accessibility action on the element with this element_id in the newest snapshot
+ * that this process took of the same pid and window_id. Right before acting it reads the
+ * element's role, subrole, identifier, and title again. If the id is not in that snapshot,
+ * or the element is gone, does not answer, or no longer matches, nothing is sent and the
+ * call returns DRACUA_MACOS_ERR_ELEMENT_STALE.
  * `action` is an accessibility action name from the snapshot, or "set_value", which writes
  * `value`. *out_ax_error is the raw accessibility error. Some apps report an error after
  * the action worked, so read the element again before a retry.
@@ -165,22 +181,38 @@ int32_t dracua_macos_ax_snapshot_json(const dracua_macos_ax_req_t *req,
  */
 int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *action_utf8,
                                 size_t action_len, const uint8_t *value_utf8, size_t value_len,
-                                uint32_t target_index, int32_t *out_ax_error);
+                                uint64_t element_id, int32_t *out_ax_error);
 
 /*
  * Sends input to one process without bringing it forward. DRACUA_MACOS_OK means sent, not
- * received.
+ * received. window_id must be a window of pid, or the call returns
+ * DRACUA_MACOS_ERR_WINDOW_NOT_FOUND. modifiers is a set of DRACUA_MACOS_MODIFIER_* flags.
+ * They are marked on each event, no modifier key is pressed, and a key the user is holding
+ * is never added. An unknown flag is DRACUA_MACOS_ERR_INVALID_ARG.
  * mouse_click: local_x and local_y are points from the window's top-left corner. button is
- *   0 left, 1 right, or 2 middle. click_count is 1 to 3; 0 means 1. There is no window
- *   parameter, so exactly one on-screen, normal-layer window of the process must contain
- *   the point. Otherwise the call returns DRACUA_MACOS_ERR_WINDOW_NOT_FOUND.
- * text_unicode: types text_utf8. The other input arguments are ignored.
+ *   0 left, 1 right, or 2 middle. click_count is 1 to 3; 0 means 1. The window must be on
+ *   screen, on the normal layer, and contain the point, or the call returns
+ *   DRACUA_MACOS_ERR_WINDOW_NOT_FOUND.
+ * text_unicode: types text_utf8. modifiers must be 0. The other input arguments are ignored.
  * key_code: button is the virtual key code, and click_count is the number of presses; 0
- *   means 1. Modifier keys cannot be expressed, and text must be empty.
+ *   means 1. Text must be empty.
+ * Keys go to the process, which hands them to its own key window. window_id does not aim
+ * them.
  */
-int32_t dracua_macos_bg_event(int32_t pid, uint32_t kind, double local_x, double local_y,
-                              uint32_t button, uint32_t click_count, const uint8_t *text_utf8,
-                              size_t text_len);
+int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x,
+                              double local_y, uint32_t button, uint32_t click_count,
+                              uint32_t modifiers, const uint8_t *text_utf8, size_t text_len);
+
+/*
+ * Counts key and mouse-button presses from this Mac's input devices. *out_count never goes
+ * down, so compare two calls; one value alone means nothing. It reads counters that macOS
+ * already keeps. It watches no events, sees no key or position, and asks for no permission.
+ * macOS counts for the whole Mac. A press is credited to window_id only if the window's app
+ * was in front at this call or at the previous call for the window, so work in another app
+ * does not count. A visit that starts and ends between two calls is missed, and all windows
+ * of the front app are credited alike. window_id 0 counts every press.
+ */
+int32_t dracua_macos_human_events(uint64_t window_id, uint64_t *out_count);
 
 /*
  * Captures one window as an sRGB JPEG without its shadow or child windows. max_edge 0 means

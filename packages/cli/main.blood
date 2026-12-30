@@ -30,6 +30,9 @@ priv const USAGE: str = """
               End a session in the running daemon, or panic-stop every session.
       doctor  [--json]
               Report permissions, signing, and displays. It never raises a prompt.
+      setup   [--json]
+              List what is left to do on this Mac, and print the text that an
+              MCP client needs. It changes nothing.
       ps      [--socket <path>] [--json]
               List live sessions from the daemon or this process.
       inspect --session <label> --app <bundle_id> [--window-id <id>]
@@ -667,7 +670,7 @@ priv fn run_with_mode(
         ["--label", "--allow", "--mode", "--socket", "--json"]
     } else if verb == "stop" {
         ["--session", "--token", "--panic", "--socket", "--json"]
-    } else if verb == "doctor" {
+    } else if verb == "doctor" || verb == "setup" {
         ["--json"]
     } else if verb == "ps" {
         ["--socket", "--json"]
@@ -690,6 +693,7 @@ priv fn run_with_mode(
             if verb == "start" { return start_cmd(o)? }
             if verb == "stop" { return stop_cmd(o, caller)? }
             if verb == "doctor" { return print_doctor(dracua.macos.read_doctor(), o.json)? }
+            if verb == "setup" { return print_setup(dracua.macos.read_doctor(), o.json)? }
             if verb == "ps" { return ps(o, mut store, prefer_local)? }
             if verb == "inspect" { return inspect(o, mut store, caller, prefer_local)? }
             if verb == "capture" { return capture(o, mut store, caller, prefer_local)? }
