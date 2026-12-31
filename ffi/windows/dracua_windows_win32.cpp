@@ -1,9 +1,11 @@
 /*
- * dracua Windows native backend (Win32 / UIA3 / WGC / SendInput / UIPI / DWM).
+ * dracua Windows native backend (Win32 / UIA3 / pure COM-WRL WGC / SendInput / UIPI / DWM).
  *
- * Compiles exclusively under _WIN32 (C++17). All pure deterministic logic (Per-Monitor V2
- * coordinate transforms, UIPI integrity gating, secure-desktop checks, surface allowlist,
- * password redaction, and 53-bit RuntimeId hashing) is shared from dracua_windows_core.c.
+ * Compiles exclusively under _WIN32 (C++20, zero <winrt/*> headers). All pure deterministic logic
+ * (Per-Monitor V2 coordinate transforms, UIPI integrity gating, secure-desktop checks, surface
+ * allowlist, password redaction, element fingerprint/writability checks, HWND owner validation,
+ * DWM border compensation and verification, WGC format and PrintWindow crop helpers, and 53-bit
+ * RuntimeId hashing) is embedded from dracua_windows_core.c under extern "C".
  */
 #ifdef _WIN32
 
@@ -32,12 +34,14 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <wrl/client.h>
+#include <wrl/event.h>
+#include <wrl/wrappers/corewrappers.h>
 
+#include <windows.foundation.h>
+#include <windows.graphics.capture.h>
 #include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Graphics.Capture.h>
-#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include <algorithm>
 #include <atomic>
@@ -59,6 +63,11 @@
 #include "dracua_windows_internal.h"
 #include "dracua_windows_worker.hpp"
 
+/* Single-TU Windows build: embed the pure C11/C++20 core (non-Windows stubs stay excluded under _WIN32). */
+extern "C" {
+#include "dracua_windows_core.c"
+}
+
 using Microsoft::WRL::ComPtr;
 
 namespace {
@@ -68,6 +77,113 @@ constexpr uint32_t kMaxSnapshotWatchdogMs = 30000;
 constexpr size_t kMaxWindowSlots = 16;
 constexpr size_t kMaxQuarantinedWorkers = 32;
 constexpr size_t kMaxValueBytes = 512;
+constexpr uint32_t kMaxCaptureEdgePx = 16384;
+constexpr int32_t kFrameVerifyTolerancePx = 2;
+
+/* Per-thread RAII WinRT/COM apartment guard; tolerates an existing STA (RPC_E_CHANGED_MODE). */
+class RoInitGuard {
+public:
+    RoInitGuard() noexcept {
+        HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+        if (SUCCEEDED(hr)) {
+            should_uninit_ = true;
+            ok_ = true;
+        } else if (hr == RPC_E_CHANGED_MODE) {
+            should_uninit_ = false;
+            ok_ = true;
+        } else {
+            should_uninit_ = false;
+            ok_ = false;
+        }
+    }
+
+    ~RoInitGuard() noexcept {
+        if (should_uninit_) {
+            RoUninitialize();
+        }
+    }
+
+    RoInitGuard(const RoInitGuard &) = delete;
+    RoInitGuard &operator=(const RoInitGuard &) = delete;
+
+    bool ok() const noexcept { return ok_; }
+
+private:
+    bool should_uninit_ = false;
+    bool ok_ = false;
+};
+
+int32_t verify_hwnd_owner(HWND hwnd, int32_t expected_pid, DWORD *out_owner_pid = nullptr) {
+    if (out_owner_pid) *out_owner_pid = 0;
+    BOOL is_win = IsWindow(hwnd);
+    DWORD owner_pid = 0;
+    if (is_win) {
+        GetWindowThreadProcessId(hwnd, &owner_pid);
+    }
+    int32_t rc = dracua_win_check_hwnd_owner(expected_pid, is_win ? 1 : 0,
+                                             static_cast<uint32_t>(owner_pid));
+    if (rc == DRACUA_WINDOWS_OK && out_owner_pid) {
+        *out_owner_pid = owner_pid;
+    }
+    return rc;
+}
+
+bool is_wgc_supported() noexcept {
+    try {
+        RoInitGuard ro_guard;
+        if (!ro_guard.ok()) return false;
+        ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSessionStatics> statics;
+        Microsoft::WRL::Wrappers::HStringReference cls(
+            RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureSession);
+        HRESULT hr = RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&statics));
+        if (FAILED(hr) || !statics) return false;
+        boolean supported = FALSE;
+        hr = statics->IsSupported(&supported);
+        return SUCCEEDED(hr) && (supported != FALSE);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool extract_safearray_i4(SAFEARRAY *arr, std::vector<int32_t> &out) {
+    if (!arr || SafeArrayGetDim(arr) != 1) return false;
+    LONG lb = 0;
+    LONG ub = -1;
+    if (FAILED(SafeArrayGetLBound(arr, 1, &lb)) || FAILED(SafeArrayGetUBound(arr, 1, &ub)) ||
+        ub < lb) {
+        return false;
+    }
+    int32_t *raw = nullptr;
+    if (FAILED(SafeArrayAccessData(arr, reinterpret_cast<void **>(&raw))) || !raw) {
+        return false;
+    }
+    out.assign(raw, raw + (ub - lb + 1));
+    SafeArrayUnaccessData(arr);
+    return true;
+}
+
+void read_element_runtime_id(IUIAutomationElement *el, std::vector<int32_t> &out) {
+    out.clear();
+    if (!el) return;
+
+    VARIANT vrid = {};
+    VariantInit(&vrid);
+    bool got_cached = false;
+    if (SUCCEEDED(el->GetCachedPropertyValue(UIA_RuntimeIdPropertyId, &vrid))) {
+        if (vrid.vt == (VT_ARRAY | VT_I4) && vrid.parray != nullptr) {
+            got_cached = extract_safearray_i4(vrid.parray, out);
+        }
+        VariantClear(&vrid);
+    }
+    if (got_cached) return;
+
+    /* Safe fallback only when cached UIA_RuntimeIdPropertyId was unavailable. */
+    SAFEARRAY *rid_arr = nullptr;
+    if (SUCCEEDED(el->GetRuntimeId(&rid_arr)) && rid_arr) {
+        extract_safearray_i4(rid_arr, out);
+        SafeArrayDestroy(rid_arr);
+    }
+}
 
 std::once_flag g_dpi_once;
 
@@ -559,6 +675,9 @@ uint32_t cached_pattern_mask(IUIAutomationElement *el) {
 int32_t encode_bgra_to_jpeg(const uint8_t *bgra, uint32_t width, uint32_t height, uint32_t stride,
                             uint32_t max_edge, uint32_t quality, std::vector<uint8_t> &out_jpeg,
                             uint32_t *out_w, uint32_t *out_h) {
+    RoInitGuard ro_guard;
+    if (!ro_guard.ok()) return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+
     ComPtr<IWICImagingFactory> factory;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&factory)))) {
@@ -654,7 +773,8 @@ bool has_non_black_pixels(const uint8_t *bgra, size_t total_bytes) {
 
 int32_t capture_via_wgc(HWND hwnd, uint32_t timeout_ms, std::vector<uint8_t> &out_bgra,
                         uint32_t *out_w, uint32_t *out_h) {
-    if (!winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported()) {
+    RoInitGuard ro_guard;
+    if (!ro_guard.ok() || !is_wgc_supported()) {
         return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
     }
 
@@ -669,38 +789,67 @@ int32_t capture_via_wgc(HWND hwnd, uint32_t timeout_ms, std::vector<uint8_t> &ou
                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
                                &d3d_device, &level, &d3d_ctx);
     }
-    if (FAILED(hr)) return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
+    if (FAILED(hr) || !d3d_device || !d3d_ctx) return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
 
     ComPtr<IDXGIDevice> dxgi_device;
-    if (FAILED(d3d_device.As(&dxgi_device))) return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
-
-    winrt::com_ptr<IInspectable> inspectable_device;
-    if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgi_device.Get(), inspectable_device.put()))) {
+    if (FAILED(d3d_device.As(&dxgi_device)) || !dxgi_device) {
         return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
     }
-    auto winrt_device =
-        inspectable_device.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
 
-    auto interop =
-        winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
-                                      IGraphicsCaptureItemInterop>();
-    winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
-    if (FAILED(interop->CreateForWindow(
-            hwnd, winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
-            winrt::put_abi(item))) ||
-        !item) {
+    ComPtr<IInspectable> inspectable_device;
+    if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgi_device.Get(), &inspectable_device)) ||
+        !inspectable_device) {
+        return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
+    }
+    ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> winrt_device;
+    if (FAILED(inspectable_device.As(&winrt_device)) || !winrt_device) {
+        return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
+    }
+
+    ComPtr<IGraphicsCaptureItemInterop> interop;
+    Microsoft::WRL::Wrappers::HStringReference item_cls(
+        RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem);
+    if (FAILED(RoGetActivationFactory(item_cls.Get(), IID_PPV_ARGS(&interop))) || !interop) {
+        return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
+    }
+    ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem> item;
+    if (FAILED(interop->CreateForWindow(hwnd, IID_PPV_ARGS(&item))) || !item) {
         return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
     }
 
-    auto size = item.Size();
-    if (size.Width <= 0 || size.Height <= 0) return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+    ABI::Windows::Graphics::SizeInt32 size = {};
+    if (FAILED(item->get_Size(&size)) || size.Width <= 0 || size.Height <= 0) {
+        return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+    }
 
-    auto pool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
-        winrt_device, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        1, size);
-    auto session = pool.CreateCaptureSession(item);
-    /* Keep border enabled by default so we never raise a borderless consent prompt. */
-    session.IsCursorCaptureEnabled(false);
+    ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2> pool_statics;
+    Microsoft::WRL::Wrappers::HStringReference pool_cls(
+        RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool);
+    if (FAILED(RoGetActivationFactory(pool_cls.Get(), IID_PPV_ARGS(&pool_statics))) ||
+        !pool_statics) {
+        return DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE;
+    }
+
+    ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool> pool;
+    if (FAILED(pool_statics->CreateFreeThreaded(
+            winrt_device.Get(),
+            ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized, 1, size,
+            &pool)) ||
+        !pool) {
+        return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+    }
+
+    ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession> session;
+    if (FAILED(pool->CreateCaptureSession(item.Get(), &session)) || !session) {
+        ComPtr<ABI::Windows::Foundation::IClosable> pool_closable;
+        if (SUCCEEDED(pool.As(&pool_closable)) && pool_closable) pool_closable->Close();
+        return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+    }
+    /* Keep border enabled by default; never request borderless consent. */
+    ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2> session2;
+    if (SUCCEEDED(session.As(&session2)) && session2) {
+        session2->put_IsCursorCaptureEnabled(FALSE);
+    }
 
     struct WgcFrameState {
         std::mutex mu;
@@ -718,74 +867,114 @@ int32_t capture_via_wgc(HWND hwnd, uint32_t timeout_ms, std::vector<uint8_t> &ou
     state->d3d_device = d3d_device;
     state->d3d_ctx = d3d_ctx;
 
-    auto token = pool.FrameArrived([state](auto const &sender, auto const &) {
-        try {
-            {
-                std::lock_guard<std::mutex> lock(state->mu);
-                if (state->completed || state->canceled) return;
-            }
-            auto frame = sender.TryGetNextFrame();
-            if (!frame) return;
-            auto surface = frame.Surface();
-            auto access =
-                surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-            ComPtr<ID3D11Texture2D> tex;
-            std::vector<uint8_t> local_bgra;
-            uint32_t local_w = 0;
-            uint32_t local_h = 0;
-            int32_t local_status = DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
-            if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&tex)))) {
-                D3D11_TEXTURE2D_DESC desc = {};
-                tex->GetDesc(&desc);
-                desc.Usage = D3D11_USAGE_STAGING;
-                desc.BindFlags = 0;
-                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                desc.MiscFlags = 0;
-                ComPtr<ID3D11Texture2D> staging;
-                if (SUCCEEDED(state->d3d_device->CreateTexture2D(&desc, nullptr, &staging))) {
-                    state->d3d_ctx->CopyResource(staging.Get(), tex.Get());
-                    D3D11_MAPPED_SUBRESOURCE mapped = {};
-                    if (SUCCEEDED(
-                            state->d3d_ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                        uint32_t row_bytes = desc.Width * 4u;
-                        local_bgra.resize(static_cast<size_t>(row_bytes) * desc.Height);
-                        for (uint32_t r = 0; r < desc.Height; r++) {
-                            memcpy(local_bgra.data() + static_cast<size_t>(r) * row_bytes,
-                                   static_cast<const uint8_t *>(mapped.pData) +
-                                       static_cast<size_t>(r) * mapped.RowPitch,
-                                   row_bytes);
+    using FrameArrivedHandler = ABI::Windows::Foundation::ITypedEventHandler<
+        ABI::Windows::Graphics::Capture::Direct3D11CaptureFramePool *, IInspectable *>;
+    auto handler = Microsoft::WRL::Callback<FrameArrivedHandler>(
+        [state](ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool *sender,
+                IInspectable *) -> HRESULT {
+            try {
+                if (!sender) return S_OK;
+                {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    if (state->completed || state->canceled) return S_OK;
+                }
+                ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> frame;
+                if (FAILED(sender->TryGetNextFrame(&frame)) || !frame) return S_OK;
+
+                ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface> surface;
+                std::vector<uint8_t> local_bgra;
+                uint32_t local_w = 0;
+                uint32_t local_h = 0;
+                int32_t local_status = DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+
+                if (SUCCEEDED(frame->get_Surface(&surface)) && surface) {
+                    ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>
+                        access;
+                    ComPtr<ID3D11Texture2D> tex;
+                    if (SUCCEEDED(surface.As(&access)) && access &&
+                        SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&tex))) && tex) {
+                        D3D11_TEXTURE2D_DESC desc = {};
+                        tex->GetDesc(&desc);
+                        /* W9: refuse HDR FP16 or unexpected formats instead of emitting corrupt BGRA. */
+                        if (dracua_win_wgc_format_supported(static_cast<uint32_t>(desc.Format)) ==
+                                DRACUA_WINDOWS_OK &&
+                            desc.Width > 0u && desc.Height > 0u &&
+                            desc.Width <= kMaxCaptureEdgePx && desc.Height <= kMaxCaptureEdgePx) {
+                            desc.Usage = D3D11_USAGE_STAGING;
+                            desc.BindFlags = 0;
+                            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                            desc.MiscFlags = 0;
+                            ComPtr<ID3D11Texture2D> staging;
+                            if (SUCCEEDED(state->d3d_device->CreateTexture2D(&desc, nullptr,
+                                                                             &staging)) &&
+                                staging) {
+                                state->d3d_ctx->CopyResource(staging.Get(), tex.Get());
+                                D3D11_MAPPED_SUBRESOURCE mapped = {};
+                                if (SUCCEEDED(state->d3d_ctx->Map(staging.Get(), 0, D3D11_MAP_READ,
+                                                                  0, &mapped))) {
+                                    uint32_t row_bytes = desc.Width * 4u;
+                                    if (mapped.pData != nullptr && mapped.RowPitch >= row_bytes) {
+                                        local_bgra.resize(static_cast<size_t>(row_bytes) *
+                                                          desc.Height);
+                                        for (uint32_t r = 0; r < desc.Height; r++) {
+                                            memcpy(local_bgra.data() +
+                                                       static_cast<size_t>(r) * row_bytes,
+                                                   static_cast<const uint8_t *>(mapped.pData) +
+                                                       static_cast<size_t>(r) * mapped.RowPitch,
+                                                   row_bytes);
+                                        }
+                                        local_w = desc.Width;
+                                        local_h = desc.Height;
+                                        local_status = DRACUA_WINDOWS_OK;
+                                    }
+                                    state->d3d_ctx->Unmap(staging.Get(), 0);
+                                }
+                            }
                         }
-                        state->d3d_ctx->Unmap(staging.Get(), 0);
-                        local_w = desc.Width;
-                        local_h = desc.Height;
-                        local_status = DRACUA_WINDOWS_OK;
                     }
                 }
-            }
-            {
+
+                ComPtr<ABI::Windows::Foundation::IClosable> frame_closable;
+                if (SUCCEEDED(frame.As(&frame_closable)) && frame_closable) {
+                    frame_closable->Close();
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    if (!state->completed && !state->canceled) {
+                        state->bgra = std::move(local_bgra);
+                        state->width = local_w;
+                        state->height = local_h;
+                        state->status = local_status;
+                        state->completed = true;
+                    }
+                }
+                state->cv.notify_one();
+                return S_OK;
+            } catch (...) {
                 std::lock_guard<std::mutex> lock(state->mu);
                 if (!state->completed && !state->canceled) {
-                    state->bgra = std::move(local_bgra);
-                    state->width = local_w;
-                    state->height = local_h;
-                    state->status = local_status;
+                    state->status = DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
                     state->completed = true;
                 }
+                state->cv.notify_one();
+                return S_OK;
             }
-            state->cv.notify_one();
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(state->mu);
-            if (!state->completed && !state->canceled) {
-                state->status = DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
-                state->completed = true;
-            }
-            state->cv.notify_one();
-        }
-    });
+        });
 
-    session.StartCapture();
+    EventRegistrationToken token = {};
+    if (!handler || FAILED(pool->add_FrameArrived(handler.Get(), &token))) {
+        ComPtr<ABI::Windows::Foundation::IClosable> session_closable;
+        if (SUCCEEDED(session.As(&session_closable)) && session_closable) session_closable->Close();
+        ComPtr<ABI::Windows::Foundation::IClosable> pool_closable;
+        if (SUCCEEDED(pool.As(&pool_closable)) && pool_closable) pool_closable->Close();
+        return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+    }
+
     int32_t final_status = DRACUA_WINDOWS_ERR_CAPTURE_TIMEOUT;
-    {
+    if (FAILED(session->StartCapture())) {
+        final_status = DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+    } else {
         std::unique_lock<std::mutex> lock(state->mu);
         state->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms == 0 ? 5000u : timeout_ms),
                            [&state]() { return state->completed; });
@@ -799,13 +988,16 @@ int32_t capture_via_wgc(HWND hwnd, uint32_t timeout_ms, std::vector<uint8_t> &ou
             final_status = state->completed ? state->status : DRACUA_WINDOWS_ERR_CAPTURE_TIMEOUT;
         }
     }
-    pool.FrameArrived(token);
-    session.Close();
-    pool.Close();
+
+    pool->remove_FrameArrived(token);
+    ComPtr<ABI::Windows::Foundation::IClosable> session_closable;
+    if (SUCCEEDED(session.As(&session_closable)) && session_closable) session_closable->Close();
+    ComPtr<ABI::Windows::Foundation::IClosable> pool_closable;
+    if (SUCCEEDED(pool.As(&pool_closable)) && pool_closable) pool_closable->Close();
     return final_status;
 }
 
-/* The projected capture types report failure by throwing, so turn that into a status here. */
+/* Turn any C++ exception from WGC COM/WRL setup into a status code. */
 int32_t try_capture_via_wgc(HWND hwnd, uint32_t timeout_ms, std::vector<uint8_t> &out_bgra,
                             uint32_t *out_w, uint32_t *out_h) noexcept {
     try {
@@ -822,6 +1014,23 @@ int32_t capture_via_print_window(HWND hwnd, std::vector<uint8_t> &out_bgra, uint
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
     if (w <= 0 || h <= 0) return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+
+    RECT ext_rc = {};
+    BOOL has_ext = SUCCEEDED(
+        DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rc, sizeof(ext_rc)));
+    dracua_win_rect_t win_rect = {static_cast<int32_t>(rc.left), static_cast<int32_t>(rc.top),
+                                  static_cast<int32_t>(rc.right), static_cast<int32_t>(rc.bottom)};
+    dracua_win_rect_t ext_rect = {static_cast<int32_t>(ext_rc.left),
+                                  static_cast<int32_t>(ext_rc.top),
+                                  static_cast<int32_t>(ext_rc.right),
+                                  static_cast<int32_t>(ext_rc.bottom)};
+    dracua_win_crop_rect_t crop = {};
+    if (dracua_win_compute_print_crop(&win_rect, &ext_rect, has_ext ? 1 : 0, &crop) !=
+        DRACUA_WINDOWS_OK) {
+        if (dracua_win_compute_print_crop(&win_rect, nullptr, 0, &crop) != DRACUA_WINDOWS_OK) {
+            return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+        }
+    }
 
     HDC screen_dc = GetDC(nullptr);
     HDC mem_dc = CreateCompatibleDC(screen_dc);
@@ -844,14 +1053,22 @@ int32_t capture_via_print_window(HWND hwnd, std::vector<uint8_t> &out_bgra, uint
 
     HGDIOBJ old = SelectObject(mem_dc, bmp);
     BOOL printed = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
-    size_t total = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
     int32_t status = DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
-    if (printed && has_non_black_pixels(static_cast<const uint8_t *>(bits), total)) {
-        out_bgra.assign(static_cast<const uint8_t *>(bits),
-                        static_cast<const uint8_t *>(bits) + total);
-        *out_w = static_cast<uint32_t>(w);
-        *out_h = static_cast<uint32_t>(h);
-        status = DRACUA_WINDOWS_OK;
+    if (printed) {
+        uint32_t src_stride = static_cast<uint32_t>(w) * 4u;
+        size_t cropped_bytes =
+            static_cast<size_t>(crop.width) * static_cast<size_t>(crop.height) * 4u;
+        std::vector<uint8_t> cropped(cropped_bytes);
+        size_t written = 0;
+        if (dracua_win_crop_bgra(static_cast<const uint8_t *>(bits), static_cast<uint32_t>(w),
+                                 static_cast<uint32_t>(h), src_stride, &crop, cropped.data(),
+                                 cropped.size(), &written) == DRACUA_WINDOWS_OK &&
+            has_non_black_pixels(cropped.data(), written)) {
+            out_bgra = std::move(cropped);
+            *out_w = crop.width;
+            *out_h = crop.height;
+            status = DRACUA_WINDOWS_OK;
+        }
     }
     SelectObject(mem_dc, old);
     DeleteObject(bmp);
@@ -882,8 +1099,8 @@ int32_t dracua_windows_doctor_probe(dracua_windows_doctor_t *out, uint8_t *app_b
         out->uia_available = 1;
         out->wgc_available = 0;
         try {
-            out->wgc_available =
-                winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported() ? 1 : 0;
+            RoInitGuard ro_guard;
+            out->wgc_available = (ro_guard.ok() && is_wgc_supported()) ? 1 : 0;
         } catch (...) {
             out->wgc_available = 0;
         }
@@ -1055,6 +1272,10 @@ int32_t dracua_windows_ax_snapshot_json(const dracua_windows_ax_req_t *req,
         int32_t uipi_status = check_target_uipi(static_cast<DWORD>(req->pid));
         if (uipi_status != DRACUA_WINDOWS_OK) return uipi_status;
 
+        HWND target_hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(req->window_id));
+        int32_t owner_rc = verify_hwnd_owner(target_hwnd, req->pid);
+        if (owner_rc != DRACUA_WINDOWS_OK) return owner_rc;
+
         auto slot = uia_worker_pool().acquire_slot(req->pid, req->window_id);
         if (!slot) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
 
@@ -1062,6 +1283,7 @@ int32_t dracua_windows_ax_snapshot_json(const dracua_windows_ax_req_t *req,
             req->time_budget_ms, kUiaTimeoutMs, kMaxSnapshotWatchdogMs);
 
         struct SnapshotJobState {
+            int32_t pid = 0;
             uint64_t window_id = 0;
             uint32_t node_budget = 0;
             uint32_t depth_budget = 0;
@@ -1071,6 +1293,7 @@ int32_t dracua_windows_ax_snapshot_json(const dracua_windows_ax_req_t *req,
             dracua_windows_ax_stats_t stats = {};
         };
         auto job_state = std::make_shared<SnapshotJobState>();
+        job_state->pid = req->pid;
         job_state->window_id = req->window_id;
         job_state->node_budget = req->node_budget;
         job_state->depth_budget = req->depth_budget;
@@ -1084,7 +1307,8 @@ int32_t dracua_windows_ax_snapshot_json(const dracua_windows_ax_req_t *req,
 
                 auto start = std::chrono::steady_clock::now();
                 HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(st.window_id));
-                if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+                int32_t job_owner_rc = verify_hwnd_owner(hwnd, st.pid);
+                if (job_owner_rc != DRACUA_WINDOWS_OK) return job_owner_rc;
 
                 ComPtr<IUIAutomationElement> root;
                 if (FAILED(ctx.uia->ElementFromHandleBuildCache(hwnd, ctx.req.Get(), &root)) ||
@@ -1144,21 +1368,8 @@ int32_t dracua_windows_ax_snapshot_json(const dracua_windows_ax_req_t *req,
                     RECT bounds = {};
                     bool has_bounds = SUCCEEDED(cur.el->get_CachedBoundingRectangle(&bounds));
 
-                    SAFEARRAY *rid_arr = nullptr;
                     std::vector<int32_t> rid_vec;
-                    if (SUCCEEDED(cur.el->GetRuntimeId(&rid_arr)) && rid_arr) {
-                        LONG lb = 0, ub = -1;
-                        SafeArrayGetLBound(rid_arr, 1, &lb);
-                        SafeArrayGetUBound(rid_arr, 1, &ub);
-                        int32_t *raw = nullptr;
-                        if (ub >= lb &&
-                            SUCCEEDED(
-                                SafeArrayAccessData(rid_arr, reinterpret_cast<void **>(&raw)))) {
-                            rid_vec.assign(raw, raw + (ub - lb + 1));
-                            SafeArrayUnaccessData(rid_arr);
-                        }
-                        SafeArrayDestroy(rid_arr);
-                    }
+                    read_element_runtime_id(cur.el.Get(), rid_vec);
 
                     uint64_t base_hash = dracua_win_hash_runtime_id(
                         st.epoch, rid_vec.data(), rid_vec.size(), 0);
@@ -1306,16 +1517,24 @@ int32_t dracua_windows_ax_perform(int32_t pid, uint64_t window_id, const uint8_t
         int32_t uipi_status = check_target_uipi(static_cast<DWORD>(pid));
         if (uipi_status != DRACUA_WINDOWS_OK) return uipi_status;
 
+        HWND target_hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
+        int32_t owner_rc = verify_hwnd_owner(target_hwnd, pid);
+        if (owner_rc != DRACUA_WINDOWS_OK) return owner_rc;
+
         auto slot = uia_worker_pool().acquire_slot(pid, window_id);
         if (!slot) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
 
         struct PerformJobState {
+            int32_t pid = 0;
+            uint64_t window_id = 0;
             uint64_t element_id = 0;
             int32_t action_kind = DRACUA_WIN_ACTION_UNKNOWN;
             std::wstring wvalue;
             int32_t ax_error = 0;
         };
         auto job_state = std::make_shared<PerformJobState>();
+        job_state->pid = pid;
+        job_state->window_id = window_id;
         job_state->element_id = element_id;
         job_state->action_kind = action_kind;
         job_state->wvalue = utf8_to_wide(value_utf8, value_len);
@@ -1324,6 +1543,10 @@ int32_t dracua_windows_ax_perform(int32_t pid, uint64_t window_id, const uint8_t
             job_state,
             [](UiaThreadContext &ctx, PerformJobState &st) -> int32_t {
                 if (!ctx.uia) return DRACUA_WINDOWS_ERR_AX_UNRESPONSIVE;
+
+                HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(st.window_id));
+                int32_t job_owner_rc = verify_hwnd_owner(hwnd, st.pid);
+                if (job_owner_rc != DRACUA_WINDOWS_OK) return job_owner_rc;
 
                 auto it = ctx.live_elements.find(st.element_id);
                 if (it == ctx.live_elements.end()) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
@@ -1336,14 +1559,33 @@ int32_t dracua_windows_ax_perform(int32_t pid, uint64_t window_id, const uint8_t
                 check_req->AddProperty(UIA_ControlTypePropertyId);
                 check_req->AddProperty(UIA_AutomationIdPropertyId);
                 check_req->AddProperty(UIA_NamePropertyId);
+                check_req->AddProperty(UIA_ValueIsReadOnlyPropertyId);
 
                 ComPtr<IUIAutomationElement> updated;
                 HRESULT hr = it->second.element->BuildUpdatedCache(check_req.Get(), &updated);
                 if (FAILED(hr) || !updated) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
 
                 CONTROLTYPEID ct = 0;
-                updated->get_CachedControlType(&ct);
-                if (ct != it->second.control_type) return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
+                if (FAILED(updated->get_CachedControlType(&ct))) {
+                    return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
+                }
+                BSTR baid = nullptr;
+                std::string actual_aid;
+                if (SUCCEEDED(updated->get_CachedAutomationId(&baid)) && baid) {
+                    actual_aid = wide_to_utf8(baid);
+                    SysFreeString(baid);
+                }
+                BSTR bname = nullptr;
+                std::string actual_name;
+                if (SUCCEEDED(updated->get_CachedName(&bname)) && bname) {
+                    actual_name = wide_to_utf8(bname);
+                    SysFreeString(bname);
+                }
+                int32_t fp_rc = dracua_win_check_element_fingerprint(
+                    static_cast<int32_t>(it->second.control_type), static_cast<int32_t>(ct),
+                    it->second.automation_id.c_str(), actual_aid.c_str(), it->second.name.c_str(),
+                    actual_name.c_str());
+                if (fp_rc != DRACUA_WINDOWS_OK) return fp_rc;
 
                 switch (st.action_kind) {
                     case DRACUA_WIN_ACTION_SET_VALUE: {
@@ -1351,10 +1593,34 @@ int32_t dracua_windows_ax_perform(int32_t pid, uint64_t window_id, const uint8_t
                         hr = it->second.element->GetCurrentPatternAs(UIA_ValuePatternId,
                                                                      IID_PPV_ARGS(&vp));
                         if (FAILED(hr) || !vp) return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+
+                        int32_t has_ro = 0;
+                        int32_t is_ro = 1;
+                        VARIANT vro = {};
+                        VariantInit(&vro);
+                        if (SUCCEEDED(updated->GetCachedPropertyValue(UIA_ValueIsReadOnlyPropertyId,
+                                                                      &vro))) {
+                            if (vro.vt == VT_BOOL) {
+                                has_ro = 1;
+                                is_ro = (vro.boolVal != VARIANT_FALSE) ? 1 : 0;
+                            }
+                            VariantClear(&vro);
+                        }
+                        if (!has_ro) {
+                            BOOL cur_ro = TRUE;
+                            if (SUCCEEDED(vp->get_CurrentIsReadOnly(&cur_ro))) {
+                                has_ro = 1;
+                                is_ro = cur_ro ? 1 : 0;
+                            }
+                        }
+                        int32_t wr_rc = dracua_win_check_value_writable(has_ro, is_ro);
+                        if (wr_rc != DRACUA_WINDOWS_OK) return wr_rc;
+
                         BSTR bval = SysAllocStringLen(st.wvalue.data(),
                                                       static_cast<UINT>(st.wvalue.size()));
+                        if (!bval && !st.wvalue.empty()) return DRACUA_WINDOWS_ERR_INTERNAL;
                         hr = vp->SetValue(bval);
-                        SysFreeString(bval);
+                        if (bval) SysFreeString(bval);
                         st.ax_error = static_cast<int32_t>(hr);
                         return SUCCEEDED(hr) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_ACTION_FAILED;
                     }
@@ -1443,7 +1709,8 @@ int32_t dracua_windows_bg_event(int32_t pid, uint64_t window_id, uint32_t surfac
         if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
 
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
-        if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        int32_t owner_rc = verify_hwnd_owner(hwnd, pid);
+        if (owner_rc != DRACUA_WINDOWS_OK) return owner_rc;
 
         /* ERR_ACTION_FAILED means part of the event went out; with nothing posted, say so. */
         uint32_t posted = 0;
@@ -1526,7 +1793,8 @@ int32_t dracua_windows_foreground_input(int32_t pid, uint64_t window_id,
         if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
 
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
-        if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        int32_t owner_rc = verify_hwnd_owner(hwnd, pid);
+        if (owner_rc != DRACUA_WINDOWS_OK) return owner_rc;
 
         SetForegroundWindow(hwnd);
         if (GetForegroundWindow() != hwnd) return DRACUA_WINDOWS_ERR_NOT_IN_FRONT;
@@ -1649,22 +1917,50 @@ int32_t dracua_windows_set_window_frame(int32_t pid, uint64_t window_id,
         if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
 
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
-        if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        int32_t owner_rc = verify_hwnd_owner(hwnd, pid);
+        if (owner_rc != DRACUA_WINDOWS_OK) return owner_rc;
+
+        RECT win_rc = {};
+        if (!GetWindowRect(hwnd, &win_rc)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        RECT ext_rc = {};
+        BOOL has_ext = SUCCEEDED(
+            DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rc, sizeof(ext_rc)));
+
+        dracua_win_rect_t cur_win = {static_cast<int32_t>(win_rc.left),
+                                     static_cast<int32_t>(win_rc.top),
+                                     static_cast<int32_t>(win_rc.right),
+                                     static_cast<int32_t>(win_rc.bottom)};
+        dracua_win_rect_t cur_ext = {static_cast<int32_t>(ext_rc.left),
+                                     static_cast<int32_t>(ext_rc.top),
+                                     static_cast<int32_t>(ext_rc.right),
+                                     static_cast<int32_t>(ext_rc.bottom)};
+        int32_t adj_x = 0, adj_y = 0, adj_w = 0, adj_h = 0;
+        int32_t comp_rc = dracua_win_compensate_dwm_frame(frame, &cur_win, &cur_ext,
+                                                          has_ext ? 1 : 0, &adj_x, &adj_y, &adj_w,
+                                                          &adj_h);
+        if (comp_rc != DRACUA_WINDOWS_OK) return comp_rc;
 
         HWND before_fg = GetForegroundWindow();
-        BOOL ok = SetWindowPos(hwnd, nullptr, static_cast<int>(std::lround(frame->x)),
-                               static_cast<int>(std::lround(frame->y)),
-                               static_cast<int>(std::lround(frame->width)),
-                               static_cast<int>(std::lround(frame->height)),
+        BOOL ok = SetWindowPos(hwnd, nullptr, adj_x, adj_y, adj_w, adj_h,
                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         if (!ok) return DRACUA_WINDOWS_ERR_ACTION_FAILED;
 
-        RECT visible_rc = {};
-        DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visible_rc, sizeof(visible_rc));
         if (GetForegroundWindow() != before_fg && GetForegroundWindow() == hwnd) {
             return DRACUA_WINDOWS_ERR_ACTION_FAILED;
         }
-        return DRACUA_WINDOWS_OK;
+
+        RECT visible_rc = {};
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visible_rc,
+                                         sizeof(visible_rc)))) {
+            if (!GetWindowRect(hwnd, &visible_rc)) {
+                return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+            }
+        }
+        dracua_win_rect_t actual_visible = {static_cast<int32_t>(visible_rc.left),
+                                            static_cast<int32_t>(visible_rc.top),
+                                            static_cast<int32_t>(visible_rc.right),
+                                            static_cast<int32_t>(visible_rc.bottom)};
+        return dracua_win_verify_window_frame(frame, &actual_visible, kFrameVerifyTolerancePx);
     } catch (...) {
         return DRACUA_WINDOWS_ERR_INTERNAL;
     }
@@ -1706,7 +2002,11 @@ int32_t dracua_windows_capture_window_jpeg(uint64_t window_id, uint32_t max_edge
         if (desk_rc != DRACUA_WINDOWS_OK) return desk_rc;
 
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
-        if (!IsWindow(hwnd)) return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+        DWORD owner_pid = 0;
+        int32_t owner_rc = verify_hwnd_owner(hwnd, 0, &owner_pid);
+        if (owner_rc != DRACUA_WINDOWS_OK) return owner_rc;
+        int32_t uipi_rc = check_target_uipi(owner_pid);
+        if (uipi_rc != DRACUA_WINDOWS_OK) return uipi_rc;
 
         DWORD cloaked = 0;
         DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));

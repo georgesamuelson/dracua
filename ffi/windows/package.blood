@@ -30,9 +30,15 @@ Package {
             libs: ["m"]
         }
         windows: Link {
-            c_sources: ["dracua_windows_core.c", "dracua_windows_win32.cpp"]
+            c_sources: ["dracua_windows_win32.cpp"]
             include_dirs: ["."]
-            c_flags: ["-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+            c_flags: [
+                "-std=c++20"
+                "-DUNICODE"
+                "-D_UNICODE"
+                "-DWIN32_LEAN_AND_MEAN"
+                "-DNOMINMAX"
+            ]
             libs: [
                 "user32"
                 "gdi32"

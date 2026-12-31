@@ -88,6 +88,12 @@ fresh; sed -i '' 's|#include <algorithm>|#include <algorithm>\n#include <windows
 catches "windows.h leak in dracua_windows_worker.hpp" "must contain zero Win32 or COM headers" $FFI_WIN
 fresh; sed -i '' 's/if (!init_ok) request_shutdown();/if (0 \&\& !init_ok) request_shutdown();/' ffi/windows/dracua_windows_worker.hpp
 catches "Windows worker slot stuck after failed COM setup" "worker unit tests failed" $FFI_WIN
+fresh; sed -i '' 's|#include <windows.graphics.capture.h>|#include <winrt/Windows.Graphics.Capture.h>|' ffi/windows/dracua_windows_win32.cpp
+catches "winrt header reintroduced in dracua_windows_win32.cpp" "must use pure COM/WRL instead of <winrt/*>" $FFI_WIN
+fresh; sed -i '' 's/static int fits_i32(int64_t v) {/static int fits_i32(int64_t v) { void *vp = NULL; int *ip = vp; (void)ip;/' ffi/windows/dracua_windows_core.c
+catches "C11-only implicit void* cast rejected by C++20 dual-compile" "cannot initialize a variable of type 'int *'" $FFI_WIN
+fresh; sed -i '' 's/if (expected_pid > 0 && owner_pid != (uint32_t)expected_pid)/if (0 \&\& expected_pid > 0 \&\& owner_pid != (uint32_t)expected_pid)/' ffi/windows/dracua_windows_core.c
+catches "Windows HWND owner PID check bypassed" "shim unit tests failed" $FFI_WIN
 
 # G2-FFI-LINUX
 fresh; echo 'int32_t dracua_linux_extra(void);' >> ffi/linux/dracua_linux_abi.h

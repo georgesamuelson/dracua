@@ -438,6 +438,234 @@ static void test_human_hook_verification(void) {
     CHECK(dracua_win_check_human_hooks(0, 0, 1) == DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE);
 }
 
+static void test_w5_element_fingerprint_and_readonly(void) {
+    /* Exact match passes; NULL and empty strings are treated identically. */
+    CHECK(dracua_win_check_element_fingerprint(50000, 50000, "btn_save", "btn_save", "Save",
+                                               "Save") == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_check_element_fingerprint(50004, 50004, NULL, "", "", NULL) ==
+          DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_check_element_fingerprint(50004, 50004, "", NULL, "Search", "Search") ==
+          DRACUA_WINDOWS_OK);
+
+    /* Any drift in ControlType, AutomationId, or Name is refused as ELEMENT_STALE. */
+    CHECK(dracua_win_check_element_fingerprint(50000, 50004, "btn_save", "btn_save", "Save",
+                                               "Save") == DRACUA_WINDOWS_ERR_ELEMENT_STALE);
+    CHECK(dracua_win_check_element_fingerprint(50000, 50000, "btn_save", "btn_delete", "Save",
+                                               "Save") == DRACUA_WINDOWS_ERR_ELEMENT_STALE);
+    CHECK(dracua_win_check_element_fingerprint(50000, 50000, "btn_save", "btn_save", "Save",
+                                               "Delete") == DRACUA_WINDOWS_ERR_ELEMENT_STALE);
+    CHECK(dracua_win_check_element_fingerprint(50000, 50000, "btn_save", "", "Save", "Save") ==
+          DRACUA_WINDOWS_ERR_ELEMENT_STALE);
+    CHECK(dracua_win_check_element_fingerprint(50000, 50000, "", "btn_save", "Save", "Save") ==
+          DRACUA_WINDOWS_ERR_ELEMENT_STALE);
+    CHECK(dracua_win_check_element_fingerprint(50000, 50000, "btn_save", "BTN_SAVE", "Save",
+                                               "Save") == DRACUA_WINDOWS_ERR_ELEMENT_STALE);
+    CHECK(dracua_win_check_element_fingerprint(50000, 50000, "btn_save", "btn_save", "Save",
+                                               "save") == DRACUA_WINDOWS_ERR_ELEMENT_STALE);
+
+    /* Read-only ValuePattern controls fail pre-send with UNSUPPORTED, never ACTION_FAILED. */
+    CHECK(dracua_win_check_value_writable(1, 0) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_check_value_writable(1, 1) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_check_value_writable(0, 0) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_check_value_writable(0, 1) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_win_check_value_writable(1, 1) != DRACUA_WINDOWS_ERR_ACTION_FAILED);
+}
+
+static void test_w6_hwnd_owner_validation(void) {
+    /* Exact PID ownership match passes. */
+    CHECK(dracua_win_check_hwnd_owner(1234, 1, 1234u) == DRACUA_WINDOWS_OK);
+
+    /* Recycled HWND now owned by another PID fails closed with WINDOW_NOT_FOUND. */
+    CHECK(dracua_win_check_hwnd_owner(1234, 1, 5678u) == DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND);
+    CHECK(dracua_win_check_hwnd_owner(1234, 0, 1234u) == DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND);
+    CHECK(dracua_win_check_hwnd_owner(1234, 1, 0u) == DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND);
+
+    /* Expected PID 0 (for entrypoints without a pid parameter) still requires live non-zero owner. */
+    CHECK(dracua_win_check_hwnd_owner(0, 1, 4321u) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_check_hwnd_owner(0, 1, 0u) == DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND);
+    CHECK(dracua_win_check_hwnd_owner(0, 0, 4321u) == DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND);
+
+    /* Negative PIDs are rejected as invalid arguments. */
+    CHECK(dracua_win_check_hwnd_owner(-1, 1, 1234u) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+}
+
+static void test_w7_dwm_border_compensation_and_verification(void) {
+    /* Standard Win10/11 7 px left, right, and bottom invisible shadow borders. */
+    dracua_win_rect_t win_rc = {93, 100, 907, 707};
+    dracua_win_rect_t ext_rc = {100, 100, 900, 700};
+    dracua_windows_frame_t target = {200.0, 150.0, 800.0, 600.0};
+    int32_t ax = 0, ay = 0, aw = 0, ah = 0;
+
+    CHECK(dracua_win_compensate_dwm_frame(&target, &win_rc, &ext_rc, 1, &ax, &ay, &aw, &ah) ==
+          DRACUA_WINDOWS_OK);
+    CHECK(ax == 193 && ay == 150 && aw == 814 && ah == 607);
+
+    /* Negative-origin multi-monitor target with 8 px borders on all sides except top. */
+    dracua_win_rect_t win_neg = {-1928, -500, -632, 228};
+    dracua_win_rect_t ext_neg = {-1920, -500, -640, 220};
+    dracua_windows_frame_t target_neg = {-1920.0, -500.0, 1280.0, 720.0};
+    CHECK(dracua_win_compensate_dwm_frame(&target_neg, &win_neg, &ext_neg, 1, &ax, &ay, &aw,
+                                          &ah) == DRACUA_WINDOWS_OK);
+    CHECK(ax == -1928 && ay == -500 && aw == 1296 && ah == 728);
+
+    /* Without DWM extended bounds, target passes through uncompensated. */
+    CHECK(dracua_win_compensate_dwm_frame(&target, NULL, NULL, 0, &ax, &ay, &aw, &ah) ==
+          DRACUA_WINDOWS_OK);
+    CHECK(ax == 200 && ay == 150 && aw == 800 && ah == 600);
+
+    /* Negative DWM margins (extended wider than window) clamp to zero and never shrink target. */
+    dracua_win_rect_t tight_win = {100, 100, 900, 700};
+    dracua_win_rect_t wide_ext = {95, 98, 905, 704};
+    CHECK(dracua_win_compensate_dwm_frame(&target, &tight_win, &wide_ext, 1, &ax, &ay, &aw,
+                                          &ah) == DRACUA_WINDOWS_OK);
+    CHECK(ax == 200 && ay == 150 && aw == 800 && ah == 600);
+
+    /* Empty current rects fall back cleanly to zero margins rather than corrupting target. */
+    dracua_win_rect_t empty_rc = {100, 100, 100, 100};
+    CHECK(dracua_win_compensate_dwm_frame(&target, &empty_rc, &ext_rc, 1, &ax, &ay, &aw, &ah) ==
+          DRACUA_WINDOWS_OK);
+    CHECK(ax == 200 && ay == 150 && aw == 800 && ah == 600);
+
+    /* Overflow, non-finite, empty, and null inputs are rejected cleanly with zero UB. */
+    dracua_windows_frame_t huge_target = {2147483640.0, 0.0, 100.0, 100.0};
+    CHECK(dracua_win_compensate_dwm_frame(&huge_target, &win_rc, &ext_rc, 1, &ax, &ay, &aw, &ah) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    dracua_windows_frame_t extreme_target = {1e18, 0.0, 100.0, 100.0};
+    CHECK(dracua_win_compensate_dwm_frame(&extreme_target, &win_rc, &ext_rc, 1, &ax, &ay, &aw,
+                                          &ah) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+    dracua_windows_frame_t nan_target = {NAN, 0.0, 800.0, 600.0};
+    CHECK(dracua_win_compensate_dwm_frame(&nan_target, &win_rc, &ext_rc, 1, &ax, &ay, &aw, &ah) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    dracua_windows_frame_t zero_w = {0.0, 0.0, 0.0, 600.0};
+    CHECK(dracua_win_compensate_dwm_frame(&zero_w, &win_rc, &ext_rc, 1, &ax, &ay, &aw, &ah) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_compensate_dwm_frame(&target, NULL, &ext_rc, 1, &ax, &ay, &aw, &ah) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_compensate_dwm_frame(NULL, &win_rc, &ext_rc, 1, &ax, &ay, &aw, &ah) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+
+    /* Post-move extended-frame verification accepts exact and within-tolerance landings. */
+    dracua_win_rect_t landed_exact = {200, 150, 1000, 750};
+    CHECK(dracua_win_verify_window_frame(&target, &landed_exact, 2) == DRACUA_WINDOWS_OK);
+    dracua_win_rect_t landed_tol = {202, 148, 1001, 749};
+    CHECK(dracua_win_verify_window_frame(&target, &landed_tol, 2) == DRACUA_WINDOWS_OK);
+
+    /* Shifted or clamped moves fail honestly with ERR_ACTION_FAILED. */
+    dracua_win_rect_t shifted_x = {210, 150, 1010, 750};
+    CHECK(dracua_win_verify_window_frame(&target, &shifted_x, 2) == DRACUA_WINDOWS_ERR_ACTION_FAILED);
+    dracua_win_rect_t clamped_w = {200, 150, 950, 750};
+    CHECK(dracua_win_verify_window_frame(&target, &clamped_w, 2) == DRACUA_WINDOWS_ERR_ACTION_FAILED);
+    dracua_win_rect_t inverted = {200, 150, 100, 750};
+    CHECK(dracua_win_verify_window_frame(&target, &inverted, 2) == DRACUA_WINDOWS_ERR_ACTION_FAILED);
+
+    /* Negative-origin post-move verification and invalid argument checks. */
+    dracua_win_rect_t neg_ok = {-1920, -500, -640, 220};
+    CHECK(dracua_win_verify_window_frame(&target_neg, &neg_ok, 0) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_verify_window_frame(&target, &landed_exact, -1) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_verify_window_frame(&target, NULL, 2) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+}
+
+static void test_w9_wgc_format_and_print_window_crop(void) {
+    /* WGC pixel format guard accepts only 32-bit BGRA formats and rejects HDR / unknown. */
+    CHECK(dracua_win_wgc_format_supported(DRACUA_WIN_DXGI_FORMAT_B8G8R8A8_UNORM) ==
+          DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_wgc_format_supported(DRACUA_WIN_DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ==
+          DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_wgc_format_supported(DRACUA_WIN_DXGI_FORMAT_R16G16B16A16_FLOAT) ==
+          DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE);
+    CHECK(dracua_win_wgc_format_supported(DRACUA_WIN_DXGI_FORMAT_R10G10B10A2_UNORM) ==
+          DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE);
+    CHECK(dracua_win_wgc_format_supported(DRACUA_WIN_DXGI_FORMAT_R8G8B8A8_UNORM) ==
+          DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE);
+    CHECK(dracua_win_wgc_format_supported(DRACUA_WIN_DXGI_FORMAT_UNKNOWN) ==
+          DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE);
+    CHECK(dracua_win_wgc_format_supported(9999u) == DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE);
+
+    /* PrintWindow crop geometry: standard shadow borders and negative-origin monitors. */
+    dracua_win_crop_rect_t crop = {0, 0, 0, 0};
+    dracua_win_rect_t win_rc = {93, 100, 907, 707};
+    dracua_win_rect_t ext_rc = {100, 100, 900, 700};
+    CHECK(dracua_win_compute_print_crop(&win_rc, &ext_rc, 1, &crop) == DRACUA_WINDOWS_OK);
+    CHECK(crop.x == 7u && crop.y == 0u && crop.width == 800u && crop.height == 600u);
+
+    dracua_win_rect_t neg_win = {-1927, -200, -1113, 407};
+    dracua_win_rect_t neg_ext = {-1920, -200, -1120, 400};
+    CHECK(dracua_win_compute_print_crop(&neg_win, &neg_ext, 1, &crop) == DRACUA_WINDOWS_OK);
+    CHECK(crop.x == 7u && crop.y == 0u && crop.width == 800u && crop.height == 600u);
+
+    /* Overhanging extended bounds clamp cleanly to window_rect. */
+    dracua_win_rect_t small_win = {100, 100, 500, 400};
+    dracua_win_rect_t over_ext = {90, 95, 510, 390};
+    CHECK(dracua_win_compute_print_crop(&small_win, &over_ext, 1, &crop) == DRACUA_WINDOWS_OK);
+    CHECK(crop.x == 0u && crop.y == 0u && crop.width == 400u && crop.height == 290u);
+
+    /* Without extended bounds, full window dimensions are returned. */
+    CHECK(dracua_win_compute_print_crop(&win_rc, NULL, 0, &crop) == DRACUA_WINDOWS_OK);
+    CHECK(crop.x == 0u && crop.y == 0u && crop.width == 814u && crop.height == 607u);
+
+    /* Empty, disjoint, null, and INT32-overflowing rects are rejected with zero UB. */
+    dracua_win_rect_t empty_win = {100, 100, 100, 400};
+    CHECK(dracua_win_compute_print_crop(&empty_win, &ext_rc, 1, &crop) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    dracua_win_rect_t disjoint_ext = {1000, 1000, 1200, 1200};
+    CHECK(dracua_win_compute_print_crop(&win_rc, &disjoint_ext, 1, &crop) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    dracua_win_rect_t empty_ext = {200, 200, 200, 300};
+    CHECK(dracua_win_compute_print_crop(&win_rc, &empty_ext, 1, &crop) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    dracua_win_rect_t overflow_win = {-2147483647, 0, 2147483647, 100};
+    CHECK(dracua_win_compute_print_crop(&overflow_win, NULL, 0, &crop) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_compute_print_crop(NULL, &ext_rc, 1, &crop) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_compute_print_crop(&win_rc, &ext_rc, 1, NULL) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+
+    /* BGRA pixel crop copies exact rows with padded source stride and enforces bounds. */
+    uint8_t src[5 * 28];
+    memset(src, 0, sizeof(src));
+    for (uint32_t r = 0; r < 5u; r++) {
+        for (uint32_t c = 0; c < 6u; c++) {
+            uint8_t *px = src + r * 28u + c * 4u;
+            px[0] = (uint8_t)(r * 16u + c);
+            px[1] = (uint8_t)(r + 10u);
+            px[2] = (uint8_t)(c + 20u);
+            px[3] = 255u;
+        }
+    }
+    dracua_win_crop_rect_t px_crop = {1u, 2u, 3u, 2u};
+    uint8_t dst[24];
+    memset(dst, 0xAA, sizeof(dst));
+    size_t written = 0;
+
+    /* Size query and short buffer leave destination untouched. */
+    CHECK(dracua_win_crop_bgra(src, 6u, 5u, 28u, &px_crop, dst, 10u, &written) ==
+          DRACUA_WINDOWS_ERR_BUFFER_TOO_SMALL);
+    CHECK(written == 24u && dst[0] == 0xAA);
+
+    /* Exact fit copies rows (2..3) x cols (1..3). */
+    CHECK(dracua_win_crop_bgra(src, 6u, 5u, 28u, &px_crop, dst, sizeof(dst), &written) ==
+          DRACUA_WINDOWS_OK);
+    CHECK(written == 24u);
+    CHECK(dst[0] == (uint8_t)(2u * 16u + 1u) && dst[1] == 12u && dst[2] == 21u && dst[3] == 255u);
+    CHECK(dst[12] == (uint8_t)(3u * 16u + 1u) && dst[13] == 13u && dst[14] == 21u &&
+          dst[15] == 255u);
+    CHECK(dst[20] == (uint8_t)(3u * 16u + 3u) && dst[21] == 13u && dst[22] == 23u &&
+          dst[23] == 255u);
+
+    /* Out-of-bounds, wraparound, and short-stride arguments fail cleanly. */
+    dracua_win_crop_rect_t oob_crop = {4u, 0u, 3u, 2u};
+    CHECK(dracua_win_crop_bgra(src, 6u, 5u, 28u, &oob_crop, dst, sizeof(dst), &written) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    dracua_win_crop_rect_t wrap_crop = {0xFFFFFFFFu, 0u, 2u, 1u};
+    CHECK(dracua_win_crop_bgra(src, 6u, 5u, 28u, &wrap_crop, dst, sizeof(dst), &written) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_crop_bgra(src, 6u, 5u, 20u, &px_crop, dst, sizeof(dst), &written) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_crop_bgra(NULL, 6u, 5u, 28u, &px_crop, dst, sizeof(dst), &written) ==
+          DRACUA_WINDOWS_ERR_INVALID_ARG);
+}
+
 int main(void) {
     test_multimonitor_dip_scaling();
     test_sendinput_virtual_desk_clamping();
@@ -449,6 +677,10 @@ int main(void) {
     test_modifiers_and_ax_action_allowlist();
     test_offered_actions_match_what_perform_runs();
     test_human_hook_verification();
+    test_w5_element_fingerprint_and_readonly();
+    test_w6_hwnd_owner_validation();
+    test_w7_dwm_border_compensation_and_verification();
+    test_w9_wgc_format_and_print_window_crop();
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

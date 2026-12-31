@@ -1,16 +1,25 @@
 /*
- * dracua Windows shim portable C11 core.
+ * dracua Windows shim portable C11 / C++20 core.
  *
- * Compiles cleanly under C11 on both macOS and Windows with zero OS headers. Holds all
- * pure, deterministic Windows rules (#49 Per-Monitor V2 multi-monitor coordinate math,
- * UIPI integrity-level gating, secure/locked desktop state checks, PostMessageW surface
- * allowlist, UIA sensitive-field redaction, 53-bit RuntimeId hashing, and buffer-protocol
- * helpers) plus fail-closed non-Windows host entrypoints for all 12 ABI symbols.
+ * Compiles cleanly as both strict C11 and strict C++20 (under extern "C") with zero OS headers.
+ * Holds all pure, deterministic Windows rules (#49 Per-Monitor V2 multi-monitor coordinate math,
+ * UIPI integrity-level gating, secure/locked desktop state checks, PostMessageW surface allowlist,
+ * UIA sensitive-field redaction, element fingerprint/writability checks, HWND owner validation,
+ * DWM border compensation and frame verification, WGC format and PrintWindow crop helpers, 53-bit
+ * RuntimeId hashing, and buffer-protocol helpers) plus fail-closed non-Windows host entrypoints
+ * for all 12 ABI symbols.
  */
+#ifndef DRACUA_WINDOWS_CORE_C_INCLUDED
+#define DRACUA_WINDOWS_CORE_C_INCLUDED
+
 #include "dracua_windows_internal.h"
 
 #include <math.h>
 #include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 static int is_valid_display(const dracua_windows_display_t *d) {
     if (!d) return 0;
@@ -382,6 +391,252 @@ int32_t dracua_win_copy_utf8_buf(const uint8_t *src, size_t src_len, uint8_t *ds
     return DRACUA_WINDOWS_OK;
 }
 
+/* ---------------------------------------------------------------- W5-W9 hardening helpers */
+
+static int str_eq_or_empty(const char *a, const char *b) {
+    const char *sa = a ? a : "";
+    const char *sb = b ? b : "";
+    return strcmp(sa, sb) == 0;
+}
+
+int32_t dracua_win_check_element_fingerprint(int32_t expected_control_type,
+                                             int32_t actual_control_type,
+                                             const char *expected_automation_id,
+                                             const char *actual_automation_id,
+                                             const char *expected_name, const char *actual_name) {
+    if (expected_control_type != actual_control_type) {
+        return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
+    }
+    if (!str_eq_or_empty(expected_automation_id, actual_automation_id)) {
+        return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
+    }
+    if (!str_eq_or_empty(expected_name, actual_name)) {
+        return DRACUA_WINDOWS_ERR_ELEMENT_STALE;
+    }
+    return DRACUA_WINDOWS_OK;
+}
+
+int32_t dracua_win_check_value_writable(int32_t has_readonly_prop, int32_t is_readonly) {
+    if (has_readonly_prop == 0 || is_readonly != 0) {
+        return DRACUA_WINDOWS_ERR_UNSUPPORTED;
+    }
+    return DRACUA_WINDOWS_OK;
+}
+
+int32_t dracua_win_check_hwnd_owner(int32_t expected_pid, int32_t is_window, uint32_t owner_pid) {
+    if (expected_pid < 0) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if (is_window == 0 || owner_pid == 0u) {
+        return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+    }
+    if (expected_pid > 0 && owner_pid != (uint32_t)expected_pid) {
+        return DRACUA_WINDOWS_ERR_WINDOW_NOT_FOUND;
+    }
+    return DRACUA_WINDOWS_OK;
+}
+
+static int fits_i32(int64_t v) { return v >= (int64_t)INT32_MIN && v <= (int64_t)INT32_MAX; }
+
+static int round_double_to_i64_in_i32(double v, int64_t *out) {
+    if (!isfinite(v)) return 0;
+    double r = floor(v + 0.5);
+    if (r < (double)INT32_MIN || r > (double)INT32_MAX) return 0;
+    int64_t iv = (int64_t)r;
+    if (!fits_i32(iv)) return 0;
+    *out = iv;
+    return 1;
+}
+
+static int64_t abs_diff_i64(int64_t a, int64_t b) { return a >= b ? (a - b) : (b - a); }
+
+int32_t dracua_win_compensate_dwm_frame(const dracua_windows_frame_t *target,
+                                        const dracua_win_rect_t *window_rect,
+                                        const dracua_win_rect_t *extended_rect,
+                                        int32_t has_extended_rect, int32_t *out_x, int32_t *out_y,
+                                        int32_t *out_w, int32_t *out_h) {
+    if (!target || !out_x || !out_y || !out_w || !out_h) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if (has_extended_rect != 0 && (!window_rect || !extended_rect)) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if (!isfinite(target->x) || !isfinite(target->y) || !isfinite(target->width) ||
+        !isfinite(target->height) || target->width <= 0.0 || target->height <= 0.0) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+
+    int64_t tx = 0, ty = 0, tw = 0, th = 0;
+    if (!round_double_to_i64_in_i32(target->x, &tx) ||
+        !round_double_to_i64_in_i32(target->y, &ty) ||
+        !round_double_to_i64_in_i32(target->width, &tw) ||
+        !round_double_to_i64_in_i32(target->height, &th)) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if (tw < 1 || th < 1 || !fits_i32(tx + tw) || !fits_i32(ty + th)) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+
+    int64_t m_left = 0, m_top = 0, m_right = 0, m_bottom = 0;
+    if (has_extended_rect != 0) {
+        int64_t win_w = (int64_t)window_rect->right - (int64_t)window_rect->left;
+        int64_t win_h = (int64_t)window_rect->bottom - (int64_t)window_rect->top;
+        int64_t ext_w = (int64_t)extended_rect->right - (int64_t)extended_rect->left;
+        int64_t ext_h = (int64_t)extended_rect->bottom - (int64_t)extended_rect->top;
+        if (win_w > 0 && win_h > 0 && ext_w > 0 && ext_h > 0) {
+            m_left = (int64_t)extended_rect->left - (int64_t)window_rect->left;
+            m_top = (int64_t)extended_rect->top - (int64_t)window_rect->top;
+            m_right = (int64_t)window_rect->right - (int64_t)extended_rect->right;
+            m_bottom = (int64_t)window_rect->bottom - (int64_t)extended_rect->bottom;
+            if (m_left < 0) m_left = 0;
+            if (m_top < 0) m_top = 0;
+            if (m_right < 0) m_right = 0;
+            if (m_bottom < 0) m_bottom = 0;
+        }
+    }
+
+    int64_t adj_x = tx - m_left;
+    int64_t adj_y = ty - m_top;
+    int64_t adj_w = tw + m_left + m_right;
+    int64_t adj_h = th + m_top + m_bottom;
+    if (!fits_i32(adj_x) || !fits_i32(adj_y) || !fits_i32(adj_w) || !fits_i32(adj_h) ||
+        adj_w < 1 || adj_h < 1 || !fits_i32(adj_x + adj_w) || !fits_i32(adj_y + adj_h)) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+
+    *out_x = (int32_t)adj_x;
+    *out_y = (int32_t)adj_y;
+    *out_w = (int32_t)adj_w;
+    *out_h = (int32_t)adj_h;
+    return DRACUA_WINDOWS_OK;
+}
+
+int32_t dracua_win_verify_window_frame(const dracua_windows_frame_t *target,
+                                       const dracua_win_rect_t *actual_visible,
+                                       int32_t tolerance_px) {
+    if (!target || !actual_visible || tolerance_px < 0) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    int64_t tx = 0, ty = 0, tw = 0, th = 0;
+    if (!round_double_to_i64_in_i32(target->x, &tx) ||
+        !round_double_to_i64_in_i32(target->y, &ty) ||
+        !round_double_to_i64_in_i32(target->width, &tw) ||
+        !round_double_to_i64_in_i32(target->height, &th) || tw < 1 || th < 1) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    int64_t actual_w = (int64_t)actual_visible->right - (int64_t)actual_visible->left;
+    int64_t actual_h = (int64_t)actual_visible->bottom - (int64_t)actual_visible->top;
+    if (actual_w < 1 || actual_h < 1) {
+        return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+    }
+    int64_t tol = (int64_t)tolerance_px;
+    if (abs_diff_i64((int64_t)actual_visible->left, tx) > tol ||
+        abs_diff_i64((int64_t)actual_visible->top, ty) > tol || abs_diff_i64(actual_w, tw) > tol ||
+        abs_diff_i64(actual_h, th) > tol) {
+        return DRACUA_WINDOWS_ERR_ACTION_FAILED;
+    }
+    return DRACUA_WINDOWS_OK;
+}
+
+int32_t dracua_win_wgc_format_supported(uint32_t dxgi_format) {
+    if (dxgi_format == DRACUA_WIN_DXGI_FORMAT_B8G8R8A8_UNORM ||
+        dxgi_format == DRACUA_WIN_DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        return DRACUA_WINDOWS_OK;
+    }
+    return DRACUA_WINDOWS_ERR_CAPTURE_UNAVAILABLE;
+}
+
+int32_t dracua_win_compute_print_crop(const dracua_win_rect_t *window_rect,
+                                      const dracua_win_rect_t *extended_rect,
+                                      int32_t has_extended_rect,
+                                      dracua_win_crop_rect_t *out_crop) {
+    if (!window_rect || !out_crop) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if (has_extended_rect != 0 && !extended_rect) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    int64_t win_w = (int64_t)window_rect->right - (int64_t)window_rect->left;
+    int64_t win_h = (int64_t)window_rect->bottom - (int64_t)window_rect->top;
+    if (win_w < 1 || win_h < 1 || win_w > (int64_t)INT32_MAX || win_h > (int64_t)INT32_MAX) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if (has_extended_rect == 0) {
+        out_crop->x = 0u;
+        out_crop->y = 0u;
+        out_crop->width = (uint32_t)win_w;
+        out_crop->height = (uint32_t)win_h;
+        return DRACUA_WINDOWS_OK;
+    }
+    int64_t ext_w = (int64_t)extended_rect->right - (int64_t)extended_rect->left;
+    int64_t ext_h = (int64_t)extended_rect->bottom - (int64_t)extended_rect->top;
+    if (ext_w < 1 || ext_h < 1 || ext_w > (int64_t)INT32_MAX || ext_h > (int64_t)INT32_MAX) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+
+    int64_t inter_l = (int64_t)window_rect->left > (int64_t)extended_rect->left
+                          ? (int64_t)window_rect->left
+                          : (int64_t)extended_rect->left;
+    int64_t inter_t = (int64_t)window_rect->top > (int64_t)extended_rect->top
+                          ? (int64_t)window_rect->top
+                          : (int64_t)extended_rect->top;
+    int64_t inter_r = (int64_t)window_rect->right < (int64_t)extended_rect->right
+                          ? (int64_t)window_rect->right
+                          : (int64_t)extended_rect->right;
+    int64_t inter_b = (int64_t)window_rect->bottom < (int64_t)extended_rect->bottom
+                          ? (int64_t)window_rect->bottom
+                          : (int64_t)extended_rect->bottom;
+
+    int64_t crop_w = inter_r - inter_l;
+    int64_t crop_h = inter_b - inter_t;
+    if (crop_w < 1 || crop_h < 1) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    out_crop->x = (uint32_t)(inter_l - (int64_t)window_rect->left);
+    out_crop->y = (uint32_t)(inter_t - (int64_t)window_rect->top);
+    out_crop->width = (uint32_t)crop_w;
+    out_crop->height = (uint32_t)crop_h;
+    return DRACUA_WINDOWS_OK;
+}
+
+int32_t dracua_win_crop_bgra(const uint8_t *src, uint32_t src_w, uint32_t src_h,
+                             uint32_t src_stride, const dracua_win_crop_rect_t *crop, uint8_t *dst,
+                             size_t dst_cap, size_t *out_bytes) {
+    if (!src || !crop || !out_bytes) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if (src_w == 0u || src_h == 0u || crop->width == 0u || crop->height == 0u) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    uint64_t min_stride = (uint64_t)src_w * 4ULL;
+    if ((uint64_t)src_stride < min_stride) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)crop->x + (uint64_t)crop->width > (uint64_t)src_w ||
+        (uint64_t)crop->y + (uint64_t)crop->height > (uint64_t)src_h) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    uint64_t row_bytes = (uint64_t)crop->width * 4ULL;
+    uint64_t total_bytes = row_bytes * (uint64_t)crop->height;
+    if (total_bytes > (uint64_t)SIZE_MAX) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    *out_bytes = (size_t)total_bytes;
+    if (dst_cap > 0u && !dst) {
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    if ((size_t)total_bytes > dst_cap) {
+        return DRACUA_WINDOWS_ERR_BUFFER_TOO_SMALL;
+    }
+    for (uint32_t r = 0; r < crop->height; r++) {
+        size_t src_off = (size_t)((uint64_t)(crop->y + r) * (uint64_t)src_stride +
+                                  (uint64_t)crop->x * 4ULL);
+        size_t dst_off = (size_t)((uint64_t)r * row_bytes);
+        memcpy(dst + dst_off, src + src_off, (size_t)row_bytes);
+    }
+    return DRACUA_WINDOWS_OK;
+}
+
 /* ---------------------------------------------------------------- Non-Windows host stubs */
 #ifndef _WIN32
 
@@ -493,3 +748,9 @@ int32_t dracua_windows_capture_window_jpeg(uint64_t window_id, uint32_t max_edge
 }
 
 #endif /* !_WIN32 */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DRACUA_WINDOWS_CORE_C_INCLUDED */
