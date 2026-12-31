@@ -211,8 +211,7 @@ code {
 
 .eyebrow {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   gap: 0.4rem;
   margin: 0 0 0.42rem;
   font-family: var(--font-mono);
@@ -685,6 +684,12 @@ code {
   font-size: 0.65rem;
   color: var(--ivory-dim);
   flex-basis: 100%;
+}
+
+.modifier-note-strong {
+  padding-left: 0.5rem;
+  border-left: 2px solid var(--crimson);
+  color: var(--ivory);
 }
 
 /* Live Telemetry HUD Grid */
@@ -1323,49 +1328,30 @@ code {
   scroll-margin-top: 3.5rem;
 }
 
-.mode-bar,
-.mode-switch-compact {
+.mode-switch {
   display: inline-flex;
+  flex-shrink: 0;
+  gap: 0.15rem;
   max-width: 100%;
-  border: 1px solid var(--crimson-line);
+  padding: 0.15rem;
+  border: 1px solid var(--crimson);
   border-radius: var(--radius-sm);
   background-color: var(--bg-obsidian);
 }
 
-.mode-bar {
-  gap: 0.25rem;
-  margin-bottom: 1.1rem;
-  padding: 0.25rem;
-}
-
-.mode-switch-compact {
-  flex-shrink: 0;
-  gap: 0.15rem;
-  padding: 0.15rem;
-}
-
 .mode-btn {
+  padding: 0.38rem 0.7rem;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background-color: transparent;
   color: var(--ivory-soft);
   font-family: var(--font-mono);
+  font-size: 0.74rem;
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.02em;
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
-}
-
-.mode-bar .mode-btn {
-  padding: 0.6rem 1.15rem;
-  font-size: 0.86rem;
-}
-
-.mode-switch-compact .mode-btn {
-  padding: 0.28rem 0.55rem;
-  font-size: 0.66rem;
-  letter-spacing: 0.02em;
 }
 
 .mode-btn:hover {
@@ -1379,8 +1365,10 @@ code {
   color: var(--ivory);
 }
 
-.comparison-card {
+.comparison-card,
+.setup-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.85rem;
   margin: 0.4rem 0 1.25rem;
   padding: 1.1rem;
@@ -1461,6 +1449,56 @@ code {
   color: var(--ivory-soft);
 }
 
+.setup-steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.setup-step {
+  min-width: 0;
+  padding: 0.95rem 1rem;
+  border: 1px solid var(--ivory-faint);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-panel);
+}
+
+.setup-num {
+  font-family: var(--font-display);
+  font-size: 1.7rem;
+  line-height: 1;
+  color: var(--crimson-lit);
+}
+
+.setup-step h3 {
+  margin: 0.4rem 0 0.45rem;
+  font-size: 1rem;
+  line-height: 1.35;
+  color: var(--ivory);
+}
+
+.setup-step p {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--ivory-soft);
+  overflow-wrap: anywhere;
+}
+
+.setup-step .code-block {
+  margin: 0.65rem 0;
+  font-size: 0.72rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.setup-step .setup-note {
+  margin-top: 0.6rem;
+  font-size: 0.79rem;
+}
+
 .mode-cta {
   display: flex;
   flex-wrap: wrap;
@@ -1515,7 +1553,31 @@ code {
 }
 
 /* Responsive */
+
+/* The brand, mode toggle, and nav need about 1060px to share one row. */
+@media (max-width: 1080px) {
+  .header-inner {
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+    padding: 0.55rem 0;
+  }
+
+  .site-nav {
+    width: 100%;
+  }
+
+  .section,
+  .playground-chassis {
+    scroll-margin-top: 6.5rem;
+  }
+}
+
 @media (max-width: 1024px) {
+  .hero-top,
+  .setup-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .telemetry-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -1558,34 +1620,23 @@ code {
     width: calc(100% - 1.25rem);
   }
 
-  .header-inner {
-    flex-wrap: wrap;
-    gap: 0.5rem 0.75rem;
-    padding: 0.55rem 0;
-  }
-
   .site-nav {
-    width: 100%;
     gap: 0.5rem 0.75rem;
   }
 
   .section,
   .playground-chassis {
-    scroll-margin-top: 6.5rem;
+    scroll-margin-top: 7.75rem;
   }
 
-  .mode-bar {
-    display: flex;
+  .mode-btn {
+    padding: 0.38rem 0.5rem;
+    font-size: 0.7rem;
+    letter-spacing: 0;
   }
 
-  .mode-bar .mode-btn {
-    flex: 1 1 0;
-    padding: 0.6rem 0.4rem;
-    font-size: 0.8rem;
-    letter-spacing: 0.02em;
-  }
-
-  .comparison-card {
+  .comparison-card,
+  .setup-card {
     padding: 0.8rem;
   }
 
@@ -1646,7 +1697,6 @@ code {
   }
 
   .hero-top {
-    grid-template-columns: 1fr;
     gap: 0.85rem;
   }
 
@@ -1762,6 +1812,14 @@ code {
 @media (max-width: 480px) {
   .brand-ver {
     display: none;
+  }
+}
+
+/* The mode toggle drops below the brand here, so the header gains a third row. */
+@media (max-width: 380px) {
+  .section,
+  .playground-chassis {
+    scroll-margin-top: 9.75rem;
   }
 }
 
