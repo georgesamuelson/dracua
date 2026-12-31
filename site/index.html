@@ -4,19 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'">
-  <title>Dracua — Written in Blood · Background-First Desktop Control</title>
-  <meta name="description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
+  <title>Dracua — Control macOS Apps &amp; Chrome Behind Your Active Window</title>
+  <meta name="description" content="Open-source desktop control for AI agents. Runs behind your active window with zero focus steals, 3 tiny MCP tools, and honest results. Written in the Blood programming language.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Dracua — Written in Blood · Background-First Desktop Control">
-  <meta property="og:description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
+  <meta property="og:title" content="Dracua — Control macOS Apps &amp; Chrome Behind Your Active Window">
+  <meta property="og:description" content="Open-source desktop control for AI agents. Runs behind your active window with zero focus steals, 3 tiny MCP tools, and honest results. Written in the Blood programming language.">
   <meta property="og:url" content="https://georgesamuelson.github.io/dracua/">
   <meta property="og:image" content="https://georgesamuelson.github.io/dracua/assets/dracua-og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Dracua — Background-first desktop control for AI agents, written in Blood 0.0.26">
+  <meta property="og:image:alt" content="Dracua — Control macOS apps and Chrome behind your active window, written in the Blood programming language">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Dracua — Written in Blood · Background-First Desktop Control">
-  <meta name="twitter:description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
+  <meta name="twitter:title" content="Dracua — Control macOS Apps &amp; Chrome Behind Your Active Window">
+  <meta name="twitter:description" content="Open-source desktop control for AI agents. Runs behind your active window with zero focus steals, 3 tiny MCP tools, and honest results. Written in the Blood programming language.">
   <meta name="twitter:image" content="https://georgesamuelson.github.io/dracua/assets/dracua-og.png">
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -39,11 +39,11 @@
           </g>
         </svg>
         <span class="brand-word">DRACUA</span>
-        <span class="brand-ver">0.1.0-dev</span>
+        <span class="brand-ver">v0.1.0</span>
       </a>
-      <div class="mode-switch-compact" role="group" aria-label="Switch reading mode">
-        <button class="mode-btn is-active" type="button" data-mode-switch="plain" aria-pressed="true">Get To The Point</button>
-        <button class="mode-btn" type="button" data-mode-switch="pro" aria-pressed="false">Pro Mode</button>
+      <div class="mode-switch" id="mode-tabs" role="tablist" aria-label="Reading mode">
+        <button class="mode-btn is-active" type="button" role="tab" data-mode-switch="plain" aria-selected="true">Get To The Point</button>
+        <button class="mode-btn" type="button" role="tab" data-mode-switch="pro" aria-selected="false">Pro Mode</button>
       </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="#playground">3D Playground</a>
@@ -58,17 +58,13 @@
   <main id="main">
     <section id="top" class="hero">
       <div class="container">
-        <div class="mode-bar" id="mode-tabs" role="tablist" aria-label="Reading mode">
-          <button class="mode-btn is-active" type="button" role="tab" data-mode-switch="plain" aria-selected="true">Get To The Point</button>
-          <button class="mode-btn" type="button" role="tab" data-mode-switch="pro" aria-selected="false">Pro Mode</button>
-        </div>
         <p id="mode-live-status" class="visually-hidden" aria-live="polite"></p>
 
         <div class="hero-top">
           <div class="hero-copy">
             <p class="eyebrow" data-mode-only="plain">
               <span class="eyebrow-fang" aria-hidden="true">//</span>
-              Background-First Desktop Control · macOS &amp; Chrome
+              Background-First Desktop Control · macOS &amp; Chrome · Written in the Blood programming language
             </p>
             <p class="eyebrow" data-mode-only="pro" hidden>
               <span class="eyebrow-fang" aria-hidden="true">//</span>
@@ -79,14 +75,19 @@
               <span data-mode-only="pro" hidden>Background-First <span class="hero-hit">Desktop Control</span> for AI Agents</span>
             </h1>
             <p class="hero-lead" data-mode-only="plain">
-              Other desktop agents steal your mouse, jump in front of your active window, and guess whether a click worked. Dracua drives macOS apps and Chrome behind your active window — zero focus steals, verified clicks, and one menu-bar kill switch.
+              Other desktop agents steal your mouse, jump in front of your active window, and guess whether a click worked. Dracua drives macOS apps and an isolated Chrome browser behind your active window — zero focus steals, verified results, and a menu-bar Panic Stop.
             </p>
             <p class="hero-lead" data-mode-only="pro" hidden>
               Drive macOS apps and isolated Chromium tabs behind your active window without stealing focus. Guarded by a daemon-enforced <code>background_only</code> wall, single-use view tokens, and falsifiable outcomes.
             </p>
           </div>
-          <div class="hero-actions">
-            <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
+          <div class="hero-actions" data-mode-only="plain">
+            <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.0" rel="noopener noreferrer">Download v0.1.0 (macOS)</a>
+            <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
+          </div>
+          <div class="hero-actions" data-mode-only="pro" hidden>
+            <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.0" rel="noopener noreferrer">Download v0.1.0 (macOS)</a>
+            <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
             <a class="btn btn-ghost" href="#quickstart">Quickstart</a>
           </div>
         </div>
@@ -137,36 +138,73 @@
               <tr role="row">
                 <th scope="row" role="rowheader">Focus &amp; Cursor</th>
                 <td role="cell" data-column="Typical AI Agents">Hijack your mouse and jump in front of your active window.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us">Runs behind your active window: <strong>50/50</strong> macOS TextEdit soak actions confirmed with <strong>0</strong> focus steals, under a daemon-enforced <code>background_only</code> wall.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Runs behind your active window: <strong>50/50</strong> background TextEdit edits confirmed, <strong>0</strong> focus steals, enforced by a background-only wall.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Context Bloat</th>
                 <td role="cell" data-column="Typical AI Agents">Dump 60+ bloated tools (~222 KB) into context.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us">Exposes <strong>3</strong> compact MCP tools: <strong>16.3 KB</strong> schema and <strong>9.0 ms</strong> median cold boot across 5 runs.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us"><strong>3</strong> compact MCP tools (<strong>16.3 KB</strong>, <strong>9.0 ms</strong> MCP server boot).</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Did the Click Work?</th>
-                <td role="cell" data-column="Typical AI Agents">Echo <code>"ok"</code> and hope the click landed.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us">Reads fresh state after every action and reports an honest outcome: <code>confirmed</code>, <code>suspected_noop</code>, <code>partial</code>, <code>refused</code>, or <code>unverifiable</code>.</td>
+                <td role="cell" data-column="Typical AI Agents">Echo "ok" and hope the click landed.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Reads fresh state after every action and tells you plainly when it can't confirm.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Browser Safety</th>
-                <td role="cell" data-column="Typical AI Agents">Risk touching your signed-in cookies and tabs.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us">Defaults to an isolated Chrome profile, with explicit human approval and <code>handoff</code> for any persistent session.</td>
+                <td role="cell" data-column="Typical AI Agents">Risk touching your personal signed-in browser cookies and tabs.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Launches an isolated Chrome browser by default (separate from your personal signed-in Chrome), with explicit human approval and handoff for any persistent session.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Human Control</th>
                 <td role="cell" data-column="Typical AI Agents">Fight you for the cursor.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us">Includes a native macOS menu-bar host (<code>Dracua.app</code>) with 1-click approvals, human takeover, and an instant Panic Stop.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Native macOS menu-bar app (Dracua.app) with 1-click browser approvals and a Panic Stop.</td>
               </tr>
             </tbody>
           </table>
           <p class="comparison-footnote">
-            Live measurements were recorded on macOS 27.2.1 (2026-12-30) alongside 468 deterministic tests and 42 Swift tests. Live human-takeover interruption and the Windows runtime remain untested, and the live Linux runtime remains unimplemented. Switch to Pro Mode for full benchmarks and limits.
+            Live timings were measured on Apple Silicon macOS 27.2.1 (2026-12-30), alongside 468 deterministic tests and 42 Swift tests. Live desktop human takeover, Rung 2 background events, Rung 4 foreground actions, and Windows remain untested, and live Linux remains unimplemented. Switch to Pro Mode for full benchmarks and limits.
           </p>
         </section>
 
-        <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground">
+        <section class="setup-card" aria-labelledby="setup-heading" data-mode-only="plain">
+          <h2 id="setup-heading" class="comparison-title">Get Started in <span class="comparison-hit">60 Seconds</span></h2>
+          <ol class="setup-steps" role="list">
+            <li class="setup-step">
+              <span class="setup-num" aria-hidden="true">1</span>
+              <h3>Download <code>v0.1.0</code> for macOS</h3>
+              <p>
+                Get <code>Dracua-v0.1.0-macos-arm64.zip</code> (menu-bar app + bundled CLI) or <code>dracua-v0.1.0-macos-arm64.tar.gz</code> from the <a href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.0" rel="noopener noreferrer">v0.1.0 GitHub Release</a>. Unzip, move <code>Dracua.app</code> to Applications, and launch it. Grant Accessibility and Screen Recording in System Settings when prompted.
+              </p>
+              <p class="setup-note">For Apple Silicon Macs. Apple has not notarized this build yet, so if macOS blocks the first launch, follow the fix in the release notes.</p>
+            </li>
+            <li class="setup-step">
+              <span class="setup-num" aria-hidden="true">2</span>
+              <h3>Point your MCP client at <code>dracua mcp</code></h3>
+              <p>Paste this into your AI app's MCP settings to add all 3 tools.</p>
+              <pre id="setup-mcp-code" class="code-block"><code>{
+  "mcpServers": {
+    "dracua": {
+      "command": "/Applications/Dracua.app/Contents/Helpers/dracua",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+              <button class="copy-btn" type="button" data-copy-target="setup-mcp-code">Copy</button>
+              <div class="sr-live" aria-live="polite" data-copy-status="setup-mcp-code"></div>
+              <p class="setup-note">Using the <code>.tar.gz</code>? Put <code>dracua</code> on your PATH and set the command to <code>dracua</code>.</p>
+            </li>
+            <li class="setup-step">
+              <span class="setup-num" aria-hidden="true">3</span>
+              <h3>Watch it work behind your window</h3>
+              <p>
+                Your agent drives allowlisted macOS apps and isolated Chrome tabs while you keep your active window and cursor. 1-click browser approvals and Panic Stop stay in your menu bar.
+              </p>
+            </li>
+          </ol>
+        </section>
+
+        <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground" data-mode-only="pro" hidden>
           <div class="chassis-hud-top">
             <div class="chassis-title-group">
               <span class="live-beacon" aria-hidden="true"></span>
@@ -193,7 +231,7 @@
                 <span class="btn-label">Accessibility AX</span>
               </button>
               <button class="scenario-btn" type="button" data-scenario="rung2_confirmed">
-                <span class="btn-kicker">Rung 2</span>
+                <span class="btn-kicker">Rung 2 · Sim</span>
                 <span class="btn-label">SkyLight BG Event</span>
               </button>
               <button class="scenario-btn" type="button" data-scenario="rung3_cdp">
@@ -220,6 +258,7 @@
                 <button class="chip-btn is-selected" type="button" data-rung2-mode="rung2_confirmed">Native App (AppKit)</button>
                 <button class="chip-btn" type="button" data-rung2-mode="unverifiable">Electron (Echo-Risk)</button>
                 <button class="chip-btn" type="button" data-rung2-mode="suspected_noop">Chromium Web (No-Op)</button>
+                <span class="modifier-note modifier-note-strong">Simulated from contract fixtures — live macOS Rung 2 and Rung 4 runs remain Untested in docs/action-support.md</span>
               </div>
 
               <div class="modifier-group modifier-group-wall" role="group" aria-label="Rung 4 hard-wall controls">
@@ -289,8 +328,8 @@
         </div>
 
         <div class="mode-cta" data-mode-only="plain">
-          <p class="mode-cta-text">Want the Blood 0.0.26 specs &amp; benchmarks?</p>
-          <button class="btn btn-primary" type="button" data-mode-switch="pro" data-scroll-target="benchmarks">Switch to Pro Mode →</button>
+          <p class="mode-cta-text">Want the interactive 3D simulator, Blood 0.0.26 benchmarks, and architecture?</p>
+          <button class="btn btn-primary" type="button" data-mode-switch="pro" data-scroll-target="playground">Switch to Pro Mode →</button>
         </div>
       </div>
     </section>
@@ -509,7 +548,7 @@
       </div>
     </section>
 
-    <section id="quickstart" class="section" aria-labelledby="quickstart-heading">
+    <section id="quickstart" class="section" aria-labelledby="quickstart-heading" data-mode-only="pro" hidden>
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Verified on Main Today</p>
@@ -598,7 +637,7 @@ blood build dracua.cabi --emit staticlib --emit-header dracua_emitted.h -o libdr
         <span class="footer-sep">·</span>
         <span>MIT License</span>
         <span class="footer-sep">·</span>
-        <span>Written in Blood 0.0.26</span>
+        <span>Written in the Blood programming language (0.0.26)</span>
       </div>
       <div class="footer-right">
         <a href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">github.com/georgesamuelson/dracua</a>

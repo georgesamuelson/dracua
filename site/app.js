@@ -1300,19 +1300,23 @@ function getInitialSiteMode() {
   return findProTarget(window.location.hash) ? 'pro' : 'plain';
 }
 
-// Writes mode and hash in one step. `push` adds a history entry so Back returns to the previous spot.
-function syncSiteUrl(mode, { hash = window.location.hash, push = false } = {}) {
+// Every history entry carries its reading mode, so Back and Forward can restore it.
+function writeHistory(method, mode, url) {
   if (window.location.protocol === 'file:') return;
   try {
-    const url = new URL(window.location.href);
-    if (mode === 'pro') url.searchParams.set('mode', 'pro');
-    else url.searchParams.delete('mode');
-    url.hash = hash;
-    if (push) window.history.pushState(null, '', url);
-    else window.history.replaceState(null, '', url);
+    window.history[method]({ siteMode: mode }, '', url);
   } catch {
     // The page still works when the browser refuses a history update.
   }
+}
+
+function buildSiteUrl(mode, hash = window.location.hash) {
+  const url = new URL(window.location.href);
+  if (mode === 'pro') url.searchParams.set('mode', 'pro');
+  else url.searchParams.delete('mode');
+  // A Pro Mode section in a plain URL would reopen Pro Mode on reload.
+  url.hash = mode === 'plain' && findProTarget(hash) ? '' : hash;
+  return url.href;
 }
 
 function scrollToSection(id) {
@@ -1324,7 +1328,12 @@ function scrollToSection(id) {
   target.scrollIntoView({ behavior: appState.reducedMotion ? 'auto' : 'smooth', block: 'start' });
 }
 
-function setSiteMode(mode, { updateUrl = true, scrollTargetId = null } = {}) {
+function setSiteMode(mode, { updateUrl = true, announce = true, hash, scrollTargetId = null } = {}) {
+  const changed = document.documentElement.dataset.siteMode !== mode;
+  if (updateUrl) {
+    const url = buildSiteUrl(mode, hash);
+    if (changed || url !== window.location.href) writeHistory('pushState', mode, url);
+  }
   document.documentElement.dataset.siteMode = mode;
   document.querySelectorAll('[data-mode-only]').forEach((el) => {
     el.hidden = el.dataset.modeOnly !== mode;
@@ -1332,15 +1341,15 @@ function setSiteMode(mode, { updateUrl = true, scrollTargetId = null } = {}) {
   document.querySelectorAll('[data-mode-switch]').forEach((btn) => {
     const active = btn.dataset.modeSwitch === mode;
     btn.classList.toggle('is-active', active);
-    for (const attr of ['aria-selected', 'aria-pressed']) {
-      if (btn.hasAttribute(attr)) btn.setAttribute(attr, String(active));
-    }
+    if (btn.hasAttribute('aria-selected')) btn.setAttribute('aria-selected', String(active));
   });
   const status = document.getElementById('mode-live-status');
-  if (status) status.textContent = `Reading mode: ${SITE_MODE_LABELS[mode]}.`;
-  if (updateUrl) syncSiteUrl(mode);
-  // The layout height just changed, so let the canvas re-measure its stage.
-  window.dispatchEvent(new Event('resize'));
+  if (status && announce && changed) status.textContent = `Reading mode: ${SITE_MODE_LABELS[mode]}.`;
+  if (mode === 'pro') {
+    // The canvas has no size while hidden: re-measure it now, and again after the browser lays it out.
+    window.dispatchEvent(new Event('resize'));
+    window.requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  }
   if (scrollTargetId) scrollToSection(scrollTargetId);
 }
 
@@ -1357,27 +1366,40 @@ function setupSiteModes() {
   document.querySelectorAll('a[href^="#"]').forEach((link) => {
     const hash = link.getAttribute('href');
     const target = findProTarget(hash);
-    if (!target) return;
     link.addEventListener('click', (event) => {
       const opensElsewhere = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
-      if (opensElsewhere || document.documentElement.dataset.siteMode === 'pro') return;
+      if (opensElsewhere) return;
+      if (document.documentElement.dataset.siteMode === 'pro') {
+        // Pro Mode may rest on the hash alone, which this link is about to replace. Name it in the URL first.
+        const url = buildSiteUrl('pro');
+        if (url !== window.location.href) writeHistory('replaceState', 'pro', url);
+        return;
+      }
+      if (!target) return;
       event.preventDefault();
-      syncSiteUrl('pro', { hash, push: true });
-      setSiteMode('pro', { updateUrl: false, scrollTargetId: target.id });
+      setSiteMode('pro', { hash, scrollTargetId: target.id });
     });
   });
 
+  const proTargetId = (mode) => (mode === 'pro' ? findProTarget(window.location.hash)?.id ?? null : null);
+
+  // Back and Forward already moved the URL, so these two handlers never write history.
+  window.addEventListener('popstate', (event) => {
+    const saved = event.state?.siteMode;
+    const mode = saved === 'plain' || saved === 'pro' ? saved : getInitialSiteMode();
+    setSiteMode(mode, { updateUrl: false, announce: true, scrollTargetId: proTargetId(mode) });
+  });
   window.addEventListener('hashchange', () => {
+    // An explicit ?mode=plain wins over the hash, the same as on load.
+    if (document.documentElement.dataset.siteMode === 'pro' || getInitialSiteMode() !== 'pro') return;
     const target = findProTarget(window.location.hash);
-    if (target) setSiteMode('pro', { scrollTargetId: target.id });
-    // An in-page link or Back can drop `?mode`, so keep the URL matching what is on screen.
-    else syncSiteUrl(document.documentElement.dataset.siteMode);
+    if (target) setSiteMode('pro', { updateUrl: false, scrollTargetId: target.id });
   });
 
   // The browser cannot jump to a section that was still hidden at load, so scroll there now.
   const initialMode = getInitialSiteMode();
-  const initialTarget = initialMode === 'pro' ? findProTarget(window.location.hash) : null;
-  setSiteMode(initialMode, { updateUrl: false, scrollTargetId: initialTarget?.id ?? null });
+  writeHistory('replaceState', initialMode, window.location.href);
+  setSiteMode(initialMode, { updateUrl: false, announce: false, scrollTargetId: proTargetId(initialMode) });
 }
 
 function setupCopyButtons() {
