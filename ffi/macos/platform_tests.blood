@@ -404,6 +404,8 @@ priv struct CannedMacState {
     bundle_id: str
     field_value: str
     event_caps: MacEventCaps = MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
+    snapshot_calls: u32 = 0
+    elapsed_step_ms: u32 = 0
 }
 
 priv layer CannedMacShim(move initial: CannedMacState): MacShim {
@@ -416,11 +418,14 @@ priv layer CannedMacShim(move initial: CannedMacState): MacShim {
         .Ok(1)
     }
     fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> {
-        let val = cell.with { s => s.field_value.clone() }
+        let (val, elapsed) = cell.with { mut s =>
+            s.snapshot_calls += 1
+            (s.field_value.clone(), 4u32 + s.snapshot_calls * s.elapsed_step_ms)
+        }
         let payload = "[{\"index\":0,\"parent\":null,\"element_id\":40,\"depth\":0,\"role\":\"AXWindow\",\"title\":\"Untitled\",\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"actions\":[\"AXRaise\"]},{\"index\":1,\"parent\":0,\"element_id\":41,\"depth\":1,\"role\":\"AXTextArea\",\"title\":\"Document\",\"enabled\":true,\"focused\":true,\"x\":40,\"y\":80,\"width\":200,\"height\":60,\"value\":${std.json.encode(val)},\"actions\":[]}]"
         let stats = AxStats {
             nodes_visited: 2, nodes_pending: 0, truncated: 0
-            truncation_reason: 0, elapsed_ms: 4, bytes_written: payload.len().to_u32()
+            truncation_reason: 0, elapsed_ms: elapsed, bytes_written: payload.len().to_u32()
         }
         .Ok(AxSnapshot { stats: stats, json: payload })
     }
@@ -517,6 +522,50 @@ test "TextEdit ax_set_value confirms when readback changes on native AppKit" {
     assert resp.evidence.trustworthy
     assert resp.evidence.changed
     assert resp.evidence.surface_kind == .Some(.NativeAppkit)
+}
+
+test "CannedMacShim ax_set_value confirms across two reads with varying elapsed_ms" {
+    let state = CannedMacState {
+        bundle_id: "com.apple.TextEdit"
+        field_value: "before"
+        elapsed_step_ms: 3
+    }
+    let manifest = dracua.core.CapabilityManifest {
+        label: "mac-elapsed"
+        mode: .Background
+        allow_apps: ["com.apple.TextEdit"]
+        background_only: true
+    }
+    let seed: [u8; 16] = b"macos-elaps-seed"
+    let reg = dracua.core.TokenRegistry.new(std.crypto.SipKey.from_bytes(seed))
+    let ctx = dracua.core.SessionContext {
+        session_label: "mac-elapsed"
+        session_id: "sess-elapsed"
+        manifest: manifest
+        last_activity_mono_ms: 5_000
+    }
+    let resp = provide { CannedMacShim(move state), FixedMacTicker } {
+        provide { MacWindowsOnShim, MacAccessibilityOnShim, CannedMacInput, CannedMacDisplays, MacBrowser } {
+            let target = dracua.core.TargetSelector { kind: .Window, window_id: .Some(912) }
+            let .Ok(snap) = dracua.core.take_snapshot(
+                mut reg, ctx, target, dracua.core.SnapshotOptions { tree_format: .Json }
+            ) else {
+                fail std.NotFound {}
+            }
+            let tok = snap.elements[1].element_token.clone()
+            let step = dracua.core.ActionStep {
+                op: .AxSetValue
+                element_token: .Some(tok)
+                value: .Some("hello dracua")
+            }
+            dracua.core.execute_step(mut reg, mut ctx, .Some(snap.view_id), step)
+        }
+    }
+    assert resp.outcome == .Confirmed
+    assert resp.evidence.kind == .ValueReadback
+    assert resp.evidence.trustworthy
+    assert resp.evidence.changed
+    assert resp.evidence.stable_samples == .Some(2)
 }
 
 test "Safari, Electron, Notes, Mail, and unknown bundles confirm via attribute-backed readback" {

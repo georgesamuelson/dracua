@@ -163,14 +163,95 @@ priv struct Observation {
     removed: u64 = 0
 }
 
+/// Whether an observation enforces exact value readback, typed-text landing, or general diff rules.
+@derive(Copy, Eq, Show)
+priv enum ObserveMode {
+    General
+    SetValue
+    TypeText
+}
+
 /// Roles that change by themselves, so a change in one proves nothing about an action.
 priv fn is_ambient(role: str) -> bool { role == "AXProgressIndicator" || role == "AXBusyIndicator" }
+
+/// Finds one element by id inside a `TreeRead`.
+priv fn find_element(tree: TreeRead, id: u64) -> Option<UIElement> {
+    for e in tree.elements {
+        if e.element_id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Whether two tree reads agree on tree state, excluding walk-budget timing telemetry (`budget`).
+priv fn tree_reads_agree(a: TreeRead, b: TreeRead) -> bool {
+    a.revision == b.revision
+        && a.elements == b.elements
+        && a.focus_element_id == b.focus_element_id
+        && a.truncated == b.truncated
+        && a.truncation_reason == b.truncation_reason
+}
+
+/// Whether two reads of an element agree on its value and value metadata.
+priv fn element_value_agrees(a: UIElement, b: UIElement) -> bool {
+    a.value == b.value
+        && a.value_chars == b.value_chars
+        && a.value_truncated == b.value_truncated
+        && a.value_redacted == b.value_redacted
+        && a.placeholder == b.placeholder
+}
+
+/// Whether two post-action reads agree on the target (or focused) element's value fields,
+/// falling back to `tree_reads_agree` when neither target nor matching focused element is present.
+priv fn value_readback_agrees(earlier: TreeRead, current: TreeRead, target: Option<u64>) -> bool {
+    if target is .Some(id) {
+        if find_element(earlier, id) is .Some(a) {
+            if find_element(current, id) is .Some(b) {
+                return element_value_agrees(a, b)
+            }
+        }
+        return false
+    }
+    if earlier.focus_element_id == current.focus_element_id {
+        if earlier.focus_element_id is .Some(fid) {
+            if find_element(earlier, fid) is .Some(a) {
+                if find_element(current, fid) is .Some(b) {
+                    return element_value_agrees(a, b)
+                }
+            }
+            return false
+        }
+    }
+    tree_reads_agree(earlier, current)
+}
 
 /// Counts Unicode scalar values, matching `snapshot.blood:char_count`.
 priv fn count_chars(s: str) -> u64 {
     let n: u64 = 0
     for _ in s.chars() { n += 1 }
     n
+}
+
+/// Counts non-overlapping occurrences of `needle` inside `haystack`.
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let h_bytes = std.bytes.of_str(haystack)
+    let n_bytes = std.bytes.of_str(needle)
+    let h = h_bytes.view_of()
+    let n = n_bytes.view_of()
+    let h_len = h.len()
+    let n_len = n.len()
+    if n_len > h_len { return 0 }
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + n_len <= h_len {
+        if std.slice.eq(h[i..i + n_len], n) {
+            count += 1
+            i += n_len
+        } else {
+            i += 1
+        }
+    }
+    count
 }
 
 /// True when an element's value equals its non-empty placeholder text.
@@ -199,6 +280,24 @@ priv fn value_landed(before_elem: UIElement, after_elem: UIElement, sent: str) -
         && after_elem.value_chars == .Some(count_chars(sent))
 }
 
+/// Verifies that typed text actually landed in an element's value (full replacement, increased
+/// occurrence count for append/insert, or truncated prefix with exact `value_chars`).
+priv fn typed_text_landed(before_elem: UIElement, after_elem: UIElement, sent: str) -> bool {
+    if sent.is_empty() { return false }
+    let .Some(after_val) = after_elem.value else { return false }
+    let changed = after_elem.value != before_elem.value
+        || (after_elem.value_chars.is_some() && after_elem.value_chars != before_elem.value_chars)
+    if !changed { return false }
+    if is_placeholder_echo(after_elem) { return false }
+    if after_val == sent { return true }
+    let before_val = before_elem.value ?? ""
+    if count_occurrences(after_val, sent) > count_occurrences(before_val, sent) { return true }
+    after_elem.value_truncated == .Some(true)
+        && !after_val.is_empty()
+        && sent.starts_with(after_val)
+        && after_elem.value_chars == .Some(count_chars(sent))
+}
+
 /// Whether two reads of an element differ in nothing but the value and its truncation metadata.
 priv fn only_value_differs(a: UIElement, b: UIElement) -> bool {
     (a.value != b.value || a.value_chars != b.value_chars)
@@ -206,22 +305,21 @@ priv fn only_value_differs(a: UIElement, b: UIElement) -> bool {
             == UIElement { value: .None, value_truncated: .None, value_chars: .None, ..b.clone() }
 }
 
-/// Whether a sibling element changed a meaningful non-value UI state attribute.
+/// Whether a sibling element changed an interactive UI state attribute.
 priv fn sibling_state_changed(a: UIElement, b: UIElement) -> bool {
     a.selected != b.selected
         || a.checked != b.checked
         || a.expanded != b.expanded
         || a.enabled != b.enabled
         || a.focused != b.focused
-        || a.title != b.title
-        || a.description != b.description
 }
 
 /// Compares a read from before an action with one from after it.
 ///
 /// `sent` is the text or value that went out. When `echo` is true, a value that only repeats what was sent
-/// is not proof. When `value_target` is true the action set the target's value, so only `value_landed`
-/// is proof. When either tree read is truncated, added or removed tail nodes do not count as proof.
+/// is not proof. Under `.SetValue` or `.TypeText` (without explicit `expect`), confirmation requires the
+/// sent value or typed text to land. When either tree read is truncated, added or removed tail nodes and
+/// focus changes outside elements present in both reads do not count as proof.
 priv fn observe(
     before: TreeRead,
     after: TreeRead,
@@ -230,7 +328,7 @@ priv fn observe(
     target: Option<u64>,
     sent: Option<str>,
     echo: bool,
-    value_target: bool,
+    mode: ObserveMode,
     has_expect: bool
 ) -> Observation {
     let seen = Observation { changed: false, trustworthy: true }
@@ -250,29 +348,27 @@ priv fn observe(
                 let repeats = if sent is .Some(s) { (b.value ?? "").contains(s) } else { false }
                 if target.is_some() && !is_target && !has_expect {
                     // A sibling element changed during a targeted action.
-                    if !value_target {
-                        if sibling_state_changed(a, b) {
-                            proof = true
-                        } else if val_only && a.role != "AXStaticText" && !echo && !is_placeholder_echo(b) {
-                            proof = true
-                        }
+                    if mode == .General && sibling_state_changed(a, b) {
+                        proof = true
                     }
-                } else if is_target && value_target {
+                } else if mode == .SetValue && !has_expect {
                     if sent is .Some(s) {
                         if value_landed(a, b, s) {
                             landed = true
                             if !echo { proof = true }
                         }
                     }
-                } else if val_only && (is_target || repeats) {
-                    if is_target {
-                        if sent is .Some(s) {
-                            if value_landed(a, b, s) { landed = true }
+                } else if mode == .TypeText && !has_expect {
+                    if sent is .Some(s) {
+                        if typed_text_landed(a, b, s) {
+                            landed = true
+                            if !echo { proof = true }
                         }
                     }
+                } else if val_only && (is_target || repeats) {
                     if !echo && !is_placeholder_echo(b) { proof = true }
                 } else if val_only && sent.is_some() && is_placeholder_echo(b) {
-                    // Placeholder text echoed back on `.Type` proves nothing.
+                    // Placeholder text echoed back proves nothing.
                 } else {
                     proof = true
                 }
@@ -292,14 +388,27 @@ priv fn observe(
     }
     if before.focus_element_id != after.focus_element_id {
         seen.updated += 1
-        proof = true
+        let focus_in_common = if before.focus_element_id is .Some(bf) {
+            if after.focus_element_id is .Some(af) {
+                find_element(before, bf).is_some()
+                    && find_element(after, bf).is_some()
+                    && find_element(before, af).is_some()
+                    && find_element(after, af).is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !tree_truncated || focus_in_common { proof = true }
     }
     if before_title != after_title {
         seen.updated += 1
         proof = true
     }
+    let requires_landed = !has_expect && (mode == .SetValue || mode == .TypeText)
     seen.changed = seen.updated + seen.added + seen.removed > 0
-    seen.trustworthy = !seen.changed || (proof && (!value_target || landed))
+    seen.trustworthy = !seen.changed || (proof && (!requires_landed || landed))
     seen
 }
 
@@ -972,6 +1081,13 @@ priv fn run_step_inner(
         .None
     }
     let has_expect = !step.expect.is_empty()
+    let obs_mode: ObserveMode = if sets_value(step.op) {
+        .SetValue
+    } else if step.op == .Type {
+        .TypeText
+    } else {
+        .General
+    }
     let require_two_reads = !has_expect && rung != .BrowserCdp && (sets_value(step.op) || step.op == .Type)
     let expect_pre_satisfied = has_expect && evaluate_predicates(step.expect, base_read, window, target, ctx) == .Satisfied
     let allow_unrelated_for_expect = has_expect && !expect_pre_satisfied
@@ -1045,16 +1161,17 @@ priv fn run_step_inner(
         match read {
             .Ok(t) => {
                 // Two reads count as stable only when they agree with each other.
-                let agrees = if last is .Some(earlier) { earlier == t } else { true }
+                let agrees = if last is .Some(earlier) { tree_reads_agree(earlier, t) } else { true }
+                let value_agrees = if last is .Some(earlier) { value_readback_agrees(earlier, t, target) } else { true }
                 let live_after = Windows.find(window_id) ?? window
                 seen = observe(
                     base_read, t, window.window_title, live_after.window_title, target, payload, echo,
-                    sets_value(step.op), allow_unrelated_for_expect
+                    obs_mode, allow_unrelated_for_expect
                 )
                 last = .Some(t.clone())
                 samples += 1
                 if !agrees && !seen.changed { seen.trustworthy = false }
-                if require_two_reads && (samples < 2 || !agrees) { seen.trustworthy = false }
+                if require_two_reads && (samples < 2 || !value_agrees) { seen.trustworthy = false }
                 let now_after = Ticker.now().mono_ms
                 if scope.deadline_mono_ms is .Some(cap) {
                     if now_after >= cap {
@@ -1170,7 +1287,7 @@ priv fn run_step_inner(
     if seen.changed {
         let why = if echo {
             "The app repeated the value back, which does not prove it was applied."
-        } else if sets_value(step.op) {
+        } else if sets_value(step.op) || step.op == .Type {
             "The field does not show the value that was sent."
         } else {
             "Only an unrelated element changed while the target, focus, structure, and window title stayed unchanged."

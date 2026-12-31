@@ -1041,6 +1041,170 @@ test "#244 truncated tree with one extra tail node stays unverifiable instead of
     }
 }
 
+test "#238 varying read elapsed_ms still confirms ax_set_value and reports suspected_noop on ignored press" {
+    // 1. ax_set_value on TextEdit and Unknown confirms across two reads with different elapsed_ms telemetry.
+    let step_fx = FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }
+    for kind in [SurfaceKind.NativeAppkit, SurfaceKind.Unknown] {
+        let traits = SurfaceTraits { surface_kind: kind, accepts_background_events: true }
+        let w = world_on(traits, [step_fx.clone()])
+        w.read_elapsed_step_ms = 1
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some("hello"), ..on(.AxSetValue, 2) })
+            assert_honest(a)
+            assert a.outcome == .Confirmed
+            assert a.evidence.stable_samples == .Some(2)
+        }
+    }
+
+    // 2. Ignored ax_press still reports SuspectedNoop when read elapsed_ms varies between reads.
+    let w_noop = fake_textedit()
+    w_noop.read_elapsed_step_ms = 1
+    provide { FakeDesktop.Memory(w_noop), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert a.evidence.stable_samples == .Some(2)
+    }
+}
+
+test "#238 Type requires typed text to land and rejects wipe, partial text, and sibling-only changes" {
+    // 1. Type "hello" on Unknown traits when field is wiped to "" stays Unverifiable.
+    let unknown_traits = SurfaceTraits { surface_kind: .Unknown, accepts_background_events: true }
+    let w_wipe = world_on(unknown_traits, [FakeStep { effect: .SetValue { element_id: 2, value: "" } }])
+    provide { FakeDesktop.Memory(w_wipe), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 2. Type "hello" on TextEdit when field only gets partial "Draft noteh" stays Unverifiable.
+    let w_partial = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "Draft noteh" } }])
+    provide { FakeDesktop.Memory(w_partial), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 3. Type "hello" when target is unchanged and sibling checkbox 3 flips stays Unverifiable.
+    let w_sib = world_with([check_wrap()])
+    provide { FakeDesktop.Memory(w_sib), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 4. Positive check: appending to "Draft notehello" and full replacement "hello" confirm with varying elapsed_ms.
+    for landed_val in ["Draft notehello", "hello"] {
+        let w_ok = world_with([FakeStep { effect: .SetValue { element_id: 2, value: landed_val.clone() } }])
+        w_ok.read_elapsed_step_ms = 1
+        provide { FakeDesktop.Memory(w_ok), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+            assert_honest(a)
+            assert a.outcome == .Confirmed
+            assert a.evidence.stable_samples == .Some(2)
+        }
+    }
+}
+
+test "#238 targeted press rejects sibling slider value drift and static text title ticks" {
+    // 1. Sibling AXSlider value change ("61" -> "62") does not confirm a targeted press.
+    let w_slider = fake_textedit()
+    w_slider.tree.elements.push(UIElement { value: .Some("61"), ..fake_element(9, "AXSlider", "Progress", []) })
+    w_slider.script = [FakeStep { effect: .SetValue { element_id: 9, value: "62" } }]
+    provide { FakeDesktop.Memory(w_slider), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 2. Sibling AXStaticText title tick ("10:00:01" -> "10:00:02") does not confirm a targeted press.
+    let w_title = fake_textedit()
+    w_title.tree.elements.push(fake_element(9, "AXStaticText", "10:00:01", []))
+    w_title.script = [FakeStep { effect: .SetTitle { element_id: 9, title: "10:00:02" } }]
+    provide { FakeDesktop.Memory(w_title), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "#244 truncated tree focus change to a new tail element stays unverifiable while in-common focus move confirms" {
+    let tail_elem = fake_element(99, "AXTextField", "Tail field", [])
+    let start_focuses: Vec<Option<u64>> = [.None, .Some(2)]
+    let steps: Vec<ActionStep> = [
+        on(.AxPress, 1)
+        ActionStep { text: .Some("hello"), ..on(.Type, 2) }
+    ]
+    for initial_focus in start_focuses {
+        for step in steps {
+            let w = fake_textedit()
+            w.tree.truncated = true
+            w.tree.truncation_reason = .Some(.NodeBudget)
+            w.tree.focus_element_id = initial_focus
+            w.script = [FakeStep { effect: .AddFocused { element: tail_elem.clone() } }]
+            provide { FakeDesktop.Memory(w), FakePlatform } {
+                let r = registry()
+                let ctx = context()
+                let view = look(mut r, ctx)
+                let a = execute_step(mut r, mut ctx, view, step.clone())
+                assert_honest(a)
+                assert a.outcome != .Confirmed
+                assert a.outcome == .Unverifiable
+                assert !a.evidence.trustworthy
+            }
+        }
+    }
+
+    // Positive check: focus moving between two elements present in both truncated reads still confirms a press.
+    let w_common = fake_textedit()
+    w_common.tree.truncated = true
+    w_common.tree.truncation_reason = .Some(.NodeBudget)
+    w_common.tree.focus_element_id = .Some(2)
+    w_common.script = [FakeStep { effect: .SetFocus { element_id: .Some(3) } }]
+    provide { FakeDesktop.Memory(w_common), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+    }
+}
+
 test "legitimate indirect changes like opening a dialog still confirm a targeted press" {
     let dialog = fake_element(12, "AXDialog", "Save As", [])
     let w = world_with([FakeStep { effect: .AddElement { element: dialog } }])
