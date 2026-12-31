@@ -749,7 +749,7 @@ test "human control connection quota enforces its own cap without starving agent
     }
 }
 
-test "daemon with human_control refuses unauthenticated start, shutdown, and ps on dracua.sock while keeping daemon alive" {
+test "daemon with human_control and require_human_start refuses unauthenticated start, shutdown, and ps on dracua.sock while keeping daemon alive" {
     provide {
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
         std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, NoopBrowserLauncher
@@ -783,7 +783,7 @@ test "daemon with human_control refuses unauthenticated start, shutdown, and ps 
                     serve_unix_socket_with_human_control(
                         mut st,
                         main_sock.clone(),
-                        IpcServerConfig {},
+                        IpcServerConfig { require_human_start: true },
                         .Some(HumanControlConfig {
                             socket_path: human_sock.clone()
                             token_hash: expected_hash
@@ -1093,5 +1093,334 @@ test "wrong human token refuses human_start, human_shutdown, and human_ps withou
         assert valid_ps_count == 0
         assert srv_ok
         std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "default serve_unix_socket_with_human_control allows safe background_only start on dracua.sock" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-hc-default-start")
+        let base = "/tmp/dracua-hc-default-start-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let main_sock = "$base/dracua.sock"
+        let human_sock = human_socket_path_for(main_sock)
+        let cap = test_human_cap_value()
+        let expected_hash = std.crypto.sha256(cap)
+
+        let ready_main = false
+        let ready_human = false
+        let start_ok = false
+        let start_err_code: Option<dracua.core.RefusalCode> = .None
+        let started_sid = ""
+        let started_tok = ""
+        let human_ps_saw_session = false
+        let scoped_ps_ok = false
+        let unauth_ps_refused = false
+        let shutdown_refused = false
+        let still_alive = false
+        let panic_ok = false
+        let srv_ok = false
+
+        scope {
+            let server = fork {
+                let st = hc_store()
+                try {
+                    serve_unix_socket_with_human_control(
+                        mut st,
+                        main_sock.clone(),
+                        IpcServerConfig {},
+                        .Some(HumanControlConfig {
+                            socket_path: human_sock.clone()
+                            token_hash: expected_hash
+                        })
+                    )?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+
+            ready_main = wait_for_daemon_ready(main_sock, 2_000)
+            ready_human = wait_for_human_ready(human_sock, cap, 2_000)
+
+            if ready_main && ready_human {
+                let safe_manifest = dracua.core.CapabilityManifest {
+                    label: "local-agent"
+                    mode: .Background
+                    allow_apps: ["com.apple.TextEdit"]
+                    background_only: true
+                }
+                if ipc_call(
+                    main_sock,
+                    IpcRequest {
+                        id: 1
+                        method: "start"
+                        params: std.json.encode(StartParams { manifest: safe_manifest })
+                    }
+                ) is .Ok(r) {
+                    if r.ok {
+                        if (try std.json.decode<StartResult>(r.result)) is .Ok(started) {
+                            start_ok = true
+                            started_sid = started.session.session_id
+                            started_tok = started.caller_token
+                        }
+                    } else if r.error is .Some(env) {
+                        start_err_code = .Some(env.code)
+                    }
+                }
+
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest { id: 2, human_token: cap.clone(), method: "human_ps" }
+                ) is .Ok(hpsr) {
+                    if hpsr.ok {
+                        if (try std.json.decode<Vec<SessionSummary>>(hpsr.result)) is .Ok(all_sessions) {
+                            human_ps_saw_session = all_sessions.len() == 1
+                                && all_sessions[0].session_id == started_sid
+                                && all_sessions[0].session_label == "local-agent"
+                        }
+                    }
+                }
+
+                if !started_tok.is_empty() {
+                    if ipc_call(
+                        main_sock,
+                        IpcRequest { id: 3, method: "ps", caller_token: .Some(started_tok) }
+                    ) is .Ok(spsr) {
+                        if spsr.ok {
+                            if (try std.json.decode<Vec<SessionSummary>>(spsr.result)) is .Ok(own) {
+                                scoped_ps_ok = own.len() == 1 && own[0].session_id == started_sid
+                            }
+                        }
+                    }
+                }
+
+                if ipc_call(main_sock, IpcRequest { id: 4, method: "ps" }) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(env) { unauth_ps_refused = env.code == .UnauthorizedCaller }
+                    }
+                }
+
+                if ipc_call(main_sock, IpcRequest { id: 5, method: "shutdown" }) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(env) { shutdown_refused = env.code == .UnauthorizedCaller }
+                    }
+                }
+
+                if ipc_call(main_sock, IpcRequest { id: 6, method: "ping" }) is .Ok(r) {
+                    still_alive = r.ok
+                }
+
+                if ipc_call(
+                    main_sock,
+                    IpcRequest {
+                        id: 7, method: "stop", params: std.json.encode(StopParams { panic: true })
+                    }
+                ) is .Ok(pr) {
+                    panic_ok = pr.ok
+                }
+
+                let _ = human_ipc_call(
+                    human_sock, HumanIpcRequest { id: 8, human_token: cap, method: "human_shutdown" }
+                )
+            }
+            srv_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready_main && ready_human
+        assert start_ok && start_err_code.is_none()
+        assert human_ps_saw_session
+        assert scoped_ps_ok
+        assert unauth_ps_refused
+        assert shutdown_refused
+        assert still_alive
+        assert panic_ok
+        assert srv_ok
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "default human-control mode refuses privileged start manifests on dracua.sock and keeps strict dispatch_ipc_with_auth" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = hc_store()
+        let expected_hash = std.crypto.sha256(test_human_cap_value())
+        let base = dracua.core.CapabilityManifest {
+            label: "safe-base"
+            mode: .Background
+            allow_apps: ["com.apple.TextEdit"]
+            background_only: true
+        }
+
+        let default_pol = IpcAuthPolicy { require_operator_auth: true, require_human_start: false }
+        let strict_pol_cfg = IpcAuthPolicy { require_operator_auth: true, require_human_start: true }
+
+        // Invalid JSON start params still report invalid start parameters.
+        let bad_json = dispatch_ipc_with_policy(
+            mut st,
+            std.json.encode(IpcRequest { id: 1, method: "start", params: "{not-valid-json" }),
+            default_pol
+        )
+        assert !bad_json.ok
+        assert bad_json.message == .Some("invalid start parameters")
+
+        // Backwards-compatible dispatch_ipc_with_auth(..., true) still refuses safe start unconditionally.
+        let strict_compat = dispatch_ipc_with_auth(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 2, method: "start", params: std.json.encode(StartParams { manifest: base.clone() })
+            }),
+            true
+        )
+        assert !strict_compat.ok
+        let .Some(sc_env) = strict_compat.error else { fail std.NotFound {} }
+        assert sc_env.code == .UnauthorizedCaller
+
+        // Strict dispatch_ipc_with_policy(..., strict) also refuses safe start unconditionally.
+        let strict_pol = dispatch_ipc_with_policy(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 3, method: "start", params: std.json.encode(StartParams { manifest: base.clone() })
+            }),
+            strict_pol_cfg
+        )
+        assert !strict_pol.ok
+        let .Some(sp_env) = strict_pol.error else { fail std.NotFound {} }
+        assert sp_env.code == .UnauthorizedCaller
+
+        // Every privileged manifest escalation is refused on dracua.sock in default human-control mode.
+        let fg_policy = dracua.core.ForegroundGrantPolicy {
+            enabled: true, max_actions: 1, require_human_approval: true
+        }
+        let privileged_cases: Vec<(dracua.core.CapabilityManifest, dracua.core.RefusalCode)> = [
+            (
+                dracua.core.CapabilityManifest { label: "no-bg", background_only: false, ..base.clone() },
+                .BackgroundOnlyViolation
+            )
+            (
+                dracua.core.CapabilityManifest {
+                    label: "guest-hid"
+                    execution_substrate: .HeadlessVm
+                    guest_hid: true
+                    ..base.clone()
+                },
+                .BackgroundOnlyViolation
+            )
+            (
+                dracua.core.CapabilityManifest {
+                    label: "fg-grant", foreground_grant: .Some(fg_policy), ..base.clone()
+                },
+                .ForegroundGrantRequired
+            )
+            (
+                dracua.core.CapabilityManifest { label: "destruct", allow_destructive: true, ..base.clone() },
+                .DestructiveConfirmationRequired
+            )
+            (
+                dracua.core.CapabilityManifest {
+                    label: "prof-grant", grant_existing_browser_profile: true, ..base.clone()
+                },
+                .ProfileGrantRequired
+            )
+            (
+                dracua.core.CapabilityManifest {
+                    label: "prof-exp", profile_grant_expires_at_ms: .Some(wall_ms() + 60_000), ..base.clone()
+                },
+                .ProfileGrantRequired
+            )
+            (
+                dracua.core.CapabilityManifest { label: "no-redact", redact_secrets: false, ..base.clone() },
+                .UnauthorizedCaller
+            )
+            (
+                dracua.core.CapabilityManifest { label: "clip", allow_clipboard: true, ..base.clone() },
+                .UnauthorizedCaller
+            )
+        ]
+
+        let req_id: u64 = 10
+        for c in privileged_cases {
+            let resp = dispatch_ipc_with_policy(
+                mut st,
+                std.json.encode(IpcRequest {
+                    id: req_id
+                    method: "start"
+                    params: std.json.encode(StartParams { manifest: c.0.clone() })
+                }),
+                default_pol
+            )
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == c.1
+            assert env.failure_stage == .Policy
+            req_id += 1
+        }
+
+        // Hard-denylisted apps and rung_ceiling: .ForegroundHid are rejected via create_session -> manifest_problem.
+        for bad_app in [
+            "com.dracua.app", "com.dracua.daemon", "com.apple.SecurityAgent", "com.apple.authorizationhost"
+        ] {
+            let m = dracua.core.CapabilityManifest {
+                label: "bad-app", allow_apps: [bad_app.clone()], ..base.clone()
+            }
+            let resp = dispatch_ipc_with_policy(
+                mut st,
+                std.json.encode(IpcRequest {
+                    id: req_id, method: "start", params: std.json.encode(StartParams { manifest: m })
+                }),
+                default_pol
+            )
+            assert !resp.ok
+            assert (resp.message ?? "").contains("allow_apps")
+            req_id += 1
+        }
+
+        let bad_rung = dracua.core.CapabilityManifest {
+            label: "bad-rung", rung_ceiling: .ForegroundHid, ..base.clone()
+        }
+        let rung_resp = dispatch_ipc_with_policy(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: req_id, method: "start", params: std.json.encode(StartParams { manifest: bad_rung })
+            }),
+            default_pol
+        )
+        assert !rung_resp.ok
+        assert (rung_resp.message ?? "").contains("rung_ceiling")
+        assert st.list_sessions().is_empty()
+
+        // A safe background_only manifest succeeds on dracua.sock, and human_start still allows privileged
+        // manifests over the authenticated human control socket.
+        let safe_resp = dispatch_ipc_with_policy(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 50, method: "start", params: std.json.encode(StartParams { manifest: base.clone() })
+            }),
+            default_pol
+        )
+        assert safe_resp.ok
+        let started: StartResult = std.json.decode(safe_resp.result)?
+        assert started.session.session_label == "safe-base"
+        assert !started.caller_token.is_empty()
+
+        let human_priv = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 51
+                human_token: test_human_cap_value()
+                method: "human_start"
+                params: std.json.encode(StartParams {
+                    manifest: hc_persistent_manifest("human-priv", wall_ms())
+                })
+            })
+        )
+        assert human_priv.ok
+        assert st.list_sessions().len() == 2
     }
 }

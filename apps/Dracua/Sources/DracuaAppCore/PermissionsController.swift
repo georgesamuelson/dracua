@@ -24,7 +24,7 @@ import Foundation
         [
             accessibility(report),
             consent("Screen Recording", report.screenRecording),
-            consent("Direct capture", report.directCapture),
+            directCapture(report.directCapture),
             signing(report.codesignKind),
             Row(title: "Checked as", detail: "\(report.bundleId.isEmpty ? "an unreported program" : displaySafe(report.bundleId)). A daemon started somewhere else can have different permissions.", level: .info),
         ]
@@ -40,6 +40,17 @@ import Foundation
         case "none": return Row(title: title, detail: "off. Turn it on in System Settings, under Privacy & Security.", level: .attention)
         default: return other(title, report.accessibilityScope)
         }
+    }
+
+    private nonisolated static func directCapture(_ state: String) -> Row {
+        if state == "not_determined" {
+            return Row(
+                title: "Direct capture",
+                detail: "checked on first capture (no extra setting needed)",
+                level: .info
+            )
+        }
+        return consent("Direct capture", state)
     }
 
     private nonisolated static func consent(_ title: String, _ state: String) -> Row {

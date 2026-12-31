@@ -160,3 +160,8 @@ Every bug fix starts with a failing test, saved under `docs/evidence/red/`, and 
 - Commit `.blood/`, recordings, trajectories, screenshots, or videos. Media goes only in `site/assets/`.
 - Post anything publicly. George posts everything himself.
 - Recolor, redraw, or stretch George's wolf, or ship his draft font file.
+- Gate default local agent session starts (`dracua start`) behind manual GUI typing or manual token
+  copy-paste on macOS, Windows, or Linux. Default local same-user CLI and MCP `start` stays zero-friction
+  (`--require-human-start` is strictly opt-in), while hard safety walls (`background_only: true`, hard
+  denylist, per-session token isolation, operator-only `shutdown`, and live Stop and Panic Kill Switch)
+  stay enforced.
