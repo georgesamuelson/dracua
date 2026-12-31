@@ -344,3 +344,67 @@ test "#74 a known surface kind stays conservative until it is tested on real Win
         assert !known.accepts_background_events && !known.browser_channel
     }
 }
+
+test "#120 WinInput.human_events fails closed on FFI errors instead of returning 0" {
+    assert refusal_for(ERR_WIN_HOOK_UNAVAILABLE, .UserInterference) == .SubstrateUnavailable
+    assert verify_human_monitor(.Ok(0)) == .Ok(())
+    assert verify_human_monitor(.Err(ERR_WIN_HOOK_UNAVAILABLE)) == .Err(.SubstrateUnavailable)
+    assert verify_human_monitor(.Err(ERR_UNSUPPORTED)) == .Err(.UnsupportedAction)
+
+    let failures: u64 = 0
+    let reads: Vec<Result<u64, i32>> = [.Ok(0), .Ok(4), .Err(ERR_WIN_HOOK_UNAVAILABLE), .Err(ERR_INTERNAL), .Ok(4)]
+    let seen: Vec<u64> = []
+    for r in reads { seen.push(guarded_event_count(r, mut failures)) }
+    assert seen[0] == 0 && seen[1] == 4
+    for i in 1..seen.len() { assert seen[i - 1] < seen[i] }
+    assert failures == 2
+    assert guarded_event_count(.Ok(4), mut failures) == guarded_event_count(.Ok(4), mut failures)
+
+    provide { Native, WinInput } {
+        assert read_human_events(131072) == .Err(.UnsupportedAction)
+        // Non-Windows host stubs fail human_events with ERR_UNSUPPORTED; each failure must
+        // advance monotonically and never return 0 so user-interference detection is never blinded.
+        let first = dracua.core.Input.human_events(131072)
+        let second = dracua.core.Input.human_events(131072)
+        let third = dracua.core.Input.human_events(131073)
+        assert first > 0
+        assert first < second
+        assert second < third
+
+        let bg = dracua.core.Input.post_background(4210, 131072, dracua.core.InputAction { op: .Key, text: "tab" })
+        assert bg.delivered == .NotDelivered
+        assert bg.refusal == .Some(.UnsupportedAction)
+        assert !bg.user_interference
+        let fg = dracua.core.Input.post_foreground(4210, 131072, dracua.core.InputAction { op: .Key, text: "tab" })
+        assert fg.delivered == .NotDelivered
+        assert fg.refusal == .Some(.UnsupportedAction)
+        assert !fg.user_interference
+    }
+}
+
+test "#122 foreground mouse-click failures report pointer_moved accurately" {
+    for status in [ERR_ACTION_FAILED, ERR_INTERNAL, ERR_USER_INTERFERENCE] {
+        let fg_click = input_dispatch(.ForegroundHid, .Err(status), EVENT_MOUSE_CLICK, false)
+        assert fg_click.delivered == .Unknown
+        assert fg_click.events_sent == 1
+        assert fg_click.pointer_moved
+        assert fg_click.user_interference == (status == ERR_USER_INTERFERENCE)
+
+        // Keyboard/text foreground failures and background Win32Message failures never move the pointer.
+        let fg_key = input_dispatch(.ForegroundHid, .Err(status), EVENT_KEY_CODE, false)
+        assert fg_key.delivered == .Unknown
+        assert !fg_key.pointer_moved
+
+        let bg_click = input_dispatch(.Win32Message, .Err(status), EVENT_MOUSE_CLICK, false)
+        assert bg_click.delivered == .Unknown
+        assert !bg_click.pointer_moved
+    }
+
+    // Pre-send foreground refusals happen before SendInput runs, so pointer_moved stays false.
+    for status in [ERR_NOT_IN_FRONT, ERR_WIN_UIPI_BLOCKED, ERR_WINDOW_NOT_FOUND, ERR_WIN_SECURE_DESKTOP] {
+        let pre = input_dispatch(.ForegroundHid, .Err(status), EVENT_MOUSE_CLICK, false)
+        assert pre.delivered == .NotDelivered
+        assert pre.events_sent == 0
+        assert !pre.pointer_moved
+    }
+}

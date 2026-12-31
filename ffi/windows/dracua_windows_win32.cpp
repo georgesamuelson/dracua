@@ -288,7 +288,12 @@ struct HumanHookState {
     /* Presses that could not be credited to one window. They count against every window. */
     std::atomic<uint64_t> uncredited{0};
     std::once_flag start_once;
-    std::atomic<bool> hooks_ready{false};
+    std::mutex init_mu;
+    std::condition_variable init_cv;
+    bool init_done = false;
+    std::atomic<int32_t> kb_installed{0};
+    std::atomic<int32_t> ms_installed{0};
+    std::atomic<int32_t> loop_running{0};
 };
 
 HumanHookState g_human_hooks;
@@ -332,20 +337,71 @@ LRESULT CALLBACK ll_mouse_proc(int code, WPARAM wparam, LPARAM lparam) {
 
 void ensure_human_hooks_started() {
     std::call_once(g_human_hooks.start_once, []() {
-        std::thread([]() {
-            HHOOK kb = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, nullptr, 0);
-            HHOOK ms = SetWindowsHookExW(WH_MOUSE_LL, ll_mouse_proc, nullptr, 0);
-            g_human_hooks.hooks_ready.store(kb != nullptr || ms != nullptr,
-                                            std::memory_order_release);
-            MSG msg = {};
-            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        try {
+            std::thread([]() {
+                HHOOK kb = nullptr;
+                HHOOK ms = nullptr;
+                bool ok = false;
+                try {
+                    HINSTANCE mod = GetModuleHandleW(nullptr);
+                    kb = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, mod, 0);
+                    ms = SetWindowsHookExW(WH_MOUSE_LL, ll_mouse_proc, mod, 0);
+                    ok = (dracua_win_check_human_hooks(kb != nullptr ? 1 : 0,
+                                                       ms != nullptr ? 1 : 0, 1) ==
+                          DRACUA_WINDOWS_OK);
+                    if (!ok) {
+                        if (kb) {
+                            UnhookWindowsHookEx(kb);
+                            kb = nullptr;
+                        }
+                        if (ms) {
+                            UnhookWindowsHookEx(ms);
+                            ms = nullptr;
+                        }
+                    }
+                    g_human_hooks.kb_installed.store(ok ? 1 : 0, std::memory_order_release);
+                    g_human_hooks.ms_installed.store(ok ? 1 : 0, std::memory_order_release);
+                    g_human_hooks.loop_running.store(ok ? 1 : 0, std::memory_order_release);
+                } catch (...) {
+                    if (kb) UnhookWindowsHookEx(kb);
+                    if (ms) UnhookWindowsHookEx(ms);
+                    kb = nullptr;
+                    ms = nullptr;
+                    ok = false;
+                    g_human_hooks.kb_installed.store(0, std::memory_order_release);
+                    g_human_hooks.ms_installed.store(0, std::memory_order_release);
+                    g_human_hooks.loop_running.store(0, std::memory_order_release);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(g_human_hooks.init_mu);
+                    g_human_hooks.init_done = true;
+                }
+                g_human_hooks.init_cv.notify_all();
+                if (!ok) return;
+
+                MSG msg = {};
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                g_human_hooks.loop_running.store(0, std::memory_order_release);
+                g_human_hooks.kb_installed.store(0, std::memory_order_release);
+                g_human_hooks.ms_installed.store(0, std::memory_order_release);
+                if (kb) UnhookWindowsHookEx(kb);
+                if (ms) UnhookWindowsHookEx(ms);
+            }).detach();
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(g_human_hooks.init_mu);
+                g_human_hooks.init_done = true;
             }
-            if (kb) UnhookWindowsHookEx(kb);
-            if (ms) UnhookWindowsHookEx(ms);
-        }).detach();
+            g_human_hooks.init_cv.notify_all();
+        }
     });
+
+    std::unique_lock<std::mutex> lock(g_human_hooks.init_mu);
+    g_human_hooks.init_cv.wait_for(lock, std::chrono::milliseconds(kUiaTimeoutMs),
+                                   []() { return g_human_hooks.init_done; });
 }
 
 /* ---------------------------------------------------------------- Per-window MTA UIA3 worker */
@@ -824,8 +880,13 @@ int32_t dracua_windows_doctor_probe(dracua_windows_doctor_t *out, uint8_t *app_b
         out->direct_capture = 3;      /* not_applicable */
         out->codesign_kind = 0;       /* unknown */
         out->uia_available = 1;
-        out->wgc_available =
-            winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported() ? 1 : 0;
+        out->wgc_available = 0;
+        try {
+            out->wgc_available =
+                winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported() ? 1 : 0;
+        } catch (...) {
+            out->wgc_available = 0;
+        }
         out->wgc_borderless_available = 0;
         out->reserved = 0;
 
@@ -1612,7 +1673,13 @@ int32_t dracua_windows_set_window_frame(int32_t pid, uint64_t window_id,
 int32_t dracua_windows_human_events(uint64_t window_id, uint64_t *out_count) {
     try {
         if (!out_count) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        *out_count = 0;
         ensure_human_hooks_started();
+        int32_t hook_rc = dracua_win_check_human_hooks(
+            g_human_hooks.kb_installed.load(std::memory_order_acquire),
+            g_human_hooks.ms_installed.load(std::memory_order_acquire),
+            g_human_hooks.loop_running.load(std::memory_order_acquire));
+        if (hook_rc != DRACUA_WINDOWS_OK) return hook_rc;
         if (window_id == 0) {
             *out_count = g_human_hooks.total.load(std::memory_order_relaxed);
             return DRACUA_WINDOWS_OK;

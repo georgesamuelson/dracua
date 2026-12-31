@@ -13,6 +13,7 @@
  */
 #include "dracua_linux_internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -585,10 +586,19 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_frame(const dracua_linux_fra
         !isfinite(frame->height)) {
         return DRACUA_LINUX_ERR_INVALID_ARG;
     }
-    if (frame->width <= 0.0 || frame->height <= 0.0) {
+    if (frame->x < (double)INT_MIN || frame->x > (double)INT_MAX ||
+        frame->y < (double)INT_MIN || frame->y > (double)INT_MAX) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    if (frame->width < 1.0 || frame->width > (double)INT_MAX ||
+        frame->height < 1.0 || frame->height > (double)INT_MAX) {
         return DRACUA_LINUX_ERR_INVALID_ARG;
     }
     return DRACUA_LINUX_OK;
+}
+
+DRACUA_LINUX_INTERNAL int32_t dracua_linux_check_human_monitor(int32_t monitor_active) {
+    return (monitor_active != 0) ? DRACUA_LINUX_OK : DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
 }
 
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_ax_req(const dracua_linux_ax_req_t *req) {
@@ -861,7 +871,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_human_events(uint64_t window_id, uint64
         return DRACUA_LINUX_ERR_INVALID_ARG;
     }
     *out_count = 0u;
-    return DRACUA_LINUX_ERR_UNSUPPORTED;
+    return DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
 }
 
 DRACUA_LINUX_EXPORT int32_t dracua_linux_capture_window_jpeg(uint64_t window_id, uint32_t max_edge,

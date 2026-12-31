@@ -83,6 +83,10 @@ int32_t dracua_win_check_desktop_state(int32_t input_desktop_open_ok, const char
                                        int32_t wts_connect_state, int32_t session_locked,
                                        int32_t display_asleep);
 
+/* Low-level keyboard and mouse hook installation and loop liveness gate. */
+int32_t dracua_win_check_human_hooks(int32_t kb_hook_installed, int32_t ms_hook_installed,
+                                     int32_t hook_loop_running);
+
 /* PostMessageW surface-class allowlist and int16 client coordinate bounds check. */
 int32_t dracua_win_bg_surface_allowed(uint32_t surface_kind, int32_t has_client_point,
                                       double client_x, double client_y);

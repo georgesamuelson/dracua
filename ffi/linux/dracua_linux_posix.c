@@ -25,6 +25,7 @@
 #ifndef DRACUA_LINUX_TEST_POSIX_MOCK
 #include <dlfcn.h>
 #endif
+#include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1088,7 +1089,8 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
 
     g_x11.sync(dpy, 0);
     g_x11.close_display(dpy);
-    return (g_x11_last_error != 0) ? DRACUA_LINUX_ERR_WINDOW_NOT_FOUND : rc;
+    /* Events may already have been delivered before the X11 error fired; never claim NotDelivered. */
+    return (g_x11_last_error != 0) ? DRACUA_LINUX_ERR_ACTION_FAILED : rc;
 }
 
 DRACUA_LINUX_EXPORT int32_t dracua_linux_bg_event(const dracua_linux_event_t *event,
@@ -1110,8 +1112,9 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_bg_event(const dracua_linux_event_t *ev
     if (rrc != DRACUA_LINUX_OK) {
         return rrc;
     }
-    if (!monitor_active) {
-        return DRACUA_LINUX_ERR_UNSUPPORTED;
+    int32_t mrc = dracua_linux_check_human_monitor(monitor_active);
+    if (mrc != DRACUA_LINUX_OK) {
+        return mrc;
     }
     if (route == DRACUA_LINUX_ROUTE_XVFB_SCOPED) {
         return dracua_x11_dispatch_xtest(event, text_utf8, text_len);
@@ -1139,8 +1142,9 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_foreground_event(const dracua_linux_eve
     if (rrc != DRACUA_LINUX_OK) {
         return rrc;
     }
-    if (!monitor_active) {
-        return DRACUA_LINUX_ERR_UNSUPPORTED;
+    int32_t mrc = dracua_linux_check_human_monitor(monitor_active);
+    if (mrc != DRACUA_LINUX_OK) {
+        return mrc;
     }
     if (route == DRACUA_LINUX_ROUTE_PORTAL_EIS) {
         if (!g_pw.loaded_ei) {
@@ -1165,10 +1169,55 @@ static int64_t dracua_mono_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
+typedef struct dracua_x11_frame_extents {
+    int has_extents;
+    long left;
+    long right;
+    long top;
+    long bottom;
+} dracua_x11_frame_extents_t;
+
 /*
- * Waits until `win` reports the requested client geometry in root coordinates. A window manager handles
- * the request on its own time, so one read right after XSync can still show the old frame. Returns 0 if
- * the window never gets there before the deadline or can no longer be read.
+ * Reads 32-bit _NET_FRAME_EXTENTS [left, right, top, bottom] for a decorated X11 window.
+ * Ignores non-32-bit, short, or negative properties so Xlib buffers are never over-read.
+ */
+static dracua_x11_frame_extents_t dracua_x11_window_frame_extents(X11Display *dpy, X11Window win) {
+    dracua_x11_frame_extents_t ext;
+    memset(&ext, 0, sizeof(ext));
+    X11Atom a_ext = g_x11.intern_atom(dpy, "_NET_FRAME_EXTENTS", 1);
+    if (a_ext == 0ul) {
+        return ext;
+    }
+    X11Atom et = 0ul;
+    int ef = 0;
+    unsigned long en = 0ul, ea = 0ul;
+    unsigned char *ep = NULL;
+    g_x11_last_error = 0;
+    int erc = g_x11.get_window_property(dpy, win, a_ext, 0l, 4l, 0, 0ul, &et, &ef, &en, &ea, &ep);
+    if (erc == 0 && ep != NULL && ef == 32 && en >= 4ul && g_x11_last_error == 0) {
+        const long *vals = (const long *)ep;
+        if (vals[0] >= 0 && vals[1] >= 0 && vals[2] >= 0 && vals[3] >= 0 &&
+            vals[0] <= INT_MAX && vals[1] <= INT_MAX &&
+            vals[2] <= INT_MAX && vals[3] <= INT_MAX) {
+            ext.has_extents = 1;
+            ext.left = vals[0];
+            ext.right = vals[1];
+            ext.top = vals[2];
+            ext.bottom = vals[3];
+        }
+    }
+    if (ep != NULL) {
+        g_x11.free_mem(ep);
+    }
+    return ext;
+}
+
+/*
+ * Waits until `win` reports the requested geometry in root coordinates, accounting for
+ * window-manager decoration borders (`_NET_FRAME_EXTENTS`) on decorated windows. A window
+ * manager handles the request on its own time, so one read right after XSync can still show
+ * the old frame. Returns 0 if the window never gets there before the deadline or can no longer
+ * be read.
  */
 static int dracua_x11_frame_landed(X11Display *dpy, X11Window win, int x, int y, int width,
                                    int height) {
@@ -1186,8 +1235,18 @@ static int dracua_x11_frame_landed(X11Display *dpy, X11Window win, int x, int y,
             g_x11_last_error != 0) {
             return 0;
         }
-        if (now_x == x && now_y == y && attrs.width == width && attrs.height == height) {
-            return 1;
+        if (attrs.width == width && attrs.height == height) {
+            if (now_x == x && now_y == y) {
+                return 1;
+            }
+            dracua_x11_frame_extents_t ext = dracua_x11_window_frame_extents(dpy, win);
+            if (ext.has_extents && (ext.left > 0 || ext.top > 0)) {
+                int64_t decorated_x = (int64_t)x + (int64_t)ext.left;
+                int64_t decorated_y = (int64_t)y + (int64_t)ext.top;
+                if ((int64_t)now_x == decorated_x && (int64_t)now_y == decorated_y) {
+                    return 1;
+                }
+            }
         }
         int64_t now = dracua_mono_ms();
         if (start < 0 || now < 0 || now - start >= DRACUA_X11_FRAME_SETTLE_MS) {
@@ -1217,8 +1276,9 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_set_window_frame(const dracua_linux_fra
     pthread_mutex_lock(&g_state_mu);
     int32_t monitor_active = g_human_monitor_active;
     pthread_mutex_unlock(&g_state_mu);
-    if (!monitor_active) {
-        return DRACUA_LINUX_ERR_UNSUPPORTED;
+    int32_t mrc = dracua_linux_check_human_monitor(monitor_active);
+    if (mrc != DRACUA_LINUX_OK) {
+        return mrc;
     }
     X11Display *dpy = g_x11.open_display(NULL);
     if (dpy == NULL) {
@@ -1272,7 +1332,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_human_events(uint64_t window_id, uint64
         !g_x11.loaded_xi) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
-    return DRACUA_LINUX_ERR_UNSUPPORTED;
+    return DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
 }
 
 DRACUA_LINUX_EXPORT int32_t dracua_linux_capture_window_jpeg(uint64_t window_id, uint32_t max_edge,

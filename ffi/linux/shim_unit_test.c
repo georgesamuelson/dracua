@@ -7,6 +7,7 @@
  */
 #include "dracua_linux_core.c"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -46,6 +47,8 @@ static void test_abi_layout_and_status_bands(void) {
     CHECK(DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE == -43);
     CHECK(DRACUA_LINUX_ERR_X11_UNAVAILABLE == -44);
     CHECK(DRACUA_LINUX_ERR_DLOPEN_MISSING == -45);
+    CHECK(DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE == -46);
+    CHECK(DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE != DRACUA_LINUX_ERR_USER_INTERFERENCE);
     CHECK(DRACUA_LINUX_ERR_INTERNAL == -99);
 }
 
@@ -273,7 +276,7 @@ static void test_buffer_protocol_and_nonlinux_stubs(void) {
     CHECK(dracua_linux_set_window_frame(&good_frame) == DRACUA_LINUX_ERR_UNSUPPORTED);
 
     uint64_t hcount = 9u;
-    CHECK(dracua_linux_human_events(0u, &hcount) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_human_events(0u, &hcount) == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
     CHECK(hcount == 0u);
 
     dracua_linux_capture_t cap_meta;
@@ -286,6 +289,42 @@ static void test_buffer_protocol_and_nonlinux_stubs(void) {
 #endif
 }
 
+static void test_frame_int_bounds_and_monitor_code(void) {
+    /* #121: dracua_linux_validate_frame must bound x/y to [INT_MIN, INT_MAX] and
+       width/height to [1, INT_MAX] before casting to C int / unsigned int. */
+    dracua_linux_frame_t valid_min = {
+        .pid = 10, .flags = 0u, .window_id = 1u,
+        .x = (double)INT_MIN, .y = (double)INT_MIN, .width = 1.0, .height = 1.0,
+    };
+    dracua_linux_frame_t valid_max = {
+        .pid = 10, .flags = 0u, .window_id = 1u,
+        .x = (double)INT_MAX, .y = (double)INT_MAX,
+        .width = (double)INT_MAX, .height = (double)INT_MAX,
+    };
+    CHECK(dracua_linux_validate_frame(&valid_min) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_validate_frame(&valid_max) == DRACUA_LINUX_OK);
+
+    const dracua_linux_frame_t out_of_range[] = {
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = (double)INT_MIN - 1.0, .y = 0.0, .width = 100.0, .height = 100.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = (double)INT_MAX + 1.0, .y = 0.0, .width = 100.0, .height = 100.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = 0.0, .y = (double)INT_MIN - 1.0, .width = 100.0, .height = 100.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = 0.0, .y = (double)INT_MAX + 1.0, .width = 100.0, .height = 100.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = 1e20, .y = 0.0, .width = 100.0, .height = 100.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = 0.0, .y = -1e20, .width = 100.0, .height = 100.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = 0.0, .y = 0.0, .width = (double)INT_MAX + 1.0, .height = 100.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = 0.0, .y = 0.0, .width = 100.0, .height = (double)INT_MAX + 1.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = 0.0, .y = 0.0, .width = 0.5, .height = 100.0},
+        {.pid = 10, .flags = 0u, .window_id = 1u, .x = 0.0, .y = 0.0, .width = 100.0, .height = 0.5},
+    };
+    for (size_t i = 0; i < sizeof(out_of_range) / sizeof(out_of_range[0]); i++) {
+        CHECK(dracua_linux_validate_frame(&out_of_range[i]) == DRACUA_LINUX_ERR_INVALID_ARG);
+    }
+
+    /* #120: human-event monitor guard returns dedicated non-colliding status when inactive. */
+    CHECK(dracua_linux_check_human_monitor(0) == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
+    CHECK(dracua_linux_check_human_monitor(1) == DRACUA_LINUX_OK);
+}
+
 int main(void) {
     test_abi_layout_and_status_bands();
     test_session_classifier_and_capabilities();
@@ -294,6 +333,7 @@ int main(void) {
     test_portal_state_machine_and_restore_tokens();
     test_input_route_selector();
     test_buffer_protocol_and_nonlinux_stubs();
+    test_frame_int_bounds_and_monitor_code();
 
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

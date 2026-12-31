@@ -226,13 +226,13 @@ and marker-verified profile cleanup.
 
 ## Windows (Phase 3)
 
-2026-12-30, dracua 0.1.0-dev, Windows ABI v1 (`ffi/windows`). **All live Windows behavior remains
+2026-12-31, dracua 0.1.0-dev, Windows ABI v1 (`ffi/windows`). **All live Windows behavior remains
 Untested.** The pure-C11 ABI header, portable C11 core (`#49` non-overlapping Per-Monitor V2 transforms,
-UIPI RID matrix, secure-desktop and WTS session gate, `PostMessageW` surface allowlist, modifier and UIA
-action validators, and UIA password redaction), portable C++17 UIA worker pool
-(`dracua_windows_worker.hpp`), and Blood `dracua.windows` platform decoders compile and pass ASan/UBSan
-and Tier 1 tests on macOS (`arm64`). Full Win32 COM/WGC compilation (`dracua_windows_win32.cpp`) and live
-Windows desktop runs require Windows CI and remain Untested.
+UIPI RID matrix, secure-desktop and WTS session gate, low-level human-event hook gate, `PostMessageW`
+surface allowlist, modifier and UIA action validators, and UIA password redaction), portable C++17 UIA
+worker pool (`dracua_windows_worker.hpp`), and Blood `dracua.windows` platform decoders compile and pass
+ASan/UBSan and Tier 1 tests on macOS (`arm64`). Full Win32 COM/WGC compilation (`dracua_windows_win32.cpp`)
+and live Windows desktop runs require Windows CI and remain Untested.
 
 | App or framework | Rung 1 UI Automation | Rung 2 background event | Rung 3 browser | Rung 4 foreground | Surface kind | Notes | Verified |
 |---|---|---|---|---|---|---|---|
@@ -259,21 +259,23 @@ Windows desktop runs require Windows CI and remain Untested.
 
 ### What Linux ABI 1 implements today (Untested on live Linux)
 
-2026-12-30, dracua 0.1.0-dev, Linux ABI 1 (`ffi/linux`). **Untested on real Linux:** real Linux CI
+2026-12-31, dracua 0.1.0-dev, Linux ABI 1 (`ffi/linux`). **Untested on real Linux:** real Linux CI
 compilation and live desktop runs have not happened yet. Live AT-SPI2 tree walks and actions, PipeWire
 and X11 window capture, Wayland RemoteDesktop v2 EIS input, and live XInput2 or EIS human-event
 monitoring remain **Not implemented** and fail closed. On X11 and Xvfb, `dracua_linux_set_window_frame`
-ships with a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership check, `XMoveResizeWindow`, and
-250 ms post-move geometry readback (mock-verified on macOS), so live calls fail closed with
-`DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`) until a live human-event monitor ships (and always refuse Wayland
-and headless Wayland); real Linux remains **Untested**.
+ships with a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership check, C `int` frame bounds
+validation, `XMoveResizeWindow`, and 250 ms post-move geometry readback (accounting for 32-bit
+`_NET_FRAME_EXTENTS` borders on decorated windows, mock-verified on macOS), so live calls fail closed
+with `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) until a live human-event monitor ships (and always
+refuse Wayland and headless Wayland); real Linux remains **Untested**.
 
 - **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux`:** the pure C11
   header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as isolated Xvfb),
   AT-SPI2 password role (`40`, distinct from `ATSPI_ROLE_ICON = 26`) and sensitive-descendant redaction,
   GTK3 chunk, depth, and time budgets, Wayland portal grant state machine, opaque restore-token redaction,
-  input route selector, and monotonic 53-bit element ID table. All are built and verified on macOS (`arm64`)
-  under AddressSanitizer, UndefinedBehaviorSanitizer (`ffi/linux/shim_unit_test.c`), and Tier 1 Blood tests.
+  input route selector, C `int` frame bounds validation, and monotonic 53-bit element ID table. All are
+  built and verified on macOS (`arm64`) under AddressSanitizer, UndefinedBehaviorSanitizer
+  (`ffi/linux/shim_unit_test.c`), and Tier 1 Blood tests.
 - **Mock-verified POSIX runtime (`dracua_linux_posix.c`):** compiled and tested on macOS under
   AddressSanitizer and UndefinedBehaviorSanitizer against in-memory fake `dlopen` and `dlsym` handles for
   `libdbus-1.so.3`, `libX11.so.6`, `libXtst.so.6`, and `libXi.so.6` (`ffi/linux/posix_mock_test.c`, run
@@ -283,19 +285,21 @@ and headless Wayland); real Linux remains **Untested**.
   zero-leak assertions, lazy `dlopen` loading with zero `$ORIGIN` flags (`dl` and `pthread` only), 32-bit
   `_NET_WM_PID` and `_NET_ACTIVE_WINDOW` format, PID, and focus checks (including 8-bit and 16-bit
   non-32-bit property rejection under AddressSanitizer), root-screen coordinate translation via
-  `XTranslateCoordinates`, modifier press and reverse-order release tracking with fail-closed cleanup,
-  `dracua_linux_set_window_frame` enforcing a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership
-  verification, `XMoveResizeWindow`, and 250 ms post-move geometry readback on X11 and Xvfb while refusing
-  Wayland and headless Wayland with `DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`), and fail-closed refusal of
-  `dracua_linux_human_events`, `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and
-  `dracua_linux_set_window_frame` when no live human-event monitor is active.
+  `XTranslateCoordinates`, modifier press and reverse-order release tracking with fail-closed cleanup and
+  `DRACUA_LINUX_ERR_ACTION_FAILED` reporting on mid-input X11 errors, `dracua_linux_set_window_frame`
+  enforcing a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership verification,
+  `XMoveResizeWindow`, and 250 ms post-move geometry readback (including 32-bit `_NET_FRAME_EXTENTS`
+  decorated-window offsets) on X11 and Xvfb while refusing Wayland and headless Wayland with
+  `DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`), and fail-closed refusal of `dracua_linux_human_events`,
+  `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and `dracua_linux_set_window_frame` with
+  `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) when no live human-event monitor is active.
 - **Not implemented on live Linux yet (fail closed):** live AT-SPI2 tree walk (`dracua_linux_ax_snapshot_json`)
   and action execution (`dracua_linux_ax_perform`), Wayland ScreenCast / PipeWire MemFd and X11 window
   capture (`dracua_linux_capture_window_jpeg`), Wayland RemoteDesktop v2 EIS input
   (`dracua_linux_foreground_event` on Wayland), and the live XInput2 and EIS human-event monitor
   (`dracua_linux_human_events`). Because no live human-event monitor is active yet, live
   `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and `dracua_linux_set_window_frame` fail closed
-  with `DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`) so user-interference detection is never blinded.
+  with `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) so user-interference detection is never blinded.
 - **Untested on real Linux:** native Linux CI compilation of `dracua_linux_posix.c` and all live desktop
   runs on X11, Xvfb, and Wayland compositors (including live `dracua_linux_set_window_frame`,
   `dracua_linux_doctor_probe`, `dracua_linux_list_displays`, `dracua_linux_list_windows_json`, and

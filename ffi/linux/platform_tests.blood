@@ -22,6 +22,7 @@ test "linux status codes map cleanly into non-colliding contract refusals and hi
     assert refusal_for(ERR_LINUX_PIPEWIRE_UNAVAILABLE, .UnsupportedAction) == .CaptureUnavailable
     assert refusal_for(ERR_LINUX_X11_UNAVAILABLE, .UnsupportedAction) == .BackgroundUnavailable
     assert refusal_for(ERR_LINUX_DLOPEN_MISSING, .UnsupportedAction) == .SubstrateUnavailable
+    assert refusal_for(ERR_LINUX_MONITOR_UNAVAILABLE, .UserInterference) == .SubstrateUnavailable
 
     assert refusal_for(ERR_SCREEN_LOCKED, .UnsupportedAction) == .ScreenLocked
     assert refusal_for(ERR_SUBSTRATE_UNAVAILABLE, .UnsupportedAction) == .SubstrateUnavailable
@@ -205,14 +206,18 @@ test "linux input refuses dispatch without an active human-event monitor and mir
     assert verify_human_monitor(.Ok(0)) == .Ok(())
     assert verify_human_monitor(.Err(ERR_UNSUPPORTED)) == .Err(.UnsupportedAction)
     assert verify_human_monitor(.Err(ERR_LINUX_DLOPEN_MISSING)) == .Err(.SubstrateUnavailable)
+    assert verify_human_monitor(.Err(ERR_LINUX_MONITOR_UNAVAILABLE)) == .Err(.SubstrateUnavailable)
 
     provide { Native, LinuxInput } {
+        assert read_human_events(4096) == .Err(.SubstrateUnavailable)
         let bg = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
         assert bg.delivered == .NotDelivered
-        assert bg.refusal == .Some(.UnsupportedAction)
+        assert bg.refusal == .Some(.SubstrateUnavailable)
+        assert !bg.user_interference
         let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
         assert fg.delivered == .NotDelivered
-        assert fg.refusal == .Some(.UnsupportedAction)
+        assert fg.refusal == .Some(.SubstrateUnavailable)
+        assert !fg.user_interference
     }
 }
 
@@ -222,10 +227,10 @@ test "linux platform layers fail closed cleanly on non-Linux hosts" {
         assert dracua.core.Displays.list().is_empty()
         let sent = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
         assert sent.delivered == .NotDelivered
-        assert sent.refusal == .Some(.UnsupportedAction)
+        assert sent.refusal == .Some(.SubstrateUnavailable)
         let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
         assert fg.delivered == .NotDelivered
-        assert fg.refusal == .Some(.UnsupportedAction)
+        assert fg.refusal == .Some(.SubstrateUnavailable)
         let cap = dracua.core.Capture.capture_window(4096, 1280)
         assert cap.is_err()
         let brow = dracua.core.Browser.send(4096, .None, dracua.core.InputAction { op: .Click })
@@ -348,4 +353,55 @@ test "#76 the guarded event count changes on every monitor failure and never goe
     assert failures == 3
     // With a working monitor and no new input, two reads agree.
     assert guarded_event_count(.Ok(5), mut failures) == guarded_event_count(.Ok(5), mut failures)
+}
+
+test "#120 linux monitor-unavailable status maps to SubstrateUnavailable and never UserInterference" {
+    assert refusal_for(ERR_LINUX_MONITOR_UNAVAILABLE, .UserInterference) == .SubstrateUnavailable
+    assert verify_human_monitor(.Err(ERR_LINUX_MONITOR_UNAVAILABLE)) == .Err(.SubstrateUnavailable)
+
+    let d = input_dispatch(.X11Xtest, .Err(ERR_LINUX_MONITOR_UNAVAILABLE), EVENT_KEY_NAME, false)
+    assert d.delivered == .NotDelivered
+    assert d.events_sent == 0
+    assert d.refusal == .Some(.SubstrateUnavailable)
+    assert !d.user_interference
+    assert !d.pointer_moved
+
+    provide { Native, LinuxInput } {
+        assert read_human_events(4096) == .Err(.SubstrateUnavailable)
+        let bg = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
+        assert bg.delivered == .NotDelivered
+        assert bg.refusal == .Some(.SubstrateUnavailable)
+        assert !bg.user_interference
+        let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
+        assert fg.delivered == .NotDelivered
+        assert fg.refusal == .Some(.SubstrateUnavailable)
+        assert !fg.user_interference
+    }
+}
+
+test "#121 mid-input X11 errors map to Unknown to prevent double typing on retry" {
+    for route in [dracua.core.Route.X11Xtest, dracua.core.Route.PortalEis, dracua.core.Route.ForegroundHid] {
+        for status in [ERR_ACTION_FAILED, ERR_INTERNAL, ERR_USER_INTERFERENCE] {
+            let text_d = input_dispatch(route, .Err(status), EVENT_TEXT_UNICODE, false)
+            assert text_d.delivered == .Unknown
+            assert text_d.events_sent == 1
+            assert text_d.refusal.is_none()
+            assert text_d.user_interference == (status == ERR_USER_INTERFERENCE)
+            assert !text_d.pointer_moved
+
+            let click_d = input_dispatch(route, .Err(status), EVENT_MOUSE_CLICK, false)
+            assert click_d.delivered == .Unknown
+            assert click_d.events_sent == 1
+            assert click_d.refusal.is_none()
+            assert click_d.pointer_moved
+        }
+    }
+    // Pre-send errors remain NotDelivered with zero events sent and no pointer movement.
+    for status in [ERR_WINDOW_NOT_FOUND, ERR_NOT_IN_FRONT, ERR_BACKGROUND_UNAVAILABLE, ERR_LINUX_PORTAL_GRANT_REQUIRED] {
+        let pre = input_dispatch(.X11Xtest, .Err(status), EVENT_MOUSE_CLICK, false)
+        assert pre.delivered == .NotDelivered
+        assert pre.events_sent == 0
+        assert pre.refusal.is_some()
+        assert !pre.pointer_moved
+    }
 }

@@ -198,6 +198,14 @@ int32_t dracua_win_check_desktop_state(int32_t input_desktop_open_ok, const char
     return DRACUA_WINDOWS_OK;
 }
 
+int32_t dracua_win_check_human_hooks(int32_t kb_hook_installed, int32_t ms_hook_installed,
+                                     int32_t hook_loop_running) {
+    if (kb_hook_installed == 0 || ms_hook_installed == 0 || hook_loop_running == 0) {
+        return DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE;
+    }
+    return DRACUA_WINDOWS_OK;
+}
+
 /* ---------------------------------------------------------------- surface & redaction */
 
 int32_t dracua_win_bg_surface_allowed(uint32_t surface_kind, int32_t has_client_point,
