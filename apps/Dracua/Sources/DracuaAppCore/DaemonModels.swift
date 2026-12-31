@@ -104,6 +104,91 @@ public struct DoctorReport: Decodable, Equatable, Sendable {
     }
 }
 
+/// Active or completed human browser handoff returned by the authenticated human control socket.
+public struct BrowserHandoff: Codable, Equatable, Sendable {
+    public let handoffId: String
+    public let sessionId: String
+    public let targetId: String
+    public let tabId: String?
+    public let reason: String
+    public let message: String?
+    public let url: String?
+    public let status: String
+    public let humanConfirmed: Bool
+    public let startedAtMs: UInt64
+    public let confirmedAtMs: UInt64?
+    public let resumedAtMs: UInt64?
+
+    public init(
+        handoffId: String,
+        sessionId: String,
+        targetId: String,
+        tabId: String? = nil,
+        reason: String,
+        message: String? = nil,
+        url: String? = nil,
+        status: String,
+        humanConfirmed: Bool = false,
+        startedAtMs: UInt64 = 1,
+        confirmedAtMs: UInt64? = nil,
+        resumedAtMs: UInt64? = nil
+    ) {
+        self.handoffId = handoffId
+        self.sessionId = sessionId
+        self.targetId = targetId
+        self.tabId = tabId
+        self.reason = reason
+        self.message = message
+        self.url = url
+        self.status = status
+        self.humanConfirmed = humanConfirmed
+        self.startedAtMs = startedAtMs
+        self.confirmedAtMs = confirmedAtMs
+        self.resumedAtMs = resumedAtMs
+    }
+
+    public var isWaitingForHuman: Bool { status == "waiting_for_human" }
+}
+
+/// One active blocking browser handoff paired with its owning session label.
+public struct HumanHandoffEntry: Codable, Equatable, Sendable {
+    public let sessionLabel: String
+    public let handoff: BrowserHandoff
+
+    public init(sessionLabel: String, handoff: BrowserHandoff) {
+        self.sessionLabel = sessionLabel
+        self.handoff = handoff
+    }
+
+    public var isWaitingForHuman: Bool { handoff.isWaitingForHuman }
+}
+
+/// Receipt returned when the daemon mints a persistent Chrome profile grant.
+public struct ProfileGrantReceipt: Codable, Equatable, Sendable {
+    public let grantId: String
+    public let sessionId: String
+    public let profileName: String
+    public let allowedDomains: [String]
+    public let allowVisible: Bool
+    public let expiresAtMs: UInt64
+
+    public init(
+        grantId: String,
+        sessionId: String,
+        profileName: String,
+        allowedDomains: [String],
+        allowVisible: Bool,
+        expiresAtMs: UInt64
+    ) {
+        self.grantId = grantId
+        self.sessionId = sessionId
+        self.profileName = profileName
+        self.allowedDomains = allowedDomains
+        self.allowVisible = allowVisible
+        self.expiresAtMs = expiresAtMs
+    }
+}
+
 enum Wire {
     static var decoder: JSONDecoder {
         let decoder = JSONDecoder()

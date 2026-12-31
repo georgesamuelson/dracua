@@ -217,9 +217,41 @@ priv fn touch(mut st: SessionStore, session_id: str) needs { std.sys.Clock } {
 /// Default lifetime for a one-shot foreground or destructive confirmation grant.
 pub const DEFAULT_GRANT_TTL_MS: u64 = 30_000
 
+/// Default lifetime (30 minutes) for a human-approved persistent browser profile grant,
+/// still bounded by the session manifest's `profile_grant_expires_at_ms`.
+pub const DEFAULT_PROFILE_GRANT_TTL_MS: u64 = 1_800_000
+
 /// Where a person confirmed a one-shot grant. Daemon RPC and MCP requests never construct this.
 @derive(Copy, Eq, Show)
 pub enum ApprovalSource { LocalTty, MenuBar, SystemDialog }
+
+/// Parses the wire name of an `ApprovalSource` inside the daemon's authenticated human control path.
+pub fn parse_approval_source(raw: str) -> Option<ApprovalSource> {
+    if raw == "menu_bar" { return .Some(.MenuBar) }
+    if raw == "local_tty" { return .Some(.LocalTty) }
+    if raw == "system_dialog" { return .Some(.SystemDialog) }
+    .None
+}
+
+/// One active, redacted blocking browser handoff paired with its owning session label,
+/// returned over the authenticated human control socket.
+@derive(Eq, Show, std.Json)
+pub struct HumanHandoffEntry {
+    pub session_label: str
+    pub handoff: dracua.core.BrowserHandoff
+}
+
+/// Receipt returned over the authenticated human control socket when a persistent browser
+/// profile grant is minted inside the daemon.
+@derive(Eq, Show, std.Json)
+pub struct ProfileGrantReceipt {
+    pub grant_id: str
+    pub session_id: str
+    pub profile_name: str
+    pub allowed_domains: Vec<str>
+    pub allow_visible: bool
+    pub expires_at_ms: u64
+}
 
 /// Typed proof that a person approved a one-shot grant. Intentionally does not implement `std.Json` so
 /// it cannot be deserialized from an RPC or MCP request.
@@ -467,6 +499,56 @@ pub fn SessionStore.panic_stop(mut st: SessionStore) -> PanicReport {
 /// Number of currently stored daemon-side browser profile grants.
 pub fn SessionStore.live_profile_grants(st: SessionStore) -> u64 {
     st.profile_grants.len()
+}
+
+/// Sibling helper returning the label of a stored session by `session_id`, if present.
+priv fn session_label_of(st: SessionStore, session_id: str) -> Option<str> {
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .None }
+    .Some(s.context.session_label.clone())
+}
+
+/// Sibling helper returning a `ProfileGrantReceipt` for a stored persistent `ProfileGrant`.
+priv fn profile_grant_receipt_for(
+    st: SessionStore,
+    grant_id: str,
+    profile_name: str
+) -> Option<ProfileGrantReceipt> {
+    let .Some(g) = st.profile_grants.get_cloned_str(grant_id) else { return .None }
+    .Some(ProfileGrantReceipt {
+        grant_id: g.grant_id
+        session_id: g.session_id
+        profile_name: profile_name.clone()
+        allowed_domains: g.allowed_domains
+        allow_visible: g.allow_visible
+        expires_at_ms: g.expires_at_ms
+    })
+}
+
+/// Lists every active, blocking browser handoff across active sessions, redacted against each
+/// session's secret list and sorted deterministically by start timestamp and handoff ID.
+pub fn SessionStore.list_active_browser_handoffs(
+    mut st: SessionStore
+) -> Vec<HumanHandoffEntry> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let out: Vec<HumanHandoffEntry> = []
+    for h in st.browser_handoffs.values_view() {
+        if !dracua.core.is_handoff_blocking(h) { continue }
+        let .Some(s) = st.sessions.get_view_str(h.session_id) else { continue }
+        if s.state != .Active { continue }
+        if st.browsers.find_for_session(h.session_id, .Some(h.target_id.clone()), .None).is_none() {
+            continue
+        }
+        let safe = redact_handoff(s.context, h)
+        out.push(HumanHandoffEntry {
+            session_label: s.context.session_label.clone()
+            handoff: safe
+        })
+    }
+    out.sort_by { a, b =>
+        let cmp = a.handoff.started_at_ms.cmp(b.handoff.started_at_ms)
+        if cmp == .Equal { a.handoff.handoff_id.cmp(b.handoff.handoff_id) } else { cmp }
+    }
+    out
 }
 
 /// Number of currently active daemon-side browser handoffs.

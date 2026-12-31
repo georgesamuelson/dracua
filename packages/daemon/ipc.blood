@@ -22,6 +22,48 @@ pub const MAX_IPC_CONNECTIONS: u64 = 64
 /// Listen backlog for the local Unix domain socket.
 pub const IPC_LISTEN_BACKLOG: i32 = 64
 
+/// Minimum byte length required for the in-memory human control capability secret.
+pub const MIN_HUMAN_TOKEN_BYTES: u64 = 32
+
+/// Configuration for the separate owner-only capability-authenticated human control Unix socket.
+/// Stores only the SHA-256 hash of the in-memory capability secret, never plaintext.
+pub struct HumanControlConfig {
+    pub socket_path: str
+    pub token_hash: [u8; 32]
+}
+
+/// One newline-delimited request sent over the separate human control Unix socket.
+@derive(Eq, Show, std.Json)
+pub struct HumanIpcRequest {
+    pub id: u64 = 1
+    pub human_token: str = ""
+    pub method: str
+    @std.Json(omit_empty, raw) pub params: str = ""
+}
+
+/// Parameters for `human_confirm_handoff`.
+@derive(Eq, Show, std.Json)
+pub struct HumanConfirmHandoffParams {
+    @std.Json(omit_empty) pub session_id: Option<str> = .None
+    @std.Json(omit_empty) pub session_label: Option<str> = .None
+    pub handoff_id: str
+    pub source: str
+    pub approved_by: str
+}
+
+/// Parameters for `human_grant_persistent_profile`.
+@derive(Eq, Show, std.Json)
+pub struct HumanGrantPersistentProfileParams {
+    @std.Json(omit_empty) pub session_id: Option<str> = .None
+    @std.Json(omit_empty) pub session_label: Option<str> = .None
+    pub profile_name: str
+    pub allowed_domains: Vec<str>
+    pub allow_visible: bool = false
+    @std.Json(omit_empty) pub ttl_ms: Option<u64> = .None
+    pub source: str
+    pub approved_by: str
+}
+
 /// Configuration for `serve_unix_socket_with_config`.
 @derive(Copy, Eq, Show)
 pub struct IpcServerConfig {
@@ -200,6 +242,21 @@ pub fn dispatch_ipc(
     if m.starts_with("confirm_browser_handoff") || m == "browser_handoff_confirm" {
         return env_err(
             id, dracua.core.refusal_envelope(.UserInterference, .Policy, req.session_label ?? "")
+        )
+    }
+    if m == "human_grant_persistent_profile" {
+        return env_err(
+            id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, req.session_label ?? "")
+        )
+    }
+    if m == "human_confirm_handoff" {
+        return env_err(
+            id, dracua.core.refusal_envelope(.UserInterference, .Policy, req.session_label ?? "")
+        )
+    }
+    if m.starts_with("human_") {
+        return env_err(
+            id, dracua.core.refusal_envelope(.UnauthorizedCaller, .Policy, req.session_label ?? "")
         )
     }
 
@@ -467,6 +524,136 @@ pub fn dispatch_ipc(
         }
     }
     msg_err(id, "unknown daemon method")
+}
+
+priv fn resolve_human_session(
+    mut st: SessionStore,
+    session_id: Option<str>,
+    session_label: Option<str>
+) -> Result<(str, str), dracua.core.ErrorEnvelope> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let id_opt: Option<str> = match session_id {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+    let label_opt: Option<str> = match session_label {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+    match (id_opt, label_opt) {
+        (.Some(sid), .Some(lbl)) => {
+            let .Some(found_id) = st.find_by_label(lbl) else {
+                return .Err(dracua.core.refusal_envelope(.UnknownSession, .Policy, lbl))
+            }
+            if found_id != sid {
+                return .Err(dracua.core.refusal_envelope(.UnknownSession, .Policy, lbl))
+            }
+            .Ok((sid, lbl))
+        }
+        (.Some(sid), .None) => {
+            let lbl = session_label_of(st, sid) ?? ""
+            .Ok((sid, lbl))
+        }
+        (.None, .Some(lbl)) => {
+            let .Some(found_id) = st.find_by_label(lbl) else {
+                return .Err(dracua.core.refusal_envelope(.UnknownSession, .Policy, lbl))
+            }
+            .Ok((found_id, lbl))
+        }
+        (.None, .None) => .Err(dracua.core.refusal_envelope(.UnknownSession, .Policy, "")),
+    }
+}
+
+/// Handles one newline-delimited JSON request over the separate owner-only human control socket.
+/// Always verifies the in-memory capability token hash FIRST before reading any session or handoff
+/// state, returning `.UnauthorizedCaller` on any missing or mismatched token with zero leakage.
+pub fn dispatch_human_ipc(
+    mut st: SessionStore,
+    expected_token_hash: [u8; 32],
+    line: str
+) -> IpcResponse needs { std.sys.Clock, std.sys.Fs, BrowserLauncher } {
+    if line.len() > MAX_IPC_FRAME_BYTES {
+        return msg_err(0, "IPC frame exceeds maximum size")
+    }
+    let .Ok(req) = try std.json.decode<HumanIpcRequest>(line) else {
+        return msg_err(0, "invalid IPC request JSON")
+    }
+    let id = req.id
+    if req.human_token.is_empty()
+        || !std.crypto.ct_eq(std.crypto.sha256(req.human_token), expected_token_hash) {
+        return env_err(id, dracua.core.refusal_envelope(.UnauthorizedCaller, .Policy, ""))
+    }
+
+    let _ = st.tick_reap_idle_browsers()
+    let m = req.method.clone()
+
+    if m == "human_list_handoffs" {
+        let entries = st.list_active_browser_handoffs()
+        return ok_resp(id, std.json.encode(entries))
+    }
+
+    if m == "human_confirm_handoff" {
+        let .Ok(params) = try std.json.decode<HumanConfirmHandoffParams>(req.params) else {
+            return msg_err(id, "invalid human_confirm_handoff parameters")
+        }
+        let .Some(parsed_source) = parse_approval_source(params.source) else {
+            return msg_err(id, "invalid approval source")
+        }
+        let (sid, lbl) = match resolve_human_session(mut st, params.session_id, params.session_label) {
+            .Ok(pair) => pair,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let .Some(approval) = HumanApproval.record(parsed_source, params.approved_by, wall_ms()) else {
+            return env_err(id, dracua.core.refusal_envelope(.UserInterference, .Policy, lbl))
+        }
+        return match st.confirm_browser_handoff(sid, params.handoff_id, approval) {
+            .Ok(confirmed) => ok_resp(id, std.json.encode(confirmed)),
+            .Err(code) => env_err(id, dracua.core.refusal_envelope(code, .Policy, lbl)),
+        }
+    }
+
+    if m == "human_grant_persistent_profile" {
+        let .Ok(params) = try std.json.decode<HumanGrantPersistentProfileParams>(req.params) else {
+            return msg_err(id, "invalid human_grant_persistent_profile parameters")
+        }
+        let .Some(parsed_source) = parse_approval_source(params.source) else {
+            return msg_err(id, "invalid approval source")
+        }
+        let (sid, lbl) = match resolve_human_session(mut st, params.session_id, params.session_label) {
+            .Ok(pair) => pair,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let name = params.profile_name.trim()
+        if !dracua.core.is_valid_persistent_profile_name(name) {
+            return env_err(id, dracua.core.refusal_envelope(.BrowserEndpointMismatch, .Policy, lbl))
+        }
+        let .Some(root) = st.browsers.persistent_profiles_root() else {
+            return env_err(id, dracua.core.refusal_envelope(.BrowserEndpointMismatch, .Policy, lbl))
+        }
+        let profile_dir = "$root/$name"
+        let .Some(approval) = HumanApproval.record(parsed_source, params.approved_by, wall_ms()) else {
+            return env_err(id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, lbl))
+        }
+        let ttl_ms = params.ttl_ms ?? DEFAULT_PROFILE_GRANT_TTL_MS
+        let grant_id = match st.grant_persistent_browser_profile(
+            sid, profile_dir, params.allowed_domains, params.allow_visible, ttl_ms, approval
+        ) {
+            .Ok(gid) => gid,
+            .Err(code) => { return env_err(id, dracua.core.refusal_envelope(code, .Policy, lbl)) }
+        }
+        let .Some(receipt) = profile_grant_receipt_for(st, grant_id, name) else {
+            return env_err(id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, lbl))
+        }
+        return ok_resp(id, std.json.encode(receipt))
+    }
+
+    msg_err(id, "unknown human control method")
 }
 
 /// Reads one newline-terminated UTF-8 frame from `fd`, preserving any trailing bytes in `pending`
@@ -836,6 +1023,7 @@ pub fn close_bound_unix_socket(move bound: BoundUnixSocket) needs { std.sys.Fs }
 }
 
 priv const LISTENER_POLL_TOKEN: u64 = 0
+priv const HUMAN_LISTENER_POLL_TOKEN: u64 = 1
 
 priv linear struct ClientConn {
     id: u64
@@ -848,6 +1036,7 @@ priv linear struct ClientConn {
     close_after_write: bool
     want_write: bool
     dead: bool
+    is_human_channel: bool
 }
 
 priv fn normalize_server_config(cfg: IpcServerConfig) -> IpcServerConfig {
@@ -941,7 +1130,8 @@ priv fn handle_client_line(
     mut c: ClientConn,
     line: str,
     now: u64,
-    cfg: IpcServerConfig
+    cfg: IpcServerConfig,
+    human_token_hash: Option<[u8; 32]>
 ) -> bool needs {
     std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
@@ -949,6 +1139,14 @@ priv fn handle_client_line(
 } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return false }
+    if c.is_human_channel {
+        let resp = match human_token_hash {
+            .Some(expected_hash) => dispatch_human_ipc(mut st, expected_hash, trimmed),
+            .None => env_err(0, dracua.core.refusal_envelope(.UnauthorizedCaller, .Policy, "")),
+        }
+        enqueue_response(mut c, resp, now, cfg)
+        return false
+    }
     let resp = dispatch_ipc(mut st, trimmed)
     let is_shutdown = match try std.json.decode<IpcRequest>(trimmed) {
         .Ok(req) => req.method == "shutdown",
@@ -966,7 +1164,8 @@ priv fn service_client_readable(
     mut st: SessionStore,
     mut c: ClientConn,
     now: u64,
-    cfg: IpcServerConfig
+    cfg: IpcServerConfig,
+    human_token_hash: Option<[u8; 32]>
 ) -> bool needs {
     std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
@@ -1007,7 +1206,7 @@ priv fn service_client_readable(
             }
             .Some(.Ok(line)) => {
                 c.read_deadline_mono_ms = now.saturating_add(cfg.read_timeout_ms)
-                if handle_client_line(mut st, mut c, line, now, cfg) {
+                if handle_client_line(mut st, mut c, line, now, cfg, human_token_hash) {
                     shutdown_seen = true
                     break
                 }
@@ -1024,7 +1223,7 @@ priv fn service_client_readable(
         if !c.close_after_write && c.rx.len() > 0 {
             match try c.rx.to_str() {
                 .Ok(line) => {
-                    if handle_client_line(mut st, mut c, line, now, cfg) { shutdown_seen = true }
+                    if handle_client_line(mut st, mut c, line, now, cfg, human_token_hash) { shutdown_seen = true }
                 }
                 .Err(_) => {
                     enqueue_response(mut c, msg_err(0, "invalid IPC request JSON"), now, cfg)
@@ -1038,27 +1237,121 @@ priv fn service_client_readable(
     shutdown_seen
 }
 
-/// Binds a local-only Unix domain socket at `path` under an exclusive advisory lockfile
-/// (`<path>.lock`, mode `0600`), verifies peer UIDs on every accepted connection, and serves
-/// multiple concurrent clients with per-connection read/write monotonic deadlines until `shutdown`.
-pub fn serve_unix_socket_with_config(
+priv fn accept_loop_listener(
+    listener: std.os.Fd,
+    is_human_channel: bool,
+    expected_uid: Option<u32>,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut next_conn_id: u64,
+    event_now: u64,
+    cfg: IpcServerConfig,
+    shutdown_requested: bool
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    while !shutdown_requested {
+        match try std.sys.Unix.accept(listener) {
+            .Ok(conn) => {
+                let allowed = match expected_uid {
+                    .Some(uid) => match try std.sys.Unix.peer(conn) {
+                        .Ok(p) => p.uid() == uid,
+                        .Err(_) => false,
+                    },
+                    .None => false,
+                }
+                if !allowed || conns.len_linear() >= cfg.max_connections {
+                    let _ = close_quiet(move conn)
+                    continue
+                }
+                if (try std.sys.Net.set_nonblocking(conn, true)).is_err() {
+                    let _ = close_quiet(move conn)
+                    continue
+                }
+                let cid = next_conn_id
+                next_conn_id += 1
+                let reg_ok = (try std.sys.Poll.register_fd(
+                    mut poller, conn.borrow(), std.sys.Token { raw: cid }, std.sys.Interest.of(.Readable)
+                )).is_ok()
+                if !reg_ok {
+                    let _ = close_quiet(move conn)
+                    continue
+                }
+                conns.push_linear(ClientConn {
+                    id: cid
+                    fd: move conn
+                    rx: std.bytes.Bytes.new()
+                    tx: std.bytes.Bytes.new()
+                    tx_offset: 0
+                    read_deadline_mono_ms: event_now.saturating_add(cfg.read_timeout_ms)
+                    write_deadline_mono_ms: event_now.saturating_add(cfg.write_timeout_ms)
+                    close_after_write: false
+                    want_write: false
+                    dead: false
+                    is_human_channel: is_human_channel
+                })
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock { return false }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Binds a local-only Unix domain socket at `path` (and an optional separate owner-only
+/// capability-authenticated human control socket) under exclusive advisory lockfiles (mode `0600`),
+/// verifies peer UIDs on every accepted connection, and serves concurrent clients until `shutdown`.
+pub fn serve_unix_socket_with_human_control(
     mut st: SessionStore,
     path: str,
-    raw_cfg: IpcServerConfig
+    raw_cfg: IpcServerConfig,
+    human: Option<HumanControlConfig>
 ) needs {
     std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
     let cfg = normalize_server_config(raw_cfg)
+    let human_token_hash: Option<[u8; 32]> = .None
+    let human_path_opt: Option<str> = .None
+    if human is .Some(hcfg) {
+        let hp = hcfg.socket_path.trim()
+        if hp.is_empty() || hp == path.trim() {
+            fail std.sys.IoError { kind: .Exists, path: hcfg.socket_path.clone() }
+        }
+        human_path_opt = .Some(hp)
+        human_token_hash = .Some(hcfg.token_hash)
+    }
+
     let bound = bind_locked_unix_socket(path)?
     if (try std.sys.Net.set_nonblocking(bound.listener, true)) is .Err(e) {
         close_bound_unix_socket(move bound)
         fail e
     }
+
+    let human_sockets: Vec<BoundUnixSocket> = Vec.new_linear<BoundUnixSocket>()
+    if human_path_opt is .Some(hp) {
+        let hb = match try bind_locked_unix_socket(hp) {
+            .Ok(b) => move b,
+            .Err(e) => {
+                std.Vec.drain_with(move human_sockets) { move x => close_bound_unix_socket(move x) }
+                close_bound_unix_socket(move bound)
+                fail e
+            }
+        }
+        if (try std.sys.Net.set_nonblocking(hb.listener, true)) is .Err(e) {
+            close_bound_unix_socket(move hb)
+            std.Vec.drain_with(move human_sockets) { move x => close_bound_unix_socket(move x) }
+            close_bound_unix_socket(move bound)
+            fail e
+        }
+        human_sockets.push_linear(move hb)
+    }
+
     let poller = match try std.sys.Poll.open() {
         .Ok(p) => p,
         .Err(e) => {
+            std.Vec.drain_with(move human_sockets) { move hb => close_bound_unix_socket(move hb) }
             close_bound_unix_socket(move bound)
             fail e
         }
@@ -1067,13 +1360,28 @@ pub fn serve_unix_socket_with_config(
         mut poller, bound.listener.borrow(), std.sys.Token { raw: LISTENER_POLL_TOKEN }, std.sys.Interest.of(.Readable)
     )) is .Err(e) {
         let _ = close_poller_quiet(mut poller)
+        std.Vec.drain_with(move human_sockets) { move hb => close_bound_unix_socket(move hb) }
         close_bound_unix_socket(move bound)
         fail e
+    }
+    if human_sockets.len_linear() > 0 {
+        if (try std.sys.Poll.register_fd(
+            mut poller,
+            human_sockets[0].listener.borrow(),
+            std.sys.Token { raw: HUMAN_LISTENER_POLL_TOKEN },
+            std.sys.Interest.of(.Readable)
+        )) is .Err(e) {
+            let _ = deregister_quiet(mut poller, bound.listener.borrow())
+            let _ = close_poller_quiet(mut poller)
+            std.Vec.drain_with(move human_sockets) { move hb => close_bound_unix_socket(move hb) }
+            close_bound_unix_socket(move bound)
+            fail e
+        }
     }
 
     let expected_uid = std.os.current_euid()
     let conns: Vec<ClientConn> = Vec.new_linear<ClientConn>()
-    let next_conn_id: u64 = 1
+    let next_conn_id: u64 = 2
     let shutdown_requested = false
     let events: Vec<std.sys.PollEvent> = []
 
@@ -1125,61 +1433,27 @@ pub fn serve_unix_socket_with_config(
         }
 
         let event_now = mono_ms()
-        let accept_failed = false
-        for ev in events {
+        let accept_failed = for ev in events {
             if ev.token.raw == LISTENER_POLL_TOKEN {
-                if ev.error {
-                    accept_failed = true
-                    break
+                if ev.error { break true }
+                if accept_loop_listener(
+                    bound.listener, false, expected_uid, mut poller, mut conns, mut next_conn_id,
+                    event_now, cfg, shutdown_requested
+                ) {
+                    break true
                 }
-                while !shutdown_requested {
-                    match try std.sys.Unix.accept(bound.listener) {
-                        .Ok(conn) => {
-                            let allowed = match expected_uid {
-                                .Some(uid) => match try std.sys.Unix.peer(conn) {
-                                    .Ok(p) => p.uid() == uid,
-                                    .Err(_) => false,
-                                },
-                                .None => false,
-                            }
-                            if !allowed || conns.len_linear() >= cfg.max_connections {
-                                let _ = close_quiet(move conn)
-                                continue
-                            }
-                            if (try std.sys.Net.set_nonblocking(conn, true)).is_err() {
-                                let _ = close_quiet(move conn)
-                                continue
-                            }
-                            let cid = next_conn_id
-                            next_conn_id += 1
-                            let reg_ok = (try std.sys.Poll.register_fd(
-                                mut poller, conn.borrow(), std.sys.Token { raw: cid }, std.sys.Interest.of(.Readable)
-                            )).is_ok()
-                            if !reg_ok {
-                                let _ = close_quiet(move conn)
-                                continue
-                            }
-                            conns.push_linear(ClientConn {
-                                id: cid
-                                fd: move conn
-                                rx: std.bytes.Bytes.new()
-                                tx: std.bytes.Bytes.new()
-                                tx_offset: 0
-                                read_deadline_mono_ms: event_now.saturating_add(cfg.read_timeout_ms)
-                                write_deadline_mono_ms: event_now.saturating_add(cfg.write_timeout_ms)
-                                close_after_write: false
-                                want_write: false
-                                dead: false
-                            })
-                        }
-                        .Err(e) => {
-                            if e.kind == .WouldBlock { break }
-                            accept_failed = true
-                            break
-                        }
+                continue
+            }
+            if ev.token.raw == HUMAN_LISTENER_POLL_TOKEN {
+                if ev.error { break true }
+                if human_sockets.len_linear() > 0 {
+                    if accept_loop_listener(
+                        human_sockets[0].listener, true, expected_uid, mut poller, mut conns,
+                        mut next_conn_id, event_now, cfg, shutdown_requested
+                    ) {
+                        break true
                     }
                 }
-                if accept_failed { break }
                 continue
             }
 
@@ -1199,7 +1473,7 @@ pub fn serve_unix_socket_with_config(
                 flush_client_tx(mut conns[idx], event_now, cfg)
             }
             if (ev.readable || ev.hangup) && !conns[idx].dead && !shutdown_requested {
-                if service_client_readable(mut st, mut conns[idx], event_now, cfg) {
+                if service_client_readable(mut st, mut conns[idx], event_now, cfg, human_token_hash) {
                     shutdown_requested = true
                 }
                 if !conns[idx].dead && conns[idx].tx_offset < conns[idx].tx.len() {
@@ -1207,6 +1481,8 @@ pub fn serve_unix_socket_with_config(
                 }
             }
             sync_client_interest(mut poller, mut conns[idx])
+        } else {
+            false
         }
 
         let sweep_after = conns.len_linear()
@@ -1223,10 +1499,29 @@ pub fn serve_unix_socket_with_config(
     }
 
     std.Vec.drain_with(move conns) { move c => close_client(mut poller, move c) }
+    if human_sockets.len_linear() > 0 {
+        let _ = deregister_quiet(mut poller, human_sockets[0].listener.borrow())
+    }
     let _ = deregister_quiet(mut poller, bound.listener.borrow())
     let _ = close_poller_quiet(mut poller)
     let _ = st.panic_stop_and_reap()
+    std.Vec.drain_with(move human_sockets) { move hb => close_bound_unix_socket(move hb) }
     close_bound_unix_socket(move bound)
+}
+
+/// Binds a local-only Unix domain socket at `path` under an exclusive advisory lockfile
+/// (`<path>.lock`, mode `0600`), verifies peer UIDs on every accepted connection, and serves
+/// multiple concurrent clients with per-connection read/write monotonic deadlines until `shutdown`.
+pub fn serve_unix_socket_with_config(
+    mut st: SessionStore,
+    path: str,
+    raw_cfg: IpcServerConfig
+) needs {
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    serve_unix_socket_with_human_control(mut st, path, raw_cfg, .None)?
 }
 
 /// Binds a local-only Unix domain socket at `path` with mode `0600` (owner-only), verifies peer
@@ -1263,6 +1558,52 @@ pub fn ipc_call(
     }
     let _ = close_quiet(move conn)
     let .Some(line) = reply else { return .Err("daemon closed the connection without a response") }
+    let .Ok(resp) = try std.json.decode<IpcResponse>(line) else {
+        return .Err("daemon returned malformed JSON")
+    }
+    .Ok(resp)
+}
+
+/// Sends one authenticated human-control request to the daemon's separate owner-only human Unix
+/// domain socket (verifying mode `0600` and peer effective UID before writing the capability token)
+/// and decodes the reply.
+pub fn human_ipc_call(
+    socket_path: str,
+    req: HumanIpcRequest
+) -> Result<IpcResponse, str> needs { std.sys.Unix, std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(socket_path) else {
+        return .Err("human control socket is not available at $socket_path")
+    }
+    if !is_unix_socket(st) || (st.mode & 63u16) != 0u16 {
+        return .Err("human control socket at $socket_path is not an owner-only Unix socket")
+    }
+    let conn = match try std.sys.Unix.connect(socket_path) {
+        .Ok(c) => move c,
+        .Err(_) => { return .Err("human control socket is not accepting connections at $socket_path") }
+    }
+    let peer_ok = match std.os.current_euid() {
+        .Some(uid) => match try std.sys.Unix.peer(conn) {
+            .Ok(p) => p.uid() == uid,
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    if !peer_ok {
+        let _ = close_quiet(move conn)
+        return .Err("human control socket at $socket_path belongs to another user")
+    }
+    if (try write_frame(conn, std.json.encode(req))).is_err() {
+        let _ = close_quiet(move conn)
+        return .Err("failed to write request to human control socket at $socket_path")
+    }
+    let reply = try { read_frame(conn)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            let _ = close_quiet(move conn)
+            return .Err("failed to read response from human control socket at $socket_path")
+        }
+    }
+    let _ = close_quiet(move conn)
+    let .Some(line) = reply else { return .Err("daemon closed the human control connection without a response") }
     let .Ok(resp) = try std.json.decode<IpcResponse>(line) else {
         return .Err("daemon returned malformed JSON")
     }

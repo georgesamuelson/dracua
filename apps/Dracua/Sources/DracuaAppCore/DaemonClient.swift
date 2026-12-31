@@ -150,14 +150,14 @@ public struct DaemonClient: Sendable {
 
 // MARK: Blocking work, off the main thread
 
-private func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
     try await withCheckedThrowingContinuation { done in
         DispatchQueue.global(qos: .userInitiated).async { done.resume(with: Result(catching: work)) }
     }
 }
 
 /// Sends one line and reads one line, on a new connection, before the deadline.
-private func exchange(_ line: Data, path: String, deadline: UInt64) throws -> Data {
+func exchange(_ line: Data, path: String, deadline: UInt64) throws -> Data {
     var address = sockaddr_un()
     address.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(path.utf8)
@@ -253,6 +253,7 @@ private func runDoctor(_ helper: URL) throws -> Data {
     public private(set) var reconnects = 0
     public var onChange: (() -> Void)?
     private let client: DaemonClient
+    var socketPath: String { client.socketPath }
     private var wasConnected = false
     private var refreshing = false
     private var timer: Timer?
