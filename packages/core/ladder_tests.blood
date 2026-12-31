@@ -1218,6 +1218,79 @@ test "legitimate indirect changes like opening a dialog still confirm a targeted
     }
 }
 
+test "#239 SETTLE_TIMEOUT_MS is 600 ms and routine truncation does not poison blind verification" {
+    assert SETTLE_TIMEOUT_MS == 600
+
+    // 1. Truncated tree with visible target element 1 and no change across two reads reports SuspectedNoop.
+    let w_noop = fake_textedit()
+    w_noop.tree.truncated = true
+    w_noop.tree.truncation_reason = .Some(.NodeBudget)
+    provide { FakeDesktop.Memory(w_noop), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert a.evidence.stable_samples == .Some(2)
+    }
+
+    // 2. Truncated tree with visible target element 3 and failing expect predicate reports SuspectedNoop.
+    let w_expect = fake_textedit()
+    w_expect.tree.truncated = true
+    w_expect.tree.truncation_reason = .Some(.NodeBudget)
+    provide { FakeDesktop.Memory(w_expect), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let step = ActionStep {
+            expect: [VerifyPredicate { checked: .Some(.Checked), timeout_ms: .Some(10) }]
+            ..on(.AxPress, 3)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert (a.evidence.stable_samples ?? 0) >= 2
+    }
+
+    // 3. Truncated tree with untargeted step (target == .None) stays blind -> Unverifiable.
+    let w_untargeted = fake_textedit()
+    w_untargeted.tree.truncated = true
+    w_untargeted.tree.truncation_reason = .Some(.NodeBudget)
+    provide { FakeDesktop.Memory(w_untargeted), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let step = ActionStep { op: .Key, key: .Some("Return") }
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 4. Sparse/CanvasGpu, empty trees, and truncated trees missing the target element stay blind.
+    let w_sparse = world_on(SurfaceTraits { surface_kind: .Sparse, accepts_background_events: true }, [])
+    provide { FakeDesktop.Memory(w_sparse), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    let trunc_tree = TreeRead { truncated: true, ..fake_textedit().tree }
+    let empty_tree = TreeRead { elements: [], ..fake_textedit().tree }
+    assert !is_blind_read(.NativeAppkit, trunc_tree, .Some(1), false)
+    assert is_blind_read(.NativeAppkit, trunc_tree, .Some(999), false)
+    assert is_blind_read(.NativeAppkit, trunc_tree, .None, false)
+    assert !is_blind_read(.NativeAppkit, trunc_tree, .None, true)
+    assert is_blind_read(.CanvasGpu, trunc_tree, .Some(1), true)
+    assert is_blind_read(.Sparse, trunc_tree, .Some(1), true)
+    assert is_blind_read(.NativeAppkit, empty_tree, .Some(1), true)
+}
+
 test "targeted action succeeds across unrelated sibling tick or truncation while non-targeted step keeps StaleRevision" {
     // 1. Unrelated sibling addition between snapshot and pre-action read bumps revision; unique target succeeds.
     let w_tick = world_with([check_wrap()])

@@ -172,7 +172,7 @@ test "a partial tree says why and how much is missing" {
         assert t.truncation_reason == .Some(reasons[i])
         assert t.ax_coverage == 0.25
         assert t.budget.nodes_pending == .Some(12)
-        assert t.budget.node_budget == 150
+        assert t.budget.node_budget == 400
     }
 }
 
@@ -406,6 +406,7 @@ priv struct CannedMacState {
     event_caps: MacEventCaps = MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
     snapshot_calls: u32 = 0
     elapsed_step_ms: u32 = 0
+    bg_event_caps_calls: u32 = 0
 }
 
 priv layer CannedMacShim(move initial: CannedMacState): MacShim {
@@ -440,7 +441,10 @@ priv layer CannedMacShim(move initial: CannedMacState): MacShim {
         ERR_UNSUPPORTED
     }
     fn bg_event_caps() -> MacEventCaps {
-        cell.with { s => s.event_caps }
+        cell.with { mut s =>
+            s.bg_event_caps_calls += 1
+            s.event_caps
+        }
     }
 }
 
@@ -1028,6 +1032,66 @@ test "wait_settled_on_shim clamps per-read AX time_budget_ms to remaining settle
         provide { MutatingMacShim } {
             wait_settled_on_shim(912, 1_500) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
             assert SettleRig.budgets_seen() == [500u32, 500u32]
+        }
+    }
+}
+
+priv shareable service CapsProbeCounter {
+    fn record_probe() -> MacEventCaps;
+    fn probe_count() -> u64;
+}
+
+priv layer CapsProbeCounter.Memory(caps: MacEventCaps): CapsProbeCounter {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn record_probe() -> MacEventCaps {
+        count.with { mut n => n += 1 }
+        caps
+    }
+    fn probe_count() -> u64 { count.with { n => n } }
+}
+
+priv layer CountingCapsMacShim: MacShim needs { CapsProbeCounter } {
+    fn list_windows_json(_flags: u32) -> Result<str, i32> {
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
+    }
+    fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
+    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> { .Err(ERR_UNSUPPORTED) }
+    fn perform_ax(_pid: i32, _window_id: u64, _action: str, _value: str, _element_id: u64) -> AxOutcome {
+        AxOutcome { status: ERR_UNSUPPORTED, ax_error: 0 }
+    }
+    fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
+        ERR_UNSUPPORTED
+    }
+    fn bg_event_caps() -> MacEventCaps { CapsProbeCounter.record_probe() }
+}
+
+test "#249 MacWindowsOnShim caches bg_event_caps across traits_of calls while keeping separate test scopes isolated" {
+    let enabled = MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
+    provide { CapsProbeCounter.Memory(enabled) } {
+        provide { CountingCapsMacShim } {
+            provide { MacWindowsOnShim } {
+                assert dracua.core.Windows.traits_of(999999) == untested_traits()
+                assert CapsProbeCounter.probe_count() == 0
+
+                let first = dracua.core.Windows.traits_of(912)
+                let second = dracua.core.Windows.traits_of(912)
+                let third = dracua.core.Windows.traits_of(912)
+                assert first.accepts_background_events
+                assert second == first && third == first
+                assert CapsProbeCounter.probe_count() == 1
+            }
+        }
+    }
+
+    // Separate test scope gets its own fresh cache and observes different host capabilities cleanly.
+    let disabled = MacEventCaps {}
+    provide { CapsProbeCounter.Memory(disabled) } {
+        provide { CountingCapsMacShim } {
+            provide { MacWindowsOnShim } {
+                let t = dracua.core.Windows.traits_of(912)
+                assert !t.accepts_background_events
+                assert CapsProbeCounter.probe_count() == 1
+            }
         }
     }
 }

@@ -798,8 +798,25 @@ priv fn dispatch_computer(
         let .Ok(include_bounds) = opt_bool_field(args, "include_bounds") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "include_bounds must be a boolean" })
         }
+        let .Ok(node_budget) = opt_u64_field(args, "node_budget") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "node_budget must be a whole number" })
+        }
+        let .Ok(depth_budget) = opt_u64_field(args, "depth_budget") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "depth_budget must be a whole number" })
+        }
         let .Ok(time_budget_ms) = opt_u64_field(args, "time_budget_ms") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "time_budget_ms must be a whole number" })
+        }
+        let .Ok(max_chars) = opt_u64_field(args, "max_chars") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "max_chars must be a whole number" })
+        }
+        let .Ok(query) = opt_str_field(args, "query") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "query must be a string" })
+        }
+        if dracua.core.validate_snapshot_params(
+            node_budget, depth_budget, time_budget_ms, max_chars, query
+        ) is .Err(why) {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: why })
         }
         let req = dracua.daemon.IpcRequest {
             id: 1
@@ -810,7 +827,11 @@ priv fn dispatch_computer(
                 target: target
                 tree_format: tree_format
                 include_bounds: include_bounds
+                node_budget: node_budget
+                depth_budget: depth_budget
                 time_budget_ms: time_budget_ms
+                max_chars: max_chars
+                query: query
             })
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))

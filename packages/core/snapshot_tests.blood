@@ -196,11 +196,128 @@ test "is_secure_field and snapshots redact Linux AT-SPI2 password_text fields" {
 
 priv fn registry_for_snapshot() -> TokenRegistry { TokenRegistry.new(snapshot_key()) }
 
-test "default SnapshotOptions uses 500 ms AX time budget with unchanged node and depth budgets" {
-    let budget = SnapshotOptions {}.budget()
+test "default SnapshotOptions uses 400 nodes, 32 depth, 500 ms time, 24000 chars, and include_bounds false" {
+    let opts = SnapshotOptions {}
+    assert opts.node_budget == 400
+    assert opts.depth_budget == 32
+    assert opts.time_budget_ms == 500
+    assert opts.max_chars == 24_000
+    assert !opts.include_bounds
+    assert opts.query.is_none()
+
+    let budget = opts.budget()
     assert budget.time_budget_ms == 500
-    assert budget.node_budget == 150
-    assert budget.depth_budget == 20
+    assert budget.node_budget == 400
+    assert budget.depth_budget == 32
+}
+
+test "#239 #247 SnapshotOptions and CapabilityManifest defaults and budget clamps" {
+    let high = SnapshotOptions { node_budget: 2_000, depth_budget: 64, time_budget_ms: 2_000 }.budget()
+    assert high.node_budget == 2_000
+    assert high.depth_budget == 64
+    assert high.time_budget_ms == 2_000
+
+    let low = SnapshotOptions { node_budget: 0, depth_budget: 0, time_budget_ms: 5 }.budget()
+    assert low.node_budget == 1
+    assert low.depth_budget == 1
+    assert low.time_budget_ms == 10
+
+    let manifest = CapabilityManifest {
+        label: "qa", mode: .Background, allow_apps: ["com.apple.TextEdit"], background_only: true
+    }
+    assert manifest.max_snapshot_chars == 24_000
+
+    assert validate_snapshot_params(.Some(1), .Some(1), .Some(10), .Some(500), .Some("ok")).is_ok()
+    assert validate_snapshot_params(.Some(2_000), .Some(64), .Some(2_000), .Some(32_000), .None).is_ok()
+    assert validate_snapshot_params(.Some(0), .None, .None, .None, .None).is_err()
+    assert validate_snapshot_params(.Some(2_001), .None, .None, .None, .None).is_err()
+    assert validate_snapshot_params(.None, .Some(0), .None, .None, .None).is_err()
+    assert validate_snapshot_params(.None, .Some(65), .None, .None, .None).is_err()
+    assert validate_snapshot_params(.None, .None, .Some(9), .None, .None).is_err()
+    assert validate_snapshot_params(.None, .None, .Some(2_001), .None, .None).is_err()
+    assert validate_snapshot_params(.None, .None, .None, .Some(499), .None).is_err()
+    assert validate_snapshot_params(.None, .None, .None, .Some(32_001), .None).is_err()
+    let too_long = ""
+    for _ in 0..257 { too_long.push("a") }
+    assert validate_snapshot_params(.None, .None, .None, .None, .Some(too_long)).is_err()
+}
+
+test "#239 snapshot query filters case-insensitively after redaction, preserves ancestors, and respects max_chars" {
+    let w = fake_textedit()
+    w.tree.elements = [
+        UIElement {
+            element_token: "", element_id: 10, parent_id: .None, depth: .Some(0)
+            role: "AXWindow", title: .Some("Inbox"), bounds_known: false, echo_risk: false
+        }
+        UIElement {
+            element_token: "", element_id: 11, parent_id: .Some(10), depth: .Some(1)
+            role: "AXGroup", title: .Some("Sidebar"), bounds_known: false, echo_risk: false
+        }
+        UIElement {
+            element_token: "", element_id: 12, parent_id: .Some(11), depth: .Some(2)
+            role: "AXButton", subrole: .Some("AXToggle"), title: .Some("Archive")
+            help: .Some("Move message out of inbox"), placeholder: .Some("Search mail")
+            ax_identifier: .Some("btn-archive-01"), value: .Some("Ready state")
+            bounds_known: false, echo_risk: false, actions: ["AXPress"]
+        }
+        UIElement {
+            element_token: "", element_id: 13, parent_id: .Some(10), depth: .Some(1)
+            role: "AXGroup", title: .Some("Auth"), bounds_known: false, echo_risk: false
+        }
+        UIElement {
+            element_token: "", element_id: 14, parent_id: .Some(13), depth: .Some(2)
+            role: "AXSecureTextField", title: .Some("Vault PIN"), value: .Some("hunter2-secret")
+            bounds_known: false, echo_risk: false
+        }
+        UIElement {
+            element_token: "", element_id: 15, parent_id: .Some(13), depth: .Some(2)
+            role: "AXTextField", description: .Some("API note"), value: .Some("Bearer tok-xyz-999 visible")
+            bounds_known: false, echo_risk: false
+        }
+    ]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry_for_snapshot()
+        let ctx = snapshot_ctx()
+        ctx.remember_secret("tok-xyz-999")
+
+        // Case-insensitive match on help/placeholder/identifier/subrole/value preserves ancestor chain (10 -> 11 -> 12).
+        for q in ["ARCHIVE", "axtoggle", "move message", "search mail", "btn-archive", "ready state"] {
+            let .Ok(snap) = take_snapshot(
+                mut r, ctx, snapshot_target(), SnapshotOptions { tree_format: .Json, query: .Some(q.clone()) }
+            ) else { fail std.NotFound {} }
+            assert snap.elements.len() == 3
+            assert snap.elements[0].element_id == 10
+            assert snap.elements[1].element_id == 11
+            assert snap.elements[2].element_id == 12
+            assert snap.elements[2].parent_id == .Some(11)
+            assert snap.elements[1].parent_id == .Some(10)
+        }
+
+        // Unredacted password value and registered session secrets MUST NEVER match query.
+        for secret_q in ["hunter2", "tok-xyz-999"] {
+            let .Ok(none_snap) = take_snapshot(
+                mut r, ctx, snapshot_target(), SnapshotOptions { tree_format: .Json, query: .Some(secret_q.clone()) }
+            ) else { fail std.NotFound {} }
+            assert none_snap.elements.is_empty()
+            assert (none_snap.tree_text ?? "").is_empty()
+        }
+
+        // Non-secret portion of a partially redacted field still matches safely without leaking the secret.
+        let .Ok(partial_snap) = take_snapshot(
+            mut r, ctx, snapshot_target(), SnapshotOptions { tree_format: .Json, query: .Some("visible") }
+        ) else { fail std.NotFound {} }
+        assert partial_snap.elements.len() == 3
+        assert partial_snap.elements[2].element_id == 15
+        assert !(partial_snap.tree_text ?? "").contains("tok-xyz-999")
+        assert (partial_snap.tree_text ?? "").contains("[redacted]")
+
+        // max_chars truncation still applies cleanly after query filtering.
+        let .Ok(tight_snap) = take_snapshot(
+            mut r, ctx, snapshot_target(), SnapshotOptions { max_chars: 500, query: .Some("archive") }
+        ) else { fail std.NotFound {} }
+        assert !tight_snap.truncated
+        assert (tight_snap.tree_text ?? "").contains("Archive")
+    }
 }
 
 test "project_element clears value_chars on secure and redacted elements while preserving it on plain elements" {

@@ -5,26 +5,84 @@ namespace dracua.core
 
 pub const MAX_VALUE_CHARS: u64 = 512
 
+/// Default accessibility tree walk node budget.
+pub const DEFAULT_NODE_BUDGET: u64 = 400
+pub const MIN_NODE_BUDGET: u64 = 1
+pub const MAX_NODE_BUDGET: u64 = 2_000
+
+/// Default accessibility tree walk depth budget.
+pub const DEFAULT_DEPTH_BUDGET: u64 = 32
+pub const MIN_DEPTH_BUDGET: u64 = 1
+pub const MAX_DEPTH_BUDGET: u64 = 64
+
 /// Default accessibility tree walk time budget in milliseconds.
 pub const DEFAULT_TIME_BUDGET_MS: u64 = 500
+pub const MIN_TIME_BUDGET_MS: u64 = 10
+pub const MAX_TIME_BUDGET_MS: u64 = 2_000
+
+/// Default projected snapshot character limit.
+pub const DEFAULT_MAX_CHARS: u64 = 24_000
+pub const MIN_MAX_CHARS: u64 = 500
+pub const MAX_MAX_CHARS: u64 = 32_000
+
+/// Maximum length of a snapshot `query` filter string.
+pub const MAX_QUERY_LEN: u64 = 256
+
+/// Strictly validates optional snapshot budget and query parameters against `contract/schema.json`
+/// without silently clamping out-of-range inputs.
+pub fn validate_snapshot_params(
+    node_budget: Option<u64>,
+    depth_budget: Option<u64>,
+    time_budget_ms: Option<u64>,
+    max_chars: Option<u64>,
+    query: Option<str>
+) -> Result<(), str> {
+    if node_budget is .Some(n) {
+        if n < MIN_NODE_BUDGET || n > MAX_NODE_BUDGET {
+            return .Err("node_budget must be between 1 and 2000")
+        }
+    }
+    if depth_budget is .Some(n) {
+        if n < MIN_DEPTH_BUDGET || n > MAX_DEPTH_BUDGET {
+            return .Err("depth_budget must be between 1 and 64")
+        }
+    }
+    if time_budget_ms is .Some(n) {
+        if n < MIN_TIME_BUDGET_MS || n > MAX_TIME_BUDGET_MS {
+            return .Err("time_budget_ms must be between 10 and 2000")
+        }
+    }
+    if max_chars is .Some(n) {
+        if n < MIN_MAX_CHARS || n > MAX_MAX_CHARS {
+            return .Err("max_chars must be between 500 and 32000")
+        }
+    }
+    if query is .Some(q) {
+        if q.len() > MAX_QUERY_LEN {
+            return .Err("query must be at most 256 characters")
+        }
+    }
+    .Ok(())
+}
 
 /// How much of a window to read. The defaults are the ones in `ComputerToolRequest`.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct SnapshotOptions {
-    pub node_budget: u64 = 150
-    pub depth_budget: u64 = 20
+    pub node_budget: u64 = DEFAULT_NODE_BUDGET
+    pub depth_budget: u64 = DEFAULT_DEPTH_BUDGET
     pub time_budget_ms: u64 = DEFAULT_TIME_BUDGET_MS
-    pub max_chars: u64 = 8000
+    pub max_chars: u64 = DEFAULT_MAX_CHARS
     pub include_bounds: bool = false
     pub tree_format: TreeFormat = .Compact
+    pub query: Option<str> = .None
 }
 
 /// The walk limits for a read, held inside the contract's ranges.
 pub fn SnapshotOptions.budget(o: SnapshotOptions) -> SnapshotBudget {
     SnapshotBudget {
-        node_budget: std.num.clamp(o.node_budget, 1, 600)
-        depth_budget: std.num.clamp(o.depth_budget, 1, 64)
-        time_budget_ms: std.num.clamp(o.time_budget_ms, 1, 2000)
+        node_budget: std.num.clamp(o.node_budget, MIN_NODE_BUDGET, MAX_NODE_BUDGET)
+        depth_budget: std.num.clamp(o.depth_budget, MIN_DEPTH_BUDGET, MAX_DEPTH_BUDGET)
+        time_budget_ms: std.num.clamp(o.time_budget_ms, MIN_TIME_BUDGET_MS, MAX_TIME_BUDGET_MS)
         nodes_visited: 0
         elapsed_ms: 0
     }
@@ -108,8 +166,61 @@ pub fn project_element(ctx: SessionContext, view_id: str, e: UIElement, include_
         value_chars: if is_secure_field(e) || hidden { .None } else { e.value_chars }
         value_redacted: if e.value.is_some() || hidden { .Some(hidden) } else { .None }
         bounds: if include_bounds && e.bounds_known { e.bounds.clone() } else { .None }
+        ax_identifier: hide(ctx, e.ax_identifier)
         ..e.clone()
     }
+}
+
+priv fn opt_contains_lower(field: Option<str>, needle_lower: str) -> bool {
+    if field is .Some(text) { std.text.lower(text).contains(needle_lower) } else { false }
+}
+
+/// Case-insensitive substring match against an already-projected (redacted) `UIElement`.
+/// Never inspects unredacted secrets or password values because callers always project first.
+priv fn element_matches_query(safe: UIElement, needle_lower: str) -> bool {
+    std.text.lower(safe.role).contains(needle_lower)
+        || std.text.lower(short_role(safe.role)).contains(needle_lower)
+        || opt_contains_lower(safe.subrole, needle_lower)
+        || opt_contains_lower(safe.title, needle_lower)
+        || opt_contains_lower(safe.description, needle_lower)
+        || opt_contains_lower(safe.help, needle_lower)
+        || opt_contains_lower(safe.placeholder, needle_lower)
+        || opt_contains_lower(safe.ax_identifier, needle_lower)
+        || opt_contains_lower(safe.value, needle_lower)
+}
+
+/// Filters already-projected elements by a case-insensitive substring `query`, keeping every
+/// matching element plus all of its ancestors in original tree order so parent references stay valid.
+priv fn filter_projected_by_query(move projected: Vec<UIElement>, query: Option<str>) -> Vec<UIElement> {
+    let .Some(raw_q) = query else { return projected }
+    let trimmed = raw_q.trim()
+    if trimmed.is_empty() { return projected }
+    let needle = std.text.lower(trimmed)
+    let parents: Map<u64, u64> = Map.new()
+    for e in projected {
+        if e.parent_id is .Some(pid) { parents.insert(e.element_id, pid) }
+    }
+    let kept: Set<u64> = Set.new()
+    let max_hops = projected.len()
+    for e in projected {
+        if element_matches_query(e, needle) {
+            kept.insert(e.element_id)
+            let cur = e.parent_id
+            let hops: u64 = 0
+            while cur is .Some(pid) && hops < max_hops {
+                if kept.contains(pid) { break }
+                kept.insert(pid)
+                let next_parent: Option<u64> = try parents.get(pid)
+                cur = next_parent
+                hops += 1
+            }
+        }
+    }
+    let out: Vec<UIElement> = []
+    for e in projected {
+        if kept.contains(e.element_id) { out.push(e.clone()) }
+    }
+    out
 }
 
 /// One line of the compact tree. Names and values are quoted as JSON, so text from an app cannot add a
@@ -182,13 +293,20 @@ pub fn take_snapshot_for_window(
     let known = Windows.traits_of(w.window_id)
     let now = Ticker.now()
     let bound = r.issue_view(ctx.session_id, w, tree, generation, now.wall_ms)
-    let limit = std.num.min(std.num.clamp(options.max_chars, 500, 32000), ctx.manifest.max_snapshot_chars)
+    let limit = std.num.min(
+        std.num.clamp(options.max_chars, MIN_MAX_CHARS, MAX_MAX_CHARS),
+        ctx.manifest.max_snapshot_chars
+    )
+    let projected: Vec<UIElement> = []
+    for e in tree.elements {
+        projected.push(project_element(ctx, bound.view_id, e, options.include_bounds))
+    }
+    let filtered = filter_projected_by_query(move projected, options.query)
     let text = ""
     let used: u64 = 0
     let shown: Vec<UIElement> = []
     let cut = false
-    for e in tree.elements {
-        let safe = project_element(ctx, bound.view_id, e, options.include_bounds)
+    for safe in filtered {
         let line = element_line(safe)
         let cost = char_count(line) + (if used == 0 { 0 } else { 1 })
         if cut || used + cost > limit {
@@ -197,7 +315,7 @@ pub fn take_snapshot_for_window(
             if used > 0 { text.push("\n") }
             text.push(line)
             used += cost
-            if options.tree_format == .Json { shown.push(safe) }
+            if options.tree_format == .Json { shown.push(safe.clone()) }
         }
     }
     let serial = bound.view_id.split(".")

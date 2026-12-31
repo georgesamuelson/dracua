@@ -117,6 +117,11 @@ test "evaluate_predicate covers every VerifyPredicate field and redacts secrets"
     assert evaluate_predicate(
         VerifyPredicate { role: .Some("AXDialog"), exists: .Some(true) }, trunc, win, .None, ctx
     ) == .Unknown
+    // #239: When scoped to a target element that IS visible in a truncated tree, a failing state predicate
+    // resolves conclusively to Unsatisfied rather than Unknown.
+    assert evaluate_predicate(
+        VerifyPredicate { checked: .Some(.Checked) }, trunc, win, .Some(3), ctx
+    ) == .Unsatisfied
 }
 
 // ---------------------------------------------------------------- ActionStep.expect in ladder
@@ -824,9 +829,9 @@ test "mismatched element_token and element_id are refused for both actions and w
 
 test "slow script step cut off after one read returns Unverifiable instead of SuspectedNoop" {
     // Read 1: snapshot, Read 2: pre-action read, Read 3: first post-action read advances clock past
-    // SETTLE_TIMEOUT_MS (250ms) while staying under the script's 1000ms budget.
+    // SETTLE_TIMEOUT_MS (600ms) while staying under the script's 1000ms budget.
     let w = FakeWorld {
-        timeline: [FakeTiming { read: 3, effect: .AdvanceClock { ms: 300 } }]
+        timeline: [FakeTiming { read: 3, effect: .AdvanceClock { ms: 700 } }]
         ..fake_textedit()
     }
     provide { FakeDesktop.Memory(w), FakePlatform } {

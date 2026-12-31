@@ -51,7 +51,9 @@ priv const USAGE: str = """
               [--session <label>] [--token <token>] [--json]
               List live sessions from the daemon or this process.
       inspect --session <label> --app <bundle_id> [--window-id <id>]
-              [--tree-format compact|json] [--elements]
+              [--tree-format compact|json] [--elements] [--include-bounds]
+              [--node-budget <n>] [--depth-budget <n>] [--time-budget-ms <ms>]
+              [--max-chars <n>] [--query <text>]
               [--screenshot never|auto|always] [--token <token>] [--socket <path>] [--json]
               Read one window as a short list of elements.
       capture --session <label> --app <bundle_id> [--max-edge 1280]
@@ -125,6 +127,12 @@ priv struct Options {
     tree_format: dracua.core.TreeFormat = .Compact
     tree_format_explicit: bool = false
     elements: bool = false
+    include_bounds: bool = false
+    node_budget: Option<u64> = .None
+    depth_budget: Option<u64> = .None
+    time_budget_ms: Option<u64> = .None
+    max_chars: Option<u64> = .None
+    query: Option<str> = .None
     screenshot: dracua.core.ScreenshotPolicy = .Never
     max_edge: u64 = 1280
     json: bool = false
@@ -212,6 +220,10 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
             o.elements = true
             continue
         }
+        if flag == "--include-bounds" {
+            o.include_bounds = true
+            continue
+        }
         if i >= args.len() || args[i].starts_with("--") { return .Err("$flag needs a value") }
         let value = args[i].clone()
         i += 1
@@ -252,6 +264,16 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
             }
             o.tree_format = fmt
             o.tree_format_explicit = true
+        } else if flag == "--node-budget" {
+            o.node_budget = .Some(whole_number(flag, value)?)
+        } else if flag == "--depth-budget" {
+            o.depth_budget = .Some(whole_number(flag, value)?)
+        } else if flag == "--time-budget-ms" {
+            o.time_budget_ms = .Some(whole_number(flag, value)?)
+        } else if flag == "--max-chars" {
+            o.max_chars = .Some(whole_number(flag, value)?)
+        } else if flag == "--query" {
+            o.query = .Some(value)
         } else if flag == "--max-edge" {
             o.max_edge = whole_number(flag, value)?
         } else {
@@ -1009,7 +1031,13 @@ priv fn inspect(
     if o.elements && o.tree_format_explicit && o.tree_format == .Compact {
         return command_error("inspect", "--elements cannot be combined with --tree-format compact")
     }
+    if dracua.core.validate_snapshot_params(
+        o.node_budget, o.depth_budget, o.time_budget_ms, o.max_chars, o.query
+    ) is .Err(why) {
+        return command_error("inspect", why)
+    }
     let tree_format = if o.elements { dracua.core.TreeFormat.Json } else { o.tree_format }
+    let include_bounds = o.include_bounds || o.elements
     if o.screenshot != .Never {
         std.sys.Stdio.eprintln("dracua inspect: text only for now, so no image is attached; use 'dracua capture'")
     }
@@ -1023,7 +1051,12 @@ priv fn inspect(
             params: std.json.encode(dracua.daemon.InspectParams {
                 target: window_target(app, o.window_id)
                 tree_format: .Some(tree_format)
-                include_bounds: if tree_format == .Json { .Some(true) } else { .None }
+                include_bounds: .Some(include_bounds)
+                node_budget: o.node_budget
+                depth_budget: o.depth_budget
+                time_budget_ms: o.time_budget_ms
+                max_chars: o.max_chars
+                query: o.query.clone()
             })
         }
         return match dracua.daemon.ipc_call(target.path, req) {
@@ -1042,8 +1075,13 @@ priv fn inspect(
         .Err(e) => print_refusal(e, o.json)?,
         .Ok(id) => {
             let options = dracua.core.SnapshotOptions {
+                node_budget: o.node_budget ?? dracua.core.DEFAULT_NODE_BUDGET
+                depth_budget: o.depth_budget ?? dracua.core.DEFAULT_DEPTH_BUDGET
+                time_budget_ms: o.time_budget_ms ?? dracua.core.DEFAULT_TIME_BUDGET_MS
+                max_chars: o.max_chars ?? dracua.core.DEFAULT_MAX_CHARS
+                include_bounds: include_bounds
                 tree_format: tree_format
-                include_bounds: tree_format == .Json
+                query: o.query.clone()
             }
             match dracua.daemon.handle_inspect(mut store, id, caller, window_target(app, o.window_id), options) {
                 .Err(e) => print_refusal(e, o.json)?,
@@ -1256,8 +1294,9 @@ priv fn run_with_mode(
         ["--socket", "--human-socket", "--human-token-stdin", "--session", "--token", "--json"]
     } else if verb == "inspect" {
         [
-            "--session", "--app", "--window-id", "--tree-format", "--elements", "--screenshot", "--token", "--socket"
-            "--json"
+            "--session", "--app", "--window-id", "--tree-format", "--elements", "--include-bounds"
+            "--node-budget", "--depth-budget", "--time-budget-ms", "--max-chars", "--query"
+            "--screenshot", "--token", "--socket", "--json"
         ]
     } else if verb == "capture" {
         ["--session", "--app", "--max-edge", "--token", "--socket", "--json"]

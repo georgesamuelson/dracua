@@ -1,0 +1,68 @@
+=== RED-FIRST EVIDENCE: All-Apps PR 2 (#239, #247, #249, #250, U55) ===
+
+--- command: blood test ---
+query-v2 test scope=workspace
+dracua.cli.#239 #247 #250 inspect CLI wires budget flags, query, strict range validation, and include_bounds default (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.cli:dracua.cli.#239 #247 #250 inspect CLI wires budget flags, query, strict range validation, and include_bounds default (packages/cli/cli_tests.blood:517)
+
+  rerun: blood test 'dracua.cli.#239 #247 #250 inspect CLI wires budget flags, query, strict range validation, and include_bounds default' --engine native
+dracua.core.#239 #247 SnapshotOptions and CapabilityManifest defaults and budget clamps (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#239 #247 SnapshotOptions and CapabilityManifest defaults and budget clamps (packages/core/snapshot_tests.blood:208)
+150 != 400
+
+  rerun: blood test 'dracua.core.#239 #247 SnapshotOptions and CapabilityManifest defaults and budget clamps' --engine native
+dracua.core.#239 SETTLE_TIMEOUT_MS is 600 ms and routine truncation does not poison blind verification (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#239 SETTLE_TIMEOUT_MS is 600 ms and routine truncation does not poison blind verification (packages/core/ladder_tests.blood:1222)
+250 != 600
+
+  rerun: blood test 'dracua.core.#239 SETTLE_TIMEOUT_MS is 600 ms and routine truncation does not poison blind verification' --engine native
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.evaluate_predicate covers every VerifyPredicate field and redacts secrets (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.evaluate_predicate covers every VerifyPredicate field and redacts secrets (packages/core/script_waits_tests.blood:122)
+
+  rerun: blood test 'dracua.core.evaluate_predicate covers every VerifyPredicate field and redacts secrets' --engine native
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop (packages/daemon/ipc_tests.blood:173)
+10000 != 65000
+
+  rerun: blood test 'dracua.daemon.IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop' --engine native
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.macos.#249 MacWindowsOnShim caches bg_event_caps across traits_of calls while keeping separate test scopes isolated (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.#249 MacWindowsOnShim caches bg_event_caps across traits_of calls while keeping separate test scopes isolated (ffi/macos/platform_tests.blood:1081)
+3 != 1
+
+  rerun: blood test 'dracua.macos.#249 MacWindowsOnShim caches bg_event_caps across traits_of calls while keeping separate test scopes isolated' --engine native
+dracua.mcp.tools/call honors compact default and json tree_format across computer.snapshot and apps.windows (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.tools/call honors compact default and json tree_format across computer.snapshot and apps.windows (packages/mcp/server_tests.blood:217)
+
+  rerun: blood test 'dracua.mcp.tools/call honors compact default and json tree_format across computer.snapshot and apps.windows' --engine native
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=545 executed=545 passed=538 failed=7 skipped=0 refused=0
+
+--- command: bash scripts/gate/ffi-macos.sh ---
+FAIL shim_unit_test.m:459 ax_timeout_is_raised_for_real_apps: AX_TIMEOUT_SECONDS >= 0.74f && AX_TIMEOUT_SECONDS <= 0.76f
+606 shim checks, 1 failed
+shim unit tests failed

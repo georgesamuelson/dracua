@@ -141,7 +141,7 @@ priv fn run_wait_step_inner(
 
         let matches_condition = false
         if step.op == .WaitForSettle {
-            let same_as_prev = if last_tree is .Some(prev) { prev == tree } else { false }
+            let same_as_prev = if last_tree is .Some(prev) { tree_reads_agree(prev, tree) } else { false }
             let pred_ok = if predicates.is_empty() {
                 true
             } else {
@@ -162,7 +162,7 @@ priv fn run_wait_step_inner(
         } else {
             last_verdict = evaluate_predicates_scoped(predicates, tree, window, target_id, target_only, ctx)
             if last_verdict == .Satisfied {
-                let same_as_prev = if last_tree is .Some(prev) { prev == tree } else { true }
+                let same_as_prev = if last_tree is .Some(prev) { tree_reads_agree(prev, tree) } else { true }
                 if stable_count == 0 || !same_as_prev {
                     stable_count = 1
                     stable_since = now.mono_ms

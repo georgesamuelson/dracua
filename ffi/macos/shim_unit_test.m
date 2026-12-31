@@ -455,6 +455,124 @@ static void chromium_and_electron_manual_ax_helpers(void) {
     CHECK(!manual_ax_seen_or_record(1001));
 }
 
+static void ax_timeout_is_raised_for_real_apps(void) {
+    CHECK(AX_TIMEOUT_SECONDS >= 0.74f && AX_TIMEOUT_SECONDS <= 0.76f);
+}
+
+static void empty_layout_axgroup_collapse_and_cycles(void) {
+    NSArray *one_child = @[ [NSObject new] ];
+    // Pure anonymous layout AXGroup with children at depth > 0 collapses.
+    CHECK(should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
+                                       one_child));
+    CHECK(should_collapse_layout_group(2, @"AXGroup", @"", @"", @"", @"", @"", @"", @"", @[], false, false, false,
+                                       one_child));
+    // Empty-string action entries alone do not prevent collapse.
+    CHECK(should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, @[ @"" ], false, false, false,
+                                       one_child));
+
+    // Root (depth == 0) never collapses.
+    CHECK(!should_collapse_layout_group(0, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
+                                        one_child));
+    // Non-AXGroup roles never collapse.
+    CHECK(!should_collapse_layout_group(1, @"AXScrollArea", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
+                                        one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXButton", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
+                                        one_child));
+    // Leaf AXGroup with no children never collapses.
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
+                                        nil));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
+                                        @[]));
+
+    // Any metadata, action, or interactive state preserves the AXGroup node.
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", @"AXHostingView", nil, nil, nil, nil, nil, nil, nil, false,
+                                        false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, @"Toolbar", nil, nil, nil, nil, nil, nil, false, false,
+                                        false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, @"Sidebar", nil, nil, nil, nil, nil, false, false,
+                                        false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, @"Helpful tip", nil, nil, nil, nil, false, false,
+                                        false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, @"Search", nil, nil, nil, false, false,
+                                        false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, @"main-pane", nil, nil, false, false,
+                                        false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, @"42", nil, false, false, false,
+                                        one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, @[ @"AXPress" ], false, false,
+                                        false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, true, false, false,
+                                        one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, true, false,
+                                        one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, true,
+                                        one_child));
+
+    // Simulate a BFS traversal with two nested anonymous AXGroup wrappers, one titled AXGroup, and a cycle.
+    // root (AXWindow) -> wrapper1 (empty AXGroup) -> wrapper2 (empty AXGroup) -> [btn ("Save"), wrapper1 (cycle)]
+    //                 -> named_group (AXGroup title="Actions") -> [btn2 ("Cancel")]
+    NSMutableDictionary *btn = [NSMutableDictionary dictionaryWithDictionary:@{@"role" : @"AXButton", @"title" : @"Save"}];
+    NSMutableDictionary *btn2 = [NSMutableDictionary dictionaryWithDictionary:@{@"role" : @"AXButton", @"title" : @"Cancel"}];
+    NSMutableDictionary *wrapper2 = [NSMutableDictionary dictionaryWithDictionary:@{@"role" : @"AXGroup"}];
+    NSMutableDictionary *wrapper1 = [NSMutableDictionary dictionaryWithDictionary:@{@"role" : @"AXGroup", @"children" : @[ wrapper2 ]}];
+    wrapper2[@"children"] = @[ btn, wrapper1 ]; // cycle back to wrapper1!
+    NSMutableDictionary *named_group = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"role" : @"AXGroup", @"title" : @"Actions", @"children" : @[ btn2 ]
+    }];
+    NSMutableDictionary *root = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"role" : @"AXWindow", @"title" : @"Doc", @"children" : @[ wrapper1, named_group ]
+    }];
+
+    NSMutableArray<NSArray *> *queue = [NSMutableArray arrayWithObject:@[ root, @-1, @0, @NO ]];
+    NSMutableSet *seen = [NSMutableSet setWithObject:root];
+    NSMutableArray<NSDictionary *> *emitted = [NSMutableArray array];
+    NSUInteger head = 0;
+    uint32_t nodes_visited = 0;
+    uint32_t depth_budget = 2;
+    while (head < queue.count) {
+        NSArray *entry = queue[head++];
+        NSDictionary *node = entry[0];
+        int parent = [entry[1] intValue];
+        uint32_t depth = [entry[2] unsignedIntValue];
+        bool lazy = [entry[3] boolValue];
+        NSArray *children = node[@"children"];
+        if (should_collapse_layout_group(depth, node[@"role"], node[@"subrole"], node[@"title"], node[@"description"],
+                                         node[@"help"], node[@"placeholder"], node[@"identifier"], node[@"value"],
+                                         node[@"actions"], [node[@"focused"] boolValue], [node[@"selected"] boolValue],
+                                         [node[@"checked"] boolValue], children)) {
+            enqueue_collapsed_children(queue, seen, children, parent, depth, lazy, false);
+            continue;
+        }
+        nodes_visited++;
+        NSUInteger index = emitted.count;
+        [emitted addObject:@{
+            @"index" : @(index), @"parent" : @(parent), @"depth" : @(depth),
+            @"role" : node[@"role"], @"title" : node[@"title"] ?: @""
+        }];
+        for (id child in children) {
+            if ([seen containsObject:child]) continue;
+            [seen addObject:child];
+            if (depth < depth_budget) {
+                [queue addObject:@[ child, @(index), @(depth + 1), @NO ]];
+            }
+        }
+    }
+
+    // Only root, named_group, Save, and Cancel are emitted; neither wrapper1 nor wrapper2 spent budget or depth.
+    CHECK(nodes_visited == 4);
+    CHECK(emitted.count == 4);
+    NSDictionary *save_row = nil, *actions_row = nil, *cancel_row = nil;
+    for (NSDictionary *row in emitted) {
+        if ([row[@"title"] isEqualToString:@"Save"]) save_row = row;
+        if ([row[@"title"] isEqualToString:@"Actions"]) actions_row = row;
+        if ([row[@"title"] isEqualToString:@"Cancel"]) cancel_row = row;
+    }
+    CHECK(save_row != nil && [save_row[@"parent"] intValue] == 0 && [save_row[@"depth"] unsignedIntValue] == 1);
+    CHECK(actions_row != nil && [actions_row[@"parent"] intValue] == 0 && [actions_row[@"depth"] unsignedIntValue] == 1);
+    CHECK(cancel_row != nil && [cancel_row[@"parent"] intValue] == [actions_row[@"index"] intValue] &&
+          [cancel_row[@"depth"] unsignedIntValue] == 2);
+}
+
 int main(void) {
     @autoreleasepool {
         labels_follow_what_names_an_element();
@@ -475,6 +593,8 @@ int main(void) {
         letters_follow_the_layout();
         the_layout_in_use_gives_one_answer_on_any_thread();
         chromium_and_electron_manual_ax_helpers();
+        ax_timeout_is_raised_for_real_apps();
+        empty_layout_axgroup_collapse_and_cycles();
     }
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

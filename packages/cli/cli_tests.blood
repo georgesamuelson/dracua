@@ -496,13 +496,57 @@ test "inspect --elements --json serializes element bounds when bounds_known is t
         assert !view.elements[5].bounds_known
         assert view.elements[5].bounds.is_none()
 
-        // --tree-format json --json also serializes bounds when bounds_known is true and omits them when false.
+        // --tree-format json --json defaults include_bounds to false (#250), and --include-bounds opts in.
         std.sys.Stdio.Capture.clear_stdout()
         assert run(["inspect", "--session", "qa", "--app", APP, "--tree-format", "json", "--json"], mut st, MINE)? == 0
         let view_json: dracua.core.ViewSnapshot = std.json.decode(printed())?
         assert view_json.tree_format == .Some(.Json)
-        assert view_json.elements[0].bounds == .Some(b1.clone())
+        assert view_json.elements[0].bounds.is_none()
         assert view_json.elements[5].bounds.is_none()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(
+            ["inspect", "--session", "qa", "--app", APP, "--tree-format", "json", "--include-bounds", "--json"],
+            mut st, MINE
+        )? == 0
+        let view_json_bounds: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert view_json_bounds.elements[0].bounds == .Some(b1.clone())
+        assert view_json_bounds.elements[5].bounds.is_none()
+    }
+}
+
+test "#239 #247 #250 inspect CLI wires budget flags, query, strict range validation, and include_bounds default" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+
+        // #250: --tree-format json without --include-bounds or --elements defaults include_bounds to false.
+        assert run(["inspect", "--session", "qa", "--app", APP, "--tree-format", "json", "--json"], mut st, MINE)? == 0
+        let default_json: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert default_json.elements[0].bounds.is_none()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --include-bounds opts into bounds on --tree-format json, and all budget/query flags wire through.
+        let args: Vec<str> = [
+            "inspect", "--session", "qa", "--app", APP, "--tree-format", "json", "--include-bounds"
+            "--node-budget", "800", "--depth-budget", "40", "--time-budget-ms", "750"
+            "--max-chars", "12000", "--query", "save", "--json"
+        ]
+        assert run(args, mut st, MINE)? == 0
+        let filtered: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert filtered.budget.node_budget == 800
+        assert filtered.budget.depth_budget == 40
+        assert filtered.budget.time_budget_ms == 750
+        assert (filtered.tree_text ?? "").contains("Save")
+        assert !(filtered.tree_text ?? "").contains("Wrap")
+        assert filtered.elements[0].bounds.is_some()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // #247: out-of-range budget flags fail with exit 1.
+        assert run(["inspect", "--session", "qa", "--app", APP, "--node-budget", "2001"], mut st, MINE)? == 1
+        assert run(["inspect", "--session", "qa", "--app", APP, "--depth-budget", "65"], mut st, MINE)? == 1
+        assert run(["inspect", "--session", "qa", "--app", APP, "--time-budget-ms", "5"], mut st, MINE)? == 1
+        assert run(["inspect", "--session", "qa", "--app", APP, "--max-chars", "499"], mut st, MINE)? == 1
     }
 }
 

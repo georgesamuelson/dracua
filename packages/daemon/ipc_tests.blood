@@ -132,7 +132,7 @@ test "IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop
         assert view.elements.is_empty()
         assert (view.tree_text ?? "").contains("[3] check_box \"Wrap\"")
 
-        // 4b. inspect with tree_format=json returns full elements and is larger on the wire
+        // 4b. inspect with tree_format=json returns full elements, defaults include_bounds=false (#250), and uses new budget defaults
         let json_inspect = dispatch_ipc(
             mut st,
             std.json.encode(IpcRequest {
@@ -145,11 +145,13 @@ test "IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop
         let view_json: dracua.core.ViewSnapshot = std.json.decode(json_inspect.result)?
         assert view_json.tree_format == .Some(.Json)
         assert view_json.elements.len() == 5
+        assert view_json.budget.node_budget == 400
+        assert view_json.budget.depth_budget == 32
         assert view_json.budget.time_budget_ms == 500
-        assert view_json.elements[0].bounds.is_some()
+        assert view_json.elements[0].bounds.is_none()
         assert good_inspect.result.len() < json_inspect.result.len()
 
-        // 4c. inspect honors explicit include_bounds=false and custom time_budget_ms
+        // 4c. inspect honors explicit include_bounds=true, custom budgets, and query filtering
         let custom_inspect = dispatch_ipc(
             mut st,
             std.json.encode(IpcRequest {
@@ -158,15 +160,50 @@ test "IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop
                 params: std.json.encode(InspectParams {
                     target: ipc_window()
                     tree_format: .Some(.Json)
-                    include_bounds: .Some(false)
+                    include_bounds: .Some(true)
+                    node_budget: .Some(800)
+                    depth_budget: .Some(48)
                     time_budget_ms: .Some(750)
+                    max_chars: .Some(12_000)
+                    query: .Some("wrap")
                 })
             })
         )
         assert custom_inspect.ok
         let view_custom: dracua.core.ViewSnapshot = std.json.decode(custom_inspect.result)?
+        assert view_custom.budget.node_budget == 800
+        assert view_custom.budget.depth_budget == 48
         assert view_custom.budget.time_budget_ms == 750
-        assert view_custom.elements[0].bounds.is_none()
+        assert view_custom.elements[0].bounds.is_some()
+        assert (view_custom.tree_text ?? "").contains("Wrap")
+        assert !(view_custom.tree_text ?? "").contains("Save")
+
+        // #239 #247 #250: DEFAULT_IPC_READ_TIMEOUT_MS is 65 s, and out-of-range inspect parameters are rejected.
+        assert DEFAULT_IPC_READ_TIMEOUT_MS == 65_000
+        let bad_query = ""
+        for _ in 0..257 { bad_query.push("q") }
+        let bad_inspects: Vec<InspectParams> = [
+            InspectParams { target: ipc_window(), time_budget_ms: .Some(5) }
+            InspectParams { target: ipc_window(), time_budget_ms: .Some(2_500) }
+            InspectParams { target: ipc_window(), node_budget: .Some(0) }
+            InspectParams { target: ipc_window(), node_budget: .Some(2_001) }
+            InspectParams { target: ipc_window(), depth_budget: .Some(0) }
+            InspectParams { target: ipc_window(), depth_budget: .Some(65) }
+            InspectParams { target: ipc_window(), max_chars: .Some(499) }
+            InspectParams { target: ipc_window(), max_chars: .Some(32_001) }
+            InspectParams { target: ipc_window(), query: .Some(bad_query) }
+        ]
+        for bad_p in bad_inspects {
+            let rej = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest {
+                    id: 411, method: "inspect", session_label: .Some("qa")
+                    caller_token: .Some(token.clone())
+                    params: std.json.encode(bad_p)
+                })
+            )
+            assert !rej.ok
+        }
 
         // Re-issue a compact snapshot so step 6 proves compact inspect directly drives act.
         let compact_again = dispatch_ipc(
