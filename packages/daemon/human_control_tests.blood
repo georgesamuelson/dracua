@@ -920,3 +920,178 @@ test "daemon with human_control refuses unauthenticated start, shutdown, and ps 
         std.sys.Fs.remove_tree(base)?
     }
 }
+
+priv fn wrong_human_cap_value() -> str {
+    let out = ""
+    for _ in 0..32 { out.push("fe") }
+    out
+}
+
+test "wrong human token refuses human_start, human_shutdown, and human_ps without state mutation or leak" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let cap = test_human_cap_value()
+        let wrong_cap = wrong_human_cap_value()
+        let expected_hash = std.crypto.sha256(cap)
+        let manifest = dracua.core.CapabilityManifest {
+            label: "private-work"
+            mode: .Background
+            allow_apps: ["com.apple.TextEdit"]
+            background_only: true
+        }
+
+        // 1. Direct dispatch_human_ipc refusal for human_start, human_ps, and human_shutdown.
+        let st = hc_store()
+        let .Ok(seed_sess) = st.create_session(manifest, "seed-tok") else { fail std.NotFound {} }
+        assert st.list_sessions().len() == 1
+
+        let bad_start = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 101
+                human_token: wrong_cap.clone()
+                method: "human_start"
+                params: std.json.encode(StartParams {
+                    manifest: dracua.core.CapabilityManifest { label: "intruder", ..manifest.clone() }
+                })
+            })
+        )
+        assert !bad_start.ok
+        let .Some(env_start) = bad_start.error else { fail std.NotFound {} }
+        assert env_start.code == .UnauthorizedCaller
+        assert st.list_sessions().len() == 1
+
+        let bad_ps = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 102
+                human_token: wrong_cap.clone()
+                method: "human_ps"
+            })
+        )
+        assert !bad_ps.ok
+        let .Some(env_ps) = bad_ps.error else { fail std.NotFound {} }
+        assert env_ps.code == .UnauthorizedCaller
+        let enc_ps = std.json.encode(bad_ps)
+        assert !enc_ps.contains("private-work")
+        assert !enc_ps.contains(seed_sess.session_id)
+
+        let bad_shutdown = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 103
+                human_token: wrong_cap.clone()
+                method: "human_shutdown"
+            })
+        )
+        assert !bad_shutdown.ok
+        let .Some(env_shutdown) = bad_shutdown.error else { fail std.NotFound {} }
+        assert env_shutdown.code == .UnauthorizedCaller
+        assert st.list_sessions().len() == 1
+
+        // 2. Live human control Unix socket refuses wrong token for human_start, human_ps, and
+        //    human_shutdown while keeping the daemon alive and untouched.
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-hc-wrong")
+        let base = "/tmp/dracua-hc-wrong-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let main_sock = "$base/dracua.sock"
+        let human_sock = human_socket_path_for(main_sock)
+
+        let ready_main = false
+        let ready_human = false
+        let wrong_start_refused = false
+        let wrong_ps_refused = false
+        let wrong_shutdown_refused = false
+        let alive_after_wrong_shutdown = false
+        let valid_ps_count: u64 = 99
+        let srv_ok = false
+
+        scope {
+            let server = fork {
+                let live_st = hc_store()
+                try {
+                    serve_unix_socket_with_human_control(
+                        mut live_st,
+                        main_sock.clone(),
+                        IpcServerConfig {},
+                        .Some(HumanControlConfig {
+                            socket_path: human_sock.clone()
+                            token_hash: expected_hash
+                        })
+                    )?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+
+            ready_main = wait_for_daemon_ready(main_sock, 2_000)
+            ready_human = wait_for_human_ready(human_sock, cap, 2_000)
+
+            if ready_main && ready_human {
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest {
+                        id: 201
+                        human_token: wrong_cap.clone()
+                        method: "human_start"
+                        params: std.json.encode(StartParams { manifest: manifest })
+                    }
+                ) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(e) { wrong_start_refused = e.code == .UnauthorizedCaller }
+                    }
+                }
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest { id: 202, human_token: wrong_cap.clone(), method: "human_ps" }
+                ) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(e) { wrong_ps_refused = e.code == .UnauthorizedCaller }
+                    }
+                }
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest { id: 203, human_token: wrong_cap, method: "human_shutdown" }
+                ) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(e) { wrong_shutdown_refused = e.code == .UnauthorizedCaller }
+                    }
+                }
+                if ipc_call(main_sock, IpcRequest { id: 204, method: "ping" }) is .Ok(pr) {
+                    alive_after_wrong_shutdown = pr.ok
+                }
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest { id: 205, human_token: cap.clone(), method: "human_ps" }
+                ) is .Ok(hr) {
+                    if hr.ok {
+                        if (try std.json.decode<Vec<SessionSummary>>(hr.result)) is .Ok(list) {
+                            valid_ps_count = list.len()
+                        }
+                    }
+                }
+                let _ = human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest { id: 206, human_token: cap, method: "human_shutdown" }
+                )
+            }
+            srv_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready_main && ready_human
+        assert wrong_start_refused
+        assert wrong_ps_refused
+        assert wrong_shutdown_refused
+        assert alive_after_wrong_shutdown
+        assert valid_ps_count == 0
+        assert srv_ok
+        std.sys.Fs.remove_tree(base)?
+    }
+}

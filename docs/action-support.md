@@ -108,6 +108,9 @@ live macOS rows are recorded separately in the macOS table above and the Tier 2 
   with `user_interference` if a person presses anything, and never brings the old app back. A see-through
   overlay on top counts as covering the point, and the answer is then `focus_not_confirmed`. Untested in every
   app.
+- **Foreground-requiring accessibility actions:** `AXShowMenu` (alongside `AXRaise`) now requires foreground
+  authorization rather than background Rung 1; both pure policy and the macOS platform layer enforce this
+  gate (live foreground runs remain Untested).
 - **Moving and resizing** goes through accessibility and does not raise the window. A window that does not allow
   it is refused with `unsupported_action`. The result is judged by the window list, not by the app's answer.
   Untested in every app.

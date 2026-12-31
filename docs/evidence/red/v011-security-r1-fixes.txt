@@ -1,0 +1,44 @@
+# Red-first pre-fix failing outputs for Wave 3 PR F Round 1 Fix (#149, #150, #151, #152)
+# Pre-fix HEAD: a61117efd8475885fb1bfd677fc980404afd7490 (base da184a28bb2282668a07423e2dbe6a5f0a9f9b7d)
+
+## 1. B1 (#152): Dracua.app Start session… UI missing when humanControl is active
+◇ Test run started.
+↳ Testing Library Version: 2084
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Suite HumanControlTests started.
+◇ Test popoverExposesEnabledStartSessionButtonWhenHumanControlIsActive() started.
+✘ Test popoverExposesEnabledStartSessionButtonWhenHumanControlIsActive() recorded an issue at HumanControlTests.swift:669:13: Expectation failed: buttons.contains { $0.title == "Start session…" && $0.isEnabled }
+↳ buttons.contains { $0.title == "Start session…" && $0.isEnabled } → <not evaluated>
+✘ Test popoverExposesEnabledStartSessionButtonWhenHumanControlIsActive() failed after 1.053 seconds with 1 issue.
+✘ Suite HumanControlTests failed after 1.057 seconds with 1 issue.
+✘ Test run with 1 test in 1 suite failed after 1.061 seconds with 1 issue.
+Note: Some test targets reported failures:
+  - DracuaAppTests (Swift Testing)
+
+## 2. Follow-up 1 (#151): validate_eval_readonly_expression denylist bypassed by 6 payloads
+query-v2 test scope=reaching
+dracua.core.validate_eval_readonly_expression enforces strict allowlist and blocks all 6 Opus bypass payloads (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.validate_eval_readonly_expression enforces strict allowlist and blocks all 6 Opus bypass payloads (packages/core/browser_cdp_tests.blood:1391)
+
+  rerun: blood test 'dracua.core.validate_eval_readonly_expression enforces strict allowlist and blocks all 6 Opus bypass payloads' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 3. Follow-up 2 (#150): BrowserTargetSummary target_id embeds spawned PID
+query-v2 test scope=reaching
+dracua.daemon.BrowserTargetSummary target_id uses monotonic serial counter and never contains spawned PID (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.BrowserTargetSummary target_id uses monotonic serial counter and never contains spawned PID (packages/daemon/browser_launcher_tests.blood:1505)
+
+  rerun: blood test 'dracua.daemon.BrowserTargetSummary target_id uses monotonic serial counter and never contains spawned PID' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 4. Follow-up 4 (#152): handle_act_live after grant_expires_at_ms falls through to sibling live target
+query-v2 test scope=reaching
+dracua.daemon.handle_act_live refuses Rung 3 after grant_expires_at_ms with zero CDP calls even alongside another live target (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.handle_act_live refuses Rung 3 after grant_expires_at_ms with zero CDP calls even alongside another live target (packages/daemon/browser_live_tests.blood:2144)
+
+  rerun: blood test 'dracua.daemon.handle_act_live refuses Rung 3 after grant_expires_at_ms with zero CDP calls even alongside another live target' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 5. Follow-up 7 (#152): wrong-token refusal test gap in packages/daemon/human_control_tests.blood
+$ rg -n 'wrong.*human_(start|shutdown|ps)|human_(start|shutdown|ps).*wrong' packages/daemon/human_control_tests.blood
+GAP: 0 wrong-token refusal tests naming human_start, human_shutdown, or human_ps

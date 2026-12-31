@@ -883,7 +883,7 @@ test "eval_readonly sets throwOnSideEffect true on Runtime.evaluate" {
     // Pure cdp_eval_readonly over CdpTransport sends throwOnSideEffect:true and refuses exceptionDetails.
     let bus = FakeCdpState { ax_json: "{\"nodes\":[]}", eval_reply: .Some(ex_reply) }
     provide { FakeCdpBus.Memory(bus), CdpTransport.Fake } {
-        let res = cdp_eval_readonly("page-1", "document.querySelector('#delete').click()", ["tok-991"])
+        let res = cdp_eval_readonly("page-1", "document.querySelector('#status').textContent", ["tok-991"])
         assert res.is_err()
         let .Err(err) = res else { fail std.NotFound {} }
         assert err.code == .UnsupportedAction
@@ -893,6 +893,11 @@ test "eval_readonly sets throwOnSideEffect true on Runtime.evaluate" {
         assert calls[0].contains("Runtime.evaluate")
         assert calls[0].contains("\"throwOnSideEffect\":true")
         assert calls[0].contains("\"returnByValue\":true")
+
+        // Mutating method calls like .click() are refused statically before reaching CdpTransport.
+        let blocked_click = cdp_eval_readonly("page-1", "document.querySelector('#delete').click()", ["tok-991"])
+        assert blocked_click.is_err()
+        assert FakeCdpBus.load().calls.len() == 1
     }
 }
 
@@ -1304,7 +1309,7 @@ test "validate_browser_launch enforces allowed_domains on Isolated and ExistingS
 test "validate_eval_readonly_expression blocks cookies, storage, passwords, and obfuscation while allowing benign reads" {
     assert validate_eval_readonly_expression("document.title") == .Ok("document.title")
     assert validate_eval_readonly_expression("document.readyState") == .Ok("document.readyState")
-    assert validate_eval_readonly_expression("1 + 1") == .Ok("1 + 1")
+    assert validate_eval_readonly_expression("document.URL") == .Ok("document.URL")
     assert validate_eval_readonly_expression("document.querySelector('h1').textContent").is_ok()
 
     let blocked: Vec<str> = [
@@ -1337,6 +1342,57 @@ test "validate_eval_readonly_expression blocks cookies, storage, passwords, and 
         "\\u0063ookie"
     ]
     for expr in blocked {
+        assert validate_eval_readonly_expression(expr) == .Err(.UnsupportedAction)
+    }
+}
+
+test "validate_eval_readonly_expression enforces strict allowlist and blocks all 6 Opus bypass payloads" {
+    let allowed: Vec<str> = [
+        "document.title"
+        "document.readyState"
+        "document.URL"
+        "document.visibilityState"
+        "document.hidden"
+        "document.characterSet"
+        "document.contentType"
+        "location.href"
+        "location.origin"
+        "location.protocol"
+        "location.host"
+        "location.hostname"
+        "location.port"
+        "location.pathname"
+        "location.search"
+        "location.hash"
+        "document.location.href"
+        "document.location.pathname"
+        "document.body.innerText"
+        "document.body.textContent"
+        "document.querySelector('h1').textContent"
+        "document.querySelector('h1')?.textContent"
+        "document.querySelector(\"#status\")?.innerText"
+        "document.querySelector('.banner > span')?.ariaLabel"
+        "document.querySelectorAll('li.item').length"
+    ]
+    for expr in allowed {
+        assert validate_eval_readonly_expression(expr) == .Ok(expr.clone())
+    }
+
+    let bypasses: Vec<str> = [
+        "document?.[\"coo\"+\"kie\"]"
+        "(()=>{let d=document;return d[\"coo\"+\"kie\"]})()"
+        "const {cookie}=document;cookie"
+        "document.all[3][\"val\"+\"ue\"]"
+        "document.querySelector('input')?.[\"val\"+\"ue\"]"
+        "[window][0][\"local\"+\"Storage\"]"
+        "document.querySelector('#delete').click()"
+        "1 + 1"
+        "document.querySelector('#p')?.value"
+        "document.querySelector('input')?.defaultValue"
+        "`$${document.title}`"
+        "document.title;document.readyState"
+    ]
+    for expr in bypasses {
         assert validate_eval_readonly_expression(expr) == .Err(.UnsupportedAction)
     }
 }

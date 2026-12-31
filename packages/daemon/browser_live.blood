@@ -1015,7 +1015,7 @@ pub fn handle_browser_act(
             .Err(code) => {
                 let base_env = refused(code, .Policy, ctx.session_label, session_id)
                 let hint = dracua.core.EscalationHint {
-                    reason: "eval_readonly refused an expression accessing cookies, web storage, password/input values, or JS encoding/obfuscation primitives; use dom_snapshot instead."
+                    reason: "eval_readonly allows only strict read-only document, location, and querySelector property reads; use dom_snapshot instead."
                     ..base_env.hint
                 }
                 return .Err(dracua.core.ErrorEnvelope {

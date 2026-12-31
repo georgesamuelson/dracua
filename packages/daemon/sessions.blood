@@ -1216,6 +1216,13 @@ pub fn handle_act_live(
     st.profile_grants.retain { _, g => now < g.expires_at_ms }
 
     let bound_pid = call_window_pids(st, session_id, call).get_cloned(0)
+    if bound_pid is .Some(bpid) {
+        if st.browsers.has_expired_grant_for_pid(session_id, bpid) {
+            return provide { ExpiredGrantBrowserLayer } {
+                handle_act(mut st, session_id, caller_token, call)
+            }
+        }
+    }
     let active_target = st.browsers.find_for_session(session_id, .None, bound_pid)
     if active_target is .Some(bt) {
         if active_browser_handoff_for_target(st, session_id, bt.target_id) is .Some(h) {

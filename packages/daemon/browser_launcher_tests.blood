@@ -1475,3 +1475,61 @@ test "IPC browser_open and browser_list never expose ws_url, profile_dir, job_ro
         assert !list_resp.result.contains("\"pid\"")
     }
 }
+
+test "BrowserTargetSummary target_id uses monotonic serial counter and never contains spawned PID" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = launcher_store()
+        let .Ok(sess) = st.create_session(launcher_manifest("serial-id"), "tok-serial") else {
+            fail std.NotFound {}
+        }
+
+        let open1 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 1
+            method: "browser_open"
+            session_id: .Some(sess.session_id.clone())
+            caller_token: .Some("tok-serial")
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/serial1" })
+        }))
+        assert open1.ok
+        let t1: BrowserTargetSummary = std.json.decode(open1.result)?
+        let live1 = st.browsers.list_for_session(sess.session_id)
+        assert live1.len() == 1
+        let pid1_str = "${live1[0].pid}"
+        assert !open1.result.contains(pid1_str)
+        assert !t1.target_id.contains(pid1_str)
+        assert t1.target_id == "cdp_${sess.session_id}_1"
+
+        let open2 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 2
+            method: "browser_open"
+            session_id: .Some(sess.session_id.clone())
+            caller_token: .Some("tok-serial")
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/serial2" })
+        }))
+        assert open2.ok
+        let t2: BrowserTargetSummary = std.json.decode(open2.result)?
+        let live2 = st.browsers.list_for_session(sess.session_id)
+        assert live2.len() == 2
+        let pid2_str = "${live2[1].pid}"
+        assert !open2.result.contains(pid2_str)
+        assert !t2.target_id.contains(pid2_str)
+        assert t2.target_id == "cdp_${sess.session_id}_2"
+
+        let list_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 3
+            method: "browser_list"
+            session_id: .Some(sess.session_id)
+            caller_token: .Some("tok-serial")
+        }))
+        assert list_resp.ok
+        assert !list_resp.result.contains(pid1_str)
+        assert !list_resp.result.contains(pid2_str)
+    }
+}

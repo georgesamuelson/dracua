@@ -2081,3 +2081,84 @@ test "expired ProfileGrant reaps live browser target and refuses subsequent brow
         assert st.browsers.count() == 0
     }
 }
+
+test "handle_act_live refuses Rung 3 after grant_expires_at_ms with zero CDP calls even alongside another live target" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+        MultiWindowDeskBus.Memory(make_multi_window_desk(61_001, 61_002))
+        MultiDeskWindows, MultiDeskAccessibility, MultiDeskCapture, MultiDeskDisplays, MultiDeskInput
+        DaemonBrowser
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let pdir = "$root/expiring-act"
+        std.sys.Fs.make_dir_all(pdir)?
+
+        let st = live_browser_store()
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = wall_ms()
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..live_browser_manifest("exp-act-live")
+        }
+        let .Ok(sess) = st.create_session(m, "tok-exp-act") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+        let .Ok(gid) = st.grant_persistent_browser_profile(
+            sess.session_id, pdir, ["example.com"], false, 15_000, approval
+        ) else { fail std.NotFound {} }
+
+        // Open one isolated target (pid 61_001) AND one expiring persistent target (pid 61_002).
+        let .Ok(iso_target) = st.open_browser(sess.session_id, "tok-exp-act", BrowserOpenConfig {
+            base_temp_dir: "/tmp/exp-act-iso"
+        }) else { fail std.NotFound {} }
+        let .Ok(_pers_target) = st.open_browser(sess.session_id, "tok-exp-act", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("expiring-act")
+            profile_grant_id: .Some(gid)
+        }) else { fail std.NotFound {} }
+
+        let internal_targets = st.browsers.list_for_session(sess.session_id)
+        assert internal_targets.len() == 2
+        let pers_pid = internal_targets[1].pid
+        assert pers_pid == 61_002
+
+        let pers_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(pers_pid) }
+        let .Ok(pre_view) = handle_inspect(mut st, sess.session_id, "tok-exp-act", pers_sel, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+
+        // Advance clock past the 15s ProfileGrant expiry while pre_view is still valid.
+        std.sys.Clock.TestControl.advance(std.time.millis(16_000))
+
+        let calls_before = LiveBrowserTestBus.load().cdp_calls.len()
+        let act_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep { op: .Click, element_id: .Some(702) }]
+            view_id: .Some(pre_view.view_id)
+        }
+        let res = handle_act_live(mut st, sess.session_id, "tok-exp-act", act_call)
+        let .Ok(ans) = res else { fail std.NotFound {} }
+        assert ans.outcome == .Refused
+        assert ans.refusal_code == .Some(.ProfileGrantRequired)
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before
+
+        // Also verify single-target expiry (after closing iso_target) still refuses via handle_act_live.
+        assert st.close_browser_target(sess.session_id, "tok-exp-act", .Some(iso_target.target_id)).is_ok()
+        let .Ok(pre_view2) = handle_inspect(mut st, sess.session_id, "tok-exp-act", pers_sel, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        let calls_before2 = LiveBrowserTestBus.load().cdp_calls.len()
+        let act_call2 = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep { op: .Click, element_id: .Some(702) }]
+            view_id: .Some(pre_view2.view_id)
+        }
+        let res2 = handle_act_live(mut st, sess.session_id, "tok-exp-act", act_call2)
+        let .Ok(ans2) = res2 else { fail std.NotFound {} }
+        assert ans2.outcome == .Refused
+        assert ans2.refusal_code == .Some(.ProfileGrantRequired)
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before2
+    }
+}

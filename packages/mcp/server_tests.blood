@@ -799,7 +799,7 @@ test "MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionD
             TEST_CALLER
             dracua.daemon.BrowserActParams {
                 action: "eval_readonly"
-                expression: .Some("document.querySelector('#delete').click()")
+                expression: .Some("document.querySelector('#status').textContent")
             }
         )
         assert daemon_res.is_err()
@@ -810,7 +810,7 @@ test "MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionD
         assert env.details.contains("[redacted]")
 
         // 2. MCP browser eval_readonly MUST return isError:true refusal with redacted details.
-        let eval_req = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"eval_readonly\",\"expression\":\"document.querySelector('#delete').click()\"}}}"
+        let eval_req = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"eval_readonly\",\"expression\":\"document.querySelector('#status').textContent\"}}}"
         let .Some(r_eval) = handle_line(cfg, mut st, eval_req) else { fail std.NotFound {} }
         assert r_eval.contains("\"isError\":true")
         assert r_eval.contains("unsupported_action")

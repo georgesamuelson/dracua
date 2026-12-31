@@ -991,92 +991,155 @@ priv fn contains_js_ident_lower(lower: str, ident: str) -> bool {
     false
 }
 
-priv fn strip_ascii_ws(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-            out.push_byte(c)
-        }
-    }
-    (try out.to_str()).unwrap_or("")
+priv const EVAL_EXACT_ALLOWED: [str; 11] = [
+    "document.title"
+    "document.readyState"
+    "document.URL"
+    "document.visibilityState"
+    "document.hidden"
+    "document.characterSet"
+    "document.contentType"
+    "document.body.innerText"
+    "document.body.textContent"
+    "document.body?.innerText"
+    "document.body?.textContent"
+]
+
+priv const EVAL_ALLOWED_LOCATION_PROPS: [str; 9] = [
+    "href"
+    "origin"
+    "protocol"
+    "host"
+    "hostname"
+    "port"
+    "pathname"
+    "search"
+    "hash"
+]
+
+priv const EVAL_ALLOWED_ELEMENT_PROPS: [str; 14] = [
+    "textContent"
+    "innerText"
+    "tagName"
+    "id"
+    "className"
+    "disabled"
+    "checked"
+    "href"
+    "src"
+    "role"
+    "title"
+    "ariaLabel"
+    "childElementCount"
+    "hidden"
+]
+
+priv fn is_safe_eval_selector_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '#' || b == '.' || b == '-' || b == '_' || b == ' ' || b == ',' || b == ':' || b == '>'
 }
 
-priv const EVAL_BLOCKED_SUBSTRINGS: [str; 25] = [
-    "cookie"
-    "localstorage"
-    "sessionstorage"
-    "indexeddb"
-    "caches"
-    "password"
-    "credential"
-    "clipboard"
-    "btoa"
-    "atob"
-    "fromcharcode"
-    "fromcodepoint"
-    "charcodeat"
-    "codepointat"
-    "constructor"
-    "__proto__"
-    "prototype"
-    "reflect"
-    "proxy"
-    "escape"
-    "encodeuri"
-    "decodeuri"
-    "textencoder"
-    "textdecoder"
-    "uint8array"
-]
+priv fn is_safe_eval_selector(sel: str) -> bool {
+    let trimmed = sel.trim()
+    if trimmed.is_empty() || trimmed.len() > 256 { return false }
+    for i in 0..trimmed.len() {
+        if !is_safe_eval_selector_byte(trimmed.byte(i)) { return false }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.contains("password") { return false }
+    true
+}
 
-priv const EVAL_BLOCKED_IDENTS: [str; 6] = [
-    "eval", "function", "value", "defaultvalue", "import", "fetch"
-]
+priv fn parse_quoted_safe_selector_call(rest: str) -> Option<str> {
+    if rest.len() < 4 { return .None }
+    let quote = rest.byte(0)
+    if quote != '\'' && quote != '"' { return .None }
+    let close_q: Option<u64> = .None
+    for i in 1..rest.len() {
+        if rest.byte(i) == quote {
+            close_q = .Some(i)
+            break
+        }
+    }
+    let .Some(q_end) = close_q else { return .None }
+    if q_end + 1 >= rest.len() || rest.byte(q_end + 1) != ')' { return .None }
+    let sel = rest[1..q_end].clone()
+    if !is_safe_eval_selector(sel) { return .None }
+    .Some(rest[q_end + 2..rest.len()].clone())
+}
 
-priv const EVAL_BLOCKED_BRACKET_PREFIXES: [str; 14] = [
-    "window["
-    "document["
-    "globalthis["
-    "self["
-    "this["
-    "top["
-    "parent["
-    "frames["
-    "navigator["
-    "storage["
-    "object["
-    "string["
-    "forms["
-    ")["
-]
-
-/// Fail-closed static validator for `eval_readonly` expressions on isolated browser targets.
-/// Rejects cookie, web storage, password/value access, JS encoding/reflection/obfuscation bypasses,
-/// escape sequences, comments, template literals, and computed bracket access on globals or DOM roots.
+/// Fail-closed strict structural allowlist validator for `eval_readonly` expressions on isolated
+/// browser targets. Rejects `[`, `]`, `{`, `}`, `;`, `=>`, `function`, `+`, backticks, backslashes,
+/// `=`, control characters, and comments, and allows ONLY single safe read-only DOM/location reads.
 pub fn validate_eval_readonly_expression(expression: str) -> Result<str, RefusalCode> {
     let trimmed = expression.trim()
-    if trimmed.is_empty() || trimmed.len() > 4_096 || trimmed.contains("\0") {
+    if trimmed.is_empty() || trimmed.len() > 512 {
         return .Err(.UnsupportedAction)
     }
-    // Reject comments, template literals, and JS escape sequences that can split or disguise tokens.
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err(.UnsupportedAction) }
+        if b == '[' || b == ']' || b == '{' || b == '}' || b == ';' || b == '+'
+            || b == '`' || b == '\\' || b == '=' {
+            return .Err(.UnsupportedAction)
+        }
+    }
     if trimmed.contains("/*") || trimmed.contains("*/") || trimmed.contains("//")
-        || trimmed.contains("`") || trimmed.contains("\\u") || trimmed.contains("\\U")
-        || trimmed.contains("\\x") || trimmed.contains("\\X") {
+        || trimmed.contains("=>") {
         return .Err(.UnsupportedAction)
     }
     let lower = std.text.ascii_lower_str(trimmed)
-    for bad in EVAL_BLOCKED_SUBSTRINGS {
-        if lower.contains(bad) { return .Err(.UnsupportedAction) }
+    if contains_js_ident_lower(lower, "function") {
+        return .Err(.UnsupportedAction)
     }
-    for ident in EVAL_BLOCKED_IDENTS {
-        if contains_js_ident_lower(lower, ident) { return .Err(.UnsupportedAction) }
+
+    for exact in EVAL_EXACT_ALLOWED {
+        if trimmed == exact { return .Ok(trimmed) }
     }
-    let compact = strip_ascii_ws(lower)
-    for prefix in EVAL_BLOCKED_BRACKET_PREFIXES {
-        if compact.contains(prefix) { return .Err(.UnsupportedAction) }
+
+    let loc_prop: Option<str> = if trimmed.starts_with("document.location.") {
+        .Some(trimmed[18..trimmed.len()].clone())
+    } else if trimmed.starts_with("location.") {
+        .Some(trimmed[9..trimmed.len()].clone())
+    } else {
+        .None
     }
-    .Ok(trimmed)
+    if loc_prop is .Some(prop) {
+        for allowed_prop in EVAL_ALLOWED_LOCATION_PROPS {
+            if prop == allowed_prop { return .Ok(trimmed) }
+        }
+        return .Err(.UnsupportedAction)
+    }
+
+    if trimmed.starts_with("document.querySelector(") {
+        let rest = trimmed[23..trimmed.len()].clone()
+        let .Some(after) = parse_quoted_safe_selector_call(rest) else {
+            return .Err(.UnsupportedAction)
+        }
+        let prop: Option<str> = if after.starts_with("?.") {
+            .Some(after[2..after.len()].clone())
+        } else if after.starts_with(".") {
+            .Some(after[1..after.len()].clone())
+        } else {
+            .None
+        }
+        let .Some(p) = prop else { return .Err(.UnsupportedAction) }
+        for allowed_prop in EVAL_ALLOWED_ELEMENT_PROPS {
+            if p == allowed_prop { return .Ok(trimmed) }
+        }
+        return .Err(.UnsupportedAction)
+    }
+
+    if trimmed.starts_with("document.querySelectorAll(") {
+        let rest = trimmed[26..trimmed.len()].clone()
+        let .Some(after) = parse_quoted_safe_selector_call(rest) else {
+            return .Err(.UnsupportedAction)
+        }
+        if after == ".length" { return .Ok(trimmed) }
+        return .Err(.UnsupportedAction)
+    }
+
+    .Err(.UnsupportedAction)
 }
 
 /// Runs a strictly read-only `Runtime.evaluate` (`throwOnSideEffect: true`) over `CdpTransport`,
