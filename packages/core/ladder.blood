@@ -4,7 +4,7 @@ namespace dracua.core
 // outcome. A batch runs the same pipeline once per step and stops at the first step it cannot confirm.
 
 /// How long a readback may wait for the app to settle. The wait ends early once it does.
-pub const SETTLE_TIMEOUT_MS: u64 = 250
+pub const SETTLE_TIMEOUT_MS: u64 = 600
 
 /// Why no rung could be used, and the rung that came closest.
 @derive(Copy, Eq, Show)
@@ -410,6 +410,27 @@ priv fn observe(
     seen.changed = seen.updated + seen.added + seen.removed > 0
     seen.trustworthy = !seen.changed || (proof && (!requires_landed || landed))
     seen
+}
+
+/// Whether a post-action read is too blind to conclude `suspected_noop`.
+/// Routine truncation does NOT poison verification when the target element itself is still visible
+/// in `after.elements`, or when explicit `expect` predicates already resolved to `.Satisfied` or
+/// `.Unsatisfied` on visible elements.
+priv fn is_blind_read(
+    surface: SurfaceKind,
+    after: TreeRead,
+    target: Option<u64>,
+    resolved_expect: bool
+) -> bool {
+    if surface == .CanvasGpu || surface == .Sparse || after.elements.is_empty() {
+        return true
+    }
+    if !after.truncated { return false }
+    if resolved_expect { return false }
+    match target {
+        .Some(tid) => find_element(after, tid).is_none(),
+        .None => true,
+    }
 }
 
 /// Everything one step produced.
@@ -1233,7 +1254,8 @@ priv fn run_step_inner(
             return refuse(code, .Dispatch, rung, surface, label)
         }
         let after = last ?? base_read
-        let blind = surface == .CanvasGpu || surface == .Sparse || after.truncated || after.elements.is_empty()
+        let resolved_expect = last_verdict == .Satisfied || last_verdict == .Unsatisfied
+        let blind = is_blind_read(surface, after, target, resolved_expect)
         if last_verdict == .Unsatisfied && !seen.changed && !blind && seen.trustworthy && samples >= 2 {
             run.outcome = .SuspectedNoop
             run.hint = .Some(noop_hint("The action was sent, no change appeared, and the expected postcondition failed.", label))
@@ -1296,7 +1318,7 @@ priv fn run_step_inner(
         return run
     }
     let after = last ?? base_read
-    let blind = surface == .CanvasGpu || surface == .Sparse || after.truncated || after.elements.is_empty()
+    let blind = is_blind_read(surface, after, target, false)
     if blind || !seen.trustworthy {
         run.evidence.trustworthy = false
         run.hint = .Some(unverified_hint("The window shows too little to tell whether anything happened.", label))

@@ -899,7 +899,7 @@
           "type": "integer",
           "minimum": 2000,
           "maximum": 32000,
-          "default": 8000
+          "default": 24000
         },
         "max_image_edge": {
           "type": "integer",
@@ -1177,7 +1177,7 @@
         "node_budget": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 600
+          "maximum": 2000
         },
         "depth_budget": {
           "type": "integer",
@@ -1186,7 +1186,7 @@
         },
         "time_budget_ms": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 10,
           "maximum": 2000
         },
         "nodes_visited": {
@@ -1877,14 +1877,14 @@
         "node_budget": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 600,
-          "default": 150
+          "maximum": 2000,
+          "default": 400
         },
         "depth_budget": {
           "type": "integer",
           "minimum": 1,
           "maximum": 64,
-          "default": 20
+          "default": 32
         },
         "time_budget_ms": {
           "type": "integer",
@@ -1896,7 +1896,7 @@
           "type": "integer",
           "minimum": 500,
           "maximum": 32000,
-          "default": 8000
+          "default": 24000
         },
         "max_image_edge": {
           "type": "integer",
@@ -2450,13 +2450,36 @@
           "default": "compact"
         },
         "include_bounds": {
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
+        },
+        "node_budget": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "default": 400
+        },
+        "depth_budget": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 32
         },
         "time_budget_ms": {
           "type": "integer",
           "minimum": 10,
           "maximum": 2000,
           "default": 500
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 32000,
+          "default": 24000
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 256
         }
       }
     },

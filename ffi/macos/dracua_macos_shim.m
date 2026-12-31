@@ -30,7 +30,7 @@
 #include <unistd.h>
 #include <xlocale.h>
 
-#define AX_TIMEOUT_SECONDS 0.25f
+#define AX_TIMEOUT_SECONDS 0.75f
 #define TEXT_CAP_BYTES 512
 #define MAX_DISPLAYS 64
 #define SNAPSHOT_SLOTS 64 // losing a slot renews every id, so one must outlast any single step
@@ -809,9 +809,40 @@ static void enable_manual_accessibility_if_needed(AXUIElementRef app, int32_t pi
 }
 
 enum {
-    ATTR_ROLE, ATTR_SUBROLE, ATTR_TITLE, ATTR_DESCRIPTION, ATTR_IDENTIFIER, ATTR_ENABLED, ATTR_FOCUSED,
+    ATTR_ROLE, ATTR_SUBROLE, ATTR_TITLE, ATTR_DESCRIPTION, ATTR_HELP, ATTR_IDENTIFIER, ATTR_ENABLED, ATTR_FOCUSED,
     ATTR_SELECTED, ATTR_POSITION, ATTR_SIZE, ATTR_CHARACTERS, ATTR_PLACEHOLDER, ATTR_CHILDREN
 };
+
+// Pure layout-only AXGroup wrappers add depth and burn node_budget without carrying identity,
+// text, actions, state, or root status. Collapse them so their children attach directly to the
+// wrapper's parent at the same depth.
+static bool should_collapse_layout_group(uint32_t depth, NSString *role, NSString *subrole, NSString *title,
+                                         NSString *description, NSString *help, NSString *placeholder,
+                                         NSString *identifier, NSString *value, NSArray *actions, bool focused,
+                                         bool selected, bool checked, NSArray *children) {
+    if (depth == 0) return false;
+    if (!role || ![role isEqualToString:@"AXGroup"]) return false;
+    if (subrole.length > 0) return false;
+    if (title.length > 0 || description.length > 0 || help.length > 0 || placeholder.length > 0 ||
+        identifier.length > 0 || value.length > 0) {
+        return false;
+    }
+    if (focused || selected || checked) return false;
+    for (id action in actions) {
+        if (as_text(action).length > 0) return false;
+    }
+    return children != nil && children.count > 0;
+}
+
+static void enqueue_collapsed_children(NSMutableArray<NSArray *> *queue, NSMutableSet *seen, NSArray *children,
+                                       int parent, uint32_t depth, bool lazy_children, bool require_ax_type) {
+    for (id child in children) {
+        if (require_ax_type && !is_type(child, AXUIElementGetTypeID())) continue;
+        if (!child || [seen containsObject:child]) continue;
+        [seen addObject:child];
+        [queue addObject:@[ child, @(parent), @(depth), @(lazy_children) ]];
+    }
+}
 
 // One waiting element, stored as [element, parent index, depth, lazy]. A lazy element is a
 // menu item: asking a closed one for children makes the app build the menu, and can hang.
@@ -836,11 +867,11 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
     NSArray *eager_names = @[
         (__bridge NSString *)kAXRoleAttribute, (__bridge NSString *)kAXSubroleAttribute,
         (__bridge NSString *)kAXTitleAttribute, (__bridge NSString *)kAXDescriptionAttribute,
-        (__bridge NSString *)kAXIdentifierAttribute, (__bridge NSString *)kAXEnabledAttribute,
-        (__bridge NSString *)kAXFocusedAttribute, (__bridge NSString *)kAXSelectedAttribute,
-        (__bridge NSString *)kAXPositionAttribute, (__bridge NSString *)kAXSizeAttribute,
-        (__bridge NSString *)kAXNumberOfCharactersAttribute, (__bridge NSString *)kAXPlaceholderValueAttribute,
-        (__bridge NSString *)kAXChildrenAttribute
+        (__bridge NSString *)kAXHelpAttribute, (__bridge NSString *)kAXIdentifierAttribute,
+        (__bridge NSString *)kAXEnabledAttribute, (__bridge NSString *)kAXFocusedAttribute,
+        (__bridge NSString *)kAXSelectedAttribute, (__bridge NSString *)kAXPositionAttribute,
+        (__bridge NSString *)kAXSizeAttribute, (__bridge NSString *)kAXNumberOfCharactersAttribute,
+        (__bridge NSString *)kAXPlaceholderValueAttribute, (__bridge NSString *)kAXChildrenAttribute
     ];
     NSArray *lazy_names = [eager_names subarrayWithRange:NSMakeRange(0, ATTR_CHILDREN)];
 
@@ -865,14 +896,15 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             NSArray *entry = queue[head++];
             id node = entry[0];
             AXUIElementRef element = (__bridge AXUIElementRef)node;
+            int parent = [entry[1] intValue];
             uint32_t depth = [entry[2] unsignedIntValue];
             bool lazy = [entry[3] boolValue];
-            stats->nodes_visited++;
 
             NSArray *v = nil;
             set_timeout(element, deadline);
             AXError error = read_attributes(element, lazy ? lazy_names : eager_names, &v);
             if (error != kAXErrorSuccess) {
+                stats->nodes_visited++;
                 if (depth == 0) return ax_status(error);
                 // An element that vanished mid-walk is normal. Silence is not.
                 if (error == kAXErrorCannotComplete) {
@@ -887,9 +919,47 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             NSString *subrole = as_text(v[ATTR_SUBROLE]);
             bool secure = [subrole isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole] ||
                           [role isEqualToString:(__bridge NSString *)kAXSecureTextFieldSubrole];
-            NSString *title = as_text(v[ATTR_TITLE]), *identifier = as_text(v[ATTR_IDENTIFIER]);
+            NSString *title = as_text(v[ATTR_TITLE]);
+            NSString *description = as_text(v[ATTR_DESCRIPTION]);
+            NSString *help = as_text(v[ATTR_HELP]);
+            NSString *identifier = as_text(v[ATTR_IDENTIFIER]);
+            NSString *placeholder = secure ? nil : as_text(v[ATTR_PLACEHOLDER]);
+
+            bool enabled = false, has_enabled = as_bool(v[ATTR_ENABLED], &enabled);
+            bool focused = false, has_focused = as_bool(v[ATTR_FOCUSED], &focused);
+            bool selected = false, has_selected = as_bool(v[ATTR_SELECTED], &selected);
+
+            NSMutableArray<NSString *> *action_names = nil;
+            if (![role isEqualToString:(__bridge NSString *)kAXStaticTextRole]) {
+                CFArrayRef raw_actions = NULL;
+                set_timeout(element, deadline);
+                AXUIElementCopyActionNames(element, &raw_actions);
+                NSArray *actions = raw_actions ? CFBridgingRelease(raw_actions) : nil;
+                for (id action in actions) {
+                    NSString *name = as_text(action);
+                    if (!name.length) continue;
+                    if (!action_names) action_names = [NSMutableArray array];
+                    [action_names addObject:name];
+                }
+            }
+
+            id children = lazy ? nil : v[ATTR_CHILDREN];
+            if (lazy && selected) {
+                CFTypeRef raw_children = NULL;
+                set_timeout(element, deadline);
+                AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &raw_children);
+                children = raw_children ? CFBridgingRelease(raw_children) : nil;
+            }
+            NSArray *child_array = is_type(children, CFArrayGetTypeID()) ? (NSArray *)children : nil;
+
+            if (should_collapse_layout_group(depth, role, subrole, title, description, help, placeholder, identifier,
+                                             nil, action_names, focused, selected, false, child_array)) {
+                enqueue_collapsed_children(queue, seen, child_array, parent, depth, lazy, true);
+                continue;
+            }
+
+            stats->nodes_visited++;
             NSUInteger index = elements.count;
-            int parent = [entry[1] intValue];
             [elements addObject:node];
 
             put(out, index ? ",{" : "{");
@@ -904,20 +974,21 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             put_text(out, "role", role);
             if (subrole.length) put_text(out, "subrole", subrole);
             if (title.length) put_text(out, "title", title);
-            NSString *text = as_text(v[ATTR_DESCRIPTION]);
-            if (text.length) put_text(out, "description", text);
+            if (description.length) put_text(out, "description", description);
+            if (help.length) put_text(out, "help", help);
             if (identifier.length) put_text(out, "identifier", identifier);
 
-            static const struct { int attribute; const char *key; } flags[] = {
-                {ATTR_ENABLED, "enabled"}, {ATTR_FOCUSED, "focused"}, {ATTR_SELECTED, "selected"},
-            };
-            bool selected = false;
-            for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
-                bool on = false;
-                if (!as_bool(v[(NSUInteger)flags[i].attribute], &on)) continue;
+            if (has_enabled) {
                 put(out, ",");
-                put_bool(out, flags[i].key, on);
-                if (flags[i].attribute == ATTR_SELECTED) selected = on;
+                put_bool(out, "enabled", enabled);
+            }
+            if (has_focused) {
+                put(out, ",");
+                put_bool(out, "focused", focused);
+            }
+            if (has_selected) {
+                put(out, ",");
+                put_bool(out, "selected", selected);
             }
             CGRect frame;
             if (as_rect(v[ATTR_POSITION], v[ATTR_SIZE], &frame)) {
@@ -928,7 +999,6 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             if (secure) {
                 put(out, ",\"value\":\"[redacted]\",\"value_redacted\":true");
             } else {
-                NSString *placeholder = as_text(v[ATTR_PLACEHOLDER]);
                 if (placeholder.length) put_text(out, "placeholder", placeholder);
                 if (role_has_value(role)) {
                     id count = v[ATTR_CHARACTERS];
@@ -946,35 +1016,22 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
                 }
             }
 
-            if (![role isEqualToString:(__bridge NSString *)kAXStaticTextRole]) {
-                CFArrayRef raw_actions = NULL;
-                set_timeout(element, deadline);
-                AXUIElementCopyActionNames(element, &raw_actions);
-                NSArray *actions = raw_actions ? CFBridgingRelease(raw_actions) : nil;
+            if (action_names.count > 0) {
                 bool first = true;
-                for (id action in actions) {
-                    NSString *name = as_text(action);
-                    if (!name.length) continue;
+                for (NSString *name in action_names) {
                     put(out, first ? ",\"actions\":[" : ",");
                     put_string(out, name, TEXT_CAP_BYTES);
                     first = false;
                 }
-                if (!first) put(out, "]");
+                put(out, "]");
             }
             put(out, "}");
 
-            id children = lazy ? nil : v[ATTR_CHILDREN];
-            if (lazy && selected) {
-                CFTypeRef raw_children = NULL;
-                set_timeout(element, deadline);
-                AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &raw_children);
-                children = raw_children ? CFBridgingRelease(raw_children) : nil;
-            }
-            if (!is_type(children, CFArrayGetTypeID())) continue;
+            if (!child_array) continue;
             // Roles are known only after a read, so a menu's items are marked by their parent.
             bool lazy_children = [role isEqualToString:(__bridge NSString *)kAXMenuBarRole] ||
                                  [role isEqualToString:(__bridge NSString *)kAXMenuRole];
-            for (id child in (NSArray *)children) {
+            for (id child in child_array) {
                 if (!is_type(child, AXUIElementGetTypeID()) || [seen containsObject:child]) continue;
                 [seen addObject:child];
                 if (depth >= req->depth_budget) {

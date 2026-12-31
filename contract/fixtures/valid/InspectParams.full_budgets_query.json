@@ -1,0 +1,13 @@
+{
+  "target": {
+    "kind": "window",
+    "app_bundle_id": "com.apple.TextEdit"
+  },
+  "tree_format": "json",
+  "include_bounds": false,
+  "node_budget": 1200,
+  "depth_budget": 48,
+  "time_budget_ms": 1000,
+  "max_chars": 24000,
+  "query": "Save"
+}

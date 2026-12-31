@@ -10,8 +10,8 @@ pub const SOCKET_MODE: u32 = 384
 /// Maximum newline-delimited JSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: u64 = 4_194_304
 
-/// Default per-connection read deadline in milliseconds (10 seconds).
-pub const DEFAULT_IPC_READ_TIMEOUT_MS: u64 = 10_000
+/// Default per-connection read deadline in milliseconds (65 seconds).
+pub const DEFAULT_IPC_READ_TIMEOUT_MS: u64 = 65_000
 
 /// Default per-connection write deadline in milliseconds (5 seconds).
 pub const DEFAULT_IPC_WRITE_TIMEOUT_MS: u64 = 5_000
@@ -141,7 +141,11 @@ pub struct InspectParams {
     pub target: dracua.core.TargetSelector
     @std.Json(omit_empty) pub tree_format: Option<dracua.core.TreeFormat> = .None
     @std.Json(omit_empty) pub include_bounds: Option<bool> = .None
+    @std.Json(omit_empty) pub node_budget: Option<u64> = .None
+    @std.Json(omit_empty) pub depth_budget: Option<u64> = .None
     @std.Json(omit_empty) pub time_budget_ms: Option<u64> = .None
+    @std.Json(omit_empty) pub max_chars: Option<u64> = .None
+    @std.Json(omit_empty) pub query: Option<str> = .None
 }
 
 /// Parameters for the `capture` method.
@@ -614,15 +618,24 @@ pub fn dispatch_ipc_with_policy(
         let .Ok(params) = try std.json.decode<InspectParams>(req.params) else {
             return msg_err(id, "invalid inspect parameters")
         }
+        if dracua.core.validate_snapshot_params(
+            params.node_budget, params.depth_budget, params.time_budget_ms, params.max_chars, params.query
+        ) is .Err(why) {
+            return msg_err(id, why)
+        }
         let sid = match resolve_session_id(st, req) {
             .Ok(found) => found,
             .Err(env) => { return env_err(id, env) }
         }
         let fmt = params.tree_format ?? .Compact
         let options = dracua.core.SnapshotOptions {
-            tree_format: fmt
-            include_bounds: params.include_bounds ?? (fmt == .Json)
+            node_budget: params.node_budget ?? dracua.core.DEFAULT_NODE_BUDGET
+            depth_budget: params.depth_budget ?? dracua.core.DEFAULT_DEPTH_BUDGET
             time_budget_ms: params.time_budget_ms ?? dracua.core.DEFAULT_TIME_BUDGET_MS
+            max_chars: params.max_chars ?? dracua.core.DEFAULT_MAX_CHARS
+            include_bounds: params.include_bounds ?? false
+            tree_format: fmt
+            query: params.query.clone()
         }
         return match handle_inspect(mut st, sid, req.caller_token ?? "", params.target, options) {
             .Ok(view) => ok_resp(id, std.json.encode(view)),

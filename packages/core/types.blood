@@ -166,7 +166,7 @@ pub struct CapabilityManifest {
     pub max_actions_per_minute: u64 = 60
     pub max_steps_per_batch: u64 = 32
     pub max_script_calls: u64 = 100
-    pub max_snapshot_chars: u64 = 8000
+    pub max_snapshot_chars: u64 = 24000
     pub max_image_edge: u64 = 1280
     pub idle_timeout_seconds: u64 = 900
     pub record_trajectory: bool = false

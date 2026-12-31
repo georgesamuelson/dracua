@@ -81,15 +81,19 @@ priv fn evaluate_predicate_scoped(
     let checks_elements = has_element_criteria(pred) || pred.exists.is_some() || pred.gone.is_some()
     if !checks_elements { return .Satisfied }
 
-    let blind = window.surface_kind == .CanvasGpu || window.surface_kind == .Sparse
-        || tree.truncated || tree.elements.is_empty()
+    let surface_blind = window.surface_kind == .CanvasGpu || window.surface_kind == .Sparse
+        || tree.elements.is_empty()
+    let blind = surface_blind || tree.truncated
     let want_absent = pred.gone == .Some(true) || pred.exists == .Some(false)
-    if want_absent && blind { return .Unknown }
+    if want_absent && surface_blind { return .Unknown }
     if (window.surface_kind == .CanvasGpu || window.surface_kind == .Sparse) && tree.elements.is_empty() {
         return .Unknown
     }
 
     let matched = false
+    let scoped_to_target = (!has_element_criteria(pred) || target_only || !has_selector_criteria(pred))
+        && target_id.is_some()
+    let target_visible = if target_id is .Some(tid) { find_by_id(tree.elements, tid).is_some() } else { false }
     if !has_element_criteria(pred) {
         if target_id is .Some(tid) {
             matched = find_by_id(tree.elements, tid).is_some()
@@ -111,10 +115,12 @@ priv fn evaluate_predicate_scoped(
 
     if want_absent {
         if matched { return .Unsatisfied }
+        if scoped_to_target && target_visible { return .Satisfied }
         if blind { return .Unknown }
         return .Satisfied
     }
     if matched { return .Satisfied }
+    if scoped_to_target && target_visible { return .Unsatisfied }
     if tree.truncated { .Unknown } else { .Unsatisfied }
 }
 

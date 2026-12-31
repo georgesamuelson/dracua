@@ -35,6 +35,7 @@ priv struct ShimElement {
     subrole: Option<str> = .None
     title: Option<str> = .None
     description: Option<str> = .None
+    help: Option<str> = .None
     placeholder: Option<str> = .None
     identifier: Option<str> = .None
     enabled: Option<bool> = .None
@@ -298,13 +299,22 @@ pub fn traits_for_bundle_on_host(bundle_id: str, caps: MacEventCaps) -> dracua.c
     }
 }
 
+priv fn cached_bg_event_caps(cache: std.sync.Mutex<Option<MacEventCaps>>) -> MacEventCaps needs { MacShim } {
+    let existing = cache.with { c => c }
+    if existing is .Some(caps) { return caps }
+    let fresh = MacShim.bg_event_caps()
+    cache.with { mut c => c = .Some(fresh) }
+    fresh
+}
+
 priv layer MacWindowsOnShim: dracua.core.Windows needs { MacShim } {
+    let cached_caps: std.sync.Mutex<Option<MacEventCaps>> = std.sync.Mutex.new(.None)
     fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows_shim(WINDOWS_OFFSCREEN)) }
     fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows_shim(0) }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window_shim(window_id) }
     fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
         let .Some(w) = find_window_shim(window_id) else { return untested_traits() }
-        traits_for_bundle_on_host(w.app_bundle_id, MacShim.bg_event_caps())
+        traits_for_bundle_on_host(w.app_bundle_id, cached_bg_event_caps(cached_caps))
     }
     fn frontmost_pid() -> Option<u64> { front_pid_shim() }
     /// Moves and resizes through accessibility, so the window stays where it is in the stack.
@@ -318,10 +328,16 @@ priv layer MacWindowsOnShim: dracua.core.Windows needs { MacShim } {
 }
 
 pub layer MacWindows: dracua.core.Windows needs { Native } {
+    let cached_caps: std.sync.Mutex<Option<MacEventCaps>> = std.sync.Mutex.new(.None)
     fn list_apps() -> Vec<dracua.core.AppInfo> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.list_apps() } }
     fn list_windows() -> Vec<dracua.core.WindowMeta> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.list_windows() } }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.find(window_id) } }
-    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.traits_of(window_id) } }
+    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
+        provide { LiveMacShim } {
+            let .Some(w) = find_window_shim(window_id) else { return untested_traits() }
+            traits_for_bundle_on_host(w.app_bundle_id, cached_bg_event_caps(cached_caps))
+        }
+    }
     fn frontmost_pid() -> Option<u64> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.frontmost_pid() } }
     fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
         provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.set_frame(window_id, frame) }
@@ -400,6 +416,7 @@ priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str, echo
         subrole: e.subrole.clone()
         title: e.title.clone()
         description: e.description.clone()
+        help: e.help.clone()
         placeholder: if redacted { .None } else { e.placeholder.clone() }
         value: e.value.clone()
         value_truncated: e.value_truncated

@@ -176,24 +176,30 @@ test "tools/call honors compact default and json tree_format across computer.sna
         assert compact_view.elements.is_empty()
         assert (compact_view.tree_text ?? "").contains("[2] text_area \"Document\"")
 
-        // 2. computer.snapshot with tree_format=json returns full elements and is strictly larger.
+        // 2. computer.snapshot with tree_format=json returns full elements, defaults include_bounds=false (#250), and uses new defaults.
         let json_req = "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"tree_format\":\"json\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
         let .Some(json_reply) = handle_line(cfg, mut st, json_req) else { fail std.NotFound {} }
         let json_text = std.json.Value.parse(json_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
         let json_view: dracua.core.ViewSnapshot = std.json.decode(json_text)?
         assert json_view.tree_format == .Some(.Json)
         assert json_view.elements.len() == 5
+        assert json_view.budget.node_budget == 400
+        assert json_view.budget.depth_budget == 32
         assert json_view.budget.time_budget_ms == 500
-        assert json_view.elements[0].bounds.is_some()
+        assert json_view.elements[0].bounds.is_none()
         assert compact_text.len() < json_text.len()
 
-        // 2b. computer.snapshot forwards explicit include_bounds and time_budget_ms and validates their types.
-        let custom_req = "{\"jsonrpc\":\"2.0\",\"id\":330,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"tree_format\":\"json\",\"include_bounds\":false,\"time_budget_ms\":800,\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        // 2b. computer.snapshot forwards explicit include_bounds, budgets, and query and validates types and ranges (#247).
+        let custom_req = "{\"jsonrpc\":\"2.0\",\"id\":330,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"tree_format\":\"json\",\"include_bounds\":true,\"node_budget\":800,\"depth_budget\":48,\"time_budget_ms\":800,\"max_chars\":12000,\"query\":\"save\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
         let .Some(custom_reply) = handle_line(cfg, mut st, custom_req) else { fail std.NotFound {} }
         let custom_text = std.json.Value.parse(custom_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
         let custom_view: dracua.core.ViewSnapshot = std.json.decode(custom_text)?
+        assert custom_view.budget.node_budget == 800
+        assert custom_view.budget.depth_budget == 48
         assert custom_view.budget.time_budget_ms == 800
-        assert custom_view.elements[0].bounds.is_none()
+        assert custom_view.elements[0].bounds.is_some()
+        assert (custom_view.tree_text ?? "").contains("Save")
+        assert !(custom_view.tree_text ?? "").contains("Wrap")
 
         let bad_bounds_req = "{\"jsonrpc\":\"2.0\",\"id\":331,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"include_bounds\":\"yes\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
         let .Some(bad_bounds_reply) = handle_line(cfg, mut st, bad_bounds_req) else { fail std.NotFound {} }
@@ -202,6 +208,23 @@ test "tools/call honors compact default and json tree_format across computer.sna
         let bad_budget_req = "{\"jsonrpc\":\"2.0\",\"id\":332,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"time_budget_ms\":\"fast\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
         let .Some(bad_budget_reply) = handle_line(cfg, mut st, bad_budget_req) else { fail std.NotFound {} }
         assert bad_budget_reply.contains("-32602")
+
+        // #247 #250: out-of-range snapshot parameters fail with INVALID_PARAMS.
+        let long_q = ""
+        for _ in 0..257 { long_q.push("x") }
+        let range_bad_reqs: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":333,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"time_budget_ms\":5,\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":334,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"time_budget_ms\":2500,\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":335,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"node_budget\":0,\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":336,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"node_budget\":2001,\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":337,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"depth_budget\":65,\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":338,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"max_chars\":499,\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":339,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"query\":\"$long_q\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        ]
+        for bad_r in range_bad_reqs {
+            let .Some(reply) = handle_line(cfg, mut st, bad_r) else { fail std.NotFound {} }
+            assert reply.contains("-32602")
+        }
 
         // 3. Invalid tree_format returns JSON-RPC INVALID_PARAMS.
         let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"tree_format\":\"xml\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
