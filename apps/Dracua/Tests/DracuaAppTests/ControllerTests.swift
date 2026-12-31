@@ -97,12 +97,13 @@ private func summary(_ id: String, state: String = "active") -> SessionSummary {
 
     @Test func onlyAFreshHumanClickInThePanelApproves() async {
         let approvals = controller("a")
-        var fromProgram = human, old = human, elsewhere = human, noEvent = human
+        var fromProgram = human, old = human, elsewhere = human, noEvent = human, offButton = human
         fromProgram.sourceProcess = 42
         old.ageSeconds = 2
         elsewhere.inApprovalPanel = false
         noEvent.isMouseOrKeyboard = false
-        for origin in [fromProgram, old, elsewhere, noEvent] { await approvals.decide("a", .approveOnce, origin: origin) }
+        offButton.inApprovalButton = false
+        for origin in [fromProgram, old, elsewhere, noEvent, offButton] { await approvals.decide("a", .approveOnce, origin: origin) }
         #expect(approvals.pending.count == 1)
         #expect(await channel.sent.items.isEmpty)
     }

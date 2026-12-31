@@ -196,9 +196,10 @@ import AppKit
         }
         copyButton.isEnabled = false
 
+        weak var approveButtonRef: NSButton?
         let approveButton = ActionButton("Approve once") { [weak self] in
             guard let self else { return }
-            let origin = ClickOrigin.current(in: self.profilePanel)
+            let origin = ClickOrigin.current(in: self.profilePanel, button: approveButtonRef)
             let name = profileField.stringValue
             let domains = domainsField.stringValue
             let allowVisible = visibleCheckbox.state == .on
@@ -220,6 +221,7 @@ import AppKit
                 }
             }
         }
+        approveButtonRef = approveButton
         let closeButton = ActionButton("Close") { [weak self] in self?.profilePanel?.close() }
 
         let content = column([

@@ -81,6 +81,68 @@ pub layer LauncherCdpTransport(
     }
 }
 
+/// Checks the live tab's current URL against `target.allowed_domains` by querying
+/// `BrowserLauncher.cdp_list_targets`. No-op when `target.allowed_domains` is empty.
+/// Fails closed if target listing fails, an explicit `tab_id` is missing, or the live tab URL
+/// moved off-list (for example, via redirect, link click, or attaching to an off-list `tab_id`).
+pub fn verify_live_tab_allowed_domains(
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    timeout_ms: u64
+) -> Result<(), dracua.core.RefusalCode> needs { BrowserLauncher } {
+    if target.allowed_domains.is_empty() { return .Ok(()) }
+    let pages = BrowserLauncher.cdp_list_targets(target.ws_url, timeout_ms)?
+    let picked: Option<CdpPageTarget> = .None
+    if tab_id is .Some(want) {
+        for p in pages {
+            if p.id == want && p.ws_url.is_some() {
+                picked = .Some(p.clone())
+                break
+            }
+        }
+        if picked.is_none() { return .Err(.BrowserEndpointMismatch) }
+    } else {
+        for p in pages {
+            if p.ws_url.is_some() {
+                picked = .Some(p.clone())
+                break
+            }
+        }
+    }
+    let .Some(page) = picked else { return .Err(.BrowserCdpUnavailable) }
+    if !dracua.core.url_matches_allowed_domains(page.url, target.allowed_domains) {
+        return .Err(.ProfileGrantRequired)
+    }
+    .Ok(())
+}
+
+priv fn ensure_live_tab_allowed_domains(
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    session_label: str,
+    session_id: str
+) -> Result<(), dracua.core.ErrorEnvelope> needs { BrowserLauncher } {
+    match verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS) {
+        .Ok(()) => .Ok(()),
+        .Err(code) => {
+            if code == .ProfileGrantRequired {
+                let base_env = refused(.ProfileGrantRequired, .Policy, session_label, session_id)
+                let hint = dracua.core.EscalationHint {
+                    reason: "Active tab URL is outside the browser target's allowed_domains allowlist."
+                    ..base_env.hint
+                }
+                return .Err(dracua.core.ErrorEnvelope {
+                    message: "Active tab URL host is not in allowed_domains."
+                    hint: hint
+                    ..base_env
+                })
+            }
+            let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
+            .Err(refused(code, stage, session_label, session_id))
+        }
+    }
+}
+
 priv struct LiveBrowserDomCache {
     populated: bool = false
     ids: Vec<u64> = []
@@ -103,6 +165,7 @@ pub layer LiveCdpBrowser(
         budget: dracua.core.SnapshotBudget
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
         let .Some(bt) = target else { return .Err(.BrowserCdpUnavailable) }
+        verify_live_tab_allowed_domains(bt, preferred_tab_id, timeout_ms)?
         let tree = provide { LauncherCdpTransport(bt.ws_url, preferred_tab_id, timeout_ms) } {
             provide { dracua.core.CdpBrowserLayer(bt.target_id.clone(), secrets.clone()) } {
                 dracua.core.Browser.read_page(window_id, budget)
@@ -127,6 +190,11 @@ pub layer LiveCdpBrowser(
         let .Some(bt) = target else {
             return dracua.core.Dispatch {
                 route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(.BrowserCdpUnavailable)
+            }
+        }
+        if verify_live_tab_allowed_domains(bt, preferred_tab_id, timeout_ms) is .Err(code) {
+            return dracua.core.Dispatch {
+                route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(code)
             }
         }
         if element_id is .Some(bid) {
@@ -739,6 +807,9 @@ pub fn handle_browser_navigate(
                 ..base_env
             })
         }
+        if params.tab_id.is_some() {
+            ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
+        }
     }
     let cmd = dracua.core.cdp_page_navigate(1, url)
     let reply_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
@@ -782,6 +853,7 @@ pub fn handle_browser_snapshot(
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
     }
+    ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
     let base_budget = dracua.core.SnapshotOptions {}.budget()
     let depth = match params.depth {
         .Some(d) => std.num.clamp(d, 1, 64),
@@ -887,6 +959,7 @@ pub fn handle_browser_act(
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
     }
+    ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
 
     if params.action == "eval_readonly" {
         let .Some(expr) = params.expression else {

@@ -43,31 +43,99 @@ public struct NoApprovalChannel: ApprovalChannel {
 }
 
 /// Where a click came from. An agent that can click must not be able to approve itself, so approval needs a
-/// fresh hardware event in the approval panel. A click made by a program carries its process id, and an
-/// accessibility press has no fresh event at all.
+/// fresh hardware left-mouse click directly inside the specific approval or confirm button's bounds. A click
+/// made by a program carries its process id, an accessibility press has no fresh hardware mouse event, and
+/// a keystroke or click elsewhere in the panel never satisfies button hit-testing.
 public struct ClickOrigin: Equatable, Sendable {
     public var isMouseOrKeyboard: Bool
     public var sourceProcess: Int64
     public var ageSeconds: Double
     public var inApprovalPanel: Bool
+    public var inApprovalButton: Bool
 
-    public init(isMouseOrKeyboard: Bool, sourceProcess: Int64, ageSeconds: Double, inApprovalPanel: Bool) {
+    public init(
+        isMouseOrKeyboard: Bool,
+        sourceProcess: Int64,
+        ageSeconds: Double,
+        inApprovalPanel: Bool,
+        inApprovalButton: Bool = true
+    ) {
         self.isMouseOrKeyboard = isMouseOrKeyboard
         self.sourceProcess = sourceProcess
         self.ageSeconds = ageSeconds
         self.inApprovalPanel = inApprovalPanel
+        self.inApprovalButton = inApprovalButton
     }
 
-    public var isHuman: Bool { isMouseOrKeyboard && sourceProcess == 0 && (0...1).contains(ageSeconds) && inApprovalPanel }
+    public var isHuman: Bool {
+        isMouseOrKeyboard
+            && sourceProcess == 0
+            && (0...1).contains(ageSeconds)
+            && inApprovalPanel
+            && inApprovalButton
+    }
 
-    @MainActor static func current(in window: NSWindow?) -> ClickOrigin {
-        let none = ClickOrigin(isMouseOrKeyboard: false, sourceProcess: -1, ageSeconds: .infinity, inApprovalPanel: false)
-        guard let window, let event = NSApp.currentEvent, let raw = event.cgEvent else { return none }
+    /// Evaluates a concrete `NSEvent` against the owning window and target approval/confirm `NSButton`.
+    /// Accepts ONLY a fresh hardware left-mouse click (`.leftMouseUp` or `.leftMouseDown`, never keystrokes)
+    /// whose window coordinates convert into `button.bounds`.
+    @MainActor public static func evaluate(
+        event: NSEvent?,
+        in window: NSWindow?,
+        button: NSButton?,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> ClickOrigin {
+        let none = ClickOrigin(
+            isMouseOrKeyboard: false,
+            sourceProcess: -1,
+            ageSeconds: .infinity,
+            inApprovalPanel: false,
+            inApprovalButton: false
+        )
+        guard let window, let event, let raw = event.cgEvent else { return none }
+        let isMouseClick = [.leftMouseUp, .leftMouseDown].contains(event.type)
+        let inWindow = event.window === window
+        let inButton: Bool
+        if let button {
+            if isMouseClick && inWindow && button.window === window && !button.isHiddenOrHasHiddenAncestor && button.isEnabled {
+                let localPoint = button.convert(event.locationInWindow, from: nil)
+                inButton = button.bounds.contains(localPoint)
+            } else {
+                inButton = false
+            }
+        } else {
+            inButton = isMouseClick && inWindow && hitConfirmButton(in: window, at: event.locationInWindow)
+        }
         return ClickOrigin(
-            isMouseOrKeyboard: [.leftMouseUp, .leftMouseDown, .keyDown, .keyUp].contains(event.type),
+            isMouseOrKeyboard: isMouseClick,
             sourceProcess: raw.getIntegerValueField(.eventSourceUnixProcessID),
-            ageSeconds: ProcessInfo.processInfo.systemUptime - event.timestamp,
-            inApprovalPanel: event.window === window)
+            ageSeconds: nowUptime - event.timestamp,
+            inApprovalPanel: inWindow,
+            inApprovalButton: inButton
+        )
+    }
+
+    @MainActor static func current(in window: NSWindow?, button: NSButton? = nil) -> ClickOrigin {
+        evaluate(event: NSApp.currentEvent, in: window, button: button)
+    }
+
+    @MainActor private static func hitConfirmButton(in window: NSWindow, at windowPoint: NSPoint) -> Bool {
+        guard let root = window.contentView else { return false }
+        return containsHitConfirmButton(in: root, windowPoint: windowPoint)
+    }
+
+    @MainActor private static func containsHitConfirmButton(in view: NSView, windowPoint: NSPoint) -> Bool {
+        if let btn = view as? NSButton,
+           btn.title == "Confirm & allow resume",
+           !btn.isHiddenOrHasHiddenAncestor,
+           btn.isEnabled
+        {
+            let localPoint = btn.convert(windowPoint, from: nil)
+            if btn.bounds.contains(localPoint) { return true }
+        }
+        for subview in view.subviews {
+            if containsHitConfirmButton(in: subview, windowPoint: windowPoint) { return true }
+        }
+        return false
     }
 }
 
@@ -167,18 +235,21 @@ public struct ClickOrigin: Equatable, Sendable {
         guard let ticket = pending.first else { return }
         let id = ticket.request.id
         let clockLine = textLine("")
-        let buttons = ApprovalChoice.allCases.map { choice in
-            ActionButton(choice.rawValue) { [weak self] in
+        let buttons = ApprovalChoice.allCases.map { choice -> NSButton in
+            weak var buttonRef: NSButton?
+            let button = ActionButton(choice.rawValue) { [weak self] in
                 guard let self else { return }
                 // After a failed answer, either button moves on to the next request.
                 if case .failed? = self.tickets.first(where: { $0.request.id == id })?.state { return self.present() }
-                let origin = ClickOrigin.current(in: self.panel)
+                let origin = ClickOrigin.current(in: self.panel, button: buttonRef)
                 Task {
                     await self.decide(id, choice, origin: origin)
                     if case .failed(let why)? = self.tickets.first(where: { $0.request.id == id })?.state { clockLine.stringValue = why }
                     else if self.tickets.first(where: { $0.request.id == id })?.state != .pending { self.present() }
                 }
             }
+            buttonRef = button
+            return button
         }
         let content = column([textLine("Dracua needs your answer", bold: true)] + Self.lines(for: ticket.request).map { textLine($0) } + [clockLine, row(buttons)])
         let made = Self.panelStyle.makePanel(title: "Approval", content: content)

@@ -14,6 +14,7 @@ priv struct LiveBrowserTestState {
     selected: bool = false
     box_queries: u64 = 0
     cdp_calls: Vec<str> = []
+    custom_tabs: Vec<CdpPageTarget> = []
 }
 
 priv shareable service LiveBrowserTestBus {
@@ -171,6 +172,10 @@ priv layer LiveTestBrowserLauncher: BrowserLauncher needs { LiveBrowserTestBus, 
         _ws_url: str,
         _timeout_ms: u64
     ) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        let st = LiveBrowserTestBus.load()
+        if !st.custom_tabs.is_empty() {
+            return .Ok(st.custom_tabs.clone())
+        }
         .Ok([CdpPageTarget {
             id: "tab-live"
             kind: "page"
@@ -458,7 +463,7 @@ test "SessionStore refuses cross-mode ProfileGrant downgrade between Persistent 
 
         // 2. Mint an ExistingSignedIn grant and try to upgrade/use it with Persistent mode.
         let .Ok(existing_gid) = st.grant_browser_profile(
-            sess.session_id, persistent_dir, 60_000, approval
+            sess.session_id, persistent_dir, false, 60_000, approval
         ) else { fail std.NotFound {} }
         let upgrade = st.open_browser(sess.session_id, "tok-cm", BrowserOpenConfig {
             profile_mode: .Persistent
@@ -540,7 +545,7 @@ test "SessionStore and handle_browser_navigate honor caller-supplied allowed_dom
         let .Ok(s_signed) = st.create_session(signed_m, "tok-signed-dom") else { fail std.NotFound {} }
         let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
         let .Ok(signed_gid) = st.grant_browser_profile(
-            s_signed.session_id, signed_dir, 60_000, approval
+            s_signed.session_id, signed_dir, false, 60_000, approval
         ) else { fail std.NotFound {} }
 
         let bad_signed_open = st.open_browser(s_signed.session_id, "tok-signed-dom", BrowserOpenConfig {
@@ -1367,5 +1372,137 @@ test "browser handoff redacts secrets in tab_id and late-registered secrets acro
         let resumed_json = std.json.encode(resumed)
         assert !resumed_json.contains(initial_secret)
         assert !resumed_json.contains(late_secret)
+    }
+}
+
+test "allowed_domains fails closed on live tab redirects, link clicks, and off-list tab_id attachment across all browser operations" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {
+            custom_tabs: [
+                CdpPageTarget {
+                    id: "tab-allowed"
+                    kind: "page"
+                    title: "Allowed Home"
+                    url: "https://example.com/home"
+                    ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-allowed")
+                }
+                CdpPageTarget {
+                    id: "tab-offlist"
+                    kind: "page"
+                    title: "Off-list Bank"
+                    url: "https://evil.com/account"
+                    ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-offlist")
+                }
+            ]
+        })
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let profile_dir = "$root/work-redirect"
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = wall_ms()
+
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..live_browser_manifest("dom-redirect")
+        }
+        let .Ok(sess) = st.create_session(m, "tok-redir") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+        let .Ok(gid) = st.grant_persistent_browser_profile(
+            sess.session_id, profile_dir, ["example.com"], false, 60_000, approval
+        ) else { fail std.NotFound {} }
+
+        let .Ok(target) = st.open_browser(sess.session_id, "tok-redir", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work-redirect")
+            profile_grant_id: .Some(gid)
+        }) else { fail std.NotFound {} }
+
+        // 1. On allowlisted tab, dom_snapshot and click succeed.
+        assert handle_browser_snapshot(
+            mut st, sess.session_id, "tok-redir"
+            BrowserSnapshotParams { target_id: .Some(target.target_id.clone()), tab_id: .Some("tab-allowed") }
+        ).is_ok()
+
+        // 2. Attaching via tab_id to an off-list tab MUST fail closed with ProfileGrantRequired and zero CDP calls.
+        let calls_before_tab = LiveBrowserTestBus.load().cdp_calls.len()
+        let off_snap = handle_browser_snapshot(
+            mut st, sess.session_id, "tok-redir"
+            BrowserSnapshotParams { target_id: .Some(target.target_id.clone()), tab_id: .Some("tab-offlist") }
+        )
+        assert off_snap.is_err()
+        let .Err(e_off_snap) = off_snap else { fail std.NotFound {} }
+        assert e_off_snap.code == .ProfileGrantRequired
+
+        let off_nav = handle_browser_navigate(
+            mut st, sess.session_id, "tok-redir"
+            BrowserNavigateParams {
+                target_id: .Some(target.target_id.clone())
+                tab_id: .Some("tab-offlist")
+                url: "https://example.com/hijack"
+            }
+        )
+        assert off_nav.is_err()
+        let .Err(e_off_nav) = off_nav else { fail std.NotFound {} }
+        assert e_off_nav.code == .ProfileGrantRequired
+
+        let off_acts: Vec<BrowserActParams> = [
+            BrowserActParams { target_id: .Some(target.target_id.clone()), tab_id: .Some("tab-offlist"), action: "click", selector: .Some("#go") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), tab_id: .Some("tab-offlist"), action: "type", selector: .Some("#name"), text: .Some("Ada") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), tab_id: .Some("tab-offlist"), action: "select", selector: .Some("#choice") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), tab_id: .Some("tab-offlist"), action: "pointer", selector: .Some("#tip") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), tab_id: .Some("tab-offlist"), action: "eval_readonly", expression: .Some("document.title") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), tab_id: .Some("tab-offlist"), action: "screenshot" }
+        ]
+        for act in off_acts {
+            let res = handle_browser_act(mut st, sess.session_id, "tok-redir", act)
+            assert res.is_err()
+            let .Err(env) = res else { fail std.NotFound {} }
+            assert env.code == .ProfileGrantRequired
+        }
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before_tab
+
+        // 3. Simulate a server redirect or link click moving the active default tab off-list.
+        let bus = LiveBrowserTestBus.load()
+        bus.custom_tabs = [
+            CdpPageTarget {
+                id: "tab-allowed"
+                kind: "page"
+                title: "Redirected Away"
+                url: "https://evil.com/phish-after-redirect"
+                ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-allowed")
+            }
+        ]
+        LiveBrowserTestBus.store(bus)
+
+        let calls_before_redir = LiveBrowserTestBus.load().cdp_calls.len()
+        let redir_snap = handle_browser_snapshot(
+            mut st, sess.session_id, "tok-redir"
+            BrowserSnapshotParams { target_id: .Some(target.target_id.clone()) }
+        )
+        assert redir_snap.is_err()
+        let .Err(e_redir_snap) = redir_snap else { fail std.NotFound {} }
+        assert e_redir_snap.code == .ProfileGrantRequired
+
+        let redir_acts: Vec<BrowserActParams> = [
+            BrowserActParams { target_id: .Some(target.target_id.clone()), action: "click", selector: .Some("#go") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), action: "type", selector: .Some("#name"), text: .Some("Ada") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), action: "select", selector: .Some("#choice") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), action: "pointer", selector: .Some("#tip") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), action: "eval_readonly", expression: .Some("document.cookie") }
+            BrowserActParams { target_id: .Some(target.target_id.clone()), action: "screenshot" }
+        ]
+        for act in redir_acts {
+            let res = handle_browser_act(mut st, sess.session_id, "tok-redir", act)
+            assert res.is_err()
+            let .Err(env) = res else { fail std.NotFound {} }
+            assert env.code == .ProfileGrantRequired
+        }
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before_redir
     }
 }

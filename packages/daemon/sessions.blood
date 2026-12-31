@@ -335,12 +335,14 @@ pub fn SessionStore.grant_destructive_once(
 }
 
 /// Mints a daemon-side, expiring grant for opening one existing signed-in browser profile directory
-/// in an active session. Only the human-facing side of the daemon calls this with a `HumanApproval`
-/// receipt; agents and RPC callers never reach it.
+/// in an active session, with explicit `allow_visible` control for visible Chrome windows. Only the
+/// human-facing side of the daemon calls this with a `HumanApproval` receipt; agents and RPC callers
+/// never reach it.
 pub fn SessionStore.grant_browser_profile(
     mut st: SessionStore,
     session_id: str,
     profile_dir: str,
+    allow_visible: bool,
     ttl_ms: u64,
     approval: HumanApproval
 ) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Clock } {
@@ -378,6 +380,7 @@ pub fn SessionStore.grant_browser_profile(
         session_id: session_id.clone()
         expires_at_ms: expires
         human_approved: true
+        allow_visible: allow_visible
     })
     .Ok(grant_id)
 }
@@ -775,6 +778,23 @@ pub fn SessionStore.open_browser(
             }
         }
     }
+    if cfg.profile_mode == .Persistent {
+        if resolve_persistent_profile_dir(cfg, st.browsers.persistent_profiles_root()) is .Ok(pdir) {
+            if st.browsers.find_for_session_by_profile_dir(session_id, pdir) is .Some(existing) {
+                if handoff_pause_refusal(st, session_id, label, existing.target_id) is .Some(env) {
+                    return .Err(env)
+                }
+            }
+        }
+    } else if cfg.profile_mode == .ExistingSignedIn {
+        if cfg.user_data_dir is .Some(raw_dir) {
+            if st.browsers.find_for_session_by_profile_dir(session_id, raw_dir) is .Some(existing) {
+                if handoff_pause_refusal(st, session_id, label, existing.target_id) is .Some(env) {
+                    return .Err(env)
+                }
+            }
+        }
+    }
     match st.browsers.open_for_session(manifest, session_id, cfg, grant, now) {
         .Ok(target) => .Ok(target),
         .Err(code) => .Err(refused(code, .Policy, label, session_id)),
@@ -1122,10 +1142,8 @@ pub fn handle_act_live(
             .Some(ctx) => ctx.secrets.clone(),
             .None => [],
         }
-        return provide { LauncherCdpTransport(bt.ws_url, .None, DEFAULT_CDP_TIMEOUT_MS) } {
-            provide { dracua.core.CdpBrowserLayer(bt.target_id.clone(), secrets) } {
-                handle_act(mut st, session_id, caller_token, call)
-            }
+        return provide { LiveCdpBrowser(.Some(bt), .None, DEFAULT_CDP_TIMEOUT_MS, secrets) } {
+            handle_act(mut st, session_id, caller_token, call)
         }
     }
     handle_act(mut st, session_id, caller_token, call)

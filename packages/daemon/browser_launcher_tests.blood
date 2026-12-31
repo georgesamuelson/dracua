@@ -647,13 +647,13 @@ test "SessionStore.grant_browser_profile mints daemon-side ProfileGrant bound to
         let .Some(future_approval) = HumanApproval.record(.SystemDialog, "george", now + 60_000) else {
             fail std.NotFound {}
         }
-        assert st.grant_browser_profile(s_c.session.session_id, "/Users/me/ChromeSignedIn", 30_000, approval)
+        assert st.grant_browser_profile(s_c.session.session_id, "/Users/me/ChromeSignedIn", false, 30_000, approval)
             == .Err(.ProfileGrantRequired)
-        assert st.grant_browser_profile(sid_a, "/Users/me/ChromeSignedIn", 30_000, future_approval)
+        assert st.grant_browser_profile(sid_a, "/Users/me/ChromeSignedIn", false, 30_000, future_approval)
             == .Err(.ProfileGrantRequired)
 
         // Daemon mints a server-side ProfileGrant bound to session A, /Users/me/ChromeSignedIn, and 30s TTL.
-        let .Ok(grant_id) = st.grant_browser_profile(sid_a, "/Users/me/ChromeSignedIn", 30_000, approval) else {
+        let .Ok(grant_id) = st.grant_browser_profile(sid_a, "/Users/me/ChromeSignedIn", false, 30_000, approval) else {
             fail std.NotFound {}
         }
 
@@ -937,7 +937,7 @@ test "SessionStore.profile_grants are revoked on session close, idle expiry, and
         // 1. Revocation on session close.
         let .Ok(s_close) = st.create_session(granted_m, "tok-close") else { fail std.NotFound {} }
         let .Ok(gid_close) = st.grant_browser_profile(
-            s_close.session_id, "/Users/me/ChromeSignedIn", 120_000, approval
+            s_close.session_id, "/Users/me/ChromeSignedIn", false, 120_000, approval
         ) else { fail std.NotFound {} }
         assert st.live_profile_grants() == 1
         assert st.end_session_and_reap(s_close.session_id, "tok-close").is_ok()
@@ -953,7 +953,7 @@ test "SessionStore.profile_grants are revoked on session close, idle expiry, and
             dracua.core.CapabilityManifest { label: "rev-idle", ..granted_m.clone() }, "tok-idle"
         ) else { fail std.NotFound {} }
         let .Ok(gid_idle) = st.grant_browser_profile(
-            s_idle.session_id, "/Users/me/ChromeSignedIn", 120_000, approval
+            s_idle.session_id, "/Users/me/ChromeSignedIn", false, 120_000, approval
         ) else { fail std.NotFound {} }
         assert st.live_profile_grants() == 1
         std.sys.Clock.TestControl.advance(std.time.seconds(61))
@@ -977,7 +977,7 @@ test "SessionStore.profile_grants are revoked on session close, idle expiry, and
             "tok-panic"
         ) else { fail std.NotFound {} }
         let .Ok(gid_panic) = st.grant_browser_profile(
-            s_panic.session_id, "/Users/me/ChromeSignedIn", 120_000, approval2
+            s_panic.session_id, "/Users/me/ChromeSignedIn", false, 120_000, approval2
         ) else { fail std.NotFound {} }
         assert st.live_profile_grants() == 1
         let _ = st.panic_stop_and_reap()
@@ -1203,5 +1203,219 @@ test "LiveBrowserLauncher.launch clears stale DevToolsActivePort before spawning
         assert !stale_still_exists
         assert spawned.ws_url == "ws://127.0.0.1:45678/devtools/browser/fresh"
         assert spawned.ws_url != "ws://127.0.0.1:11111/devtools/browser/stale"
+    }
+}
+
+test "concurrent open of an already-open persistent profile is refused before deleting DevToolsActivePort or launching Chrome, including during active handoff" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = launcher_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let persistent_dir = "$root/work-lock"
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = wall_ms()
+
+        let m_a = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 300_000)
+            ..launcher_manifest("pers-a")
+        }
+        let m_b = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 300_000)
+            ..launcher_manifest("pers-b")
+        }
+        let .Ok(sa) = st.create_session(m_a, "tok-a") else { fail std.NotFound {} }
+        let .Ok(sb) = st.create_session(m_b, "tok-b") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+        let .Ok(gid_a) = st.grant_persistent_browser_profile(
+            sa.session_id, persistent_dir, ["example.com"], false, 120_000, approval
+        ) else { fail std.NotFound {} }
+        let .Ok(gid_b) = st.grant_persistent_browser_profile(
+            sb.session_id, persistent_dir, ["example.com"], false, 120_000, approval
+        ) else { fail std.NotFound {} }
+
+        // 1. First open succeeds and Chrome writes its live DevToolsActivePort file.
+        let .Ok(first) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work-lock")
+            profile_grant_id: .Some(gid_a.clone())
+        }) else { fail std.NotFound {} }
+        let port_file = "$persistent_dir/DevToolsActivePort"
+        let live_port_body = "51234\n/devtools/browser/live-instance\n"
+        std.sys.write_text(port_file, live_port_body)?
+        assert FakeLauncherBus.load().launches.len() == 1
+
+        // 2. Concurrent second open in the same session MUST be refused BEFORE deleting DevToolsActivePort or launching Chrome.
+        let second_same = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work-lock")
+            profile_grant_id: .Some(gid_a.clone())
+        })
+        assert second_same.is_err()
+        let .Err(e_same) = second_same else { fail std.NotFound {} }
+        assert e_same.code == .BrowserEndpointMismatch
+        let port_after_same: Option<str> = try std.sys.Fs.read_text(port_file)
+        assert port_after_same == .Some(live_port_body.clone())
+        assert FakeLauncherBus.load().launches.len() == 1
+
+        // 3. Concurrent second open in another session MUST also be refused BEFORE deleting DevToolsActivePort or launching Chrome.
+        let second_other = st.open_browser(sb.session_id, "tok-b", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work-lock")
+            profile_grant_id: .Some(gid_b.clone())
+        })
+        assert second_other.is_err()
+        let .Err(e_other) = second_other else { fail std.NotFound {} }
+        assert e_other.code == .BrowserEndpointMismatch
+        let port_after_other: Option<str> = try std.sys.Fs.read_text(port_file)
+        assert port_after_other == .Some(live_port_body.clone())
+        assert FakeLauncherBus.load().launches.len() == 1
+
+        // 4. Pause the open persistent target in an active browser handoff; reopening MUST still be refused without touching DevToolsActivePort.
+        let .Ok(ho) = handle_browser_handoff(
+            mut st, sa.session_id, "tok-a"
+            BrowserHandoffParams {
+                target_id: .Some(first.target_id.clone())
+                reason: .Login
+                message: .Some("Sign in manually.")
+            }
+        ) else { fail std.NotFound {} }
+        assert ho.handoff.status == .WaitingForHuman
+
+        let reopen_paused_same = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work-lock")
+            profile_grant_id: .Some(gid_a.clone())
+        })
+        assert reopen_paused_same.is_err()
+        let port_after_ho1: Option<str> = try std.sys.Fs.read_text(port_file)
+        assert port_after_ho1 == .Some(live_port_body.clone())
+        assert FakeLauncherBus.load().launches.len() == 1
+
+        let reopen_paused_other = st.open_browser(sb.session_id, "tok-b", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work-lock")
+            profile_grant_id: .Some(gid_b)
+        })
+        assert reopen_paused_other.is_err()
+        let port_after_ho2: Option<str> = try std.sys.Fs.read_text(port_file)
+        assert port_after_ho2 == .Some(live_port_body)
+        assert FakeLauncherBus.load().launches.len() == 1
+
+        // 5. After closing the first target, reopening succeeds cleanly.
+        assert st.close_browser_target(sa.session_id, "tok-a", .Some(first.target_id)).is_ok()
+        let reopened = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("work-lock")
+            profile_grant_id: .Some(gid_a)
+        })
+        assert reopened.is_ok()
+        assert FakeLauncherBus.load().launches.len() == 2
+    }
+}
+
+test "ExistingSignedIn profile path refuses symlink pointing to default personal Chrome folder before launch" {
+    provide {
+        std.sys.SystemFs, std.sys.Random.Fixed
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-existing-symlink")
+        let base = "/tmp/dracua-existing-symlink-$pid-$seq"
+        let default_chrome = "$base/Library/Application Support/Google/Chrome"
+        let symlink_profile = "$base/SafeAlias"
+        let bin_dir = "$base/bin"
+        let fake_bin = "$bin_dir/chromium"
+
+        std.sys.Fs.make_dir_all(default_chrome)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.write_text(fake_bin, "bin")?
+        std.sys.Fs.symlink(default_chrome, symlink_profile)?
+
+        let now: u64 = 1_798_560_000_000
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 60_000)
+            ..launcher_manifest("existing-sym")
+        }
+        let grant = dracua.core.ProfileGrant {
+            grant_id: "pg-sym"
+            profile_mode: .ExistingSignedIn
+            profile_dir: symlink_profile.clone()
+            session_id: "s-sym"
+            expires_at_ms: now + 30_000
+            human_approved: true
+        }
+        let cfg = BrowserOpenConfig {
+            binary_path: .Some(fake_bin.clone())
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some(symlink_profile)
+            profile_grant_id: .Some("pg-sym")
+        }
+        let res = spawn_browser_with_config(m, "s-sym", cfg, .Some(grant), now, .Some(fake_bin), .None)
+        let launches = FakeLauncherBus.load().launches.len()
+
+        let _ = try std.sys.Fs.remove_tree(base)
+
+        assert res == .Err(.BrowserEndpointMismatch)
+        assert launches == 0
+    }
+}
+
+test "SessionStore.grant_browser_profile enforces allow_visible for ExistingSignedIn profiles" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        std.sys.Fs.make_dir_all("/Users/me/ExistingVis")?
+
+        let st = launcher_store()
+        let now = wall_ms()
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..launcher_manifest("existing-vis")
+        }
+        let .Ok(sess) = st.create_session(m, "tok-ev") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+
+        // 1. allow_visible: false refuses headless: false.
+        let .Ok(gid_headless) = st.grant_browser_profile(
+            sess.session_id, "/Users/me/ExistingVis", false, 60_000, approval
+        ) else { fail std.NotFound {} }
+        let denied_vis = st.open_browser(sess.session_id, "tok-ev", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some("/Users/me/ExistingVis")
+            profile_grant_id: .Some(gid_headless)
+            headless: false
+        })
+        assert denied_vis.is_err()
+        let .Err(e_vis) = denied_vis else { fail std.NotFound {} }
+        assert e_vis.code == .ProfileGrantRequired
+        assert FakeLauncherBus.load().launches.is_empty()
+
+        // 2. allow_visible: true permits headless: false and omits --headless=new.
+        let .Ok(gid_vis) = st.grant_browser_profile(
+            sess.session_id, "/Users/me/ExistingVis", true, 60_000, approval
+        ) else { fail std.NotFound {} }
+        let .Ok(target) = st.open_browser(sess.session_id, "tok-ev", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some("/Users/me/ExistingVis")
+            profile_grant_id: .Some(gid_vis)
+            headless: false
+        }) else { fail std.NotFound {} }
+        assert !target.headless
+        let launches = FakeLauncherBus.load().launches
+        assert launches.len() == 1
+        assert !launches[0].args.contains("--headless=new")
     }
 }

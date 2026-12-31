@@ -46,6 +46,26 @@ test "the denylist wins over the allowlist, in any case" {
     }
 }
 
+test "com.dracua.app is unconditionally denied as an automation target even when allowlisted" {
+    let m = CapabilityManifest {
+        allow_apps: ["com.dracua.app", APP]
+        deny_apps: []
+        ..fake_manifest("qa")
+    }
+    for self_id in ["com.dracua.app", "COM.DRACUA.APP", "Com.Dracua.App", " com.dracua.app "] {
+        assert check_app(m, self_id) == .Err(.AppDenylisted)
+        let req = PolicyRequest {
+            app_bundle_id: self_id.clone()
+            op: .AxPress
+            rung: .Some(.Accessibility)
+        }
+        assert evaluate_policy(m, req, usage(), NOW_MS) == .Err(.AppDenylisted)
+    }
+    // Unrelated allowlisted apps remain unaffected.
+    assert check_app(m, APP).is_ok()
+    assert judge(m, request()).is_ok()
+}
+
 test "background_only is a wall, even in a manifest that also asks for a foreground grant" {
     let m = CapabilityManifest { background_only: true, ..wide_open() }
     assert judge(m, PolicyRequest { rung: .Some(.ForegroundHid), ..request() }) == .Err(.BackgroundOnlyViolation)
