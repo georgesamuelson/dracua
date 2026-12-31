@@ -190,6 +190,7 @@ pub struct UIElement {
     @std.Json(omit_empty) pub placeholder: Option<str> = .None
     @std.Json(omit_empty) pub value: Option<str> = .None
     @std.Json(omit_empty) pub value_truncated: Option<bool> = .None
+    @std.Json(omit_empty) pub value_chars: Option<u64> = .None
     @std.Json(omit_empty) pub value_redacted: Option<bool> = .None
     @std.Json(omit_empty) pub enabled: Option<bool> = .None
     @std.Json(omit_empty) pub focused: Option<bool> = .None

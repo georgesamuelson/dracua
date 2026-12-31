@@ -125,12 +125,14 @@ pub fn SessionContext.redact_tree(c: SessionContext, tree: TreeRead) -> TreeRead
             if safe != v { next_redacted = .Some(true) }
             next_val = .Some(safe)
         }
+        let secure = is_secure_field(e) || next_redacted == .Some(true)
         cleaned.push(UIElement {
             title: redact_opt_str(c, e.title)
             description: redact_opt_str(c, e.description)
             help: redact_opt_str(c, e.help)
             placeholder: redact_opt_str(c, e.placeholder)
             value: next_val
+            value_chars: if secure { .None } else { e.value_chars }
             value_redacted: next_redacted
             ..e.clone()
         })

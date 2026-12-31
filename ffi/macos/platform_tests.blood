@@ -500,6 +500,16 @@ priv fn run_set_value_for_bundle(bundle_id: str, new_value: str) -> dracua.core.
     }
 }
 
+test "Catalyst MobileSMS and Unknown Outlook confirm ax_set_value via attribute-backed readback" {
+    let sms = run_set_value_for_bundle("com.apple.MobileSMS", "hello dracua")?
+    assert sms.outcome == .Confirmed
+    assert sms.evidence.surface_kind == .Some(.Catalyst)
+
+    let outlook = run_set_value_for_bundle("com.microsoft.Outlook", "hello dracua")?
+    assert outlook.outcome == .Confirmed
+    assert outlook.evidence.surface_kind == .Some(.Unknown)
+}
+
 test "TextEdit ax_set_value confirms when readback changes on native AppKit" {
     let resp = run_set_value_for_bundle("com.apple.TextEdit", "hello dracua")?
     assert resp.outcome == .Confirmed
@@ -509,48 +519,44 @@ test "TextEdit ax_set_value confirms when readback changes on native AppKit" {
     assert resp.evidence.surface_kind == .Some(.NativeAppkit)
 }
 
-test "Safari, Electron, and unknown bundles stay unverifiable on ax_set_value" {
+test "Safari, Electron, Notes, Mail, and unknown bundles confirm via attribute-backed readback" {
     let vscode = run_set_value_for_bundle("com.microsoft.VSCode", "hello dracua")?
-    assert vscode.outcome == .Unverifiable
+    assert vscode.outcome == .Confirmed
     assert vscode.evidence.surface_kind == .Some(.Electron)
 
     let safari = run_set_value_for_bundle("com.apple.Safari", "hello dracua")?
-    assert safari.outcome == .Unverifiable
+    assert safari.outcome == .Confirmed
     assert safari.evidence.surface_kind == .Some(.NativeAppkit)
 
-    let unknown = run_set_value_for_bundle("com.example.Unknown", "hello dracua")?
-    assert unknown.outcome == .Unverifiable
-    assert unknown.evidence.surface_kind == .Some(.Unknown)
-}
-
-test "Notes, Mail, and MobileSMS stay echo_risk true and unverifiable on echo-only readback" {
-    for untested_apple in ["com.apple.Notes", "com.apple.mail"] {
-        let t = traits_for_bundle(untested_apple)
-        assert t.surface_kind == .NativeAppkit
-        assert t.echo_risk
-        assert t.accepts_background_events
-    }
-    let sms_traits = traits_for_bundle("com.apple.MobileSMS")
-    assert sms_traits.surface_kind == .Catalyst
-    assert sms_traits.echo_risk
-    assert sms_traits.accepts_background_events
-
     let mail = run_set_value_for_bundle("com.apple.mail", "hello dracua")?
-    assert mail.outcome == .Unverifiable
+    assert mail.outcome == .Confirmed
     assert mail.evidence.surface_kind == .Some(.NativeAppkit)
 
     let notes = run_set_value_for_bundle("com.apple.Notes", "hello dracua")?
-    assert notes.outcome == .Unverifiable
+    assert notes.outcome == .Confirmed
     assert notes.evidence.surface_kind == .Some(.NativeAppkit)
 
-    let sms = run_set_value_for_bundle("com.apple.MobileSMS", "hello dracua")?
-    assert sms.outcome == .Unverifiable
-    assert sms.evidence.surface_kind == .Some(.Catalyst)
+    let unknown = run_set_value_for_bundle("com.example.Unknown", "hello dracua")?
+    assert unknown.outcome == .Confirmed
+    assert unknown.evidence.surface_kind == .Some(.Unknown)
+}
+
+test "ui_element maps placeholder and value_chars and clears value_chars on redacted or secure elements" {
+    let json = r#"[{"index":0,"parent":null,"element_id":40,"depth":0,"role":"AXWindow","title":"Compose"},{"index":1,"parent":0,"element_id":41,"depth":1,"role":"AXTextField","placeholder":"Search mail","value":"invoice","value_chars":7},{"index":2,"parent":0,"element_id":42,"depth":1,"role":"AXTextField","subrole":"AXSecureTextField","placeholder":"Passcode","value":"[redacted]","value_chars":9,"value_redacted":true}]"#
+    let .Ok(t) = decode_tree(json, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "3", false) else {
+        fail std.NotFound {}
+    }
+    assert t.elements[1].placeholder == .Some("Search mail")
+    assert t.elements[1].value_chars == .Some(7)
+    assert t.elements[2].value_redacted == .Some(true)
+    assert t.elements[2].placeholder.is_none()
+    assert t.elements[2].value_chars.is_none()
 }
 
 test "traits_for_bundle classifies native AppKit, Catalyst, Safari, Chromium, Electron, and unknown bundles" {
     for native in [
-        "com.apple.TextEdit", "com.apple.finder", "com.apple.calculator"
+        "com.apple.TextEdit", "com.apple.finder", "com.apple.calculator",
+        "com.apple.Safari", "com.apple.Notes", "com.apple.mail"
     ] {
         let t = traits_for_bundle(native)
         assert t.surface_kind == .NativeAppkit
@@ -558,16 +564,9 @@ test "traits_for_bundle classifies native AppKit, Catalyst, Safari, Chromium, El
         assert t.accepts_background_events
     }
 
-    for conservative_apple in ["com.apple.Safari", "com.apple.Notes", "com.apple.mail"] {
-        let t = traits_for_bundle(conservative_apple)
-        assert t.surface_kind == .NativeAppkit
-        assert t.echo_risk
-        assert t.accepts_background_events
-    }
-
     let sms = traits_for_bundle("com.apple.MobileSMS")
     assert sms.surface_kind == .Catalyst
-    assert sms.echo_risk
+    assert !sms.echo_risk
     assert sms.accepts_background_events
 
     for browser in [
@@ -576,23 +575,27 @@ test "traits_for_bundle classifies native AppKit, Catalyst, Safari, Chromium, El
     ] {
         let t = traits_for_bundle(browser)
         assert t.surface_kind == .Chromium
-        assert t.echo_risk
+        assert !t.echo_risk
         assert t.accepts_background_events
     }
 
     for electron in ["com.microsoft.VSCode", "com.tinyspeck.slackmacgap", "com.hnc.Discord"] {
         let t = traits_for_bundle(electron)
         assert t.surface_kind == .Electron
-        assert t.echo_risk
+        assert !t.echo_risk
         assert t.accepts_background_events
     }
 
     for other in ["", "com.microsoft.Outlook", "com.example.Unknown"] {
         let t = traits_for_bundle(other)
         assert t.surface_kind == .Unknown
-        assert t.echo_risk
+        assert !t.echo_risk
         assert t.accepts_background_events
     }
+
+    // Absent window fallback remains fail-closed with echo_risk: true.
+    assert untested_traits().echo_risk
+    assert !untested_traits().accepts_background_events
 }
 
 test "traits_for_bundle_on_host and can_post_background gate Rung 2 on host event caps and surface limits" {
@@ -855,7 +858,7 @@ test "MacAccessibilityOnShim perform rejects AXRaise as defense in depth" {
 test "MobileSMS classifies as Catalyst and general macOS apps accept background events when host supports them" {
     let sms = traits_for_bundle("com.apple.MobileSMS")
     assert sms.surface_kind == .Catalyst
-    assert sms.echo_risk
+    assert !sms.echo_risk
     assert sms.accepts_background_events
 
     for bundle in [

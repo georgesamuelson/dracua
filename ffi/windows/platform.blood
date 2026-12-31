@@ -316,10 +316,14 @@ pub layer WinDisplays: dracua.core.Displays needs { Native } {
     }
 }
 
-/// Nothing has been tried on real Windows, so every surface may echo and none is known to accept
-/// background events.
+/// Live Windows runs are Untested, so background events and browser channels remain off.
+/// General UIA surfaces rely on attribute-backed readback (`echo_risk: false`), while
+/// `CanvasGpu` and `Sparse` surfaces keep `echo_risk: true`.
 priv fn untested_traits(kind: dracua.core.SurfaceKind) -> dracua.core.SurfaceTraits {
-    dracua.core.SurfaceTraits { surface_kind: kind, echo_risk: true }
+    dracua.core.SurfaceTraits {
+        surface_kind: kind
+        echo_risk: kind == .CanvasGpu || kind == .Sparse
+    }
 }
 
 priv fn not_sent(route: dracua.core.Route, code: dracua.core.RefusalCode) -> dracua.core.Dispatch {
@@ -368,7 +372,9 @@ pub layer WinWindows: dracua.core.Windows needs { Native } {
     fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows(0) }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
     fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
-        let .Some(w) = find_window(window_id) else { return untested_traits(.Unknown) }
+        let .Some(w) = find_window(window_id) else {
+            return dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
+        }
         untested_traits(w.surface_kind)
     }
     fn frontmost_pid() -> Option<u64> { front_pid() }
@@ -415,7 +421,12 @@ priv fn shim_action(action: str) -> Result<str, dracua.core.RefusalCode> {
     .Ok(action.clone())
 }
 
-priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> dracua.core.UIElement {
+priv fn ui_element(
+    e: ShimElement,
+    parent_id: Option<u64>,
+    display_id: str,
+    echo_risk: bool
+) -> dracua.core.UIElement {
     let bounds: Option<dracua.core.NormalizedRect> = .None
     if e.x is .Some(x) {
         bounds = .Some(physical_rect(x, e.y ?? 0.0, e.width ?? 0.0, e.height ?? 0.0, display_id))
@@ -440,7 +451,7 @@ priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> d
         interactive: .Some(!e.actions.is_empty())
         bounds_known: e.x.is_some()
         bounds: bounds
-        echo_risk: untested_traits(.Unknown).echo_risk
+        echo_risk: echo_risk
         ax_identifier: e.identifier.clone()
         actions: core_actions(e.actions)
     }
@@ -458,7 +469,8 @@ priv fn decode_tree(
     json: str,
     stats: AxStats,
     budget: dracua.core.SnapshotBudget,
-    display_id: str
+    display_id: str,
+    echo_risk: bool
 ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
     let .Ok(rows) = try std.json.decode<Vec<ShimElement>>(json) else { return .Err(.AxTreeUnavailable) }
     let elements: Vec<dracua.core.UIElement> = []
@@ -475,7 +487,7 @@ priv fn decode_tree(
             parent_id = .Some(elements[at].element_id)
         }
         if e.focused ?? false { focus = .Some(e.element_id) }
-        elements.push(ui_element(e, parent_id, display_id))
+        elements.push(ui_element(e, parent_id, display_id, echo_risk))
     }
     let visited = stats.nodes_visited.to_u64()
     let pending = stats.nodes_pending.to_u64()
@@ -505,9 +517,10 @@ priv fn read_ax(
         time_budget_ms: budget.time_budget_ms.to_u32()
         window_id: window_id
     }
+    let echo_risk = untested_traits(w.surface_kind).echo_risk
     try {
         let snap = snapshot_ax_json(req)?
-        decode_tree(snap.json, snap.stats, budget, w.display_id)
+        decode_tree(snap.json, snap.stats, budget, w.display_id, echo_risk)
     } catch {
         NativeError { status } => .Err(refusal_for(status, .AxTreeUnavailable)),
     }

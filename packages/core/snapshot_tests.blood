@@ -202,3 +202,48 @@ test "default SnapshotOptions uses 500 ms AX time budget with unchanged node and
     assert budget.node_budget == 150
     assert budget.depth_budget == 20
 }
+
+test "project_element clears value_chars on secure and redacted elements while preserving it on plain elements" {
+    let ctx = snapshot_ctx()
+    ctx.remember_secret("top-secret-password")
+
+    let plain = UIElement {
+        element_token: ""
+        element_id: 10
+        role: "AXTextArea"
+        value: .Some("hello world")
+        value_chars: .Some(11)
+        bounds_known: false
+        echo_risk: false
+    }
+    let proj_plain = project_element(ctx, "v1.s.1.1", plain, false)
+    assert proj_plain.value == .Some("hello world")
+    assert proj_plain.value_chars == .Some(11)
+
+    let secure = UIElement {
+        element_token: ""
+        element_id: 11
+        role: "AXSecureTextField"
+        value: .Some("hunter2")
+        value_chars: .Some(7)
+        bounds_known: false
+        echo_risk: false
+    }
+    let proj_secure = project_element(ctx, "v1.s.1.1", secure, false)
+    assert proj_secure.value == .Some(REDACTED)
+    assert proj_secure.value_redacted == .Some(true)
+    assert proj_secure.value_chars.is_none()
+
+    let secret_text = UIElement {
+        element_token: ""
+        element_id: 12
+        role: "AXTextField"
+        value: .Some("contains top-secret-password here")
+        value_chars: .Some(33)
+        bounds_known: false
+        echo_risk: false
+    }
+    let proj_secret = project_element(ctx, "v1.s.1.1", secret_text, false)
+    assert proj_secret.value_redacted == .Some(true)
+    assert proj_secret.value_chars.is_none()
+}

@@ -93,6 +93,33 @@ test "AT-SPI2 tree decoder redacts password fields and sensitive descendants" {
     assert tree.elements[4].title == .Some("Continue")
     assert tree.elements[4].value_redacted.is_none()
     assert tree.focus_element_id == .Some(102)
+    for e in tree.elements { assert !e.echo_risk }
+
+    let .Ok(echo_tree) = decode_tree_with_echo(ATSPI_TREE_JSON, walk_stats(5, 0, 0), budget, "1", true) else {
+        fail std.NotFound {}
+    }
+    for e in echo_tree.elements { assert e.echo_risk }
+}
+
+test "linux surface traits limit echo_risk to CanvasGpu, Sparse, and absent windows while keeping bg off" {
+    for kind in [
+        dracua.core.SurfaceKind.AtspiGtk3, dracua.core.SurfaceKind.AtspiGtk4, dracua.core.SurfaceKind.AtspiQt
+        dracua.core.SurfaceKind.Portal, dracua.core.SurfaceKind.Chromium, dracua.core.SurfaceKind.Electron
+        dracua.core.SurfaceKind.Unknown
+    ] {
+        let t = traits_for_surface(kind)
+        assert t.surface_kind == kind
+        assert !t.echo_risk
+        assert !t.accepts_background_events && !t.browser_channel
+    }
+    for opaque in [dracua.core.SurfaceKind.CanvasGpu, dracua.core.SurfaceKind.Sparse] {
+        let t = traits_for_surface(opaque)
+        assert t.surface_kind == opaque
+        assert t.echo_risk
+        assert !t.accepts_background_events && !t.browser_channel
+    }
+    assert untested_traits().echo_risk
+    assert !untested_traits().accepts_background_events
 }
 
 test "AT-SPI2 tree decoder rejects invalid element ids and parent cycles" {

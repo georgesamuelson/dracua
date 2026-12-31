@@ -40,12 +40,19 @@ pub struct SessionUsage {
 pub const SELF_APP_BUNDLE_ID: str = "com.dracua.app"
 
 /// Bundle IDs that are unconditionally denied as automation targets across every session manifest,
-/// even if listed in `allow_apps`. Covers Dracua itself and macOS authentication prompt agents.
-pub const HARD_DENY_APPS: [str; 4] = [
+/// even if listed in `allow_apps`. Covers Dracua itself, macOS authentication prompt agents, and
+/// password managers.
+pub const HARD_DENY_APPS: [str; 10] = [
     "com.dracua.app"
     "com.dracua.daemon"
     "com.apple.SecurityAgent"
     "com.apple.authorizationhost"
+    "com.apple.Passwords"
+    "com.apple.keychainaccess"
+    "com.1password.1password"
+    "com.agilebits.onepassword7"
+    "com.bitwarden.desktop"
+    "org.keepassxc.keepassxc"
 ]
 
 /// Returns `true` when `app_bundle_id` matches a hard-denylisted app (ASCII case-insensitive).
@@ -57,18 +64,24 @@ pub fn is_hard_denied_app(app_bundle_id: str) -> bool {
     false
 }
 
-/// Whether the manifest lets a session see or touch an app at all. Deny always wins, and it ignores case
-/// because macOS does. Hard-denylisted apps (Dracua itself and macOS auth agents) are unconditionally
-/// denied even when listed in `allow_apps`.
+/// Whether the manifest lets a session see or touch an app at all. Deny always wins, and both
+/// `deny_apps` and `allow_apps` match ASCII case-insensitively because macOS bundle IDs do.
+/// Hard-denylisted apps (Dracua itself, macOS auth agents, and password managers) are
+/// unconditionally denied even when listed in `allow_apps`.
 pub fn check_app(m: CapabilityManifest, app_bundle_id: str) -> Result<(), RefusalCode> {
-    if is_hard_denied_app(app_bundle_id) {
+    let trimmed = app_bundle_id.trim()
+    if is_hard_denied_app(trimmed) {
         return .Err(.AppDenylisted)
     }
     for denied in m.deny_apps {
-        if std.text.eq_ignore_ascii_case(denied, app_bundle_id) { return .Err(.AppDenylisted) }
+        if std.text.eq_ignore_ascii_case(denied.trim(), trimmed) { return .Err(.AppDenylisted) }
     }
-    if app_bundle_id.is_empty() || !m.allow_apps.contains(app_bundle_id) { return .Err(.AppNotAllowlisted) }
-    .Ok(())
+    if trimmed.is_empty() { return .Err(.AppNotAllowlisted) }
+    for allowed in m.allow_apps {
+        let entry = allowed.trim()
+        if !entry.is_empty() && std.text.eq_ignore_ascii_case(entry, trimmed) { return .Ok(()) }
+    }
+    .Err(.AppNotAllowlisted)
 }
 
 priv fn check_foreground(

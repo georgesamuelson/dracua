@@ -83,8 +83,8 @@ test "windows display info carries is_virtual and physical bounds" {
     assert info.is_virtual
 }
 
-test "windows UIA3 tree decoder preserves checked, expanded, focus, and password redaction" {
-    let .Ok(t) = decode_tree(WIN_TREE_JSON, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1") else {
+test "windows UIA3 tree decoder preserves checked, expanded, focus, echo_risk, and password redaction" {
+    let .Ok(t) = decode_tree(WIN_TREE_JSON, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1", false) else {
         fail std.NotFound {}
     }
     assert t.elements.len() == 4
@@ -94,12 +94,18 @@ test "windows UIA3 tree decoder preserves checked, expanded, focus, and password
     assert t.elements[2].value_redacted == .Some(true)
     assert t.elements[2].value == .Some("[redacted]")
     assert t.elements[3].value_truncated == .Some(true)
+    for e in t.elements { assert !e.echo_risk }
     assert t.focus_element_id == .Some(102)
     assert !t.truncated
 
+    let .Ok(echo_t) = decode_tree(WIN_TREE_JSON, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1", true) else {
+        fail std.NotFound {}
+    }
+    for e in echo_t.elements { assert e.echo_risk }
+
     // Duplicate or zero element_id refuses the whole tree.
     let dup = WIN_TREE_JSON.replace("\"element_id\":103", "\"element_id\":102")
-    assert decode_tree(dup, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1") == .Err(.AxTreeUnavailable)
+    assert decode_tree(dup, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1", false) == .Err(.AxTreeUnavailable)
 }
 
 test "windows surface allowlist maps only UiaWin32 to classic PostMessageW" {
@@ -274,7 +280,7 @@ priv fn one_window(class_name: str, exe: str) -> dracua.core.SurfaceKind {
 
 priv fn offered(native: str) -> Vec<str> {
     let json = WIN_TREE_JSON.replace("[\"Toggle\"]", native)
-    let .Ok(t) = decode_tree(json, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1") else { return [] }
+    let .Ok(t) = decode_tree(json, walk_stats(0, 0), dracua.core.SnapshotOptions {}.budget(), "1", false) else { return [] }
     t.elements[1].actions.clone()
 }
 
@@ -337,10 +343,19 @@ test "#74 every action a tree offers goes back to the shim under the name it cam
     assert shim_action("set_value") == .Err(.UnsupportedAction)
 }
 
-test "#74 a known surface kind stays conservative until it is tested on real Windows" {
-    for kind in [dracua.core.SurfaceKind.UiaWin32, dracua.core.SurfaceKind.Chromium, dracua.core.SurfaceKind.Unknown] {
+test "#74 windows surface traits keep background events off while limiting echo_risk to CanvasGpu and Sparse" {
+    for kind in [
+        dracua.core.SurfaceKind.UiaWin32, dracua.core.SurfaceKind.UiaXaml, dracua.core.SurfaceKind.UiaWpf
+        dracua.core.SurfaceKind.Chromium, dracua.core.SurfaceKind.Electron, dracua.core.SurfaceKind.Unknown
+    ] {
         let known = untested_traits(kind)
         assert known.surface_kind == kind
+        assert !known.echo_risk
+        assert !known.accepts_background_events && !known.browser_channel
+    }
+    for opaque in [dracua.core.SurfaceKind.CanvasGpu, dracua.core.SurfaceKind.Sparse] {
+        let known = untested_traits(opaque)
+        assert known.surface_kind == opaque
         assert known.echo_risk
         assert !known.accepts_background_events && !known.browser_channel
     }

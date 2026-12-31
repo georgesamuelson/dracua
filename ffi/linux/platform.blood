@@ -272,8 +272,19 @@ pub layer LinuxDisplays: dracua.core.Displays needs { Native } {
     }
 }
 
+/// Fail-closed fallback traits used when a window cannot be found.
 priv fn untested_traits() -> dracua.core.SurfaceTraits {
     dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
+}
+
+/// Live Linux AT-SPI2, PipeWire, and EIS paths remain Not implemented, so background events and
+/// browser channels stay off. General surfaces rely on attribute-backed readback
+/// (`echo_risk: false`), while `CanvasGpu` and `Sparse` surfaces keep `echo_risk: true`.
+pub fn traits_for_surface(kind: dracua.core.SurfaceKind) -> dracua.core.SurfaceTraits {
+    dracua.core.SurfaceTraits {
+        surface_kind: kind
+        echo_risk: kind == .CanvasGpu || kind == .Sparse
+    }
 }
 
 priv fn not_sent(route: dracua.core.Route, code: dracua.core.RefusalCode) -> dracua.core.Dispatch {
@@ -310,7 +321,10 @@ pub layer LinuxWindows: dracua.core.Windows needs { Native } {
     fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows(WINDOWS_OFFSCREEN)) }
     fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows(0) }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
-    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { untested_traits() }
+    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
+        let .Some(w) = find_window(window_id) else { return untested_traits() }
+        traits_for_surface(w.surface_kind)
+    }
     fn frontmost_pid() -> Option<u64> { front_pid() }
     fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
         if !frame_is_usable(frame) { return not_sent(.AxValue, .InvalidCoordinates) }
@@ -369,7 +383,8 @@ priv fn ui_element(
     e: ShimElement,
     parent_id: Option<u64>,
     display_id: str,
-    sensitive: bool
+    sensitive: bool,
+    echo_risk: bool
 ) -> dracua.core.UIElement {
     let bounds: Option<dracua.core.NormalizedRect> = .None
     if e.x is .Some(x) {
@@ -410,7 +425,7 @@ priv fn ui_element(
         interactive: .Some(!e.actions.is_empty())
         bounds_known: e.x.is_some()
         bounds: bounds
-        echo_risk: true
+        echo_risk: echo_risk
         ax_identifier: e.identifier.clone()
         actions: e.actions.clone()
     }
@@ -427,11 +442,12 @@ priv fn truncation(reason: u32) -> Option<dracua.core.TruncationReason> {
 /// Decodes an AT-SPI2 snapshot JSON array into a `TreeRead`.
 /// Enforces monotonic 53-bit ID validity, parent ordering, and sensitive-descendant redaction
 /// inheritance so a password field's children can never leak raw text.
-pub fn decode_tree(
+pub fn decode_tree_with_echo(
     json: str,
     stats: AxStats,
     budget: dracua.core.SnapshotBudget,
-    display_id: str
+    display_id: str,
+    echo_risk: bool
 ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
     let .Ok(rows) = try std.json.decode<Vec<ShimElement>>(json) else { return .Err(.AxTreeUnavailable) }
     let elements: Vec<dracua.core.UIElement> = []
@@ -454,7 +470,7 @@ pub fn decode_tree(
             || is_atspi_sensitive_node(e.role, e.subrole.clone(), e.title.clone(), e.value_redacted ?? false)
         sensitive_flags.push(sensitive)
         if e.focused ?? false { focus = .Some(e.element_id) }
-        elements.push(ui_element(e, parent_id, display_id, sensitive))
+        elements.push(ui_element(e, parent_id, display_id, sensitive, echo_risk))
     }
     let visited = stats.nodes_visited.to_u64()
     let pending = stats.nodes_pending.to_u64()
@@ -470,6 +486,15 @@ pub fn decode_tree(
         truncation_reason: truncation(stats.truncation_reason)
         focus_element_id: focus
     })
+}
+
+pub fn decode_tree(
+    json: str,
+    stats: AxStats,
+    budget: dracua.core.SnapshotBudget,
+    display_id: str
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+    decode_tree_with_echo(json, stats, budget, display_id, false)
 }
 
 priv fn ax_dispatch(route: dracua.core.Route, status: i32, activated: bool) -> dracua.core.Dispatch {
@@ -498,9 +523,10 @@ priv fn read_ax(
         time_budget_ms: budget.time_budget_ms.to_u32()
         window_id: window_id
     }
+    let echo_risk = traits_for_surface(w.surface_kind).echo_risk
     try {
         let snap = snapshot_ax_json(req)?
-        decode_tree(snap.json, snap.stats, budget, w.display_id)
+        decode_tree_with_echo(snap.json, snap.stats, budget, w.display_id, echo_risk)
     } catch {
         NativeError { status } => .Err(refusal_for(status, .AxTreeUnavailable)),
     }

@@ -35,8 +35,8 @@ test "an empty allowlist allows nothing" {
     assert judge(m, request()) == .Err(.AppNotAllowlisted)
     assert check_app(m, "") == .Err(.AppNotAllowlisted)
     assert check_app(fake_manifest("qa"), "com.apple.finder") == .Err(.AppNotAllowlisted)
-    // The allowlist is exact, so a different case is a different app.
-    assert check_app(fake_manifest("qa"), "com.apple.textedit") == .Err(.AppNotAllowlisted)
+    // Allowlist matching ignores ASCII case, matching macOS bundle ID semantics.
+    assert check_app(fake_manifest("qa"), "com.apple.textedit").is_ok()
 }
 
 test "the denylist wins over the allowlist, in any case" {
@@ -291,4 +291,27 @@ test "hard-denylisted dracua and macOS auth bundle IDs are rejected in check_app
         assert manifest_problem(m) == .Some("allow_apps")
     }
     assert manifest_problem(fake_manifest("qa")).is_none()
+}
+
+test "#242 check_app matches allow_apps case-insensitively and hard-denies password managers" {
+    assert check_app(fake_manifest("qa"), "com.apple.textedit").is_ok()
+    assert check_app(fake_manifest("qa"), "COM.APPLE.TEXTEDIT").is_ok()
+
+    let managers: [str; 12] = [
+        "com.apple.Passwords", "COM.APPLE.PASSWORDS"
+        "com.apple.keychainaccess", "Com.Apple.KeychainAccess"
+        "com.1password.1password", "COM.1PASSWORD.1PASSWORD"
+        "com.agilebits.onepassword7", "Com.AgileBits.OnePassword7"
+        "com.bitwarden.desktop", "COM.BITWARDEN.DESKTOP"
+        "org.keepassxc.keepassxc", " ORG.KEEPASSXC.KEEPASSXC "
+    ]
+    for bid in managers {
+        let m = CapabilityManifest {
+            allow_apps: [bid.clone(), APP]
+            deny_apps: []
+            ..fake_manifest("qa")
+        }
+        assert check_app(m, bid) == .Err(.AppDenylisted)
+        assert manifest_problem(m) == .Some("allow_apps")
+    }
 }

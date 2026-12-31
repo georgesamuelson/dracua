@@ -105,6 +105,7 @@ pub fn project_element(ctx: SessionContext, view_id: str, e: UIElement, include_
         placeholder: hide(ctx, e.placeholder)
         value: value
         value_truncated: if e.value.is_some() { .Some(clipped) } else { .None }
+        value_chars: if is_secure_field(e) || hidden { .None } else { e.value_chars }
         value_redacted: if e.value.is_some() || hidden { .Some(hidden) } else { .None }
         bounds: if include_bounds && e.bounds_known { e.bounds.clone() } else { .None }
         ..e.clone()

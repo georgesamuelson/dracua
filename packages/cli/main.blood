@@ -37,7 +37,7 @@ priv const USAGE: str = """
               down a running daemon cleanly with 'dracua daemon stop'.
       mcp     [--session <label>] [--socket <path>] [--token <token>]
               Run the stdio JSON-RPC 2.0 MCP server (apps, browser, and computer).
-      start   --label <label> --allow <bundle_id> [--mode background|observed|interactive]
+      start   --label <label> --allow <bundle_id[,bundle_id...]> [--mode background|observed|interactive]
               [--socket <path>] [--human-socket <path>] [--human-token-stdin] [--json]
               Open a labeled session in the running daemon and print its caller token once.
       stop    --session <label> [--token <token>] [--panic] [--socket <path>] [--json]
@@ -147,6 +147,23 @@ priv fn whole_number(flag: str, text: str) -> Result<u64, str> {
     }
 }
 
+/// Splits a comma-separated `--allow` value, trims each bundle ID, fails closed on any empty
+/// entry, and deduplicates ASCII case-insensitively while preserving order.
+priv fn push_allow_bundles(mut allow: Vec<str>, raw: str) -> Result<(), str> {
+    if raw.is_empty() { return .Err("--allow must not contain empty bundle IDs") }
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { return .Err("--allow must not contain empty bundle IDs") }
+        let dup = for existing in allow {
+            if std.text.eq_ignore_ascii_case(existing, trimmed) { break true }
+        } else {
+            false
+        }
+        if !dup { allow.push(trimmed) }
+    }
+    .Ok(())
+}
+
 /// Reads the options after the command name. `allowed` lists the ones this command takes. The error text
 /// never quotes a value, because it may hold something private.
 priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
@@ -203,7 +220,7 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
         } else if flag == "--label" {
             o.label = .Some(value)
         } else if flag == "--allow" {
-            o.allow.push(value)
+            push_allow_bundles(mut o.allow, value)?
         } else if flag == "--mode" {
             let .Ok(parsed_mode) = try std.json.decode<dracua.core.SessionMode>(std.json.encode(value)) else {
                 return .Err("--mode must be a valid session mode")
