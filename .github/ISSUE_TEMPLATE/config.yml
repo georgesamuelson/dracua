@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Dracua Website & Live 3D Simulator
+    url: https://georgesamuelson.github.io/dracua/
+    about: Plain-English overview, live macOS benchmarks, and interactive 3D ladder simulator.
+  - name: App & OS Support Matrix
+    url: https://github.com/georgesamuelson/dracua/blob/main/docs/action-support.md
+    about: See which macOS, Windows, and Linux apps are verified, untested, or not implemented.

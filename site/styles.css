@@ -1499,6 +1499,18 @@ code {
   font-size: 0.79rem;
 }
 
+.setup-note code {
+  overflow-wrap: anywhere;
+}
+
+.setup-footer-note {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--ivory-soft);
+}
+
 .mode-cta {
   display: flex;
   flex-wrap: wrap;
@@ -1535,7 +1547,8 @@ code {
   gap: 0.7rem 1.1rem;
 }
 
-.footer-left {
+.footer-left,
+.footer-right {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
