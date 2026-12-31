@@ -118,3 +118,54 @@ test "a clamped point is always inside the window" (seed: u64, mut t: std.Tape) 
     assert rect_contains(win, at.0, at.1, 0.0)
     assert seed <= std.u64.MAX
 }
+
+priv fn phys_rect(x: f64, y: f64, width: f64, height: f64, display_id: str) -> NormalizedRect {
+    NormalizedRect { x, y, width, height, coord_space: .PhysicalPixels, display_id: display_id.clone() }
+}
+
+priv fn phys_screen(id: str, x: f64, y: f64, w: f64, h: f64, scale: f64, main: bool) -> DisplayInfo {
+    DisplayInfo {
+        display_id: id.clone()
+        bounds_points: phys_rect(x, y, w, h, id)
+        pixel_width: w.to_u64()
+        pixel_height: h.to_u64()
+        scale_factor: scale
+        is_main: main
+    }
+}
+
+priv fn phys_desk() -> Vec<DisplayInfo> {
+    [
+        phys_screen("1", 0.0, 0.0, 3840.0, 2160.0, 1.5, true)
+        phys_screen("2", -1920.0, 0.0, 1920.0, 1080.0, 1.0, false)
+    ]
+}
+
+test "validate_point accepts physical_pixels when window and displays share physical_pixels" {
+    let primary_win = phys_rect(150.0, 300.0, 1500.0, 900.0, "1")
+    assert validate_point(500.0, 600.0, primary_win, phys_desk()).is_ok()
+    assert validate_point(149.5, 300.0, primary_win, phys_desk()).is_ok()
+    assert validate_point(149.4, 300.0, primary_win, phys_desk()) == .Err(.BoundsMismatch)
+
+    let left_win = phys_rect(-1920.0, 120.0, 960.0, 720.0, "2")
+    assert validate_point(-1500.0, 300.0, left_win, phys_desk()).is_ok()
+
+    let overhang = phys_rect(100.0, 2000.0, 400.0, 400.0, "1")
+    assert validate_point(200.0, 2100.0, overhang, phys_desk()).is_ok()
+    assert validate_point(200.0, 2300.0, overhang, phys_desk()) == .Err(.CoordinatesOutOfDisplay)
+    assert validate_point(200.0, 2100.0, overhang, []) == .Err(.CoordinatesOutOfDisplay)
+}
+
+test "validate_point refuses mixed physical_pixels and logical_screen coordinate spaces" {
+    let phys_win = phys_rect(100.0, 100.0, 400.0, 300.0, "main")
+    let log_win = test_rect(100.0, 100.0, 400.0, 300.0, "1")
+    assert validate_point(150.0, 150.0, phys_win, desk()) == .Err(.InvalidCoordinates)
+    assert validate_point(150.0, 150.0, log_win, phys_desk()) == .Err(.InvalidCoordinates)
+
+    let mixed_displays: Vec<DisplayInfo> = [
+        phys_screen("1", 0.0, 0.0, 3840.0, 2160.0, 1.5, true)
+        screen("2", -1920.0, 0.0, 1920.0, 1080.0, 1, false)
+    ]
+    assert validate_point(150.0, 150.0, phys_rect(100.0, 100.0, 400.0, 300.0, "1"), mixed_displays)
+        == .Err(.InvalidCoordinates)
+}

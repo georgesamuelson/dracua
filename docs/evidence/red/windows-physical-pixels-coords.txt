@@ -1,0 +1,24 @@
+# Red-first pre-fix failing outputs for Wave 3 PR G (#162, U48)
+# Pre-fix HEAD: 6b78e079a3a43a4c7ca8ae6efab44f5bb240047f
+# Proves validate_point and resolve_point reject PhysicalPixels window/element bounds
+# and fail to reject mixed LogicalScreen/PhysicalPixels spaces before production fixes.
+
+$ blood test -k physical
+query-v2 test scope=workspace
+dracua.core.physical_pixels clicks refuse mixed coordinate spaces and out-of-bounds logical offsets (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.physical_pixels clicks refuse mixed coordinate spaces and out-of-bounds logical offsets (packages/core/ladder_tests.blood:1715)
+
+  rerun: blood test 'dracua.core.physical_pixels clicks refuse mixed coordinate spaces and out-of-bounds logical offsets' --engine native
+dracua.core.physical_pixels clicks resolve explicit, element-center, and window_logical coordinates (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.physical_pixels clicks resolve explicit, element-center, and window_logical coordinates (packages/core/ladder_tests.blood:1648)
+
+  rerun: blood test 'dracua.core.physical_pixels clicks resolve explicit, element-center, and window_logical coordinates' --engine native
+dracua.core.validate_point accepts physical_pixels when window and displays share physical_pixels (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.validate_point accepts physical_pixels when window and displays share physical_pixels (packages/core/coords_tests.blood:146)
+
+  rerun: blood test 'dracua.core.validate_point accepts physical_pixels when window and displays share physical_pixels' --engine native
+dracua.core.validate_point refuses mixed physical_pixels and logical_screen coordinate spaces (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.validate_point refuses mixed physical_pixels and logical_screen coordinate spaces (packages/core/coords_tests.blood:163)
+
+  rerun: blood test 'dracua.core.validate_point refuses mixed physical_pixels and logical_screen coordinate spaces' --engine native
+listed=0 picked=6 executed=6 passed=2 failed=4 skipped=0 refused=0

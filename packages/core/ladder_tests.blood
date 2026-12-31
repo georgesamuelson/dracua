@@ -1579,3 +1579,141 @@ test "AXRaise ax_action is refused in background_only and without foreground gra
         assert FakeDesktop.load().sent.len() == 1
     }
 }
+
+priv fn physical_windows_world(script: Vec<FakeStep>) -> FakeWorld {
+    let primary = NormalizedRect {
+        x: 0.0, y: 0.0, width: 3840.0, height: 2160.0, coord_space: .PhysicalPixels, display_id: "1"
+    }
+    let left = NormalizedRect {
+        x: -1920.0, y: 0.0, width: 1920.0, height: 1080.0, coord_space: .PhysicalPixels, display_id: "2"
+    }
+    let win_bounds = NormalizedRect {
+        x: 150.0, y: 300.0, width: 1500.0, height: 900.0, coord_space: .PhysicalPixels, display_id: "1"
+    }
+    let canvas = UIElement {
+        bounds_known: true
+        bounds: .Some(NormalizedRect {
+            x: 300.0, y: 450.0, width: 200.0, height: 100.0, coord_space: .PhysicalPixels, display_id: "1"
+        })
+        ..fake_element(5, "Pane", "Canvas", [])
+    }
+    let wrap = UIElement {
+        checked: .Some(.Unchecked)
+        bounds_known: true
+        bounds: .Some(NormalizedRect {
+            x: 200.0, y: 350.0, width: 80.0, height: 40.0, coord_space: .PhysicalPixels, display_id: "1"
+        })
+        ..fake_element(3, "CheckBox", "Wrap", ["AXPress"])
+    }
+    FakeWorld {
+        window: .Some(WindowMeta {
+            pid: FAKE_PID
+            window_id: FAKE_WINDOW
+            app_bundle_id: "com.apple.TextEdit"
+            window_title: "Notes"
+            window_bounds: win_bounds
+            display_id: "1"
+            surface_kind: .UiaWin32
+        })
+        tree: TreeRead {
+            revision: 4
+            elements: [wrap, canvas]
+            budget: SnapshotOptions {}.budget()
+        }
+        traits_known: SurfaceTraits { surface_kind: .UiaWin32, accepts_background_events: true }
+        displays: [
+            DisplayInfo {
+                display_id: "1", bounds_points: primary, pixel_width: 3840, pixel_height: 2160
+                scale_factor: 1.5, is_main: true
+            }
+            DisplayInfo {
+                display_id: "2", bounds_points: left, pixel_width: 1920, pixel_height: 1080
+                scale_factor: 1.0, is_main: false
+            }
+        ]
+        script: script.clone()
+        ..fake_textedit()
+    }
+}
+
+test "physical_pixels clicks resolve explicit, element-center, and window_logical coordinates" {
+    // 1. Explicit PhysicalPixels click confirms and dispatches at exact physical point.
+    provide { FakeDesktop.Memory(physical_windows_world([check_wrap()])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let step = ActionStep { op: .Click, x: .Some(400.0), y: .Some(500.0), coord_space: .Some(.PhysicalPixels) }
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.rung_used == .BackgroundPixel
+        assert FakeDesktop.load().sent == ["background 4821:912 click 400.0,500.0"]
+    }
+
+    // 2. Element-targeted pointer click resolves center of PhysicalPixels element bounds.
+    let click_canvas = FakeStep { effect: .SetValue { element_id: 5, value: "clicked" } }
+    provide { FakeDesktop.Memory(physical_windows_world([click_canvas])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.Click, 5))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.rung_used == .BackgroundPixel
+        assert FakeDesktop.load().sent == ["background 4821:912 click 400.0,500.0"]
+    }
+
+    // 3. WindowLogical click over a 150% DPI PhysicalPixels window scales by display scale_factor (1.5).
+    provide { FakeDesktop.Memory(physical_windows_world([check_wrap()])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let step = ActionStep { op: .Click, x: .Some(100.0), y: .Some(200.0), coord_space: .Some(.WindowLogical) }
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.rung_used == .BackgroundPixel
+        assert FakeDesktop.load().sent == ["background 4821:912 click 300.0,600.0"]
+    }
+}
+
+test "physical_pixels clicks refuse mixed coordinate spaces and out-of-bounds logical offsets" {
+    // LogicalScreen coordinates against a PhysicalPixels window must be refused.
+    provide { FakeDesktop.Memory(physical_windows_world([])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let mixed = ActionStep { op: .Click, x: .Some(400.0), y: .Some(500.0), coord_space: .Some(.LogicalScreen) }
+        let a = execute_step(mut r, mut ctx, view, mixed)
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.InvalidCoordinates)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // PhysicalPixels coordinates against a LogicalScreen window must be refused.
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let mixed = ActionStep { op: .Click, x: .Some(-1000.0), y: .Some(200.0), coord_space: .Some(.PhysicalPixels) }
+        let a = execute_step(mut r, mut ctx, view, mixed)
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.InvalidCoordinates)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // WindowLogical offset outside the 1000x600 DIP physical window (1500x900 px at 1.5x) refuses BoundsMismatch.
+    provide { FakeDesktop.Memory(physical_windows_world([])), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let far = ActionStep { op: .Click, x: .Some(1001.0), y: .Some(10.0), coord_space: .Some(.WindowLogical) }
+        let a = execute_step(mut r, mut ctx, view, far)
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.BoundsMismatch)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}

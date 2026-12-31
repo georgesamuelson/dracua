@@ -218,12 +218,6 @@ priv fn physical_rect(x: f64, y: f64, width: f64, height: f64, display_id: str) 
     }
 }
 
-priv fn screen_rect(x: f64, y: f64, width: f64, height: f64, display_id: str) -> dracua.core.NormalizedRect {
-    dracua.core.NormalizedRect {
-        x: x, y: y, width: width, height: height, coord_space: .LogicalScreen, display_id: display_id.clone()
-    }
-}
-
 /// The last part of a Windows path, in lower case.
 priv fn exe_name(path: str) -> str {
     let name = ""
@@ -424,7 +418,7 @@ priv fn shim_action(action: str) -> Result<str, dracua.core.RefusalCode> {
 priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str) -> dracua.core.UIElement {
     let bounds: Option<dracua.core.NormalizedRect> = .None
     if e.x is .Some(x) {
-        bounds = .Some(screen_rect(x, e.y ?? 0.0, e.width ?? 0.0, e.height ?? 0.0, display_id))
+        bounds = .Some(physical_rect(x, e.y ?? 0.0, e.width ?? 0.0, e.height ?? 0.0, display_id))
     }
     dracua.core.UIElement {
         element_token: ""

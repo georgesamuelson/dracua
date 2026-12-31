@@ -140,3 +140,58 @@ test "compact and json snapshots both redact secrets and password fields" {
         assert verbose_json.contains("[redacted]")
     }
 }
+
+test "is_secure_field and snapshots redact Linux AT-SPI2 password_text fields" {
+    let by_role = UIElement {
+        element_token: ""
+        element_id: 101
+        role: "password_text"
+        title: .Some("Passphrase")
+        value: .Some("linux-secret-passphrase")
+        bounds_known: false
+        echo_risk: false
+    }
+    let by_subrole = UIElement {
+        element_token: ""
+        element_id: 102
+        role: "text"
+        subrole: .Some("password_text")
+        title: .Some("PIN")
+        value: .Some("99887766")
+        bounds_known: false
+        echo_risk: false
+    }
+    assert is_secure_field(by_role)
+    assert is_secure_field(by_subrole)
+
+    let w = fake_textedit()
+    w.tree.elements.push(by_role)
+    w.tree.elements.push(by_subrole)
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry_for_snapshot()
+        let ctx = snapshot_ctx()
+
+        let .Ok(compact) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        let compact_json = std.json.encode(compact)
+        assert !compact_json.contains("linux-secret-passphrase")
+        assert !compact_json.contains("99887766")
+        assert compact_json.contains("[redacted]")
+
+        let .Ok(verbose) = take_snapshot(
+            mut r, ctx, snapshot_target(), SnapshotOptions { tree_format: .Json }
+        ) else { fail std.NotFound {} }
+        let verbose_json = std.json.encode(verbose)
+        assert !verbose_json.contains("linux-secret-passphrase")
+        assert !verbose_json.contains("99887766")
+        for elem in verbose.elements {
+            if elem.element_id == 101 || elem.element_id == 102 {
+                assert elem.value == .Some("[redacted]")
+                assert elem.value_redacted == .Some(true)
+            }
+        }
+    }
+}
+
+priv fn registry_for_snapshot() -> TokenRegistry { TokenRegistry.new(snapshot_key()) }

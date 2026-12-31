@@ -69,8 +69,15 @@ pub fn same_bounds(a: NormalizedRect, b: NormalizedRect) -> bool {
         && (a.width - b.width).abs() <= near && (a.height - b.height).abs() <= near
 }
 
+/// True for a global coordinate space that `validate_point` can check against display bounds.
+priv fn is_global_coord_space(space: CoordSpace) -> bool {
+    space == .LogicalScreen || space == .PhysicalPixels
+}
+
 /// Checks a screen point right before it is used. A point in the edge tolerance is judged where
 /// `clamp_to_rect` will move it, so send the clamped point, never the raw one.
+/// Accepts `.LogicalScreen` or `.PhysicalPixels` when `win_bounds` and `displays` share that
+/// coordinate space, and refuses mixed coordinate spaces with `InvalidCoordinates`.
 pub fn validate_point(
     lx: f64,
     ly: f64,
@@ -80,7 +87,10 @@ pub fn validate_point(
     if !lx.is_finite() || !ly.is_finite() || !rect_is_sane(win_bounds) {
         return .Err(.InvalidCoordinates)
     }
-    if win_bounds.coord_space != .LogicalScreen { return .Err(.InvalidCoordinates) }
+    if !is_global_coord_space(win_bounds.coord_space) { return .Err(.InvalidCoordinates) }
+    for d in displays {
+        if d.bounds_points.coord_space != win_bounds.coord_space { return .Err(.InvalidCoordinates) }
+    }
     if !rect_contains(win_bounds, lx, ly, EDGE_TOLERANCE_POINTS) { return .Err(.BoundsMismatch) }
     let (cx, cy) = clamp_to_rect(lx, ly, win_bounds)
     for d in displays {

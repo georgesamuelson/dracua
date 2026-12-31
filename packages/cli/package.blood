@@ -8,5 +8,7 @@ Package {
         Dep { name: "dracua.daemon", caps: [.Clock] }
         Dep { name: "dracua.mcp", caps: [.Clock] }
         Dep { name: "dracua.macos", allow_ffi: true }
+        Dep { name: "dracua.windows", allow_ffi: true }
+        Dep { name: "dracua.linux", allow_ffi: true }
     ]
 }

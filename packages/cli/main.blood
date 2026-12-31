@@ -45,7 +45,7 @@ priv const USAGE: str = """
       doctor  [--json]
               Report permissions, signing, and displays. It never raises a prompt.
       setup   [--json]
-              List what is left to do on this Mac, and print the text that an
+              List what is left to do on this machine, and print the text that an
               MCP client needs. It changes nothing.
       ps      [--socket <path>] [--human-socket <path>] [--human-token-stdin]
               [--session <label>] [--token <token>] [--json]
@@ -71,7 +71,7 @@ priv const USAGE: str = """
               [--allow-visible] [--ttl-ms <ms>] [--human-socket <path>]
               [--socket <path>] --human-token-stdin [--approved-by <name>] [--json]
               Approve a persistent Chrome profile grant for one active session.
-      version Print the version, the protocol, and the macOS ABI. Also --version.
+      version Print the version, the protocol, and the platform ABI. Also --version.
       help    Print this text. Also --help.
 
     environment: DRACUA_TOKEN (recommended over --token to avoid exposing caller
@@ -83,8 +83,29 @@ priv const USAGE: str = """
 
     """
 
+priv fn version_line_for(os: std.os.Os, abi: i32) -> str {
+    let key: view str = match os {
+        .MacOs => "macos_abi",
+        .Windows => "windows_abi",
+        .Linux => "linux_abi",
+        .Wasm => "abi",
+    }
+    "dracua $VERSION protocol=${dracua.core.PROTOCOL} $key=$abi\n"
+}
+
 priv fn version_line(abi: i32) -> str {
-    "dracua $VERSION protocol=${dracua.core.PROTOCOL} macos_abi=$abi\n"
+    version_line_for(.MacOs, abi)
+}
+
+priv fn platform_abi_version(os: std.os.Os) -> i32 needs {
+    dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+} {
+    match os {
+        .MacOs => dracua.macos.Native.abi_version(),
+        .Windows => dracua.windows.Native.abi_version(),
+        .Linux => dracua.linux.Native.abi_version(),
+        .Wasm => 0,
+    }
 }
 
 // ---------------------------------------------------------------- arguments
@@ -263,7 +284,8 @@ priv fn plain<T: std.Json>(value: T) -> str { std.json.encode(value).replace("\"
 priv fn display_line(d: dracua.core.DisplayInfo) -> str {
     let b = d.bounds_points
     let main = if d.is_main { " (main)" } else { "" }
-    let place = "${short(b.width)}x${short(b.height)} points at ${short(b.x)},${short(b.y)}"
+    let unit: view str = if b.coord_space == .PhysicalPixels { "physical pixels" } else { "points" }
+    let place = "${short(b.width)}x${short(b.height)} $unit at ${short(b.x)},${short(b.y)}"
     "  ${d.display_id}$main: $place, ${d.pixel_width}x${d.pixel_height} pixels, scale ${short(d.scale_factor)}\n"
 }
 
@@ -277,6 +299,36 @@ priv fn doctor_text(f: dracua.macos.DoctorFacts) -> str {
     out.push("private event call:   ${yes_no(f.skylight_event_post)}\n")
     out.push("public event call:    ${yes_no(f.cg_event_post_fallback)}\n")
     out.push("virtual display:      ${yes_no(f.virtual_display_avail)}\n")
+    out.push("displays:             ${f.displays.len()}\n")
+    for d in f.displays { out.push(display_line(d)) }
+    out
+}
+
+priv fn windows_doctor_text(f: dracua.windows.DoctorFacts) -> str {
+    let out = version_line_for(.Windows, f.abi_version)
+    out.push("accessibility:        ${plain(f.accessibility_scope)}\n")
+    out.push("screen recording:     ${plain(f.screen_recording)}\n")
+    out.push("direct capture:       ${plain(f.direct_capture)}\n")
+    out.push("app id:               ${std.json.encode(f.app_id.clone())}\n")
+    out.push("ui automation:        ${yes_no(f.uia_available)}\n")
+    out.push("graphics capture:     ${yes_no(f.wgc_available)}\n")
+    out.push("borderless capture:   ${yes_no(f.wgc_borderless_available)}\n")
+    out.push("displays:             ${f.displays.len()}\n")
+    for d in f.displays { out.push(display_line(d)) }
+    out
+}
+
+priv fn linux_doctor_text(f: dracua.linux.DoctorFacts) -> str {
+    let out = version_line_for(.Linux, f.abi_version)
+    out.push("session kind:         ${plain(f.session_kind)}\n")
+    out.push("desktop portal:       ${yes_no(f.portal_desktop_owned)}\n")
+    out.push("remote desktop v:     ${f.remote_desktop_version}\n")
+    out.push("screencast v:         ${f.screencast_version}\n")
+    out.push("input capture v:      ${f.input_capture_version}\n")
+    out.push("at-spi2 bus:          ${yes_no(f.atspi_bus_reachable)}\n")
+    out.push("xtest extension:      ${yes_no(f.xtest_available)}\n")
+    out.push("xinput2 extension:    ${yes_no(f.xinput2_available)}\n")
+    out.push("portal grant:         ${plain(f.portal_grant)}\n")
     out.push("displays:             ${f.displays.len()}\n")
     for d in f.displays { out.push(display_line(d)) }
     out
@@ -327,6 +379,54 @@ priv fn print_doctor(
             EXIT_OK
         }
         .Err(status) => command_error("doctor", "the macOS probe failed with status $status"),
+    }
+}
+
+priv fn print_windows_doctor(
+    found: Result<dracua.windows.DoctorFacts, i32>,
+    json: bool
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match found {
+        .Ok(facts) => {
+            if json {
+                print_json(std.json.encode(facts))?
+            } else {
+                std.sys.Stdio.write_out(windows_doctor_text(facts))?
+            }
+            EXIT_OK
+        }
+        .Err(status) => command_error("doctor", "the Windows probe failed with status $status"),
+    }
+}
+
+priv fn print_linux_doctor(
+    found: Result<dracua.linux.DoctorFacts, i32>,
+    json: bool
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match found {
+        .Ok(facts) => {
+            if json {
+                print_json(std.json.encode(facts))?
+            } else {
+                std.sys.Stdio.write_out(linux_doctor_text(facts))?
+            }
+            EXIT_OK
+        }
+        .Err(status) => command_error("doctor", "the Linux probe failed with status $status"),
+    }
+}
+
+priv fn run_doctor_for_os(
+    os: std.os.Os,
+    json: bool
+) -> u8 needs {
+    std.sys.Stdio, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+} fails { std.sys.IoError } {
+    match os {
+        .MacOs => print_doctor(dracua.macos.read_doctor(), json)?,
+        .Windows => print_windows_doctor(dracua.windows.read_doctor(), json)?,
+        .Linux => print_linux_doctor(dracua.linux.read_doctor(), json)?,
+        .Wasm => command_error("doctor", "this target platform is not supported"),
     }
 }
 
@@ -1099,7 +1199,7 @@ priv fn run_with_mode(
     prefer_local: bool
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
-    std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
+    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -1150,8 +1250,8 @@ priv fn run_with_mode(
             if verb == "mcp" { return mcp_cmd(o, mut store, caller, prefer_local) }
             if verb == "start" { return start_cmd(o)? }
             if verb == "stop" { return stop_cmd(o, caller)? }
-            if verb == "doctor" { return print_doctor(dracua.macos.read_doctor(), o.json)? }
-            if verb == "setup" { return print_setup(dracua.macos.read_doctor(), o.json)? }
+            if verb == "doctor" { return run_doctor_for_os(std.os.target(), o.json)? }
+            if verb == "setup" { return run_setup_for_os(std.os.target(), o.json)? }
             if verb == "ps" { return ps(o, mut store, prefer_local)? }
             if verb == "inspect" { return inspect(o, mut store, caller, prefer_local)? }
             if verb == "capture" { return capture(o, mut store, caller, prefer_local)? }
@@ -1159,7 +1259,11 @@ priv fn run_with_mode(
             if verb == "handoffs" { return handoffs_cmd(o)? }
             if verb == "confirm-handoff" { return confirm_handoff_cmd(o)? }
             if verb == "approve-profile" { return approve_profile_cmd(o)? }
-            let text = if verb.ends_with("version") { version_line(dracua.macos.Native.abi_version()) } else { USAGE.clone() }
+            let text = if verb.ends_with("version") {
+                version_line_for(std.os.target(), platform_abi_version(std.os.target()))
+            } else {
+                USAGE.clone()
+            }
             std.sys.Stdio.write_out(text)?
             EXIT_OK
         }
@@ -1173,7 +1277,7 @@ priv fn run_cli(
     caller: str
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
-    std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
+    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -1187,7 +1291,7 @@ priv fn run(
     caller: str
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
-    std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
+    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -1203,15 +1307,33 @@ pub fn main() -> u8 needs {
         store.browsers.set_configured_binary(dracua.daemon.configured_chrome_binary_from_env())
         store.browsers.set_persistent_profiles_root(dracua.daemon.persistent_profiles_root_from_env())
         let caller = std.enc.hex_str(std.sys.Random.bytes(32)?)
-        provide { dracua.macos.Native, dracua.daemon.LiveBrowserLauncher } {
-            provide {
-                dracua.macos.MacAccessibility
-                dracua.macos.MacWindows
-                dracua.macos.MacInput
-                dracua.macos.MacCapture
-                dracua.macos.MacDisplays
-                dracua.daemon.DaemonBrowser
-            } { run_cli(std.os.args(), mut store, caller)? }
+        provide {
+            dracua.macos.Native
+            dracua.windows.Native
+            dracua.linux.Native
+            dracua.daemon.LiveBrowserLauncher
+        } {
+            match std.os.target() {
+                .MacOs => provide { dracua.macos.MacPlatform } {
+                    provide { dracua.daemon.DaemonBrowser } {
+                        run_cli(std.os.args(), mut store, caller)?
+                    }
+                },
+                .Windows => provide { dracua.windows.WinPlatform } {
+                    provide { dracua.daemon.DaemonBrowser } {
+                        run_cli(std.os.args(), mut store, caller)?
+                    }
+                },
+                .Linux => provide { dracua.linux.LinuxPlatform } {
+                    provide { dracua.daemon.DaemonBrowser } {
+                        run_cli(std.os.args(), mut store, caller)?
+                    }
+                },
+                .Wasm => {
+                    std.sys.Stdio.eprintln("dracua: this target platform is not supported")
+                    EXIT_ERROR
+                },
+            }
         }
     } catch {
         std.sys.IoError { .. } => EXIT_ERROR,

@@ -33,5 +33,15 @@ Package {
                 "Security"
             ]
         }
+        linux: Link {
+            c_sources: ["dracua_macos_stubs.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+        windows: Link {
+            c_sources: ["dracua_macos_stubs.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
     }
 }
