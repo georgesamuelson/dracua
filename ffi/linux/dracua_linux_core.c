@@ -17,6 +17,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---------------------------------------------------------------- ASCII helpers */
@@ -272,9 +273,9 @@ DRACUA_LINUX_INTERNAL void dracua_linux_budget_init(dracua_linux_budget_t *b,
         b->depth_budget = req->depth_budget;
         b->time_budget_ms = (req->time_budget_ms == 0u) ? 1u : req->time_budget_ms;
     } else {
-        b->node_budget = 150u;
-        b->depth_budget = 16u;
-        b->time_budget_ms = 2000u;
+        b->node_budget = DRACUA_LINUX_DEFAULT_NODE_BUDGET;
+        b->depth_budget = DRACUA_LINUX_DEFAULT_DEPTH_BUDGET;
+        b->time_budget_ms = DRACUA_LINUX_DEFAULT_TIME_BUDGET_MS;
     }
     if (chunk_size < DRACUA_LINUX_GTK3_CHUNK_MIN) {
         b->chunk_size = DRACUA_LINUX_GTK3_CHUNK_MIN;
@@ -523,6 +524,50 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_select_input_route(
 
 /* ---------------------------------------------------------------- argument & buffer helpers */
 
+DRACUA_LINUX_INTERNAL int32_t dracua_linux_parse_drag_target(const uint8_t *text_utf8,
+                                                             size_t text_len, double *out_x,
+                                                             double *out_y) {
+    if (text_utf8 == NULL || out_x == NULL || out_y == NULL) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    *out_x = 0.0;
+    *out_y = 0.0;
+    if (text_len < 3u || text_len > 63u) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    char buf[64];
+    size_t commas = 0u;
+    for (size_t i = 0; i < text_len; i++) {
+        uint8_t c = text_utf8[i];
+        if (c == '\0' || c < 0x20u || c >= 0x7Fu) {
+            return DRACUA_LINUX_ERR_INVALID_ARG;
+        }
+        if (c == ',') {
+            commas++;
+        }
+        buf[i] = (char)c;
+    }
+    buf[text_len] = '\0';
+    if (commas != 1u) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    char *comma = strchr(buf, ',');
+    if (comma == NULL || comma == buf || comma[1] == '\0') {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    *comma = '\0';
+    char *end1 = NULL;
+    char *end2 = NULL;
+    double x = strtod(buf, &end1);
+    double y = strtod(comma + 1, &end2);
+    if (end1 != comma || end2 != buf + text_len || !isfinite(x) || !isfinite(y)) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    *out_x = x;
+    *out_y = y;
+    return DRACUA_LINUX_OK;
+}
+
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_event(const dracua_linux_event_t *event,
                                                           const uint8_t *text_utf8,
                                                           size_t text_len) {
@@ -569,6 +614,33 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_event(const dracua_linux_eve
                 return DRACUA_LINUX_ERR_INVALID_ARG;
             }
             return DRACUA_LINUX_OK;
+
+        case DRACUA_LINUX_EVENT_MOUSE_MOVE:
+            if (!isfinite(event->local_x) || !isfinite(event->local_y) || text_len > 0u) {
+                return DRACUA_LINUX_ERR_INVALID_ARG;
+            }
+            return DRACUA_LINUX_OK;
+
+        case DRACUA_LINUX_EVENT_MOUSE_SCROLL:
+            if (!isfinite(event->local_x) || !isfinite(event->local_y) || text_len > 0u) {
+                return DRACUA_LINUX_ERR_INVALID_ARG;
+            }
+            if (event->button > 3u || event->click_count == 0u || event->click_count > 100u) {
+                return DRACUA_LINUX_ERR_INVALID_ARG;
+            }
+            return DRACUA_LINUX_OK;
+
+        case DRACUA_LINUX_EVENT_MOUSE_DRAG: {
+            if (!isfinite(event->local_x) || !isfinite(event->local_y)) {
+                return DRACUA_LINUX_ERR_INVALID_ARG;
+            }
+            if (event->button > 2u) {
+                return DRACUA_LINUX_ERR_INVALID_ARG;
+            }
+            double ex = 0.0;
+            double ey = 0.0;
+            return dracua_linux_parse_drag_target(text_utf8, text_len, &ex, &ey);
+        }
 
         default:
             return DRACUA_LINUX_ERR_INVALID_ARG;

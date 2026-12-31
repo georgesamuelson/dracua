@@ -209,30 +209,109 @@ test "linux input refuses dispatch without an active human-event monitor and mir
     assert verify_human_monitor(.Err(ERR_LINUX_MONITOR_UNAVAILABLE)) == .Err(.SubstrateUnavailable)
 
     provide { Native, LinuxInput } {
-        assert read_human_events(4096) == .Err(.SubstrateUnavailable)
-        let bg = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
-        assert bg.delivered == .NotDelivered
-        assert bg.refusal == .Some(.SubstrateUnavailable)
-        assert !bg.user_interference
-        let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
-        assert fg.delivered == .NotDelivered
-        assert fg.refusal == .Some(.SubstrateUnavailable)
-        assert !fg.user_interference
+        let probe = read_human_events(4096)
+        if std.os.target() != .Linux {
+            assert probe == .Err(.SubstrateUnavailable)
+            let bg = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
+            assert bg.delivered == .NotDelivered
+            assert bg.refusal == .Some(.SubstrateUnavailable)
+            assert !bg.user_interference
+            let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "c" })
+            assert fg.delivered == .NotDelivered
+            assert fg.refusal == .Some(.SubstrateUnavailable)
+            assert !fg.user_interference
+        } else {
+            assert probe.is_ok() || probe == .Err(.SubstrateUnavailable)
+        }
     }
+}
+
+test "linux traits_for_window supports arbitrary apps with honest echo_risk and Xvfb bg gate" {
+    let wins = decode_windows(LINUX_WINDOWS_JSON)
+    let gtk_xvfb = traits_for_window(wins[0], .Xvfb, true)
+    assert gtk_xvfb.surface_kind == .AtspiGtk4
+    assert !gtk_xvfb.echo_risk
+    assert gtk_xvfb.accepts_background_events
+
+    let gtk_host = traits_for_window(wins[0], .X11, true)
+    assert gtk_host.surface_kind == .AtspiGtk4
+    assert !gtk_host.echo_risk
+    assert !gtk_host.accepts_background_events
+
+    let qt_xvfb = traits_for_window(wins[2], .Xvfb, true)
+    assert qt_xvfb.surface_kind == .AtspiQt
+    assert !qt_xvfb.echo_risk
+    assert qt_xvfb.accepts_background_events
+
+    let chrome_w = dracua.core.WindowMeta {
+        pid: 99, window_id: 77, app_bundle_id: "google-chrome", window_title: "Web"
+        window_bounds: wins[0].window_bounds.clone(), display_id: "1", surface_kind: .Unknown
+    }
+    let chrome_traits = traits_for_window(chrome_w, .Xvfb, true)
+    assert chrome_traits.surface_kind == .Chromium
+    assert chrome_traits.echo_risk
+    assert chrome_traits.accepts_background_events
+
+    let third_party = dracua.core.WindowMeta {
+        pid: 100, window_id: 88, app_bundle_id: "MyCustomApp", window_title: "Tool"
+        window_bounds: wins[0].window_bounds.clone(), display_id: "1", surface_kind: .Unknown
+    }
+    let tp_traits = traits_for_window(third_party, .Xvfb, true)
+    assert tp_traits.surface_kind == .Unknown
+    assert tp_traits.echo_risk
+    assert tp_traits.accepts_background_events
+    assert !traits_for_window(third_party, .Xvfb, false).accepts_background_events
+}
+
+test "linux input planning supports Hover, Scroll, and Drag" {
+    let w = decode_windows(LINUX_WINDOWS_JSON)[0].window_bounds.clone()
+    let .Ok(hover) = plan_event(1234, 4096, dracua.core.InputAction { op: .Hover, at: .Some((-1900.0, 40.0)) }, w)
+        else { fail std.NotFound {} }
+    assert hover.event.kind == EVENT_MOUSE_MOVE
+    assert hover.event.local_x == 20.0
+    assert hover.event.local_y == 40.0
+
+    let .Ok(scroll) = plan_event(
+        1234, 4096, dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_y: 3.0 }, w
+    ) else { fail std.NotFound {} }
+    assert scroll.event.kind == EVENT_MOUSE_SCROLL
+    assert scroll.event.button == 1
+    assert scroll.event.click_count == 3
+
+    let .Ok(drag) = plan_event(
+        1234, 4096,
+        dracua.core.InputAction { op: .Drag, at: .Some((-1900.0, 10.0)), to: .Some((-1820.0, 90.0)) },
+        w
+    ) else { fail std.NotFound {} }
+    assert drag.event.kind == EVENT_MOUSE_DRAG
+    assert drag.event.local_x == 20.0
+    assert drag.event.local_y == 10.0
+    assert drag.text == "100.0,90.0" || drag.text == "100,90"
+
+    assert input_dispatch(.X11Xtest, .Ok(()), EVENT_MOUSE_MOVE, false).pointer_moved
+    assert input_dispatch(.X11Xtest, .Ok(()), EVENT_MOUSE_SCROLL, false).pointer_moved
+    assert input_dispatch(.X11Xtest, .Ok(()), EVENT_MOUSE_DRAG, false).pointer_moved
+
+    let def_b = linux_default_budget()
+    assert def_b.node_budget == 400
+    assert def_b.depth_budget == 32
+    assert def_b.time_budget_ms == 500
 }
 
 test "linux platform layers fail closed cleanly on non-Linux hosts" {
     provide { Native, LinuxWindows, LinuxInput, LinuxCapture, LinuxDisplays, LinuxBrowser } {
-        assert dracua.core.Windows.list_windows().is_empty()
-        assert dracua.core.Displays.list().is_empty()
-        let sent = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
-        assert sent.delivered == .NotDelivered
-        assert sent.refusal == .Some(.SubstrateUnavailable)
-        let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
-        assert fg.delivered == .NotDelivered
-        assert fg.refusal == .Some(.SubstrateUnavailable)
-        let cap = dracua.core.Capture.capture_window(4096, 1280)
-        assert cap.is_err()
+        if std.os.target() != .Linux {
+            assert dracua.core.Windows.list_windows().is_empty()
+            assert dracua.core.Displays.list().is_empty()
+            let sent = dracua.core.Input.post_background(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
+            assert sent.delivered == .NotDelivered
+            assert sent.refusal == .Some(.SubstrateUnavailable)
+            let fg = dracua.core.Input.post_foreground(1234, 4096, dracua.core.InputAction { op: .Key, text: "a" })
+            assert fg.delivered == .NotDelivered
+            assert fg.refusal == .Some(.SubstrateUnavailable)
+            let cap = dracua.core.Capture.capture_window(4096, 1280)
+            assert cap.is_err()
+        }
         let brow = dracua.core.Browser.send(4096, .None, dracua.core.InputAction { op: .Click })
         assert brow.delivered == .NotDelivered
         assert brow.refusal == .Some(.BrowserCdpUnavailable)

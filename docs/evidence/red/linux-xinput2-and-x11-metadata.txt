@@ -1,0 +1,57 @@
+Red-first evidence for Linux issue #193 (captured before implementation on Ubuntu 24.04 x86_64).
+
+1. Native Linux scripts/gate/ffi-linux.sh baseline failure:
+2,14c2,22
+< dracua_linux_ax_perform
+< dracua_linux_ax_snapshot_json
+< dracua_linux_bg_event
+< dracua_linux_capture_window_jpeg
+< dracua_linux_doctor_probe
+< dracua_linux_foreground_event
+< dracua_linux_frontmost_pid
+< dracua_linux_human_events
+< dracua_linux_list_displays
+< dracua_linux_list_windows_json
+< dracua_linux_portal_close
+< dracua_linux_portal_query
+< dracua_linux_set_window_frame
+---
+> dracua_linux_budget_init
+> dracua_linux_budget_try_visit
+> dracua_linux_check_human_monitor
+> dracua_linux_classify_session
+> dracua_linux_copy_out
+> dracua_linux_gtk3_chunk_count
+> dracua_linux_id_table_init
+> dracua_linux_id_table_intern
+> dracua_linux_id_table_retire
+> dracua_linux_id_table_revalidate
+> dracua_linux_portal_check_grant
+> dracua_linux_portal_lifecycle_activate
+> dracua_linux_portal_lifecycle_close
+> dracua_linux_portal_lifecycle_init
+> dracua_linux_select_input_route
+> dracua_linux_session_capabilities
+> dracua_linux_should_redact_node
+> dracua_linux_validate_ax_req
+> dracua_linux_validate_event
+> dracua_linux_validate_frame
+> dracua_linux_validate_restore_token_meta
+header and object disagree on ABI symbols
+exit=1
+
+2. Live Xvfb :99 probe against baseline ffi/linux/dracua_linux_posix.c:
+dracua_linux_human_events(0) rc=-46 count=0
+dracua_linux_list_windows_json rc=0 len=2 json=[]
+dracua_linux_foreground_event(TEXT_UNICODE) rc=-46
+dracua_linux_set_window_frame rc=-46
+
+3. Baseline ffi/linux/platform.blood LinuxWindows.traits_of:
+313:    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { untested_traits() }
+
+4. Baseline ffi/linux/dracua_linux_abi.h missing Hover, Scroll, and Drag event kinds:
+105:#define DRACUA_LINUX_EVENT_MOUSE_CLICK 1
+106:#define DRACUA_LINUX_EVENT_TEXT_UNICODE 2
+107:#define DRACUA_LINUX_EVENT_KEY_CODE 3
+108:#define DRACUA_LINUX_EVENT_KEY_NAME 4
+176:    uint32_t kind;        /* DRACUA_LINUX_EVENT_* */
