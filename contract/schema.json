@@ -1886,7 +1886,7 @@
           "type": "integer",
           "minimum": 10,
           "maximum": 2000,
-          "default": 100
+          "default": 500
         },
         "max_chars": {
           "type": "integer",
@@ -2444,6 +2444,15 @@
             "json"
           ],
           "default": "compact"
+        },
+        "include_bounds": {
+          "type": "boolean"
+        },
+        "time_budget_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 2000,
+          "default": 500
         }
       }
     },

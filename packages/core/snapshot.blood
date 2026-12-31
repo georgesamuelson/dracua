@@ -5,12 +5,15 @@ namespace dracua.core
 
 pub const MAX_VALUE_CHARS: u64 = 512
 
+/// Default accessibility tree walk time budget in milliseconds.
+pub const DEFAULT_TIME_BUDGET_MS: u64 = 500
+
 /// How much of a window to read. The defaults are the ones in `ComputerToolRequest`.
 @derive(Copy, Eq, Show)
 pub struct SnapshotOptions {
     pub node_budget: u64 = 150
     pub depth_budget: u64 = 20
-    pub time_budget_ms: u64 = 100
+    pub time_budget_ms: u64 = DEFAULT_TIME_BUDGET_MS
     pub max_chars: u64 = 8000
     pub include_bounds: bool = false
     pub tree_format: TreeFormat = .Compact
@@ -103,7 +106,7 @@ pub fn project_element(ctx: SessionContext, view_id: str, e: UIElement, include_
         value: value
         value_truncated: if e.value.is_some() { .Some(clipped) } else { .None }
         value_redacted: if e.value.is_some() || hidden { .Some(hidden) } else { .None }
-        bounds: if include_bounds { e.bounds.clone() } else { .None }
+        bounds: if include_bounds && e.bounds_known { e.bounds.clone() } else { .None }
         ..e.clone()
     }
 }

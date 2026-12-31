@@ -403,6 +403,7 @@ test "the doctor's facts carry the probe's meaning, not its numbers" {
 priv struct CannedMacState {
     bundle_id: str
     field_value: str
+    event_caps: MacEventCaps = MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
 }
 
 priv layer CannedMacShim(move initial: CannedMacState): MacShim {
@@ -416,7 +417,7 @@ priv layer CannedMacShim(move initial: CannedMacState): MacShim {
     }
     fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> {
         let val = cell.with { s => s.field_value.clone() }
-        let payload = "[{\"index\":0,\"parent\":null,\"element_id\":40,\"depth\":0,\"role\":\"AXWindow\",\"title\":\"Untitled\",\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"actions\":[\"AXRaise\"]},{\"index\":1,\"parent\":0,\"element_id\":41,\"depth\":1,\"role\":\"AXTextArea\",\"title\":\"Document\",\"enabled\":true,\"focused\":true,\"value\":${std.json.encode(val)},\"actions\":[]}]"
+        let payload = "[{\"index\":0,\"parent\":null,\"element_id\":40,\"depth\":0,\"role\":\"AXWindow\",\"title\":\"Untitled\",\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"actions\":[\"AXRaise\"]},{\"index\":1,\"parent\":0,\"element_id\":41,\"depth\":1,\"role\":\"AXTextArea\",\"title\":\"Document\",\"enabled\":true,\"focused\":true,\"x\":40,\"y\":80,\"width\":200,\"height\":60,\"value\":${std.json.encode(val)},\"actions\":[]}]"
         let stats = AxStats {
             nodes_visited: 2, nodes_pending: 0, truncated: 0
             truncation_reason: 0, elapsed_ms: 4, bytes_written: payload.len().to_u32()
@@ -432,6 +433,9 @@ priv layer CannedMacShim(move initial: CannedMacState): MacShim {
     }
     fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
         ERR_UNSUPPORTED
+    }
+    fn bg_event_caps() -> MacEventCaps {
+        cell.with { s => s.event_caps }
     }
 }
 
@@ -519,13 +523,17 @@ test "Safari, Electron, and unknown bundles stay unverifiable on ax_set_value" {
     assert unknown.evidence.surface_kind == .Some(.Unknown)
 }
 
-test "Notes and Mail stay echo_risk true and unverifiable until verified live" {
+test "Notes, Mail, and MobileSMS stay echo_risk true and unverifiable on echo-only readback" {
     for untested_apple in ["com.apple.Notes", "com.apple.mail"] {
         let t = traits_for_bundle(untested_apple)
         assert t.surface_kind == .NativeAppkit
         assert t.echo_risk
-        assert !t.accepts_background_events
+        assert t.accepts_background_events
     }
+    let sms_traits = traits_for_bundle("com.apple.MobileSMS")
+    assert sms_traits.surface_kind == .Catalyst
+    assert sms_traits.echo_risk
+    assert sms_traits.accepts_background_events
 
     let mail = run_set_value_for_bundle("com.apple.mail", "hello dracua")?
     assert mail.outcome == .Unverifiable
@@ -534,24 +542,33 @@ test "Notes and Mail stay echo_risk true and unverifiable until verified live" {
     let notes = run_set_value_for_bundle("com.apple.Notes", "hello dracua")?
     assert notes.outcome == .Unverifiable
     assert notes.evidence.surface_kind == .Some(.NativeAppkit)
+
+    let sms = run_set_value_for_bundle("com.apple.MobileSMS", "hello dracua")?
+    assert sms.outcome == .Unverifiable
+    assert sms.evidence.surface_kind == .Some(.Catalyst)
 }
 
-test "traits_for_bundle classifies native AppKit, Safari, Chromium, Electron, and unknown bundles" {
+test "traits_for_bundle classifies native AppKit, Catalyst, Safari, Chromium, Electron, and unknown bundles" {
     for native in [
         "com.apple.TextEdit", "com.apple.finder", "com.apple.calculator"
     ] {
         let t = traits_for_bundle(native)
         assert t.surface_kind == .NativeAppkit
         assert !t.echo_risk
-        assert !t.accepts_background_events
+        assert t.accepts_background_events
     }
 
     for conservative_apple in ["com.apple.Safari", "com.apple.Notes", "com.apple.mail"] {
         let t = traits_for_bundle(conservative_apple)
         assert t.surface_kind == .NativeAppkit
         assert t.echo_risk
-        assert !t.accepts_background_events
+        assert t.accepts_background_events
     }
+
+    let sms = traits_for_bundle("com.apple.MobileSMS")
+    assert sms.surface_kind == .Catalyst
+    assert sms.echo_risk
+    assert sms.accepts_background_events
 
     for browser in [
         "com.google.Chrome", "com.google.Chrome.canary", "org.chromium.Chromium"
@@ -560,22 +577,48 @@ test "traits_for_bundle classifies native AppKit, Safari, Chromium, Electron, an
         let t = traits_for_bundle(browser)
         assert t.surface_kind == .Chromium
         assert t.echo_risk
-        assert !t.accepts_background_events
+        assert t.accepts_background_events
     }
 
     for electron in ["com.microsoft.VSCode", "com.tinyspeck.slackmacgap", "com.hnc.Discord"] {
         let t = traits_for_bundle(electron)
         assert t.surface_kind == .Electron
         assert t.echo_risk
-        assert !t.accepts_background_events
+        assert t.accepts_background_events
     }
 
     for other in ["", "com.microsoft.Outlook", "com.example.Unknown"] {
         let t = traits_for_bundle(other)
         assert t.surface_kind == .Unknown
         assert t.echo_risk
-        assert !t.accepts_background_events
+        assert t.accepts_background_events
     }
+}
+
+test "traits_for_bundle_on_host and can_post_background gate Rung 2 on host event caps and surface limits" {
+    let both = MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
+    let skylight_only = MacEventCaps { skylight_event_post: true, cg_event_post_fallback: false }
+    let cg_only = MacEventCaps { skylight_event_post: false, cg_event_post_fallback: true }
+    let neither = MacEventCaps {}
+
+    let bundles = [
+        "com.apple.TextEdit", "com.apple.Notes", "com.apple.MobileSMS",
+        "com.google.Chrome", "com.microsoft.VSCode", "com.microsoft.Outlook", "com.example.Unknown"
+    ]
+    for b in bundles {
+        assert traits_for_bundle_on_host(b, both).accepts_background_events
+        assert traits_for_bundle_on_host(b, skylight_only).accepts_background_events
+        assert traits_for_bundle_on_host(b, cg_only).accepts_background_events
+        assert !traits_for_bundle_on_host(b, neither).accepts_background_events
+    }
+
+    let gpu = dracua.core.SurfaceTraits { surface_kind: .CanvasGpu, accepts_background_events: true }
+    let ptr = dracua.core.SurfaceTraits {
+        surface_kind: .NativeAppkit, pointer_reading: true, accepts_background_events: true
+    }
+    assert !can_post_background(both, gpu)
+    assert !can_post_background(both, ptr)
+    assert !untested_traits().accepts_background_events
 }
 
 test "decode_tree propagates echo_risk and MacWindows.traits_of falls back when window is absent" {
@@ -607,14 +650,16 @@ priv struct SettleRigState {
     snapshot_calls: u64 = 0
     values: Vec<str> = []
     fail_on_call: Option<u64> = .None
+    budgets_seen: Vec<u32> = []
 }
 
 priv shareable service SettleRig {
     fn next_mono_ms() -> u64;
-    fn next_snapshot_value() -> Result<str, i32>;
+    fn next_snapshot_value(time_budget_ms: u32) -> Result<str, i32>;
     fn snapshot_calls() -> u64;
     fn tick_calls() -> u64;
     fn current_mono_ms() -> u64;
+    fn budgets_seen() -> Vec<u32>;
 }
 
 priv layer SettleRig.Memory(move initial: SettleRigState): SettleRig {
@@ -627,9 +672,10 @@ priv layer SettleRig.Memory(move initial: SettleRigState): SettleRig {
             current
         }
     }
-    fn next_snapshot_value() -> Result<str, i32> {
+    fn next_snapshot_value(time_budget_ms: u32) -> Result<str, i32> {
         cell.with { mut s =>
             s.snapshot_calls += 1
+            s.budgets_seen.push(time_budget_ms)
             let call_num = s.snapshot_calls
             if s.fail_on_call == .Some(call_num) { return .Err(ERR_WINDOW_NOT_FOUND) }
             if call_num <= s.values.len() {
@@ -642,6 +688,7 @@ priv layer SettleRig.Memory(move initial: SettleRigState): SettleRig {
     fn snapshot_calls() -> u64 { cell.with { s => s.snapshot_calls } }
     fn tick_calls() -> u64 { cell.with { s => s.tick_calls } }
     fn current_mono_ms() -> u64 { cell.with { s => s.mono_ms } }
+    fn budgets_seen() -> Vec<u32> { cell.with { s => s.budgets_seen.clone() } }
 }
 
 priv layer AdvancingMacTicker: dracua.core.Ticker needs { SettleRig } {
@@ -655,8 +702,8 @@ priv layer MutatingMacShim: MacShim needs { SettleRig } {
         .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
     }
     fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
-    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> {
-        let val = match SettleRig.next_snapshot_value() {
+    fn snapshot_ax_json(req: AxRequest) -> Result<AxSnapshot, i32> {
+        let val = match SettleRig.next_snapshot_value(req.time_budget_ms) {
             .Ok(v) => v,
             .Err(code) => { return .Err(code) }
         }
@@ -672,6 +719,9 @@ priv layer MutatingMacShim: MacShim needs { SettleRig } {
     }
     fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
         ERR_UNSUPPORTED
+    }
+    fn bg_event_caps() -> MacEventCaps {
+        MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
     }
 }
 
@@ -772,6 +822,9 @@ priv layer SpyMacShim: MacShim needs { PerformSpy } {
     fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
         ERR_UNSUPPORTED
     }
+    fn bg_event_caps() -> MacEventCaps {
+        MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
+    }
 }
 
 test "MacAccessibilityOnShim perform rejects AXRaise as defense in depth" {
@@ -795,6 +848,134 @@ test "MacAccessibilityOnShim perform rejects AXRaise as defense in depth" {
                 assert pressed.delivered == .Delivered
                 assert PerformSpy.calls() == ["AXPress"]
             }
+        }
+    }
+}
+
+test "MobileSMS classifies as Catalyst and general macOS apps accept background events when host supports them" {
+    let sms = traits_for_bundle("com.apple.MobileSMS")
+    assert sms.surface_kind == .Catalyst
+    assert sms.echo_risk
+    assert sms.accepts_background_events
+
+    for bundle in [
+        "com.apple.MobileSMS", "com.apple.TextEdit", "com.apple.Notes", "com.apple.mail",
+        "com.apple.Safari", "com.microsoft.Outlook", "com.example.Unknown"
+    ] {
+        let state = CannedMacState { bundle_id: bundle.clone(), field_value: "ok" }
+        provide { CannedMacShim(move state) } {
+            provide { MacWindowsOnShim } {
+                let live = dracua.core.Windows.traits_of(912)
+                assert live.accepts_background_events
+            }
+        }
+        let no_bg_state = CannedMacState {
+            bundle_id: bundle.clone(), field_value: "ok", event_caps: MacEventCaps {}
+        }
+        provide { CannedMacShim(move no_bg_state) } {
+            provide { MacWindowsOnShim } {
+                let live = dracua.core.Windows.traits_of(912)
+                assert !live.accepts_background_events
+            }
+        }
+    }
+}
+
+priv shareable service BgInputSpy {
+    fn record(pid: u64, window_id: u64, op: dracua.core.ActionOp, at: Option<(f64, f64)>);
+    fn calls() -> Vec<str>;
+}
+
+priv layer BgInputSpy.Memory: BgInputSpy {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn record(pid: u64, window_id: u64, op: dracua.core.ActionOp, at: Option<(f64, f64)>) {
+        let coords = match at { .Some(p) => "${p.0},${p.1}", .None => "none" }
+        log.with { mut v => v.push("bg $pid:$window_id ${dracua.core.action_op_name(op)} $coords") }
+    }
+    fn calls() -> Vec<str> { log.with { v => v.clone() } }
+}
+
+priv layer SpyBgMacInput: dracua.core.Input needs { BgInputSpy } {
+    fn post_background(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        BgInputSpy.record(pid, window_id, action.op, action.at)
+        dracua.core.Dispatch { route: .MacosPidEvent, delivered: .Delivered, events_sent: 1 }
+    }
+    fn post_foreground(_pid: u64, _window_id: u64, _action: dracua.core.InputAction) -> dracua.core.Dispatch {
+        not_sent(.ForegroundHid, .BackgroundOnlyViolation)
+    }
+    fn human_events(_window_id: u64) -> u64 { 0 }
+}
+
+priv fn run_catalyst_click(caps: MacEventCaps) -> (dracua.core.ActionResponse, Vec<str>) fails { std.NotFound } {
+    let state = CannedMacState {
+        bundle_id: "com.apple.MobileSMS"
+        field_value: "before"
+        event_caps: caps
+    }
+    let manifest = dracua.core.CapabilityManifest {
+        label: "mac-catalyst"
+        mode: .Background
+        allow_apps: ["com.apple.MobileSMS"]
+        background_only: true
+    }
+    let seed: [u8; 16] = b"macos-cat-seed!!"
+    let reg = dracua.core.TokenRegistry.new(std.crypto.SipKey.from_bytes(seed))
+    let ctx = dracua.core.SessionContext {
+        session_label: "mac-catalyst"
+        session_id: "sess-catalyst"
+        manifest: manifest
+        last_activity_mono_ms: 5_000
+    }
+    provide { CannedMacShim(move state), FixedMacTicker, BgInputSpy.Memory } {
+        provide { MacWindowsOnShim, MacAccessibilityOnShim, SpyBgMacInput, CannedMacDisplays, MacBrowser } {
+            let target = dracua.core.TargetSelector { kind: .Window, window_id: .Some(912) }
+            let .Ok(snap) = dracua.core.take_snapshot(
+                mut reg, ctx, target, dracua.core.SnapshotOptions { tree_format: .Json, include_bounds: true }
+            ) else {
+                fail std.NotFound {}
+            }
+            let tok = snap.elements[1].element_token.clone()
+            let step = dracua.core.ActionStep { op: .Click, element_token: .Some(tok) }
+            let resp = dracua.core.execute_step(mut reg, mut ctx, .Some(snap.view_id), step)
+            (resp, BgInputSpy.calls())
+        }
+    }
+}
+
+test "Catalyst MobileSMS click by element_token routes to Rung 2 when host supports bg events and refuses otherwise" {
+    let (allowed, sent) = run_catalyst_click(MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true })?
+    assert allowed.rung_used == .BackgroundPixel
+    assert allowed.outcome == .SuspectedNoop
+    assert allowed.evidence.surface_kind == .Some(.Catalyst)
+    // Element 41 has bounds x=40, y=80, width=200, height=60 -> center (140.0, 110.0).
+    assert sent == ["bg 4821:912 click 140.0,110.0"]
+
+    let (refused, sent_when_disabled) = run_catalyst_click(MacEventCaps {})?
+    assert refused.outcome == .Refused
+    assert refused.rung_used == .BackgroundPixel
+    assert refused.refusal_code == .Some(.BackgroundUnavailable)
+    assert sent_when_disabled.is_empty()
+}
+
+test "wait_settled_on_shim clamps per-read AX time_budget_ms to remaining settle deadline" {
+    // Initial tick 1_000 ms with 100 ms timeout (deadline 1_100 ms). Subsequent ticks at 1_025, 1_050, 1_075
+    // leave 75, 50, and 25 ms remaining — each read must clamp below the 500 ms default budget.
+    let rig = SettleRigState { mono_ms: 1_000, tick_step_ms: 25 }
+    provide { SettleRig.Memory(move rig) } {
+        provide { AdvancingMacTicker, MutatingMacShim } {
+            provide { MacAccessibilityOnShim } {
+                dracua.core.Accessibility.wait_settled(912, 100)
+                assert SettleRig.budgets_seen() == [75u32, 50u32, 25u32]
+            }
+        }
+    }
+
+    // With a long 1_500 ms timeout, per-read budget never exceeds DEFAULT_TIME_BUDGET_MS (500 ms).
+    let long_rig = SettleRigState { mono_ms: 2_000, tick_step_ms: 10, values: ["same", "same"] }
+    provide { SettleRig.Memory(move long_rig) } {
+        provide { MutatingMacShim } {
+            wait_settled_on_shim(912, 1_500) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
+            assert SettleRig.budgets_seen() == [500u32, 500u32]
         }
     }
 }

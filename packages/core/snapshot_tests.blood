@@ -195,3 +195,10 @@ test "is_secure_field and snapshots redact Linux AT-SPI2 password_text fields" {
 }
 
 priv fn registry_for_snapshot() -> TokenRegistry { TokenRegistry.new(snapshot_key()) }
+
+test "default SnapshotOptions uses 500 ms AX time budget with unchanged node and depth budgets" {
+    let budget = SnapshotOptions {}.budget()
+    assert budget.time_budget_ms == 500
+    assert budget.node_budget == 150
+    assert budget.depth_budget == 20
+}

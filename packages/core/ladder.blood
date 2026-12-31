@@ -368,10 +368,13 @@ priv fn build_input(
             action.at = .Some(resolve_point(step.x, step.y, step.coord_space, window, capture, displays)?)
         } else if rung != .BrowserCdp {
             let .Some(e) = element else { return .Err(.InvalidCoordinates) }
+            if !e.bounds_known { return .Err(.InvalidCoordinates) }
             let .Some(b) = e.bounds else { return .Err(.InvalidCoordinates) }
-            action.at = .Some(resolve_point(
+            if !rect_is_sane(b) || b.width <= 0.0 || b.height <= 0.0 { return .Err(.InvalidCoordinates) }
+            let .Ok(pt) = resolve_point(
                 .Some(b.x + b.width / 2.0), .Some(b.y + b.height / 2.0), .Some(b.coord_space), window, capture, displays
-            )?)
+            ) else { return .Err(.InvalidCoordinates) }
+            action.at = .Some(pt)
         } else if element.is_none() && step.element_id.is_none() && step.element_token.is_none() {
             return .Err(.InvalidCoordinates)
         }

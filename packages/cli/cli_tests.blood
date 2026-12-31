@@ -450,6 +450,62 @@ test "inspect prints the view of a session's own app" {
     }
 }
 
+test "inspect --elements --json serializes element bounds when bounds_known is true and omits them when false" {
+    let world = dracua.core.fake_textedit()
+    world.tree.elements.push(dracua.core.UIElement {
+        element_token: ""
+        element_id: 99
+        parent_id: .Some(0)
+        depth: .Some(1)
+        role: "AXGroup"
+        title: .Some("HiddenBounds")
+        enabled: .Some(true)
+        interactive: .Some(false)
+        bounds_known: false
+        bounds: .Some(dracua.core.NormalizedRect {
+            x: -1000.0, y: 300.0, width: 80.0, height: 24.0
+            coord_space: .LogicalScreen, display_id: "left"
+        })
+        echo_risk: false
+        actions: []
+    })
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(world) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+
+        // Default compact JSON stays compact with empty elements.
+        assert run(["inspect", "--session", "qa", "--app", APP, "--json"], mut st, MINE)? == 0
+        let compact: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert compact.tree_format == .Some(.Compact)
+        assert compact.elements.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --elements --json serializes bounds whenever bounds_known is true, and omits them when false.
+        assert run(["inspect", "--session", "qa", "--app", APP, "--elements", "--json"], mut st, MINE)? == 0
+        let raw = printed()
+        let view: dracua.core.ViewSnapshot = std.json.decode(raw)?
+        assert view.tree_format == .Some(.Json)
+        assert view.elements.len() == 6
+        let .Some(b1) = view.elements[0].bounds else { fail std.NotFound {} }
+        assert b1.x == -1000.0
+        assert b1.y == 130.0
+        assert b1.width == 100.0
+        assert b1.height == 20.0
+        assert b1.coord_space == .LogicalScreen
+        assert view.elements[5].element_id == 99
+        assert !view.elements[5].bounds_known
+        assert view.elements[5].bounds.is_none()
+
+        // --tree-format json --json also serializes bounds when bounds_known is true and omits them when false.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["inspect", "--session", "qa", "--app", APP, "--tree-format", "json", "--json"], mut st, MINE)? == 0
+        let view_json: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert view_json.tree_format == .Some(.Json)
+        assert view_json.elements[0].bounds == .Some(b1.clone())
+        assert view_json.elements[5].bounds.is_none()
+    }
+}
+
 test "inspect says when it cannot attach the image that was asked for" {
     provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
         let st = test_store()

@@ -137,6 +137,13 @@ priv fn display_info(d: Display) -> dracua.core.DisplayInfo {
     }
 }
 
+/// Host macOS background-event capabilities reported by `probe_doctor`.
+@derive(Copy, Eq, Show)
+pub struct MacEventCaps {
+    pub skylight_event_post: bool = false
+    pub cg_event_post_fallback: bool = false
+}
+
 /// Internal seam over `Native` so Tier 1 tests can run `MacWindows` and `MacAccessibility`
 /// against canned shim responses without touching the live desktop.
 priv service MacShim {
@@ -145,6 +152,7 @@ priv service MacShim {
     fn snapshot_ax_json(req: AxRequest) -> Result<AxSnapshot, i32>;
     fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome;
     fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32;
+    fn bg_event_caps() -> MacEventCaps;
 }
 
 priv layer LiveMacShim: MacShim needs { Native } {
@@ -162,6 +170,17 @@ priv layer LiveMacShim: MacShim needs { Native } {
     }
     fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32 {
         Native.set_window_frame(pid, window_id, x, y, width, height)
+    }
+    fn bg_event_caps() -> MacEventCaps {
+        try {
+            let report = probe_doctor()?
+            MacEventCaps {
+                skylight_event_post: report.probe.skylight_event_post != 0
+                cg_event_post_fallback: report.probe.cg_event_post_fallback != 0
+            }
+        } catch {
+            NativeError { .. } => MacEventCaps {},
+        }
     }
 }
 
@@ -206,31 +225,49 @@ pub layer MacDisplays: dracua.core.Displays needs { Native } {
     }
 }
 
-/// What is known about an app before it has a tested row in `docs/action-support.md`: nothing. So its values
-/// count as possible echoes, and it is not known to accept background events.
+/// Fail-closed fallback traits used only when `find_window_shim(window_id)` cannot find the window.
 priv fn untested_traits() -> dracua.core.SurfaceTraits {
-    dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
+    dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true, accepts_background_events: false }
 }
 
-/// Classifies a macOS bundle identifier into conservative surface traits.
+/// Whether this host and surface allow Rung 2 background event posting.
+priv fn can_post_background(caps: MacEventCaps, traits: dracua.core.SurfaceTraits) -> bool {
+    (caps.skylight_event_post || caps.cg_event_post_fallback)
+        && traits.surface_kind != .CanvasGpu
+        && !traits.pointer_reading
+}
+
+/// Classifies a macOS bundle identifier into surface traits.
 ///
 /// Only the three live-tested native Apple AppKit bundles (`com.apple.TextEdit`, `com.apple.finder`, and
 /// `com.apple.calculator`) mark `echo_risk: false` so readback of `ax_set_value` can confirm.
-/// `com.apple.Safari`, `com.apple.Notes`, and `com.apple.mail` stay `echo_risk: true` because Safari and
-/// Mail embed WebKit web content alongside native chrome and none of the three has been empirically
-/// verified live. Chromium, Electron, and unknown bundles (including Outlook) stay conservative with
-/// `echo_risk: true`, and `accepts_background_events` remains `false` on all bundles until Rung 2 is
-/// empirically proven.
+/// `com.apple.Safari`, `com.apple.Notes`, `com.apple.mail`, `com.apple.MobileSMS`, Chromium, Electron,
+/// and arbitrary unknown bundles (including Outlook) keep `echo_risk: true` so `dracua.core` confirms
+/// only on a trustworthy fresh read (otherwise returning `suspected_noop` or `unverifiable`).
+///
+/// `accepts_background_events` is enabled for general macOS surfaces so Rung 2 background events can be
+/// attempted when the host supports them (gated by `traits_for_bundle_on_host` via `MacEventCaps`).
+/// Web surfaces (`Chromium` and `Electron`) still route through Rung 3 CDP or Rung 1 AX instead of
+/// Rung 2, and `background_only: true` plus `came_forward` remain enforced.
 pub fn traits_for_bundle(bundle_id: str) -> dracua.core.SurfaceTraits {
     if bundle_id == "com.apple.TextEdit"
         || bundle_id == "com.apple.finder"
         || bundle_id == "com.apple.calculator" {
-        return dracua.core.SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: false }
+        return dracua.core.SurfaceTraits {
+            surface_kind: .NativeAppkit, echo_risk: false, accepts_background_events: true
+        }
     }
     if bundle_id == "com.apple.Safari"
         || bundle_id == "com.apple.Notes"
         || bundle_id == "com.apple.mail" {
-        return dracua.core.SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: true }
+        return dracua.core.SurfaceTraits {
+            surface_kind: .NativeAppkit, echo_risk: true, accepts_background_events: true
+        }
+    }
+    if bundle_id == "com.apple.MobileSMS" {
+        return dracua.core.SurfaceTraits {
+            surface_kind: .Catalyst, echo_risk: true, accepts_background_events: true
+        }
     }
     if bundle_id == "com.google.Chrome"
         || bundle_id == "com.google.Chrome.canary"
@@ -238,14 +275,29 @@ pub fn traits_for_bundle(bundle_id: str) -> dracua.core.SurfaceTraits {
         || bundle_id == "com.brave.Browser"
         || bundle_id == "com.microsoft.edgemac"
         || bundle_id == "company.thebrowser.Browser" {
-        return dracua.core.SurfaceTraits { surface_kind: .Chromium, echo_risk: true }
+        return dracua.core.SurfaceTraits {
+            surface_kind: .Chromium, echo_risk: true, accepts_background_events: true
+        }
     }
     if bundle_id == "com.microsoft.VSCode"
         || bundle_id == "com.tinyspeck.slackmacgap"
         || bundle_id == "com.hnc.Discord" {
-        return dracua.core.SurfaceTraits { surface_kind: .Electron, echo_risk: true }
+        return dracua.core.SurfaceTraits {
+            surface_kind: .Electron, echo_risk: true, accepts_background_events: true
+        }
     }
-    untested_traits()
+    dracua.core.SurfaceTraits {
+        surface_kind: .Unknown, echo_risk: true, accepts_background_events: true
+    }
+}
+
+/// Applies host background-event capabilities to a bundle's surface traits.
+pub fn traits_for_bundle_on_host(bundle_id: str, caps: MacEventCaps) -> dracua.core.SurfaceTraits {
+    let base = traits_for_bundle(bundle_id)
+    dracua.core.SurfaceTraits {
+        accepts_background_events: can_post_background(caps, base)
+        ..base
+    }
 }
 
 priv layer MacWindowsOnShim: dracua.core.Windows needs { MacShim } {
@@ -254,7 +306,7 @@ priv layer MacWindowsOnShim: dracua.core.Windows needs { MacShim } {
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window_shim(window_id) }
     fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
         let .Some(w) = find_window_shim(window_id) else { return untested_traits() }
-        traits_for_bundle(w.app_bundle_id)
+        traits_for_bundle_on_host(w.app_bundle_id, MacShim.bg_event_caps())
     }
     fn frontmost_pid() -> Option<u64> { front_pid_shim() }
     /// Moves and resizes through accessibility, so the window stays where it is in the stack.
@@ -459,8 +511,14 @@ priv fn perform_on(
 priv fn wait_settled_on_shim(window_id: u64, timeout_ms: u64, now_ns: () -> u64) needs { MacShim } {
     let deadline = now_ns().saturating_add(timeout_ms.saturating_mul(1_000_000))
     let last: Option<u64> = .None
-    while now_ns() < deadline {
-        let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }
+    loop {
+        let now = now_ns()
+        if now >= deadline { return }
+        let rem_ms = deadline.saturating_sub(now) / 1_000_000
+        let read_budget = dracua.core.SnapshotOptions {
+            time_budget_ms: std.num.clamp(rem_ms, 1, dracua.core.DEFAULT_TIME_BUDGET_MS)
+        }.budget()
+        let .Ok(tree) = read_ax(window_id, read_budget) else { return }
         if last == .Some(tree.revision) { return }
         last = .Some(tree.revision)
     }

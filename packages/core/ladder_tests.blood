@@ -1717,3 +1717,132 @@ test "physical_pixels clicks refuse mixed coordinate spaces and out-of-bounds lo
         assert FakeDesktop.load().sent.is_empty()
     }
 }
+
+test "element_token pointer steps refuse bounds_known false, missing, empty, or out-of-window bounds with InvalidCoordinates" {
+    let valid_rect = NormalizedRect {
+        x: -1000.0, y: 250.0, width: 100.0, height: 20.0
+        coord_space: .LogicalScreen, display_id: "left"
+    }
+    let bad_elems: Vec<UIElement> = [
+        // bounds_known == false even when bounds is .Some(...)
+        UIElement {
+            element_id: 60, bounds_known: false, bounds: .Some(valid_rect.clone())
+            ..fake_element(60, "AXGroup", "UnknownBounds", [])
+        }
+        // bounds == .None
+        UIElement {
+            element_id: 61, bounds_known: true, bounds: .None
+            ..fake_element(61, "AXGroup", "MissingBounds", [])
+        }
+        // empty width == 0.0
+        UIElement {
+            element_id: 62, bounds_known: true, bounds: .Some(NormalizedRect { width: 0.0, ..valid_rect.clone() })
+            ..fake_element(62, "AXGroup", "ZeroWidth", [])
+        }
+        // empty height == 0.0
+        UIElement {
+            element_id: 63, bounds_known: true, bounds: .Some(NormalizedRect { height: 0.0, ..valid_rect.clone() })
+            ..fake_element(63, "AXGroup", "ZeroHeight", [])
+        }
+        // center outside window.window_bounds (-1280.. -440, 40..660)
+        UIElement {
+            element_id: 64, bounds_known: true
+            bounds: .Some(NormalizedRect { x: -300.0, y: 250.0, width: 100.0, height: 20.0, ..valid_rect.clone() })
+            ..fake_element(64, "AXGroup", "OutOfWindow", [])
+        }
+    ]
+    let ops: Vec<ActionOp> = [.Click, .DoubleClick, .RightClick, .Hover]
+    for elem in bad_elems {
+        for op in ops {
+            let w = fake_textedit()
+            w.tree.elements.push(elem.clone())
+            provide { FakeDesktop.Memory(w), FakePlatform } {
+                let r = registry()
+                let ctx = context()
+                let .Some(view) = look(mut r, ctx) else { fail std.NotFound {} }
+                let tok = element_token_for(view, elem.element_id)
+                let a = execute_step(mut r, mut ctx, .None, ActionStep { op: op, element_token: .Some(tok) })
+                assert_honest(a)
+                assert a.outcome == .Refused
+                assert a.refusal_code == .Some(.InvalidCoordinates)
+                assert FakeDesktop.load().sent.is_empty()
+            }
+        }
+    }
+}
+
+test "element_token click, double_click, right_click, and hover resolve exact element center and enforce view and window invariants" {
+    let target_rect = NormalizedRect {
+        x: -1120.0, y: 180.0, width: 55.0, height: 19.0
+        coord_space: .LogicalScreen, display_id: "left"
+    }
+    let expected_center = "-1092.5,189.5"
+    let cases: Vec<(ActionOp, str)> = [
+        (.Click, "click")
+        (.DoubleClick, "double_click")
+        (.RightClick, "right_click")
+        (.Hover, "hover")
+    ]
+    for c in cases {
+        let w = world_with([FakeStep { effect: .AddElement { element: fake_element(9, "AXStaticText", "Done", []) } }])
+        w.tree.elements.push(UIElement {
+            element_id: 70, bounds_known: true, bounds: .Some(target_rect.clone())
+            ..fake_element(70, "AXGroup", "TargetBox", [])
+        })
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let .Some(view) = look(mut r, ctx) else { fail std.NotFound {} }
+            let tok = element_token_for(view, 70)
+
+            let first = execute_step(mut r, mut ctx, .None, ActionStep { op: c.0, element_token: .Some(tok.clone()) })
+            assert_honest(first)
+            assert first.outcome == .Confirmed
+            assert first.rung_used == .BackgroundPixel
+            assert FakeDesktop.load().sent == ["background 4821:912 ${c.1} $expected_center"]
+
+            // Single-use view_id: reusing the same element_token fails with StaleViewId and sends nothing.
+            let second = execute_step(mut r, mut ctx, .None, ActionStep { op: c.0, element_token: .Some(tok) })
+            assert_honest(second)
+            assert second.outcome == .Refused
+            assert second.refusal_code == .Some(.StaleViewId)
+            assert FakeDesktop.load().sent.len() == 1
+        }
+    }
+
+    // Window movement before element_token pointer step refuses with WindowChanged.
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let .Some(view) = look(mut r, ctx) else { fail std.NotFound {} }
+        let tok = element_token_for(view, 5)
+        let w = FakeDesktop.load()
+        w.apply(.MoveWindow { dx: 15.0, dy: 0.0 })
+        FakeDesktop.store(w)
+        let moved = execute_step(mut r, mut ctx, .None, ActionStep { op: .Click, element_token: .Some(tok) })
+        assert_honest(moved)
+        assert moved.outcome == .Refused
+        assert moved.refusal_code == .Some(.WindowChanged)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // Window resize before element_token pointer step refuses with BoundsMismatch.
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let .Some(view) = look(mut r, ctx) else { fail std.NotFound {} }
+        let tok = element_token_for(view, 5)
+        let w = FakeDesktop.load()
+        if w.window is .Some(old) {
+            w.window = .Some(WindowMeta {
+                window_bounds: NormalizedRect { width: 500.0, ..old.window_bounds.clone() }, ..old.clone()
+            })
+        }
+        FakeDesktop.store(w)
+        let resized = execute_step(mut r, mut ctx, .None, ActionStep { op: .Hover, element_token: .Some(tok) })
+        assert_honest(resized)
+        assert resized.outcome == .Refused
+        assert resized.refusal_code == .Some(.BoundsMismatch)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
