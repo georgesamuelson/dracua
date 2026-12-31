@@ -1004,7 +1004,9 @@ priv fn inspect(
             session_label: .Some(label.clone())
             caller_token: .Some(resolve_token(o, caller))
             params: std.json.encode(dracua.daemon.InspectParams {
-                target: window_target(app, o.window_id), tree_format: .Some(tree_format)
+                target: window_target(app, o.window_id)
+                tree_format: .Some(tree_format)
+                include_bounds: if tree_format == .Json { .Some(true) } else { .None }
             })
         }
         return match dracua.daemon.ipc_call(target.path, req) {
@@ -1022,7 +1024,10 @@ priv fn inspect(
     match bind_session(store, label, .None) {
         .Err(e) => print_refusal(e, o.json)?,
         .Ok(id) => {
-            let options = dracua.core.SnapshotOptions { tree_format: tree_format }
+            let options = dracua.core.SnapshotOptions {
+                tree_format: tree_format
+                include_bounds: tree_format == .Json
+            }
             match dracua.daemon.handle_inspect(mut store, id, caller, window_target(app, o.window_id), options) {
                 .Err(e) => print_refusal(e, o.json)?,
                 .Ok(view) => {

@@ -145,7 +145,28 @@ test "IPC full lifecycle: start, ps, inspect, capture, act, auth check, and stop
         let view_json: dracua.core.ViewSnapshot = std.json.decode(json_inspect.result)?
         assert view_json.tree_format == .Some(.Json)
         assert view_json.elements.len() == 5
+        assert view_json.budget.time_budget_ms == 500
+        assert view_json.elements[0].bounds.is_some()
         assert good_inspect.result.len() < json_inspect.result.len()
+
+        // 4c. inspect honors explicit include_bounds=false and custom time_budget_ms
+        let custom_inspect = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 410, method: "inspect", session_label: .Some("qa")
+                caller_token: .Some(token.clone())
+                params: std.json.encode(InspectParams {
+                    target: ipc_window()
+                    tree_format: .Some(.Json)
+                    include_bounds: .Some(false)
+                    time_budget_ms: .Some(750)
+                })
+            })
+        )
+        assert custom_inspect.ok
+        let view_custom: dracua.core.ViewSnapshot = std.json.decode(custom_inspect.result)?
+        assert view_custom.budget.time_budget_ms == 750
+        assert view_custom.elements[0].bounds.is_none()
 
         // Re-issue a compact snapshot so step 6 proves compact inspect directly drives act.
         let compact_again = dispatch_ipc(

@@ -795,12 +795,23 @@ priv fn dispatch_computer(
                 }
             },
         }
+        let .Ok(include_bounds) = opt_bool_field(args, "include_bounds") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "include_bounds must be a boolean" })
+        }
+        let .Ok(time_budget_ms) = opt_u64_field(args, "time_budget_ms") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "time_budget_ms must be a whole number" })
+        }
         let req = dracua.daemon.IpcRequest {
             id: 1
             method: "inspect"
             session_label: .Some(label.clone())
             caller_token: .Some(cfg.caller_token.clone())
-            params: std.json.encode(dracua.daemon.InspectParams { target: target, tree_format: tree_format })
+            params: std.json.encode(dracua.daemon.InspectParams {
+                target: target
+                tree_format: tree_format
+                include_bounds: include_bounds
+                time_budget_ms: time_budget_ms
+            })
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
     }

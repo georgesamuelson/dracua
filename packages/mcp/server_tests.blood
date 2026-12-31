@@ -183,7 +183,25 @@ test "tools/call honors compact default and json tree_format across computer.sna
         let json_view: dracua.core.ViewSnapshot = std.json.decode(json_text)?
         assert json_view.tree_format == .Some(.Json)
         assert json_view.elements.len() == 5
+        assert json_view.budget.time_budget_ms == 500
+        assert json_view.elements[0].bounds.is_some()
         assert compact_text.len() < json_text.len()
+
+        // 2b. computer.snapshot forwards explicit include_bounds and time_budget_ms and validates their types.
+        let custom_req = "{\"jsonrpc\":\"2.0\",\"id\":330,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"tree_format\":\"json\",\"include_bounds\":false,\"time_budget_ms\":800,\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(custom_reply) = handle_line(cfg, mut st, custom_req) else { fail std.NotFound {} }
+        let custom_text = std.json.Value.parse(custom_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
+        let custom_view: dracua.core.ViewSnapshot = std.json.decode(custom_text)?
+        assert custom_view.budget.time_budget_ms == 800
+        assert custom_view.elements[0].bounds.is_none()
+
+        let bad_bounds_req = "{\"jsonrpc\":\"2.0\",\"id\":331,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"include_bounds\":\"yes\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(bad_bounds_reply) = handle_line(cfg, mut st, bad_bounds_req) else { fail std.NotFound {} }
+        assert bad_bounds_reply.contains("-32602")
+
+        let bad_budget_req = "{\"jsonrpc\":\"2.0\",\"id\":332,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"time_budget_ms\":\"fast\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(bad_budget_reply) = handle_line(cfg, mut st, bad_budget_req) else { fail std.NotFound {} }
+        assert bad_budget_reply.contains("-32602")
 
         // 3. Invalid tree_format returns JSON-RPC INVALID_PARAMS.
         let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"tree_format\":\"xml\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"

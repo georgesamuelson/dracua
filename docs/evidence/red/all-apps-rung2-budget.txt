@@ -1,0 +1,39 @@
+# Red-first pre-fix failing outputs for P0 Universal App Support (#237, U53)
+# Pre-fix HEAD: 9afe6a4
+
+## 1. traits_for_bundle("com.apple.MobileSMS") does not return Catalyst with background events enabled, and MacWindowsOnShim.traits_of returns accepts_background_events: false for general macOS apps
+$ blood test 'MobileSMS classifies as Catalyst and general macOS apps accept background events when host supports them'
+query-v2 test scope=reaching
+dracua.macos.MobileSMS classifies as Catalyst and general macOS apps accept background events when host supports them (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.MobileSMS classifies as Catalyst and general macOS apps accept background events when host supports them (ffi/macos/platform_tests.blood:804)
+
+  rerun: blood test 'dracua.macos.MobileSMS classifies as Catalyst and general macOS apps accept background events when host supports them' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 2. Default SnapshotOptions time_budget_ms is still 100 ms instead of 500 ms
+$ blood test 'default SnapshotOptions uses 500 ms AX time budget with unchanged node and depth budgets'
+query-v2 test scope=reaching
+dracua.core.default SnapshotOptions uses 500 ms AX time budget with unchanged node and depth budgets (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.default SnapshotOptions uses 500 ms AX time budget with unchanged node and depth budgets (packages/core/snapshot_tests.blood:201)
+100 != 500
+
+  rerun: blood test 'dracua.core.default SnapshotOptions uses 500 ms AX time budget with unchanged node and depth budgets' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 3. dracua inspect --elements --json omits bounds even when bounds_known is true
+$ blood test 'inspect --elements --json serializes element bounds when bounds_known is true and omits them when false'
+query-v2 test scope=reaching
+dracua.cli.inspect --elements --json serializes element bounds when bounds_known is true and omits them when false (depth 0, Direct) native
+  fail cases=1: blood failure: test dracua.cli.inspect --elements --json serializes element bounds when bounds_known is true and omits them when false returned error std.NotFound (tag 3), propagated by '?' or 'fail'
+
+  rerun: blood test 'dracua.cli.inspect --elements --json serializes element bounds when bounds_known is true and omits them when false' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 4. Element-token pointer steps do not refuse bounds_known false, missing, empty, or out-of-window bounds with InvalidCoordinates
+$ blood test 'element_token pointer steps refuse bounds_known false, missing, empty, or out-of-window bounds with InvalidCoordinates'
+query-v2 test scope=reaching
+dracua.core.element_token pointer steps refuse bounds_known false, missing, empty, or out-of-window bounds with InvalidCoordinates (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.element_token pointer steps refuse bounds_known false, missing, empty, or out-of-window bounds with InvalidCoordinates (packages/core/ladder_tests.blood:1766)
+
+  rerun: blood test 'dracua.core.element_token pointer steps refuse bounds_known false, missing, empty, or out-of-window bounds with InvalidCoordinates' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
