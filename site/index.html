@@ -6,6 +6,18 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'">
   <title>Dracua — Written in Blood · Background-First Desktop Control</title>
   <meta name="description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Dracua — Written in Blood · Background-First Desktop Control">
+  <meta property="og:description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
+  <meta property="og:url" content="https://georgesamuelson.github.io/dracua/">
+  <meta property="og:image" content="https://georgesamuelson.github.io/dracua/assets/dracua-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Dracua — Background-first desktop control for AI agents, written in Blood 0.0.26">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Dracua — Written in Blood · Background-First Desktop Control">
+  <meta name="twitter:description" content="Model-agnostic, background-first computer-use driver written in Blood 0.0.26 with a 4-rung action ladder, honest outcomes, three compact MCP tools, and a pure C11 ABI.">
+  <meta name="twitter:image" content="https://georgesamuelson.github.io/dracua/assets/dracua-og.png">
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -66,7 +78,7 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Deterministic Suite</span>
-            <span class="telemetry-value">423 Tier 1 Tests</span>
+            <span class="telemetry-value">468 Tier 1 Tests</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">ASan / UBSan</span>
@@ -82,13 +94,13 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">MCP Surface</span>
-            <span class="telemetry-value">3 MCP Tools · 15.6 KB</span>
+            <span class="telemetry-value">3 MCP Tools · 16.3 KB</span>
           </div>
         </div>
 
         <p class="telemetry-status-note">
           <span class="status-tag">Verification status</span>
-          Tier 1 deterministic tests pass (423 Blood tests and 547 macOS C shim checks across 17 gate rows), and 2026-12-30 live macOS 27.2.1 Tier 2 runs are logged below and in <code>docs/action-support.md</code>; Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code>.
+          Tier 1 deterministic tests pass (468 Blood tests, 42 Swift tests, and 547 macOS C shim checks across 17 gate rows), and 2026-12-30 live macOS 27.2.1 Tier 2 runs are logged below and in <code>docs/action-support.md</code>; Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code>.
         </p>
 
         <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground">
@@ -229,7 +241,7 @@
           <div class="bench-stat bench-stat-crimson" role="listitem">
             <span class="bench-stat-label">MCP Cold Boot (5 Runs)</span>
             <span class="bench-stat-val">9.0 ms</span>
-            <span class="bench-stat-sub">3 tools · 15.6–17.1 KB (~4.3k tokens) · ~13× smaller context tax, ~4.9× faster vs. ~222 KB / 60+ tools</span>
+            <span class="bench-stat-sub">median across 5 runs · 3 tools · 15.6–17.1 KB (~4.3k tokens) · ~13× smaller tool-schema context tax vs. ~222 KB / 60+ tools (baseline latency pending)</span>
           </div>
           <div class="bench-stat" role="listitem">
             <span class="bench-stat-label">100-Call Mixed Soak</span>
@@ -265,8 +277,8 @@
             <tbody>
               <tr>
                 <td>MCP cold boot (<code>initialize</code> + <code>tools/list</code>, 5 runs)</td>
-                <td><strong>9.0 ms</strong> median (10.0 ms earlier run with <code>resources/list</code>), 3 tools (15,571-byte schema; 15.6–17.1 KB response, ~4.3k tokens)</td>
-                <td>~222 KB / 60+ tools (~13× smaller context tax, ~4.9× faster cold boot)</td>
+                <td><strong>9.0 ms</strong> median (5 runs); an earlier benchmark that also included <code>resources/list</code> recorded a 10.0 ms median (8.8 ms min); 3 tools (15,571-byte measured schema; 15.6–17.1 KB response, ~4.3k tokens; current <code>tools/list</code> schema 16,316 bytes under the 18 KB budget)</td>
+                <td>~222 KB / 60+ tools (~13× smaller tool-schema context tax; paired baseline cold-boot latency pending a logged run)</td>
               </tr>
               <tr>
                 <td>Cold-to-first-confirmed E2E (<code>start</code> + <code>inspect</code> + <code>ax_set_value</code>)</td>
@@ -333,9 +345,9 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Blood 0.0.26 Workspace · Capability Isolation</p>
-          <h2 id="arch-heading">Six-Package Architecture</h2>
+          <h2 id="arch-heading">Eight-Package Workspace</h2>
           <p class="section-desc">
-            Every host capability is bounded by package manifests and checked by <code>./scripts/check.sh</code>. Pure policy, ladder routing, single-use linear tokens, and secret redaction live in <code>dracua.core</code> with zero OS access, while platform FFI stays sealed inside <code>ffi/macos</code>.
+            Every host capability is bounded by package manifests and checked by <code>./scripts/check.sh</code>. Pure policy, ladder routing, single-use linear tokens, and secret redaction live in <code>dracua.core</code> with zero OS access, while platform FFI stays sealed inside <code>ffi/macos</code>, <code>ffi/windows</code>, and <code>ffi/linux</code>.
           </p>
         </div>
 
@@ -357,7 +369,7 @@
           <span class="flow-arrow" aria-hidden="true">-></span>
           <div class="flow-node">
             <span class="flow-tag">Transports</span>
-            <strong>ffi/macos (ABI v4) · Chrome CDP</strong>
+            <strong>ffi/macos · ffi/windows · ffi/linux · Chrome CDP</strong>
           </div>
         </div>
 
@@ -381,9 +393,17 @@
           <article class="pkg-card" role="listitem">
             <div class="pkg-head">
               <h3 class="pkg-name">dracua.mcp</h3>
-              <span class="pkg-cap">3 tools · 15.6 KB</span>
+              <span class="pkg-cap">3 tools · 16.3 KB</span>
             </div>
-            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 15,571 bytes (under the 18 KB ceiling).</p>
+            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 16,316 bytes (under the 18 KB ceiling).</p>
+          </article>
+
+          <article class="pkg-card" role="listitem">
+            <div class="pkg-head">
+              <h3 class="pkg-name">dracua.cli</h3>
+              <span class="pkg-cap">exit 0/2/3/4/5</span>
+            </div>
+            <p>Zero-policy command line for <code>daemon</code>, <code>mcp</code>, <code>start</code>, <code>stop</code>, <code>doctor</code>, <code>setup</code>, <code>ps</code>, <code>inspect</code>, <code>capture</code>, and <code>act</code> with <code>DRACUA_TOKEN</code> guidance.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
@@ -404,10 +424,18 @@
 
           <article class="pkg-card" role="listitem">
             <div class="pkg-head">
-              <h3 class="pkg-name">dracua.cli</h3>
-              <span class="pkg-cap">exit 0/2/3/4/5</span>
+              <h3 class="pkg-name">dracua.windows</h3>
+              <span class="pkg-cap">12 symbols · ABI v1</span>
             </div>
-            <p>Zero-policy command line for <code>daemon</code>, <code>mcp</code>, <code>start</code>, <code>stop</code>, <code>doctor</code>, <code>setup</code>, <code>ps</code>, <code>inspect</code>, <code>capture</code>, and <code>act</code> with <code>DRACUA_TOKEN</code> guidance.</p>
+            <p>Isolated <code>ffi/windows</code> pure-C11 core and C++17 UIA worker pool (329 C11 checks + 123 worker checks under ASan/UBSan); live Win32/WGC runtime remains untested pending Windows CI.</p>
+          </article>
+
+          <article class="pkg-card" role="listitem">
+            <div class="pkg-head">
+              <h3 class="pkg-name">dracua.linux</h3>
+              <span class="pkg-cap">14 symbols · ABI v1</span>
+            </div>
+            <p>Isolated <code>ffi/linux</code> pure-C11 core and <code>dlopen</code>-only POSIX guards (142 C11 checks + 171 POSIX mock checks under ASan/UBSan); live AT-SPI2, PipeWire, and Wayland EIS paths fail closed pending Linux CI.</p>
           </article>
         </div>
       </div>

@@ -68,12 +68,12 @@ CLI refuses the request with `session_label_mismatch`.
 | 1 Pinned workspace, governance, `.gitignore` secret patterns, and gate | G0, G1, G2, BLOOD-TESTS, X1 to X6, S1, and `scripts/gate/selftest.sh` | built 2026-12-29 |
 | 2 Contract `0.2.0-draft`, 10 valid + 11 invalid fixtures, and zero-dependency checker | G3 and 6 G3 cases in `scripts/gate/selftest.sh` | built 2026-12-29 |
 | 3 Core policy, linear tokens, ladder, `VerifyPredicate` expectations, waits, bounded `run_script`, outcomes, and coordinates | Deterministic tests in `packages/core` and linear-handle compile checks | built 2026-12-29 |
-| 4 macOS shim (ABI 4, 12 symbols) and platform layers: accessibility, stable element ids, background and one-shot foreground input, window frames, letter shortcuts, capture, and permissions | G2 with the shim unit tests, tests in `ffi/macos`, plus MANUAL Tier 2 | built 2026-12-30; Tier 2 not run |
+| 4 macOS shim (ABI 4, 12 symbols) and platform layers: accessibility, stable element ids, background and one-shot foreground input, window frames, letter shortcuts, capture, and permissions | G2 with the shim unit tests, tests in `ffi/macos`, plus 2026-12-30 macOS 27.2.1 Tier 2 runs (`docs/action-support.md`) | built 2026-12-30; Tier 2 verified for `TextEdit`, `Calculator`, `Finder` inspect, and `Outlook` (partial) (`Notes`, `Mail`, `Safari`, Rung 2, and Rung 4 remain MANUAL/`Untested`) |
 | 5 Command line and local Unix-socket daemon (`daemon`, `start`, `stop`, `setup`, `inspect`, `act`, `capture`, `ps`, `doctor`) | Deterministic tests in `packages/cli` and `packages/daemon` | built 2026-12-29 |
-| 6 MCP stdio server, browser DevTools channel, batches, scripts, and waits | `expect`, waits, `run_script`, the MCP server, and the browser CDP protocol and client, all in Tier 1 | built except the live browser channel |
+| 6 MCP stdio server, browser DevTools channel, batches, scripts, and waits | `expect`, waits, `run_script`, the MCP server, and the isolated Chrome CDP lifecycle and actions (Tier 1 + 2026-12-30 Tier 2) | built; live isolated Chrome CDP and `dracua mcp` cold boot verified 2026-12-30 (Electron and screen-point mapping remain `Untested`) |
 | 7 Interactive site | S1-SITE | built 2026-12-29 |
-| 8 Multi-session daemon, recording, C ABI, Windows, and Linux | Tier 1 on three systems | planned (Phase 3) |
-| 9 `Dracua.app` | Fixture daemon tests, plus MANUAL permission checks | planned (Phase 4) |
+| 8 Multi-session daemon, recording, C ABI, Windows, and Linux | Tier 1 deterministic tests, `G4-CABI`, `G2-FFI-WINDOWS`, and `G2-FFI-LINUX` on macOS | built in Tier 1 on macOS; native Windows and Linux CI and live desktop runs remain MANUAL/`Untested` |
+| 9 `Dracua.app` | `G4-APP-BUNDLE` (42 Swift tests and signed bundle check), plus 2026-12-30 macOS 27.2.1 Tier 2 TCC inheritance and idle footprint | built; TCC inheritance and idle footprint verified 2026-12-30 (Developer ID notarization and live UI approvals remain MANUAL/`Untested`) |
 
 ## Scores
 
@@ -91,10 +91,10 @@ CLI refuses the request with `session_label_mismatch`.
 
 | # | Phase | State | Issues |
 |---|---|---|---|
-| 1 | Core driver (macOS) | built (Tier 2 live-Mac runs still manual) | DRC-01 to DRC-15 |
-| 2 | Agent-ready: MCP, browser, batches, waits, scripts, and site | built except the live browser channel and `call` | DRC-16 to DRC-23 |
-| 3 | Multi-session and cross-platform | in progress | DRC-24 to DRC-30 |
-| 4 | `Dracua.app` | planned | DRC-31 to DRC-35 |
+| 1 | Core driver (macOS) | built; 2026-12-30 macOS 27.2.1 Tier 2 verified for `TextEdit`, `Calculator`, `Finder` inspect, and `Outlook` (partial) (`Notes`, `Mail`, `Safari`, Rung 2, and Rung 4 remain MANUAL/`Untested`) | DRC-01 to DRC-15 |
+| 2 | Agent-ready: MCP, browser, batches, waits, scripts, and site | built; 2026-12-30 Tier 2 verified for `dracua mcp` cold boot and isolated Chrome CDP (Electron, screen-point mapping, and `call` remain `Untested`/pending) | DRC-16 to DRC-23 |
+| 3 | Multi-session and cross-platform | built in Tier 1 on macOS (`dracua.daemon`, `dracua.cabi`, `dracua.windows`, and `dracua.linux`); live Windows and Linux runs remain MANUAL/`Untested` | DRC-24 to DRC-30 |
+| 4 | `Dracua.app` | built (`G4-APP-BUNDLE`, 42 Swift tests); 2026-12-30 macOS 27.2.1 Tier 2 verified TCC inheritance and idle footprint (Developer ID signing and notarization remain MANUAL/`Untested`) | DRC-31 to DRC-35 |
 | 5 | Promo and Blood ecosystem | planned | DRC-36 to DRC-45 |
 
 ## Waiting on George

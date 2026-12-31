@@ -12,7 +12,7 @@
 
 ## 1. X Post Drafts (Owner-Posted Only)
 
-### Draft X-1: General Project Introduction (Verified Phase 3 Tier 1 State)
+### Draft X-1: General Project Introduction (Verified Tier 1 and macOS 27.2.1 Tier 2 State)
 
 > Built dracua from scratch in Blood 0.0.26: a model-agnostic, background-first desktop driver for AI agents.
 >
@@ -22,14 +22,15 @@
 > - Honest outcomes (`confirmed`, `refused`, `partial`, `unverifiable`, and `suspected_noop`) backed by fresh
 >   reads instead of echoed values
 > - 3 compact MCP tools under 18 KB and a pure C11 embedding ABI
-> - 423 Tier 1 deterministic tests, 17 blocking gate rows, and zero third-party dependencies (live OS app
->   runs still pending Tier 2)
+> - 468 Tier 1 Blood tests, 42 Swift tests, 17 blocking gate rows, and zero third-party dependencies
+> - Verified live on macOS 27.2.1 for TextEdit, Calculator, Finder inspect, Outlook (partial), isolated Chrome CDP,
+>   and Dracua.app idle footprint (Windows, Linux, and untested macOS rows stay Untested)
 >
 > Interactive 3D playground: https://georgesamuelson.github.io/dracua/
 > Source (MIT): https://github.com/georgesamuelson/dracua
 > More: georgesamuelson.com
 
-### Draft X-2: M1 Short (`DRC-37` — Post Only After Real Tier 2 TextEdit Run)
+### Draft X-2: M1 Short (`DRC-37` — Tier 2 TextEdit Run Verified on macOS 27.2.1)
 
 > Most desktop agents hijack your cursor, take full screenshots, and guess whether a click worked.
 >
@@ -122,34 +123,42 @@ Site: georgesamuelson.com
 
 ## 3. GitHub Release Notes Templates (Owner-Published Only)
 
-### Pre-Release Template: Phase 3 Foundation (Tier 1 Verified)
+### Pre-Release Template: Phase 3 Foundation (Tier 1 + macOS 27.2.1 Tier 2 Verified)
 
 ```markdown
 ## Summary
 
 Phase 3 workspace foundation for `dracua`, written in Blood `0.0.26` under the MIT License.
 
-### Verified in this build (Tier 1 deterministic suite)
+### Verified in this build (Tier 1 deterministic suite and 2026-12-30 macOS 27.2.1 Tier 2)
 
 - **8 Blood packages:** `dracua.core` (`caps: []`), `dracua.daemon`, `dracua.mcp`, `dracua.cli`,
   `dracua.cabi`, `dracua.macos`, `dracua.windows`, and `dracua.linux`.
-- **Contract & MCP:** `contract/schema.json` `0.2.0-draft` (protocol `1`, `50` `$defs`, `18` valid and `20`
-  invalid fixtures), plus `3` compact stdio MCP tools (`apps`, `browser`, and `computer`) at `15,571` bytes
-  under the `18 KB` `tools/list` budget.
+- **Contract & MCP:** `contract/schema.json` `0.2.0-draft` (protocol `1`, `50` `$defs`, `21` valid and `24`
+  invalid fixtures), plus `3` compact stdio MCP tools (`apps`, `browser`, and `computer`) currently at
+  `16,316` bytes under the `18 KB` `tools/list` budget (`15,571` bytes during the measured `2026-12-30`
+  cold-boot run).
 - **Daemon & isolation:** concurrent `std.sys.Poll` local Unix-socket (`0600`) daemon with inode-verified
   `flock` lockfile, isolated Chrome CDP lifecycle, in-memory redacted JSONL trajectories with offline
   replay, and `SubstrateManager` WAL lease journal enforcing George's Option 3 `guest_hid` ruling.
 - **Native ABIs & C11 embedding:** macOS ABI `v4` (`12` symbols, `547` ASan/UBSan checks), Windows ABI `v1`
-  (`12` symbols, `167` C11 checks + `113` C++17 worker checks), Linux ABI `v1` (`14` symbols, `142` C11
-  checks + `145` POSIX mock checks), and `include/dracua_abi.h` C embedding ABI `v1` (`7` symbols, staticlib
+  (`12` symbols, `329` C11 checks + `123` C++17 worker checks), Linux ABI `v1` (`14` symbols, `142` C11
+  checks + `171` POSIX mock checks), and `include/dracua_abi.h` C embedding ABI `v1` (`7` symbols, staticlib
   and cdylib smoke verified).
-- **Single gate:** `423` Tier 1 Blood tests, `17` blocking gate rows (`FAILS: 0`), and `85` selftest cases
-  (`0` wrong).
+- **Single gate:** `468` Tier 1 Blood tests, `42` Swift tests, `17` blocking gate rows (`FAILS: 0`), and
+  `91` selftest cases (`0` wrong).
+- **Verified macOS `27.2.1` (`26B131`) Tier 2 runs (`2026-12-30`):** background `TextEdit`, `Calculator`,
+  `Finder` inspect, `Outlook` (partial), isolated Chrome CDP, `dracua mcp` cold boot (`9.0 ms` median with the
+  `15,571`-byte measured schema), and `Dracua.app` idle footprint (`40.2 MB` combined RSS at `0.0%` CPU),
+  all with `0` focus steals (full details in `docs/action-support.md`).
 
 ### Honest verification limits
 
-- Live macOS, Windows, and Linux desktop app rows in `docs/action-support.md` remain `Untested` pending
-  owner-authorized Tier 2 runs on disposable windows and native Windows/Linux CI runners.
+- Live macOS `27.2.1` Tier 2 runs are verified only for the `2026-12-30` rows in `docs/action-support.md`
+  (`TextEdit`, `Calculator`, `Finder` inspect, `Outlook` (partial), isolated Chrome CDP, and `Dracua.app` idle
+  footprint). Untested macOS rows (`Notes`, `Mail`, `Safari`, `System Settings`, Electron, Catalyst,
+  Rung 2, Rung 4, mid-flight window move, and human takeover interruption), Windows rows, and real Linux
+  runtime runs remain `Untested` (with unimplemented live Linux paths failing closed as `Not implemented`).
 
 ### Links
 
