@@ -720,6 +720,11 @@ priv fn run_step_inner(
                 pre_window_ids.push(w.window_id)
             }
         }
+        // Require the target window itself in the pre-action baseline so a transient empty
+        // `list_windows()` read never mistakes pre-existing siblings for newly spawned windows.
+        if !pre_window_ids.contains(window_id) {
+            watch_spawned_window = false
+        }
     }
     let front = Windows.frontmost_pid()
     let sent_at = Ticker.now()
@@ -877,7 +882,8 @@ priv fn run_step_inner(
                         done_reading = true
                     }
                 }
-                if !done_reading && watch_spawned_window && !has_expect && sent.delivered == .Delivered
+                if !done_reading && watch_spawned_window && pre_window_ids.contains(window_id)
+                    && !has_expect && sent.delivered == .Delivered
                     && !nothing_sent && !(seen.changed && seen.trustworthy)
                 {
                     spawned_window = find_spawned_window(Windows.list_windows(), window, pre_window_ids)
@@ -949,8 +955,8 @@ priv fn run_step_inner(
         return run
     }
     if spawned_window is .Some(nw) {
-        if watch_spawned_window && sent.delivered == .Delivered && !nothing_sent
-            && !interfered && !budget_exceeded && !has_expect
+        if watch_spawned_window && pre_window_ids.contains(window_id) && sent.delivered == .Delivered
+            && !nothing_sent && !interfered && !budget_exceeded && !has_expect
         {
             let diff_json = std.json.encode(SpawnedWindowDiff {
                 added: 0

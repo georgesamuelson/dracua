@@ -155,7 +155,11 @@ public struct ClickOrigin: Equatable, Sendable {
     public var onChange: (() -> Void)?
     /// Called for a new request only, so an answer that failed stays on screen.
     var onRequest: (() -> Void)?
+    /// Optional headless presentation hook used by tests so they never open a live panel window.
+    var customPresenter: (@MainActor (Ticket) -> Void)?
+    private(set) var activeRequestId: String?
     private var seen: Set<String> = []
+    private var dismissed: Set<String> = []
     private let channel: any ApprovalChannel
     private let clock: MillisecondClock
     private var panel: NSPanel?
@@ -171,6 +175,11 @@ public struct ClickOrigin: Equatable, Sendable {
     public var pending: [Ticket] {
         let now = clock()
         return tickets.filter { $0.state == .pending && now < $0.deadlineMs }
+    }
+
+    /// The oldest pending request that the operator has not already dismissed by closing its panel.
+    var nextPendingToPresent: Ticket? {
+        pending.first { !dismissed.contains($0.request.id) }
     }
 
     /// Queues a request. An id is good for one request, ever.
@@ -228,12 +237,18 @@ public struct ClickOrigin: Equatable, Sendable {
         ]
     }
 
-    /// Shows the oldest open request. Neither button is the default, so Return cannot approve by accident.
+    /// Shows the oldest open request that has not been dismissed. Neither button is the default,
+    /// so Return cannot approve by accident.
     func present() {
-        panel?.close()
+        closePanelSilently()
         stopCountdown()
-        guard let ticket = pending.first else { return }
+        guard let ticket = nextPendingToPresent else { return }
         let id = ticket.request.id
+        activeRequestId = id
+        if let customPresenter {
+            customPresenter(ticket)
+            return
+        }
         let clockLine = textLine("")
         let buttons = ApprovalChoice.allCases.map { choice -> NSButton in
             weak var buttonRef: NSButton?
@@ -244,8 +259,12 @@ public struct ClickOrigin: Equatable, Sendable {
                 let origin = ClickOrigin.current(in: self.panel, button: buttonRef)
                 Task {
                     await self.decide(id, choice, origin: origin)
-                    if case .failed(let why)? = self.tickets.first(where: { $0.request.id == id })?.state { clockLine.stringValue = why }
-                    else if self.tickets.first(where: { $0.request.id == id })?.state != .pending { self.present() }
+                    if case .failed(let why)? = self.tickets.first(where: { $0.request.id == id })?.state {
+                        self.invalidateCountdown()
+                        clockLine.stringValue = why
+                    } else if self.tickets.first(where: { $0.request.id == id })?.state != .pending {
+                        self.present()
+                    }
                 }
             }
             buttonRef = button
@@ -262,29 +281,60 @@ public struct ClickOrigin: Equatable, Sendable {
 
     var isCountingDown: Bool { countdown != nil }
 
-    /// Shows the time left at once, and then four times a second.
+    /// Shows the time left at once, and then four times a second. Stops once the request is no longer pending.
     func startCountdown(_ id: String, show: @escaping @MainActor (String) -> Void) {
-        countdown?.invalidate()
+        invalidateCountdown()
+        activeRequestId = id
         show("Expires in \(secondsLeft(id)) s")
         countdown = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.tick()
                 switch self.tickets.first(where: { $0.request.id == id })?.state {
-                case .pending: show("Expires in \(self.secondsLeft(id)) s")
-                case .expired: self.present()
-                default: break
+                case .pending:
+                    show("Expires in \(self.secondsLeft(id)) s")
+                case .sending:
+                    break
+                case .expired:
+                    self.invalidateCountdown()
+                    self.present()
+                case .approved, .denied, .failed, nil:
+                    self.invalidateCountdown()
                 }
             }
         }
     }
 
-    private func stopCountdown() {
+    private func invalidateCountdown() {
         countdown?.invalidate()
         countdown = nil
-        panel = nil
     }
 
-    /// Closing the panel answers nothing, so the request expires and the action stays refused.
-    public func windowWillClose(_ notification: Notification) { stopCountdown() }
+    private func closePanelSilently() {
+        guard let old = panel else { return }
+        old.delegate = nil
+        panel = nil
+        old.close()
+    }
+
+    private func stopCountdown() {
+        invalidateCountdown()
+        panel = nil
+        activeRequestId = nil
+    }
+
+    /// Closing the panel answers nothing, so the dismissed request expires on its own and stays refused,
+    /// while the next pending queued approval request surfaces immediately.
+    public func windowWillClose(_ notification: Notification) {
+        if let closed = notification.object as? NSWindow, let current = panel, closed !== current {
+            return
+        }
+        if let active = activeRequestId {
+            dismissed.insert(active)
+        }
+        stopCountdown()
+        if nextPendingToPresent != nil {
+            present()
+        }
+    }
 }

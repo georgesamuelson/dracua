@@ -1,0 +1,47 @@
+# 2026-12-31 (Wave 2 PR E: #81, #116, #118, and #126): pre-fix red-first failures recorded before
+# modifying production code in DaemonHostController.swift, ApprovalController.swift,
+# StatusItemController.swift, and packages/core/ladder.blood.
+
+## 1. #116 — Transient empty list_windows() before ax_press falsely confirmed from a pre-existing sibling
+Command:
+  blood test -k "transient empty list_windows"
+
+Output:
+  query-v2 test scope=workspace
+  dracua.core.transient empty list_windows before ax_press never falsely confirms from a pre-existing sibling (depth 0, Direct) native
+    fail cases=1: blood failure: assert failed in dracua.core:dracua.core.transient empty list_windows before ax_press never falsely confirms from a pre-existing sibling (packages/core/ladder_tests.blood:1496)
+  listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 2. #81 and #118 — Swift AppCore pre-fix failures (shutdown RPC, panel close queueing, failed countdown timer, scroll preservation, bounded schedules, and hidden-session Limits guard)
+Command:
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path apps/Dracua --scratch-path /tmp/dracua-pr-e-swift --filter "stopSendsShutdownRpcBeforeFallingBackToTerminate|failedApprovalStopsTheCountdownTimer|closingPanelSurfacesNextPendingQueuedRequestImmediately|popoverPreservesScrollOffsetGuardsHiddenSelectedLimitsAndBoundsSchedules"
+
+Output:
+  Test stopSendsShutdownRpcBeforeFallingBackToTerminate() recorded an issue at DaemonHostControllerTests.swift:120:13: Expectation failed: daemon.lines.contains { $0.contains("\"method\":\"shutdown\"") }
+  Test stopSendsShutdownRpcBeforeFallingBackToTerminate() recorded an issue at DaemonHostControllerTests.swift:121:13: Expectation failed: !runner.child.calls.contains("term") (runner.child.calls -> ["term", "wait 2.0"])
+  Test stopSendsShutdownRpcBeforeFallingBackToTerminate() failed after 0.026 seconds with 2 issues.
+
+  Test closingPanelSurfacesNextPendingQueuedRequestImmediately() recorded an issue at ControllerTests.swift:139:9: Expectation failed: approvals.isCountingDown (approvals.isCountingDown -> false)
+  Test closingPanelSurfacesNextPendingQueuedRequestImmediately() failed after 0.039 seconds with 1 issue.
+
+  Test failedApprovalStopsTheCountdownTimer() recorded an issue at ControllerTests.swift:131:9: Expectation failed: !approvals.isCountingDown (approvals.isCountingDown -> true)
+  Test failedApprovalStopsTheCountdownTimer() failed after 0.776 seconds with 1 issue.
+
+  Test popoverPreservesScrollOffsetGuardsHiddenSelectedLimitsAndBoundsSchedules() recorded an issue at ControllerTests.swift:667:13: Expectation failed: secondSessionsScroll.contentView.bounds.origin.y == 110 (0.0 vs 110.0)
+  Test popoverPreservesScrollOffsetGuardsHiddenSelectedLimitsAndBoundsSchedules() recorded an issue at ControllerTests.swift:670:13: Expectation failed: secondScrollViews.count == 2 (1 vs 2)
+  Test popoverPreservesScrollOffsetGuardsHiddenSelectedLimitsAndBoundsSchedules() recorded an issue at ControllerTests.swift:677:13: Expectation failed: secondRoot.frame.height < 850 (1608.0 vs 850.0)
+  Test popoverPreservesScrollOffsetGuardsHiddenSelectedLimitsAndBoundsSchedules() recorded an issue at ControllerTests.swift:687:13: Expectation failed: !limitsButton.isEnabled (isEnabled -> true)
+  Test popoverPreservesScrollOffsetGuardsHiddenSelectedLimitsAndBoundsSchedules() failed after 0.719 seconds with 4 issues.
+
+  Test run with 4 tests in 3 suites failed after 0.777 seconds with 8 issues.
+
+## 3. #118 — Hidden ended-session count absent from StatusItemController.summary
+Inspection of StatusItemController.swift prior to the fix confirmed `summary` included only
+`showAllEnded ? "all" : "capped"` and `visibleSessions.map(Self.sessionLine)`, omitting the hidden
+ended-session count so adding or removing older ended sessions while collapsed did not alter `summary`
+or refresh the "Show all N ended" disclosure label.
+
+## 4. #126 — wait_settled_on_shim Tier 1 test coverage gap
+Inspection of ffi/macos/platform_tests.blood prior to the fix confirmed zero direct tests calling
+`wait_settled_on_shim` or `MacAccessibilityOnShim.wait_settled` with an advancing fake ticker and
+mutating shim revision.

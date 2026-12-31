@@ -13,6 +13,7 @@ private final class FakeChild: HostedProcess, @unchecked Sendable {
 
     var calls: [String] { lock.withLock { seen } }
     var isRunning: Bool { lock.withLock { running } }
+    func markExited() { lock.withLock { running = false } }
     func terminate() { lock.withLock { seen.append("term"); if !ignoresTerminate { running = false } } }
     func kill() { lock.withLock { seen.append("kill"); running = false } }
     func waitForExit(seconds: Double) -> Bool { lock.withLock { seen.append("wait \(seconds)"); return !running } }
@@ -99,6 +100,77 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
         #expect(runner.child.calls == ["term", "wait 2.0", "kill", "wait 1.0"])
     }
 
+    @Test func stopSendsShutdownRpcBeforeFallingBackToTerminate() async throws {
+        try await withSocketPath { path in
+            let runner = FakeRunner()
+            let daemon = try FakeDaemon(path: path) { request in
+                if request["method"] as? String == "shutdown" {
+                    runner.child.markExited()
+                    return ok(request, "{\"shutdown\":true}")
+                }
+                return answerLikeTheDaemon(request)
+            }
+            defer { daemon.stop() }
+
+            let host = DaemonHostController(socketPath: path, helper: helper, runner: runner) { false }
+            await host.start()
+            #expect(host.state == .running)
+            host.stop()
+            #expect(host.state == .stopped)
+            #expect(daemon.lines.contains { $0.contains("\"method\":\"shutdown\"") })
+            #expect(!runner.child.calls.contains("term"))
+            #expect(!runner.child.calls.contains("kill"))
+        }
+    }
+
+    @Test func stopFallsBackToTerminateAndKillWhenShutdownDoesNotExitChildOrTimesOut() async throws {
+        // 1. Daemon answers shutdown ok, but the child refuses to exit -> wait, SIGTERM, wait, SIGKILL, wait.
+        try await withSocketPath { path in
+            let runner = FakeRunner(ignoresTerminate: true)
+            let daemon = try FakeDaemon(path: path) { request in
+                if request["method"] as? String == "shutdown" {
+                    return ok(request, "{\"shutdown\":true}")
+                }
+                return answerLikeTheDaemon(request)
+            }
+            defer { daemon.stop() }
+
+            let host = DaemonHostController(
+                socketPath: path,
+                helper: helper,
+                runner: runner,
+                graceSeconds: 0.1,
+                shutdownTimeoutMs: 500
+            ) { false }
+            await host.start()
+            host.stop()
+            #expect(daemon.lines.contains { $0.contains("\"method\":\"shutdown\"") })
+            #expect(runner.child.calls == ["wait 0.1", "term", "wait 0.1", "kill", "wait 1.0"])
+        }
+
+        // 2. Daemon drops the shutdown connection without replying -> falls back straight to SIGTERM -> SIGKILL.
+        try await withSocketPath { path in
+            let runner = FakeRunner(ignoresTerminate: true)
+            let daemon = try FakeDaemon(path: path) { request in
+                if request["method"] as? String == "shutdown" { return nil }
+                return answerLikeTheDaemon(request)
+            }
+            defer { daemon.stop() }
+
+            let host = DaemonHostController(
+                socketPath: path,
+                helper: helper,
+                runner: runner,
+                graceSeconds: 0.1,
+                shutdownTimeoutMs: 150
+            ) { false }
+            await host.start()
+            host.stop()
+            #expect(daemon.lines.contains { $0.contains("\"method\":\"shutdown\"") })
+            #expect(runner.child.calls == ["term", "wait 0.1", "kill", "wait 1.0"])
+        }
+    }
+
     @Test func aDaemonThatAlreadyAnswersIsUsedAndNeverStopped() async throws {
         try await withSocketPath { path in
             let runner = FakeRunner()
@@ -108,6 +180,7 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
             #expect(host.state == .reusing && host.humanControl == nil)
             host.stop()
             #expect(runner.launched.isEmpty && runner.child.calls.isEmpty)
+            #expect(!daemon.lines.contains { $0.contains("\"shutdown\"") })
             #expect(await DaemonHostController.answers(client(path)))
             daemon.stop()
             #expect(await DaemonHostController.answers(client(path)) == false)

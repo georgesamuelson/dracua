@@ -597,3 +597,153 @@ test "decode_tree propagates echo_risk and MacWindows.traits_of falls back when 
         }
     }
 }
+
+// ---------------------------------------------------------------- wait_settled_on_shim (#126)
+
+priv struct SettleRigState {
+    mono_ms: u64
+    tick_step_ms: u64
+    tick_calls: u64 = 0
+    snapshot_calls: u64 = 0
+    values: Vec<str> = []
+    fail_on_call: Option<u64> = .None
+}
+
+priv shareable service SettleRig {
+    fn next_mono_ms() -> u64;
+    fn next_snapshot_value() -> Result<str, i32>;
+    fn snapshot_calls() -> u64;
+    fn tick_calls() -> u64;
+    fn current_mono_ms() -> u64;
+}
+
+priv layer SettleRig.Memory(move initial: SettleRigState): SettleRig {
+    let cell: std.sync.Mutex<SettleRigState> = std.sync.Mutex.new(move initial)
+    fn next_mono_ms() -> u64 {
+        cell.with { mut s =>
+            let current = s.mono_ms
+            s.mono_ms = s.mono_ms.saturating_add(s.tick_step_ms)
+            s.tick_calls += 1
+            current
+        }
+    }
+    fn next_snapshot_value() -> Result<str, i32> {
+        cell.with { mut s =>
+            s.snapshot_calls += 1
+            let call_num = s.snapshot_calls
+            if s.fail_on_call == .Some(call_num) { return .Err(ERR_WINDOW_NOT_FOUND) }
+            if call_num <= s.values.len() {
+                .Ok(s.values[call_num - 1].clone())
+            } else {
+                .Ok("mutating-${call_num}")
+            }
+        }
+    }
+    fn snapshot_calls() -> u64 { cell.with { s => s.snapshot_calls } }
+    fn tick_calls() -> u64 { cell.with { s => s.tick_calls } }
+    fn current_mono_ms() -> u64 { cell.with { s => s.mono_ms } }
+}
+
+priv layer AdvancingMacTicker: dracua.core.Ticker needs { SettleRig } {
+    fn now() -> dracua.core.Now {
+        dracua.core.Now { wall_ms: 1_798_560_000_000, mono_ms: SettleRig.next_mono_ms() }
+    }
+}
+
+priv layer MutatingMacShim: MacShim needs { SettleRig } {
+    fn list_windows_json(_flags: u32) -> Result<str, i32> {
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
+    }
+    fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
+    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> {
+        let val = match SettleRig.next_snapshot_value() {
+            .Ok(v) => v,
+            .Err(code) => { return .Err(code) }
+        }
+        let payload = "[{\"index\":0,\"parent\":null,\"element_id\":40,\"depth\":0,\"role\":\"AXWindow\",\"title\":\"Untitled\",\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"actions\":[\"AXRaise\"]},{\"index\":1,\"parent\":0,\"element_id\":41,\"depth\":1,\"role\":\"AXTextArea\",\"title\":\"Document\",\"enabled\":true,\"focused\":true,\"value\":${std.json.encode(val)},\"actions\":[]}]"
+        let stats = AxStats {
+            nodes_visited: 2, nodes_pending: 0, truncated: 0
+            truncation_reason: 0, elapsed_ms: 4, bytes_written: payload.len().to_u32()
+        }
+        .Ok(AxSnapshot { stats: stats, json: payload })
+    }
+    fn perform_ax(_pid: i32, _window_id: u64, _action: str, _value: str, _element_id: u64) -> AxOutcome {
+        AxOutcome { status: ERR_UNSUPPORTED, ax_error: 0 }
+    }
+    fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
+        ERR_UNSUPPORTED
+    }
+}
+
+test "wait_settled_on_shim exits early on two consecutive equal revisions before timeout" {
+    // Revisions change across reads 1 -> 2 -> 3, then repeat on read 4; read 5 must never run.
+    let rig = SettleRigState {
+        mono_ms: 1_000
+        tick_step_ms: 10
+        values: ["frame-1", "frame-2", "frame-3", "frame-3", "frame-4"]
+    }
+    provide { SettleRig.Memory(move rig) } {
+        provide { AdvancingMacTicker, MutatingMacShim } {
+            provide { MacAccessibilityOnShim } {
+                dracua.core.Accessibility.wait_settled(912, 500)
+                assert SettleRig.snapshot_calls() == 4
+                // Initial deadline check + 4 loop checks = 5 ticks, well before 1_500 ms deadline.
+                assert SettleRig.tick_calls() == 5
+                assert SettleRig.current_mono_ms() < 1_500
+            }
+        }
+    }
+
+    // Direct call to wait_settled_on_shim stabilizing immediately on the first two reads.
+    let quick_rig = SettleRigState {
+        mono_ms: 2_000
+        tick_step_ms: 15
+        values: ["stable", "stable", "later-change"]
+    }
+    provide { SettleRig.Memory(move quick_rig) } {
+        provide { MutatingMacShim } {
+            wait_settled_on_shim(912, 500) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
+            assert SettleRig.snapshot_calls() == 2
+            assert SettleRig.tick_calls() == 3
+            assert SettleRig.current_mono_ms() < 2_500
+        }
+    }
+}
+
+test "wait_settled_on_shim exits on timeout when shim revisions keep mutating" {
+    // Initial tick: 1_000 ms (deadline = 1_100 ms). Subsequent ticks: 1_025, 1_050, 1_075 (3 reads), then 1_100 (exit).
+    let rig = SettleRigState {
+        mono_ms: 1_000
+        tick_step_ms: 25
+    }
+    provide { SettleRig.Memory(move rig) } {
+        provide { AdvancingMacTicker, MutatingMacShim } {
+            provide { MacAccessibilityOnShim } {
+                dracua.core.Accessibility.wait_settled(912, 100)
+                assert SettleRig.snapshot_calls() == 3
+                assert SettleRig.tick_calls() == 5
+                assert SettleRig.current_mono_ms() >= 1_100
+            }
+        }
+    }
+
+    // Zero timeout exits immediately with zero reads.
+    let zero_rig = SettleRigState { mono_ms: 5_000, tick_step_ms: 10 }
+    provide { SettleRig.Memory(move zero_rig) } {
+        provide { MutatingMacShim } {
+            wait_settled_on_shim(912, 0) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
+            assert SettleRig.snapshot_calls() == 0
+            assert SettleRig.tick_calls() == 2
+        }
+    }
+
+    // A shim read error exits immediately before timeout without waiting for a second read.
+    let err_rig = SettleRigState { mono_ms: 8_000, tick_step_ms: 10, fail_on_call: .Some(2) }
+    provide { SettleRig.Memory(move err_rig) } {
+        provide { MutatingMacShim } {
+            wait_settled_on_shim(912, 500) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
+            assert SettleRig.snapshot_calls() == 2
+            assert SettleRig.current_mono_ms() < 8_500
+        }
+    }
+}

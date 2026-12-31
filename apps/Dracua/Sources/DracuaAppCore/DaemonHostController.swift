@@ -39,10 +39,23 @@ public extension ProcessRunner {
     private let helper: URL?
     private let runner: any ProcessRunner
     private let graceSeconds: Double
+    private let shutdownTimeoutMs: UInt64
     private let registerShared: Bool
     private let isLive: @Sendable () async -> Bool
     private var child: (any HostedProcess)?
     private var activeHumanControl: HumanControlClient?
+
+    public static let defaultShutdownTimeoutMs: UInt64 = 2_000
+
+    private struct ShutdownRequest: Encodable {
+        let id: UInt64
+        let method: String
+    }
+
+    private struct ShutdownReply: Decodable {
+        let id: UInt64
+        let ok: Bool
+    }
 
     public static func defaultHumanSocketPath(for socketPath: String) -> String {
         URL(fileURLWithPath: socketPath)
@@ -74,6 +87,7 @@ public extension ProcessRunner {
         helper: URL?,
         runner: any ProcessRunner,
         graceSeconds: Double = 2,
+        shutdownTimeoutMs: UInt64 = DaemonHostController.defaultShutdownTimeoutMs,
         registerShared: Bool = false,
         isLive: @escaping @Sendable () async -> Bool
     ) {
@@ -82,6 +96,7 @@ public extension ProcessRunner {
         self.helper = helper
         self.runner = runner
         self.graceSeconds = graceSeconds
+        self.shutdownTimeoutMs = shutdownTimeoutMs
         self.registerShared = registerShared
         self.isLive = isLive
     }
@@ -157,13 +172,28 @@ public extension ProcessRunner {
         state = .exited(status)
     }
 
-    /// Ends the child before the app quits: SIGTERM, a short wait, and then SIGKILL.
+    private static func requestShutdown(socketPath: String, timeoutMs: UInt64) -> Bool {
+        let id = UInt64.random(in: 1...1_000_000_000)
+        guard var frame = try? Wire.encoder.encode(ShutdownRequest(id: id, method: "shutdown")) else { return false }
+        frame.append(0x0A)
+        guard let data = try? exchange(frame, path: socketPath, deadline: monotonicMs() + timeoutMs),
+              let reply = try? Wire.decoder.decode(ShutdownReply.self, from: data)
+        else { return false }
+        return reply.id == id && reply.ok
+    }
+
+    /// Ends the child before the app quits: a short-timeout `"shutdown"` RPC for clean isolated
+    /// browser teardown, then SIGTERM, a short wait, and SIGKILL if it still will not exit.
     public func stop() {
         let old = child
         child = nil
         clearHumanControl()
         state = .stopped
         guard let old, old.isRunning else { return }
+        if Self.requestShutdown(socketPath: socketPath, timeoutMs: shutdownTimeoutMs) {
+            if !old.isRunning || old.waitForExit(seconds: graceSeconds) { return }
+        }
+        guard old.isRunning else { return }
         old.terminate()
         if !old.waitForExit(seconds: graceSeconds) {
             old.kill()

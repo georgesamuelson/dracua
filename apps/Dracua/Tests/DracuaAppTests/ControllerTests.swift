@@ -116,6 +116,45 @@ private func summary(_ id: String, state: String = "active") -> SessionSummary {
         approvals.windowWillClose(Notification(name: Notification.Name("closed")))
         #expect(!approvals.isCountingDown && approvals.pending.count == 1)
     }
+
+    @Test func failedApprovalStopsTheCountdownTimer() async {
+        let approvals = controller("a")
+        await channel.sent.fail(.noAnswer)
+        approvals.startCountdown("a") { _ in }
+        #expect(approvals.isCountingDown)
+        await approvals.decide("a", .approveOnce, origin: human)
+        #expect(approvals.tickets[0].state == .failed(DaemonError.noAnswer.description))
+        let deadline = Date().addingTimeInterval(0.6)
+        while approvals.isCountingDown && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!approvals.isCountingDown)
+    }
+
+    @Test func closingPanelSurfacesNextPendingQueuedRequestImmediately() {
+        let approvals = controller("a", "b", "c")
+        var surfaced: [String] = []
+        approvals.customPresenter = { [weak approvals] ticket in
+            surfaced.append(ticket.request.id)
+            approvals?.startCountdown(ticket.request.id) { _ in }
+        }
+        approvals.present()
+        #expect(surfaced == ["a"] && approvals.activeRequestId == "a" && approvals.isCountingDown)
+
+        // Closing "a" leaves "a" pending (unanswered) and immediately surfaces "b".
+        approvals.windowWillClose(Notification(name: Notification.Name("closed")))
+        #expect(surfaced == ["a", "b"] && approvals.activeRequestId == "b" && approvals.isCountingDown)
+        #expect(approvals.pending.map(\.request.id) == ["a", "b", "c"])
+
+        // Closing "b" immediately surfaces "c".
+        approvals.windowWillClose(Notification(name: Notification.Name("closed")))
+        #expect(surfaced == ["a", "b", "c"] && approvals.activeRequestId == "c" && approvals.isCountingDown)
+
+        // Closing "c" leaves no remaining non-dismissed pending request, so countdown stops cleanly.
+        approvals.windowWillClose(Notification(name: Notification.Name("closed")))
+        #expect(surfaced == ["a", "b", "c"] && approvals.activeRequestId == nil && !approvals.isCountingDown)
+        #expect(approvals.nextPendingToPresent == nil)
+    }
 }
 
 @Suite @MainActor struct OverlayAndLimitsTests {
@@ -582,6 +621,171 @@ private func summary(_ id: String, state: String = "active") -> SessionSummary {
             #expect(scroll.frame.height > 0 && scroll.frame.height < StatusItemController.maxSessionsListHeight)
             let disclosure = views.compactMap { $0 as? NSButton }.first { $0.title.contains("ended") && ($0.title.hasPrefix("Show all") || $0.title.hasPrefix("Hide older")) }
             #expect(disclosure == nil)
+        }
+    }
+
+    @Test func popoverPreservesScrollOffsetGuardsHiddenSelectedLimitsAndBoundsSchedules() async throws {
+        struct ManySchedulesFeed: ScheduleFeed {
+            let count: Int
+            func list() async throws -> [ScheduledSession] {
+                (1...count).map { idx in
+                    ScheduledSession(
+                        id: "sched-\(idx)",
+                        manifest: SessionManifest(label: "nightly-job-\(idx)", allowApps: ["com.apple.TextEdit"]),
+                        cadence: "daily",
+                        nextRunMs: UInt64(idx * 1_000),
+                        lastResult: "confirmed"
+                    )
+                }
+            }
+        }
+
+        var entries: [String] = []
+        for idx in 1...20 {
+            entries.append(sessionJSON(
+                id: "ended-\(idx)",
+                label: "ended-session-\(idx)",
+                state: "ended",
+                createdAtMs: UInt64(idx * 10),
+                lastActivityMs: UInt64(idx * 100)
+            ))
+        }
+        let psArray = "[\(entries.joined(separator: ","))]"
+
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path) { request in
+                if request["method"] as? String == "ps" { return ok(request, psArray) }
+                return answerLikeTheDaemon(request)
+            }
+            defer { daemon.stop() }
+
+            let schedules = ScheduleController(feed: ManySchedulesFeed(count: 25))
+            await schedules.refresh()
+            let status = StatusItemController(
+                client: client(path),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer },
+                schedules: schedules
+            )
+            await status.monitor.refresh()
+            status.toggleShowAllEnded()
+            status.select(sessionId: "ended-1")
+
+            // 1. Scroll offset must survive redraws for both Sessions and Schedules.
+            let firstRoot = status.makePopoverContentView()
+            let firstScrollViews = allViews(in: firstRoot).compactMap { $0 as? NSScrollView }
+            #expect(firstScrollViews.count == 2)
+            let firstSessionsScroll = try #require(firstScrollViews.first)
+            let firstSchedulesScroll = try #require(firstScrollViews.last)
+            firstSessionsScroll.contentView.scroll(to: NSPoint(x: 0, y: 110))
+            firstSessionsScroll.reflectScrolledClipView(firstSessionsScroll.contentView)
+            firstSchedulesScroll.contentView.scroll(to: NSPoint(x: 0, y: 60))
+            firstSchedulesScroll.reflectScrolledClipView(firstSchedulesScroll.contentView)
+            #expect(firstSessionsScroll.contentView.bounds.origin.y == 110)
+            #expect(firstSchedulesScroll.contentView.bounds.origin.y == 60)
+
+            let secondRoot = status.makePopoverContentView()
+            let secondViews = allViews(in: secondRoot)
+            let secondScrollViews = secondViews.compactMap { $0 as? NSScrollView }
+            #expect(secondScrollViews.count == 2)
+            let secondSessionsScroll = try #require(secondScrollViews.first)
+            let secondSchedulesScroll = try #require(secondScrollViews.last)
+            #expect(secondSessionsScroll.contentView.bounds.origin.y == 110)
+            #expect(secondSchedulesScroll.contentView.bounds.origin.y == 60)
+
+            // 2. Schedules must be bounded in their own capped scroll view so Replay… and Quit stay reachable.
+            let schedulesDoc = try #require(secondSchedulesScroll.documentView)
+            #expect(schedulesDoc.isFlipped)
+            #expect(secondSchedulesScroll.frame.height > 0 && secondSchedulesScroll.frame.height <= StatusItemController.maxSchedulesListHeight)
+            #expect(schedulesDoc.frame.height > StatusItemController.maxSchedulesListHeight)
+            #expect(secondRoot.frame.height < 850)
+            let replayButton = try #require(secondViews.compactMap { $0 as? NSButton }.first { $0.title == "Replay…" })
+            let quitButton = try #require(secondViews.compactMap { $0 as? NSButton }.first { $0.title == "Quit" })
+            #expect(!isDescendant(replayButton, of: secondSchedulesScroll) && !isDescendant(quitButton, of: secondSchedulesScroll))
+            let rootStack = try #require(secondRoot as? NSStackView)
+            let schedIdx = try #require(rootStack.arrangedSubviews.firstIndex { $0 === secondSchedulesScroll })
+            let quitRowIdx = try #require(rootStack.arrangedSubviews.firstIndex { isDescendant(quitButton, of: $0) || $0 === quitButton })
+            #expect(schedIdx < quitRowIdx)
+
+            // 3. Collapsing ended sessions while an older ended session is selected must guard and clarify Limits…
+            status.toggleShowAllEnded()
+            #expect(!status.showAllEnded && status.selected?.sessionId == "ended-1")
+            #expect(status.isSelectedSessionHidden)
+            let collapsedRoot = status.makePopoverContentView()
+            let collapsedViews = allViews(in: collapsedRoot)
+            let limitsButton = try #require(
+                collapsedViews.compactMap { $0 as? NSButton }.first { $0.title == "Limits…" }
+            )
+            #expect(!limitsButton.isEnabled)
+            let hiddenNote = collapsedViews.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("is hidden") }
+            #expect(hiddenNote != nil)
+
+            // Selecting a visible session re-enables Limits… and removes the hidden-session note.
+            status.select(sessionId: "ended-20")
+            #expect(!status.isSelectedSessionHidden)
+            let visibleRoot = status.makePopoverContentView()
+            let visibleViews = allViews(in: visibleRoot)
+            let visibleLimits = try #require(visibleViews.compactMap { $0 as? NSButton }.first { $0.title == "Limits…" })
+            #expect(visibleLimits.isEnabled)
+            #expect(visibleViews.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("is hidden") } == nil)
+        }
+    }
+
+    @Test func summaryIncludesHiddenEndedCountWhenOlderEndedSessionsChangeWhileCollapsed() async throws {
+        func makeArray(_ count: Int) -> String {
+            // Keep the 5 most recent sessions ("ended-top-1".."ended-top-5") identical while adding older ones.
+            var entries: [String] = []
+            for idx in 1...5 {
+                entries.append(sessionJSON(
+                    id: "ended-top-\(idx)",
+                    label: "recent-\(idx)",
+                    state: "ended",
+                    createdAtMs: UInt64(1_000 + idx),
+                    lastActivityMs: UInt64(10_000 + idx)
+                ))
+            }
+            for idx in 1...(count - 5) {
+                entries.append(sessionJSON(
+                    id: "ended-old-\(idx)",
+                    label: "old-\(idx)",
+                    state: "ended",
+                    createdAtMs: UInt64(idx),
+                    lastActivityMs: UInt64(idx)
+                ))
+            }
+            return "[\(entries.joined(separator: ","))]"
+        }
+
+        let psSix = makeArray(6)
+        let psSeven = makeArray(7)
+        let state = NSLock()
+        nonisolated(unsafe) var useSeven = false
+
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path) { request in
+                if request["method"] as? String == "ps" {
+                    let payload = state.withLock { useSeven ? psSeven : psSix }
+                    return ok(request, payload)
+                }
+                return answerLikeTheDaemon(request)
+            }
+            defer { daemon.stop() }
+
+            let status = StatusItemController(
+                client: client(path),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer }
+            )
+            await status.monitor.refresh()
+            #expect(!status.showAllEnded)
+            #expect(status.hiddenEndedCount == 1)
+            let visibleBefore = status.visibleSessions.map(\.sessionId)
+            let summaryBefore = status.summary
+
+            state.withLock { useSeven = true }
+            await status.monitor.refresh()
+            #expect(status.hiddenEndedCount == 2)
+            #expect(status.visibleSessions.map(\.sessionId) == visibleBefore)
+            #expect(status.summary != summaryBefore)
+            #expect(status.summary.contains("hidden-ended:2"))
         }
     }
 }

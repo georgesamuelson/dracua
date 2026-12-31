@@ -172,11 +172,16 @@ public enum BadgeState: Equatable, Sendable {
 
     public static let popoverWidth: CGFloat = 360
     public static let maxSessionsListHeight: CGFloat = 240
+    public static let maxSchedulesListHeight: CGFloat = 140
     public static let defaultEndedLimit = 5
 
     private var item: NSStatusItem?
     private let popover = Lazy { NSPopover() }
     private var drawn: [String] = []
+    private weak var sessionsScrollView: NSScrollView?
+    private weak var schedulesScrollView: NSScrollView?
+    private var savedSessionsScrollY: CGFloat = 0
+    private var savedSchedulesScrollY: CGFloat = 0
 
     public init(
         client: DaemonClient,
@@ -279,9 +284,22 @@ public enum BadgeState: Equatable, Sendable {
         return active + shownInactive
     }
 
+    /// Number of ended sessions currently hidden by the collapsed history cap.
+    public var hiddenEndedCount: Int {
+        guard !showAllEnded else { return 0 }
+        let inactiveCount = monitor.sessions.filter { !$0.isActive }.count
+        return max(0, inactiveCount - Self.defaultEndedLimit)
+    }
+
     /// The chosen session, or the first ordered one when the choice has gone.
     public var selected: SessionSummary? {
         monitor.sessions.first { $0.sessionId == selectedSessionId } ?? orderedSessions.first
+    }
+
+    /// Whether the currently selected session is hidden by the collapsed ended-sessions cap.
+    public var isSelectedSessionHidden: Bool {
+        guard let session = selected else { return false }
+        return !visibleSessions.contains { $0.sessionId == session.sessionId }
     }
 
     public func select(sessionId: String) {
@@ -346,12 +364,14 @@ public enum BadgeState: Equatable, Sendable {
         permissions.report.map { PermissionsController.rows(for: $0).map { "\($0.level == .good ? "✓" : "•") \($0.title): \($0.detail)" } } ?? [permissions.problem ?? "Checking"]
     }
 
-    private var summary: [String] {
+    var summary: [String] {
         [
             healthText,
             panic.text,
             selected?.sessionId ?? "",
             showAllEnded ? "all" : "capped",
+            "hidden-ended:\(hiddenEndedCount)",
+            isSelectedSessionHidden ? "selected-hidden" : "selected-visible",
             effectiveHumanControl != nil ? "hc-on" : "hc-off",
             browserApprovals.lastError ?? "",
         ]
@@ -361,8 +381,34 @@ public enum BadgeState: Equatable, Sendable {
             + schedules.lines
     }
 
+    private func captureScrollOffsets() {
+        if let sessionsScrollView {
+            savedSessionsScrollY = max(0, sessionsScrollView.contentView.bounds.origin.y)
+        }
+        if let schedulesScrollView {
+            savedSchedulesScrollY = max(0, schedulesScrollView.contentView.bounds.origin.y)
+        }
+    }
+
+    private func applyScrollOffset(_ saved: inout CGFloat, to scrollView: NSScrollView?) {
+        guard let scrollView, let doc = scrollView.documentView else {
+            saved = 0
+            return
+        }
+        let viewportHeight = scrollView.contentView.bounds.height > 0
+            ? scrollView.contentView.bounds.height
+            : scrollView.frame.height
+        let maxY = max(0, doc.frame.height - viewportHeight)
+        let clamped = min(max(0, saved), maxY)
+        saved = clamped
+        doc.scroll(NSPoint(x: 0, y: clamped))
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: clamped))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
     /// Builds the popover view hierarchy without touching `NSStatusBar` or presenting a live window.
     public func makePopoverContentView() -> NSView {
+        captureScrollOffsets()
         let innerWidth = Self.popoverWidth - 24
         var views: [NSView] = [textLine("Dracua", bold: true), textLine(healthText)]
         views.append(ActionButton("Panic stop  \(panic.shortcutActive ? GlobalPanicController.shortcutText : "")") { [weak self] in Task { await self?.panic.panic() } })
@@ -400,20 +446,32 @@ public enum BadgeState: Equatable, Sendable {
         let shown = visibleSessions
         let inactiveCount = monitor.sessions.filter { !$0.isActive }.count
         if shown.isEmpty {
+            sessionsScrollView = nil
+            savedSessionsScrollY = 0
             views.append(textLine("No sessions"))
         } else {
-            views.append(makeSessionsScrollView(sessions: shown, innerWidth: innerWidth))
+            let sessionsScroll = makeSessionsScrollView(sessions: shown, innerWidth: innerWidth)
+            sessionsScrollView = sessionsScroll
+            views.append(sessionsScroll)
             if inactiveCount > Self.defaultEndedLimit {
                 let title = showAllEnded ? "Hide older ended" : "Show all \(inactiveCount) ended"
                 views.append(ActionButton(title) { [weak self] in self?.toggleShowAllEnded() })
             }
         }
         if let session = selected {
-            var actions: [NSView] = [
-                ActionButton("Limits…") { [weak self] in
-                    self?.allowlist.show(session: session, missingApps: self?.permissions.report?.authorizedTargetsMissing)
-                }
-            ]
+            let selectedHidden = isSelectedSessionHidden
+            if selectedHidden {
+                views.append(textLine("Selected ended session (\(displaySafe(session.sessionLabel, limit: 48))) is hidden; expand ended sessions or pick a visible session for Limits…"))
+            }
+            let limitsButton = ActionButton("Limits…") { [weak self] in
+                guard let self, !self.isSelectedSessionHidden else { return }
+                self.allowlist.show(session: session, missingApps: self.permissions.report?.authorizedTargetsMissing)
+            }
+            limitsButton.isEnabled = !selectedHidden
+            limitsButton.toolTip = selectedHidden
+                ? "Expand ended sessions or select a visible session to view limits for \(displaySafe(session.sessionLabel))."
+                : "View limits for \(displaySafe(session.sessionLabel))."
+            var actions: [NSView] = [limitsButton]
             if session.isActive {
                 let approveProfileButton = ActionButton("Approve Chrome profile…") { [weak self] in
                     guard let self else { return }
@@ -429,13 +487,17 @@ public enum BadgeState: Equatable, Sendable {
         views.append(textLine("Permissions", bold: true))
         views += permissionLines.map { textLine($0) }
         views.append(textLine("Schedules", bold: true))
-        views += schedules.lines.map { textLine($0) }
+        let schedulesScroll = makeSchedulesScrollView(lines: schedules.lines, innerWidth: innerWidth)
+        schedulesScrollView = schedulesScroll
+        views.append(schedulesScroll)
         views.append(textLine(statusNote))
         views.append(row([ActionButton("Replay…") { [weak self] in self?.replay.chooseAndShow() }, ActionButton("Quit") { NSApp.terminate(nil) }]))
         let root = column(views, width: Self.popoverWidth)
         root.layoutSubtreeIfNeeded()
         root.frame = NSRect(origin: .zero, size: root.fittingSize)
         root.layoutSubtreeIfNeeded()
+        applyScrollOffset(&savedSessionsScrollY, to: sessionsScrollView)
+        applyScrollOffset(&savedSchedulesScrollY, to: schedulesScrollView)
         return root
     }
 
@@ -480,9 +542,62 @@ public enum BadgeState: Equatable, Sendable {
 
         let clampedHeight = min(contentHeight, Self.maxSessionsListHeight)
         let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: innerWidth, height: clampedHeight))
+        scrollView.identifier = NSUserInterfaceItemIdentifier("sessionsScrollView")
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = contentHeight > Self.maxSessionsListHeight
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.documentView = documentView
+        documentView.scroll(.zero)
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            scrollView.widthAnchor.constraint(equalToConstant: innerWidth),
+            scrollView.heightAnchor.constraint(equalToConstant: clampedHeight),
+        ])
+        return scrollView
+    }
+
+    private func makeSchedulesScrollView(lines: [String], innerWidth: CGFloat) -> NSScrollView {
+        let rowWidth = innerWidth - 16
+        let rowFields: [NSView] = lines.map { line in
+            let field = textLine(line)
+            field.preferredMaxLayoutWidth = rowWidth
+            field.translatesAutoresizingMaskIntoConstraints = false
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            field.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+            return field
+        }
+
+        let rowsStack = NSStackView(views: rowFields)
+        rowsStack.orientation = .vertical
+        rowsStack.alignment = .leading
+        rowsStack.spacing = 4
+        rowsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let documentView = FlippedDocumentView(frame: .zero)
+        documentView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.addSubview(rowsStack)
+        NSLayoutConstraint.activate([
+            rowsStack.topAnchor.constraint(equalTo: documentView.topAnchor),
+            rowsStack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
+            rowsStack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor),
+            rowsStack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
+            documentView.widthAnchor.constraint(equalToConstant: rowWidth),
+        ])
+        documentView.layoutSubtreeIfNeeded()
+        let contentHeight = max(documentView.fittingSize.height, rowsStack.fittingSize.height)
+        documentView.translatesAutoresizingMaskIntoConstraints = true
+        documentView.frame = NSRect(x: 0, y: 0, width: rowWidth, height: contentHeight)
+        documentView.layoutSubtreeIfNeeded()
+
+        let clampedHeight = min(contentHeight, Self.maxSchedulesListHeight)
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: innerWidth, height: clampedHeight))
+        scrollView.identifier = NSUserInterfaceItemIdentifier("schedulesScrollView")
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = contentHeight > Self.maxSchedulesListHeight
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.documentView = documentView
