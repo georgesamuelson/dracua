@@ -1,0 +1,83 @@
+name: Bug Report
+description: Report a bug, unexpected refusal, or broken action in dracua
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in dracua.
+
+        **Redaction reminder:** Before posting, please remove any private values, cookies, personal emails, and auth strings from logs, command output, and screenshots.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      description: Which OS were you running dracua on?
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: OS Build and Architecture
+      description: Include the OS version, build number, and CPU architecture.
+      placeholder: "macOS 27.2.1 (26B131), arm64"
+    validations:
+      required: true
+  - type: input
+    id: dracua_version
+    attributes:
+      label: dracua Version
+      description: Output of `dracua --version`, release tag, or commit SHA.
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: target_app
+    attributes:
+      label: Target App
+      description: App name and bundle ID or executable name.
+      placeholder: "TextEdit (com.apple.TextEdit) or Chrome"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "dracua doctor --json Output"
+      description: >-
+        Optional. Paste redacted output from `dracua doctor --json`.
+        If you installed the macOS `.zip` bundle (`Dracua.app`), run
+        `/Applications/Dracua.app/Contents/Helpers/dracua doctor --json`.
+      render: json
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands, MCP tool calls, or actions that triggered the issue.
+      placeholder: |
+        1. Start a session with `...`
+        2. Run `...`
+        3. Observe the outcome
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Outcome
+      description: >-
+        What did you expect to happen, and what happened instead?
+        Include the reported outcome (`confirmed`, `unverifiable`, `suspected_noop`,
+        `partial`, or `refused`) and any reason code or escalation hint.
+    validations:
+      required: true
+  - type: checkboxes
+    id: redaction_confirm
+    attributes:
+      label: Redaction Check
+      options:
+        - label: I have removed private values, cookies, personal emails, and auth strings from all pasted text and screenshots.
+          required: true

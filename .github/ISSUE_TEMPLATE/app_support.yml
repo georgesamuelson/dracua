@@ -1,0 +1,54 @@
+name: App Support or Quirk
+description: Request background support or log a verified quirk for a macOS, Windows, or Linux app
+title: "[App Support]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [docs/action-support.md](https://github.com/georgesamuelson/dracua/blob/main/docs/action-support.md) first to see each app's current status (`Confirmed`, `Partial`, `Untested`, or `Not implemented`).
+
+        **Redaction reminder:** Please remove any private values, cookies, personal emails, and auth strings before posting output or screenshots.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: app_name
+    attributes:
+      label: App Name, Version, and Bundle ID or Executable
+      description: Identify the exact app so support and quirks can be tracked accurately.
+      placeholder: "Notes 4.11 (com.apple.Notes)"
+    validations:
+      required: true
+  - type: dropdown
+    id: request_kind
+    attributes:
+      label: Request Type
+      options:
+        - Request background support
+        - Log a verified quirk or echo-risk behavior
+        - Report an accessibility or capture issue
+    validations:
+      required: true
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Action or Workflow
+      description: Describe the action or workflow you want to run behind your active window.
+      placeholder: "Read the window tree, fill a field, or press a button without stealing focus."
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed Output (Optional)
+      description: >-
+        Optional redacted output from `dracua inspect`, `dracua act`, or `dracua doctor --json`.
+        Bundled `.zip` users on macOS can run `/Applications/Dracua.app/Contents/Helpers/dracua`.

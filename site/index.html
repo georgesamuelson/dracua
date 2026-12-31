@@ -192,7 +192,7 @@
 }</code></pre>
               <button class="copy-btn" type="button" data-copy-target="setup-mcp-code">Copy</button>
               <div class="sr-live" aria-live="polite" data-copy-status="setup-mcp-code"></div>
-              <p class="setup-note">Run <code>dracua setup</code> to check permissions and start a session with an allowlist (for example, <code>dracua start --label demo --allow com.apple.TextEdit</code>), or see the <a href="https://github.com/georgesamuelson/dracua#readme" rel="noopener noreferrer">README quickstart</a>. Using the <code>.tar.gz</code>? Put <code>dracua</code> on your PATH and set the command to <code>dracua</code>.</p>
+              <p class="setup-note">With the <code>.zip</code> (<code>Dracua.app</code>), run <code>/Applications/Dracua.app/Contents/Helpers/dracua setup</code> to check permissions and start an allowlisted session (for example, <code>/Applications/Dracua.app/Contents/Helpers/dracua start --label demo --allow com.apple.TextEdit</code>), or see the <a href="https://github.com/georgesamuelson/dracua#readme" rel="noopener noreferrer">README quickstart</a>. Using the <code>.tar.gz</code> (or after adding <code>/Applications/Dracua.app/Contents/Helpers</code> to <code>PATH</code>)? Run bare <code>dracua</code> and set the MCP command to <code>dracua</code>.</p>
             </li>
             <li class="setup-step">
               <span class="setup-num" aria-hidden="true">3</span>
@@ -202,6 +202,7 @@
               </p>
             </li>
           </ol>
+          <p class="setup-footer-note">Hit a bug, quirk, or unsupported app? <a href="https://github.com/georgesamuelson/dracua/issues/new/choose" rel="noopener noreferrer">Report a Bug / Request an App</a>.</p>
         </section>
 
         <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground" data-mode-only="pro" hidden>
@@ -640,6 +641,8 @@ blood build dracua.cabi --emit staticlib --emit-header dracua_emitted.h -o libdr
         <span>Written in the Blood programming language (0.0.26)</span>
       </div>
       <div class="footer-right">
+        <a href="https://github.com/georgesamuelson/dracua/issues/new/choose" rel="noopener noreferrer">Report a Bug / Request an App</a>
+        <span class="footer-sep" aria-hidden="true">·</span>
         <a href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">github.com/georgesamuelson/dracua</a>
       </div>
     </div>
