@@ -62,6 +62,17 @@ const REQUIRED_DEFS = [
   'ActParams',
   'IpcRequest',
   'IpcResponse',
+  'HandoffReason',
+  'HandoffStatus',
+  'BrowserHandoff',
+  'ApprovalSource',
+  'HumanIpcMethod',
+  'HumanConfirmHandoffParams',
+  'HumanGrantPersistentProfileParams',
+  'HumanIpcRequest',
+  'HumanHandoffEntry',
+  'ProfileGrantReceipt',
+  'HumanIpcResponse',
 ];
 
 const ROOT_KEYWORDS = new Set([

@@ -1,0 +1,15 @@
+{
+  "session_label": "demo",
+  "handoff": {
+    "handoff_id": "ho1.sess_1.1",
+    "session_id": "sess_1",
+    "target_id": "cdp_sess_1_52001",
+    "tab_id": "tab-sso-1",
+    "reason": "login",
+    "message": "Complete corporate sign-in in Chrome.",
+    "url": "https://example.com/login",
+    "status": "waiting_for_human",
+    "human_confirmed": false,
+    "started_at_ms": 1798560000000
+  }
+}

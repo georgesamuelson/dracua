@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/params",
+    "reason": "human_confirm_handoff requires params"
+  },
+  "data": {
+    "id": 2,
+    "human_token": "example-local-human-cap-placeholder-32ch",
+    "method": "human_confirm_handoff"
+  }
+}

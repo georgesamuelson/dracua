@@ -1,0 +1,11 @@
+{
+  "grant_id": "pg1.sess_1.1",
+  "session_id": "sess_1",
+  "profile_name": "work",
+  "allowed_domains": [
+    "example.com",
+    "*.app.example.com"
+  ],
+  "allow_visible": true,
+  "expires_at_ms": 1798561800000
+}

@@ -3,28 +3,60 @@ import AppKit
 /// Manages 1-click browser handoff confirmations and persistent Chrome profile approvals over the
 /// authenticated human control channel. Every mutating action is strictly gated by `ClickOrigin.isHuman`.
 @MainActor public final class BrowserApprovalController: NSObject, NSWindowDelegate {
+    /// Matches the daemon's `DEFAULT_PROFILE_GRANT_TTL_MS` (30 minutes).
+    public nonisolated static let defaultProfileGrantTtlMs: UInt64 = 1_800_000
+
+    /// Label for the profile approval button, naming the expiry window explicitly instead of "Approve once".
+    public nonisolated static let approveProfileButtonTitle = "Approve for 30 min"
+
     public static let panelStyle = PanelStyle(
         hiddenFromScreenSharing: true,
         ignoresMouse: false,
         allSpacesAndFullScreen: true
     )
 
+    private struct ActiveGrantKey: Hashable {
+        let sessionId: String
+        let profileName: String
+        let domains: [String]
+        let allowVisible: Bool
+    }
+
     public private(set) var handoffs: [HumanHandoffEntry] = []
     public private(set) var lastGrantReceipt: ProfileGrantReceipt?
-    public private(set) var lastError: String?
+    public private(set) var lastActionError: String?
+    public private(set) var lastRefreshError: String?
+    public private(set) var isApprovingProfile = false
+    public var lastError: String? { lastActionError ?? lastRefreshError }
     public var onChange: (() -> Void)?
 
+    private let wallClock: MillisecondClock
+    private var activeGrants: [ActiveGrantKey: ProfileGrantReceipt] = [:]
     private var profilePanel: NSPanel?
+
+    public init(wallClock: @escaping MillisecondClock = { UInt64(Date().timeIntervalSince1970 * 1000) }) {
+        self.wallClock = wallClock
+        super.init()
+    }
 
     public var waitingHandoffs: [HumanHandoffEntry] {
         handoffs.filter(\.isWaitingForHuman)
     }
 
+    /// Clears any preserved action or confirmation error message.
+    public func clearError() {
+        guard lastActionError != nil else { return }
+        lastActionError = nil
+        onChange?()
+    }
+
+    /// Refreshes the waiting handoff list without clearing a preserved handoff confirmation error
+    /// across the 2-second monitor tick.
     public func refreshHandoffs(using channel: (any HumanControlChannel)?) async {
         guard let channel else {
-            if !handoffs.isEmpty || lastError != nil {
+            if !handoffs.isEmpty || lastRefreshError != nil {
                 handoffs = []
-                lastError = nil
+                lastRefreshError = nil
                 onChange?()
             }
             return
@@ -32,10 +64,10 @@ import AppKit
         do {
             let fresh = try await channel.listHandoffs()
             handoffs = fresh
-            lastError = nil
+            lastRefreshError = nil
         } catch {
             handoffs = []
-            lastError = explain(error)
+            lastRefreshError = explain(error)
         }
         onChange?()
     }
@@ -50,12 +82,12 @@ import AppKit
         approvedBy: String = NSUserName()
     ) async -> Bool {
         guard origin.isHuman else {
-            lastError = "Handoff confirmation requires a direct click."
+            lastActionError = "Handoff confirmation requires a direct click."
             onChange?()
             return false
         }
         guard let channel else {
-            lastError = StatusItemController.restartForBrowserApprovalsNote
+            lastActionError = StatusItemController.restartForBrowserApprovalsNote
             onChange?()
             return false
         }
@@ -70,11 +102,12 @@ import AppKit
             if let idx = handoffs.firstIndex(where: { $0.handoff.handoffId == entry.handoff.handoffId }) {
                 handoffs[idx] = HumanHandoffEntry(sessionLabel: entry.sessionLabel, handoff: confirmed)
             }
-            lastError = nil
+            lastActionError = nil
+            lastRefreshError = nil
             onChange?()
             return true
         } catch {
-            lastError = explain(error)
+            lastActionError = explain(error)
             onChange?()
             return false
         }
@@ -95,7 +128,9 @@ import AppKit
     }
 
     /// Mints a persistent Chrome profile grant for one active session.
-    /// Rejects any synthetic, accessibility, stale, or out-of-window click (`!origin.isHuman`).
+    /// Rejects any synthetic, accessibility, stale, or out-of-window click (`!origin.isHuman`),
+    /// guards against concurrent in-flight submissions, and refuses accidental duplicate grants while
+    /// an identical grant is still active.
     @discardableResult
     public func approvePersistentProfile(
         sessionId: String,
@@ -107,30 +142,48 @@ import AppKit
         origin: ClickOrigin,
         approvedBy: String = NSUserName()
     ) async -> ProfileGrantReceipt? {
+        guard !isApprovingProfile else {
+            return nil
+        }
         guard origin.isHuman else {
-            lastError = "Profile approval requires a direct click."
+            lastActionError = "Profile approval requires a direct click."
             onChange?()
             return nil
         }
         guard let channel else {
-            lastError = StatusItemController.restartForBrowserApprovalsNote
+            lastActionError = StatusItemController.restartForBrowserApprovalsNote
             onChange?()
             return nil
         }
         let name = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
-            lastError = "Enter a profile name."
+            lastActionError = "Enter a profile name."
             onChange?()
             return nil
         }
         let domains = Self.parseAllowedDomains(domainsText)
         guard !domains.isEmpty else {
-            lastError = "Enter at least one allowed domain."
+            lastActionError = "Enter at least one allowed domain."
+            onChange?()
+            return nil
+        }
+        let now = wallClock()
+        activeGrants = activeGrants.filter { $0.value.expiresAtMs > now }
+        let key = ActiveGrantKey(
+            sessionId: sessionId,
+            profileName: name,
+            domains: domains.map { $0.lowercased() }.sorted(),
+            allowVisible: allowVisible
+        )
+        if let existing = activeGrants[key], existing.expiresAtMs > now {
+            lastActionError = "Profile \(displaySafe(name)) already has an active grant (\(displaySafe(existing.grantId)))."
             onChange?()
             return nil
         }
         let who = approvedBy.trimmingCharacters(in: .whitespacesAndNewlines)
         let actor = who.isEmpty ? "local_operator" : who
+        isApprovingProfile = true
+        defer { isApprovingProfile = false }
         do {
             let receipt = try await channel.grantPersistentProfile(
                 sessionId: sessionId,
@@ -140,12 +193,13 @@ import AppKit
                 ttlMs: ttlMs,
                 approvedBy: actor
             )
+            activeGrants[key] = receipt
             lastGrantReceipt = receipt
-            lastError = nil
+            lastActionError = nil
             onChange?()
             return receipt
         } catch {
-            lastError = explain(error)
+            lastActionError = explain(error)
             onChange?()
             return nil
         }
@@ -163,14 +217,12 @@ import AppKit
         return parts.isEmpty ? nil : parts.joined(separator: " — ")
     }
 
-    /// Opens a non-activating, screen-sharing-hidden panel to approve one persistent Chrome profile grant.
-    /// Neither button is default, and "Approve once" requires a fresh direct hardware click in the panel.
-    public func presentProfileApprovalPanel(
+    /// Builds the profile approval panel content view without presenting a live window.
+    public func makeProfileApprovalContentView(
         for session: SessionSummary,
-        using channel: @escaping @MainActor () -> (any HumanControlChannel)?
-    ) {
-        profilePanel?.close()
-
+        using channel: @escaping @MainActor () -> (any HumanControlChannel)?,
+        onClose: @escaping @MainActor () -> Void = {}
+    ) -> NSView {
         let profileField = NSTextField(string: "")
         profileField.placeholderString = "work"
         profileField.translatesAutoresizingMaskIntoConstraints = false
@@ -184,7 +236,7 @@ import AppKit
         let visibleCheckbox = NSButton(checkboxWithTitle: "Allow visible window", target: nil, action: nil)
         visibleCheckbox.state = .off
 
-        let statusLine = textLine("A grant applies only to this session and its allowed domains.")
+        let statusLine = textLine("Grants last up to 30 minutes (or until the session's profile expiry) for this session and its allowed domains.")
         let grantLine = textLine("")
         grantLine.isSelectable = true
 
@@ -197,12 +249,13 @@ import AppKit
         copyButton.isEnabled = false
 
         weak var approveButtonRef: NSButton?
-        let approveButton = ActionButton("Approve once") { [weak self] in
-            guard let self else { return }
-            let origin = ClickOrigin.current(in: self.profilePanel, button: approveButtonRef)
+        let approveButton = ActionButton(Self.approveProfileButtonTitle) { [weak self] in
+            guard let self, let btn = approveButtonRef, btn.isEnabled else { return }
+            let origin = ClickOrigin.current(in: self.profilePanel ?? btn.window, button: approveButtonRef)
             let name = profileField.stringValue
             let domains = domainsField.stringValue
             let allowVisible = visibleCheckbox.state == .on
+            btn.isEnabled = false
             Task { @MainActor in
                 if let receipt = await self.approvePersistentProfile(
                     sessionId: session.sessionId,
@@ -213,18 +266,21 @@ import AppKit
                     origin: origin
                 ) {
                     latestGrantId = receipt.grantId
-                    statusLine.stringValue = "Approved profile \(displaySafe(receipt.profileName))."
+                    statusLine.stringValue = "Approved profile \(displaySafe(receipt.profileName)) (valid up to 30 min)."
                     grantLine.stringValue = "grant_id: \(displaySafe(receipt.grantId))"
                     copyButton.isEnabled = true
-                } else if let err = self.lastError {
-                    statusLine.stringValue = err
+                } else {
+                    btn.isEnabled = true
+                    if let err = self.lastError {
+                        statusLine.stringValue = err
+                    }
                 }
             }
         }
         approveButtonRef = approveButton
-        let closeButton = ActionButton("Close") { [weak self] in self?.profilePanel?.close() }
+        let closeButton = ActionButton("Close") { onClose() }
 
-        let content = column([
+        return column([
             textLine("Approve Chrome profile", bold: true),
             textLine("Session: \(displaySafe(session.sessionLabel))"),
             textLine("Profile name"),
@@ -236,6 +292,18 @@ import AppKit
             grantLine,
             row([approveButton, copyButton, closeButton]),
         ])
+    }
+
+    /// Opens a non-activating, screen-sharing-hidden panel to approve one persistent Chrome profile grant.
+    /// Neither button is default, and the approval button requires a fresh direct hardware click in the panel.
+    public func presentProfileApprovalPanel(
+        for session: SessionSummary,
+        using channel: @escaping @MainActor () -> (any HumanControlChannel)?
+    ) {
+        profilePanel?.close()
+        let content = makeProfileApprovalContentView(for: session, using: channel) { [weak self] in
+            self?.profilePanel?.close()
+        }
         let made = Self.panelStyle.makePanel(title: "Approve Chrome Profile", content: content)
         profilePanel = made
         made.delegate = self

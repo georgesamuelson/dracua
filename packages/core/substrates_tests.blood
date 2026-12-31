@@ -583,9 +583,79 @@ test "execute_script human takeover pauses guest_hid and refuses subsequent Rung
         let .Ok(snap_next) = take_snapshot(
             mut reg2, ctx2, TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }, SnapshotOptions {}
         ) else { fail std.NotFound {} }
-        let click_resp = execute_step(mut reg2, mut ctx2, .Some(snap_next.view_id), click)
-        assert click_resp.outcome == .Refused
-        assert click_resp.refusal_code == .Some(.UserInterference)
+        let resumed_resp = execute_step(mut reg2, mut ctx2, .Some(snap_next.view_id), click)
+        assert resumed_resp.outcome == .Refused
+        assert resumed_resp.refusal_code == .Some(.UserInterference)
         assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "Rung 3 browser handoff refusal does not pause headless_vm guest_hid while real human takeover still pauses" {
+    let base = fake_textedit()
+    let chrome_win = match base.window {
+        .Some(w) => WindowMeta {
+            app_bundle_id: "com.google.Chrome"
+            window_title: "Checkout - Chrome"
+            surface_kind: .Chromium
+            ..w.clone()
+        }
+        .None => fail std.NotFound {},
+    }
+    let chrome_world = FakeWorld {
+        window: .Some(chrome_win)
+        traits_known: SurfaceTraits {
+            surface_kind: .Chromium
+            accepts_background_events: false
+            pointer_reading: false
+            browser_channel: true
+        }
+        page_error: .Some(.UserInterference)
+        ..base
+    }
+    let m = CapabilityManifest {
+        allow_apps: ["com.google.Chrome", "com.apple.TextEdit"]
+        rung_ceiling: .BrowserCdp
+        ..vm_manifest(true)
+    }
+    let click = ActionStep { op: .Click, x: .Some(-1000.0), y: .Some(250.0), coord_space: .Some(.LogicalScreen) }
+
+    // 1. Paused browser handoff refusing Browser.read_page returns UserInterference WITHOUT pausing guest_hid.
+    let (reg1, ctx1, snap1) = setup_view_with_vm_lease(m, chrome_world)?
+    provide { FakeDesktop.Memory(move chrome_world.clone()), FakePlatform } {
+        let resp = execute_step(mut reg1, mut ctx1, .Some(snap1.view_id), click)
+        assert resp.outcome == .Refused
+        assert resp.rung_used == .BrowserCdp
+        assert resp.refusal_code == .Some(.UserInterference)
+        assert !ctx1.guest_hid_paused
+        assert ctx1.has_active_guest_hid_lease(FakeDesktop.load().now.mono_ms)
+    }
+
+    // 2. Paused browser handoff refusing Browser.send (nothing sent, no HID takeover) also does NOT pause guest_hid.
+    let send_refuse_world = FakeWorld {
+        page_error: .None
+        script: [FakeStep { delivered: .NotDelivered, refusal: .Some(.UserInterference) }]
+        ..chrome_world.clone()
+    }
+    let (reg2, ctx2, snap2) = setup_view_with_vm_lease(m, send_refuse_world)?
+    provide { FakeDesktop.Memory(move send_refuse_world), FakePlatform } {
+        let resp = execute_step(mut reg2, mut ctx2, .Some(snap2.view_id), click)
+        assert resp.outcome == .Refused
+        assert resp.rung_used == .BrowserCdp
+        assert resp.refusal_code == .Some(.UserInterference)
+        assert !ctx2.guest_hid_paused
+    }
+
+    // 3. Real human desktop input during a Rung 3 step STILL pauses guest_hid immediately.
+    let real_touch_world = FakeWorld {
+        page_error: .None
+        page_timeline: [FakeTiming { read: 1, effect: .UserTouches }]
+        ..chrome_world
+    }
+    let (reg3, ctx3, snap3) = setup_view_with_vm_lease(m, real_touch_world)?
+    provide { FakeDesktop.Memory(move real_touch_world), FakePlatform } {
+        let resp = execute_step(mut reg3, mut ctx3, .Some(snap3.view_id), click)
+        assert resp.outcome == .Refused
+        assert resp.refusal_code == .Some(.UserInterference)
+        assert ctx3.guest_hid_paused
     }
 }

@@ -155,14 +155,16 @@ pub fn resolve_target(
     .Ok(w)
 }
 
-/// Reads a window and returns it as text with a fresh `view_id`.
-pub fn take_snapshot(
+/// Reads an already-resolved window and returns it as text with a fresh `view_id`.
+/// Reusing a resolved `WindowMeta` avoids a second `Windows.list_windows()` lookup between a
+/// daemon-side guard and snapshot capture.
+pub fn take_snapshot_for_window(
     mut r: TokenRegistry,
     ctx: SessionContext,
-    target: TargetSelector,
+    w: WindowMeta,
     options: SnapshotOptions
 ) -> Result<ViewSnapshot, RefusalCode> needs { Ticker, Windows, Accessibility, Displays } {
-    let w = resolve_target(ctx.manifest, target)?
+    check_app(ctx.manifest, w.app_bundle_id)?
     let generation = Displays.generation()
     let tree = Accessibility.read_tree(w.window_id, options.budget())?
     // The window must still be where it was, or the elements and the bounds would not belong together.
@@ -221,14 +223,25 @@ pub fn take_snapshot(
     })
 }
 
-/// Captures one window and returns the image's facts with a fresh `capture_id`.
-pub fn take_window_capture(
+/// Reads a window and returns it as text with a fresh `view_id`.
+pub fn take_snapshot(
     mut r: TokenRegistry,
     ctx: SessionContext,
     target: TargetSelector,
+    options: SnapshotOptions
+) -> Result<ViewSnapshot, RefusalCode> needs { Ticker, Windows, Accessibility, Displays } {
+    let w = resolve_target(ctx.manifest, target)?
+    take_snapshot_for_window(mut r, ctx, w, options)
+}
+
+/// Captures an already-resolved window and returns the image's facts with a fresh `capture_id`.
+pub fn take_window_capture_for_window(
+    mut r: TokenRegistry,
+    ctx: SessionContext,
+    w: WindowMeta,
     max_edge: u64
 ) -> Result<CaptureInfo, RefusalCode> needs { Ticker, Windows, Capture, Displays } {
-    let w = resolve_target(ctx.manifest, target)?
+    check_app(ctx.manifest, w.app_bundle_id)?
     let generation = Displays.generation()
     let edge = std.num.min(std.num.clamp(max_edge, 256, 2576), ctx.manifest.max_image_edge)
     let frame = Capture.capture_window(w.window_id, edge)?
@@ -254,4 +267,15 @@ pub fn take_window_capture(
         data_base64: frame.data_base64.clone()
         file_path: frame.file_path.clone()
     })
+}
+
+/// Captures one window and returns the image's facts with a fresh `capture_id`.
+pub fn take_window_capture(
+    mut r: TokenRegistry,
+    ctx: SessionContext,
+    target: TargetSelector,
+    max_edge: u64
+) -> Result<CaptureInfo, RefusalCode> needs { Ticker, Windows, Capture, Displays } {
+    let w = resolve_target(ctx.manifest, target)?
+    take_window_capture_for_window(mut r, ctx, w, max_edge)
 }

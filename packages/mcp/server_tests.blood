@@ -1633,3 +1633,58 @@ test "MCP computer Rung 3 refuses paused browser target with zero CDP calls whil
         assert McpFakeBrowserBus.load().cdp_calls.len() > cdp_before
     }
 }
+
+test "MCP explicitly refuses all human_* actions, methods, and backend calls with policy refusal envelopes" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState {})
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = mcp_test_store()
+        assert st.create_session(browser_mcp_manifest("hc-mcp"), TEST_CALLER).is_ok()
+        let cfg = local_cfg(.Some("hc-mcp"))
+
+        assert is_grant_action("human_list_handoffs")
+        assert is_grant_action("human_confirm_handoff")
+        assert is_grant_action("human_grant_persistent_profile")
+        assert is_grant_action("human_anything")
+
+        for tool in ["apps", "browser", "computer"] {
+            let grant_req = "{\"jsonrpc\":\"2.0\",\"id\":210,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"session_label\":\"hc-mcp\",\"action\":\"human_grant_persistent_profile\"}}}"
+            let .Some(r_grant) = handle_line(cfg, mut st, grant_req) else { fail std.NotFound {} }
+            assert r_grant.contains("\"isError\":true")
+            assert r_grant.contains("profile_grant_required")
+
+            let confirm_req = "{\"jsonrpc\":\"2.0\",\"id\":211,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"session_label\":\"hc-mcp\",\"action\":\"human_confirm_handoff\",\"handoff_id\":\"ho1.x.1\"}}}"
+            let .Some(r_conf) = handle_line(cfg, mut st, confirm_req) else { fail std.NotFound {} }
+            assert r_conf.contains("\"isError\":true")
+            assert r_conf.contains("user_interference")
+
+            for other_act in ["human_list_handoffs", "human_custom_action"] {
+                let other_req = "{\"jsonrpc\":\"2.0\",\"id\":212,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"session_label\":\"hc-mcp\",\"action\":\"$other_act\"}}}"
+                let .Some(r_other) = handle_line(cfg, mut st, other_req) else { fail std.NotFound {} }
+                assert r_other.contains("\"isError\":true")
+                assert r_other.contains("unauthorized_caller")
+            }
+        }
+
+        // Unknown human_* tool name and top-level JSON-RPC human_* method stay refused cleanly.
+        let bad_tool = "{\"jsonrpc\":\"2.0\",\"id\":213,\"method\":\"tools/call\",\"params\":{\"name\":\"human_control\",\"arguments\":{\"session_label\":\"hc-mcp\",\"action\":\"human_list_handoffs\"}}}"
+        let .Some(r_tool) = handle_line(cfg, mut st, bad_tool) else { fail std.NotFound {} }
+        assert r_tool.contains("-32602")
+
+        let bad_method = "{\"jsonrpc\":\"2.0\",\"id\":214,\"method\":\"human_list_handoffs\",\"params\":{}}"
+        let .Some(r_method) = handle_line(cfg, mut st, bad_method) else { fail std.NotFound {} }
+        assert r_method.contains("-32601")
+
+        // send_backend directly refuses any human_* IPC method.
+        let blocked = send_backend(
+            cfg,
+            mut st,
+            dracua.daemon.IpcRequest { id: 1, method: "human_list_handoffs", session_label: .Some("hc-mcp") }
+        )
+        assert blocked.is_err()
+    }
+}

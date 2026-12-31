@@ -2681,6 +2681,371 @@
           }
         }
       ]
+    },
+    "HandoffReason": {
+      "type": "string",
+      "description": "Reason an agent paused browser automation for human completion.",
+      "enum": [
+        "login",
+        "two_factor",
+        "passkey",
+        "captcha",
+        "payment",
+        "other"
+      ]
+    },
+    "HandoffStatus": {
+      "type": "string",
+      "description": "Lifecycle status of a browser target human handoff.",
+      "enum": [
+        "none",
+        "waiting_for_human",
+        "confirmed_ready_to_resume",
+        "resumed"
+      ]
+    },
+    "BrowserHandoff": {
+      "type": "object",
+      "description": "Redacted human handoff record bound to one session and one browser target.",
+      "additionalProperties": false,
+      "required": [
+        "handoff_id",
+        "session_id",
+        "target_id",
+        "reason",
+        "status",
+        "human_confirmed",
+        "started_at_ms"
+      ],
+      "properties": {
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tab_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "$ref": "#/$defs/HandoffReason"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/HandoffStatus"
+        },
+        "human_confirmed": {
+          "type": "boolean"
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "confirmed_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "resumed_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ApprovalSource": {
+      "type": "string",
+      "description": "Local human-facing surface that recorded an approval or handoff confirmation.",
+      "enum": [
+        "menu_bar",
+        "local_tty",
+        "system_dialog"
+      ]
+    },
+    "HumanIpcMethod": {
+      "type": "string",
+      "description": "Allowed methods on the separate owner-only capability-authenticated human control socket.",
+      "enum": [
+        "human_list_handoffs",
+        "human_confirm_handoff",
+        "human_grant_persistent_profile"
+      ]
+    },
+    "HumanConfirmHandoffParams": {
+      "type": "object",
+      "description": "Parameters for human_confirm_handoff over the human control socket.",
+      "additionalProperties": false,
+      "required": [
+        "handoff_id",
+        "source",
+        "approved_by"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "$ref": "#/$defs/ApprovalSource"
+        },
+        "approved_by": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "HumanGrantPersistentProfileParams": {
+      "type": "object",
+      "description": "Parameters for human_grant_persistent_profile over the human control socket.",
+      "additionalProperties": false,
+      "required": [
+        "profile_name",
+        "allowed_domains",
+        "source",
+        "approved_by"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "allowed_domains": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          }
+        },
+        "allow_visible": {
+          "type": "boolean",
+          "default": false
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "$ref": "#/$defs/ApprovalSource"
+        },
+        "approved_by": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "HumanIpcRequest": {
+      "type": "object",
+      "description": "One newline-delimited JSON request frame sent over the separate owner-only human control Unix socket.",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "human_token",
+        "method"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1
+        },
+        "human_token": {
+          "type": "string",
+          "minLength": 32
+        },
+        "method": {
+          "$ref": "#/$defs/HumanIpcMethod"
+        },
+        "params": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "human_confirm_handoff"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "params"
+            ],
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/HumanConfirmHandoffParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "human_grant_persistent_profile"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "params"
+            ],
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/HumanGrantPersistentProfileParams"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "HumanHandoffEntry": {
+      "type": "object",
+      "description": "One active redacted browser handoff paired with its owning session label.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "handoff"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff": {
+          "$ref": "#/$defs/BrowserHandoff"
+        }
+      }
+    },
+    "ProfileGrantReceipt": {
+      "type": "object",
+      "description": "Receipt returned by human_grant_persistent_profile when a daemon-side persistent browser profile grant is minted.",
+      "additionalProperties": false,
+      "required": [
+        "grant_id",
+        "session_id",
+        "profile_name",
+        "allowed_domains",
+        "allow_visible",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "grant_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "allowed_domains": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          }
+        },
+        "allow_visible": {
+          "type": "boolean"
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "HumanIpcResponse": {
+      "type": "object",
+      "description": "One newline-delimited JSON response frame returned over the human control Unix socket.",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "ok"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {
+          "description": "Human-channel result payload returned when ok is true (HumanHandoffEntry[], BrowserHandoff, or ProfileGrantReceipt)."
+        },
+        "error": {
+          "$ref": "#/$defs/ErrorEnvelope"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "ok"
+            ],
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "result"
+            ]
+          }
+        }
+      ]
     }
   }
 }

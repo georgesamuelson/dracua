@@ -70,7 +70,7 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
             helper.path,
             "daemon",
             "--socket", "/fake/d.sock",
-            "--human-socket", "/fake/dracua-human.sock",
+            "--human-socket", "/fake/d-human.sock",
             "--human-token-stdin",
         ]])
         let stdinData = try #require(runner.stdinPayloads.first ?? nil)
@@ -82,7 +82,7 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
         // Secret must NEVER appear in argv.
         #expect(!runner.launched[0].joined(separator: " ").contains(token))
         let hc = try #require(host.humanControl)
-        #expect(hc.socketPath == "/fake/dracua-human.sock")
+        #expect(hc.socketPath == "/fake/d-human.sock")
         #expect(!"\(hc)".contains(token) && !String(reflecting: hc).contains(token))
 
         host.stop()
@@ -91,6 +91,11 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
         #expect(runner.child.calls == ["term", "wait 2.0"])
         await host.start()
         #expect(host.state == .stopped && host.humanControl == nil && runner.launched.count == 1)
+    }
+
+    @Test func distinctDaemonSocketsInSameDirectoryDeriveDistinctHumanSocketPaths() {
+        #expect(DaemonHostController.defaultHumanSocketPath(for: "/fake/alpha.sock") == "/fake/alpha-human.sock")
+        #expect(DaemonHostController.defaultHumanSocketPath(for: "/fake/beta.sock") == "/fake/beta-human.sock")
     }
 
     @Test func aChildThatIgnoresTheRequestIsKilledAfterTheWait() async {

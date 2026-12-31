@@ -58,10 +58,7 @@ public extension ProcessRunner {
     }
 
     public static func defaultHumanSocketPath(for socketPath: String) -> String {
-        URL(fileURLWithPath: socketPath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("dracua-human.sock")
-            .path
+        DaemonClient.defaultHumanSocketPath(for: socketPath)
     }
 
     /// Generates a fresh 32-byte (64-hex-character) random in-memory capability secret with zero

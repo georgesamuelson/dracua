@@ -245,7 +245,8 @@ priv fn is_grant_action(name: str) -> bool {
         name.starts_with("grant_browser_profile") ||
         name.starts_with("grant_persistent_browser_profile") ||
         name.starts_with("confirm_browser_handoff") ||
-        name == "browser_handoff_confirm"
+        name == "browser_handoff_confirm" ||
+        name.starts_with("human_")
 }
 
 /// Dispatches one daemon IPC request over either the local Unix socket (production) or the
@@ -892,18 +893,23 @@ priv fn handle_tools_call(
     }
 
     // Hard security wall: no MCP tool call may ever reach grant_foreground_once, grant_destructive_once,
-    // or grant_browser_profile.
+    // grant_browser_profile, confirm_browser_handoff, or any human_* control action.
     if action == "grant_foreground" || action == "grant_foreground_once" {
         return .Ok(tool_refusal(.ForegroundGrantRequired, .Policy, label))
     }
     if action == "grant_destructive" || action == "grant_destructive_once" {
         return .Ok(tool_refusal(.DestructiveConfirmationRequired, .Policy, label))
     }
-    if action.starts_with("grant_browser_profile") || action.starts_with("grant_persistent_browser_profile") {
+    if action.starts_with("grant_browser_profile") || action.starts_with("grant_persistent_browser_profile")
+        || action == "human_grant_persistent_profile" {
         return .Ok(tool_refusal(.ProfileGrantRequired, .Policy, label))
     }
-    if action.starts_with("confirm_browser_handoff") || action == "browser_handoff_confirm" {
+    if action.starts_with("confirm_browser_handoff") || action == "browser_handoff_confirm"
+        || action == "human_confirm_handoff" {
         return .Ok(tool_refusal(.UserInterference, .Policy, label))
+    }
+    if action.starts_with("human_") {
+        return .Ok(tool_refusal(.UnauthorizedCaller, .Policy, label))
     }
 
     if call.name == "apps" {

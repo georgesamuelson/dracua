@@ -469,7 +469,7 @@ pub fn handle_browser_handoff(
         .None => .None,
     }
     if active_browser_handoff_for_target(st, session_id, target.target_id) is .Some(existing) {
-        if dracua.core.is_handoff_blocking(existing) {
+        if dracua.core.is_handoff_blocking(existing) && existing.reason == params.reason {
             let safe_existing = redact_handoff(ctx, existing)
             let hint = dracua.core.handoff_escalation_hint(safe_existing, ctx.session_label)
             return .Ok(BrowserHandoffResult {

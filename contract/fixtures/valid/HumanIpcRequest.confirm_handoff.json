@@ -1,0 +1,11 @@
+{
+  "id": 2,
+  "human_token": "example-local-human-cap-placeholder-32ch",
+  "method": "human_confirm_handoff",
+  "params": {
+    "session_label": "demo",
+    "handoff_id": "ho1.sess_1.1",
+    "source": "menu_bar",
+    "approved_by": "local_operator"
+  }
+}

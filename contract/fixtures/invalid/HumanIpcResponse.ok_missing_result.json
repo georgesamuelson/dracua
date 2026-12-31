@@ -1,0 +1,11 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/result",
+    "reason": "ok: true human IPC response requires a result field"
+  },
+  "data": {
+    "id": 1,
+    "ok": true
+  }
+}

@@ -16,8 +16,12 @@ pub const DEFAULT_IPC_READ_TIMEOUT_MS: u64 = 10_000
 /// Default per-connection write deadline in milliseconds (5 seconds).
 pub const DEFAULT_IPC_WRITE_TIMEOUT_MS: u64 = 5_000
 
-/// Maximum number of concurrent local client connections served at once.
+/// Maximum number of concurrent local agent client connections served at once.
 pub const MAX_IPC_CONNECTIONS: u64 = 64
+
+/// Maximum number of concurrent human-control client connections reserved separately from
+/// the agent connection pool so busy agents cannot starve human approvals.
+pub const MAX_HUMAN_IPC_CONNECTIONS: u64 = 8
 
 /// Listen backlog for the local Unix domain socket.
 pub const IPC_LISTEN_BACKLOG: i32 = 64
@@ -70,6 +74,7 @@ pub struct IpcServerConfig {
     pub read_timeout_ms: u64 = DEFAULT_IPC_READ_TIMEOUT_MS
     pub write_timeout_ms: u64 = DEFAULT_IPC_WRITE_TIMEOUT_MS
     pub max_connections: u64 = MAX_IPC_CONNECTIONS
+    pub max_human_connections: u64 = MAX_HUMAN_IPC_CONNECTIONS
 }
 
 /// One newline-delimited IPC request from a local client to the daemon.
@@ -162,6 +167,44 @@ pub fn default_socket_path() -> str needs { std.sys.Env } {
         }
     }
     "/tmp/dracua.sock"
+}
+
+/// Derives the sibling human-control Unix socket path from the main daemon socket filename
+/// (synced with `DaemonClient.defaultHumanSocketPath(for:)` in `Dracua.app`) so two daemons
+/// sharing a directory never collide on one fixed `dracua-human.sock` name.
+pub fn human_socket_path_for(socket_path: str) -> str {
+    let trimmed = socket_path.trim()
+    if trimmed.is_empty() { return "dracua-human.sock" }
+    let last_slash: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    let base: str = match last_slash {
+        .Some(pos) => trimmed[pos + 1..trimmed.len()].clone(),
+        .None => trimmed.clone(),
+    }
+    let human_base: str = if base.is_empty() {
+        "dracua-human.sock"
+    } else if base.ends_with(".sock") && base.len() > 5 {
+        "${base[0..base.len() - 5]}-human.sock"
+    } else {
+        "$base-human.sock"
+    }
+    match last_slash {
+        .None => human_base,
+        .Some(pos) => {
+            if pos == 0 {
+                "/$human_base"
+            } else {
+                "${trimmed[0..pos]}/$human_base"
+            }
+        }
+    }
+}
+
+/// Resolves the default human control Unix socket path derived from `default_socket_path()`.
+pub fn default_human_socket_path() -> str needs { std.sys.Env } {
+    human_socket_path_for(default_socket_path())
 }
 
 /// Encodes one message as a single newline-terminated line.
@@ -1044,6 +1087,11 @@ priv fn normalize_server_config(cfg: IpcServerConfig) -> IpcServerConfig {
         read_timeout_ms: if cfg.read_timeout_ms == 0 { DEFAULT_IPC_READ_TIMEOUT_MS } else { cfg.read_timeout_ms }
         write_timeout_ms: if cfg.write_timeout_ms == 0 { DEFAULT_IPC_WRITE_TIMEOUT_MS } else { cfg.write_timeout_ms }
         max_connections: if cfg.max_connections == 0 { MAX_IPC_CONNECTIONS } else { cfg.max_connections }
+        max_human_connections: if cfg.max_human_connections == 0 {
+            MAX_HUMAN_IPC_CONNECTIONS
+        } else {
+            cfg.max_human_connections
+        }
     }
 }
 
@@ -1258,7 +1306,18 @@ priv fn accept_loop_listener(
                     },
                     .None => false,
                 }
-                if !allowed || conns.len_linear() >= cfg.max_connections {
+                let active_for_channel: u64 = 0
+                for i in 0..conns.len_linear() {
+                    if conns[i].is_human_channel == is_human_channel {
+                        active_for_channel += 1
+                    }
+                }
+                let channel_limit = if is_human_channel {
+                    cfg.max_human_connections
+                } else {
+                    cfg.max_connections
+                }
+                if !allowed || active_for_channel >= channel_limit {
                     let _ = close_quiet(move conn)
                     continue
                 }
