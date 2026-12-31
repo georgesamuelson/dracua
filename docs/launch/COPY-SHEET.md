@@ -23,7 +23,7 @@
 >   reads instead of echoed values
 > - 3 compact MCP tools under 18 KB and a pure C11 embedding ABI
 > - 468 Tier 1 Blood tests, 42 Swift tests, 17 blocking gate rows, and zero third-party dependencies
-> - Verified live on macOS 27.2.1 for TextEdit, Calculator, Finder inspect, Outlook, isolated Chrome CDP,
+> - Verified live on macOS 27.2.1 for TextEdit, Calculator, Finder inspect, Outlook (partial), isolated Chrome CDP,
 >   and Dracua.app idle footprint (Windows, Linux, and untested macOS rows stay Untested)
 >
 > Interactive 3D playground: https://georgesamuelson.github.io/dracua/
@@ -148,14 +148,14 @@ Phase 3 workspace foundation for `dracua`, written in Blood `0.0.26` under the M
 - **Single gate:** `468` Tier 1 Blood tests, `42` Swift tests, `17` blocking gate rows (`FAILS: 0`), and
   `91` selftest cases (`0` wrong).
 - **Verified macOS `27.2.1` (`26B131`) Tier 2 runs (`2026-12-30`):** background `TextEdit`, `Calculator`,
-  `Finder` inspect, `Outlook`, isolated Chrome CDP, `dracua mcp` cold boot (`9.0 ms` median with the
+  `Finder` inspect, `Outlook` (partial), isolated Chrome CDP, `dracua mcp` cold boot (`9.0 ms` median with the
   `15,571`-byte measured schema), and `Dracua.app` idle footprint (`40.2 MB` combined RSS at `0.0%` CPU),
   all with `0` focus steals (full details in `docs/action-support.md`).
 
 ### Honest verification limits
 
 - Live macOS `27.2.1` Tier 2 runs are verified only for the `2026-12-30` rows in `docs/action-support.md`
-  (`TextEdit`, `Calculator`, `Finder` inspect, `Outlook`, isolated Chrome CDP, and `Dracua.app` idle
+  (`TextEdit`, `Calculator`, `Finder` inspect, `Outlook` (partial), isolated Chrome CDP, and `Dracua.app` idle
   footprint). Untested macOS rows (`Notes`, `Mail`, `Safari`, `System Settings`, Electron, Catalyst,
   Rung 2, Rung 4, mid-flight window move, and human takeover interruption), Windows rows, and real Linux
   runtime runs remain `Untested` (with unimplemented live Linux paths failing closed as `Not implemented`).

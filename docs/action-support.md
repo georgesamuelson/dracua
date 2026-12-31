@@ -132,13 +132,13 @@ steals.
 - **`Dracua.app` TCC inheritance and idle footprint:** Verified at `40.2 MB` combined RSS (`32.4 MB`
   AppKit UI plus `7.8 MB` Blood daemon at `0.0%` CPU), confirming child-process TCC attribution under the
   app bundle's identity.
-- **`dracua mcp` cold boot (`initialize` + `tools/list`, 5 runs):** `9.0 ms` median and `8.8 ms` min
-  across the 5-run `initialize` + `tools/list` cold boot (distinct from the earlier single cold boot
-  including `resources/list` at `10.0 ms`), exposing `3` tools (`apps`, `browser`, and `computer`) with a
-  `15,571`-byte measured `tools/list` schema (`15.6–17.1 KB` full cold-boot response, `~4.3k` tokens;
-  current `tools/list` schema `16,316` bytes under the `18 KB` budget), compared against `~222 KB` /
-  `60+` tools for a screenshot-first baseline driver (`~13×` smaller tool-schema context tax; paired
-  baseline cold-boot latency pending a logged run).
+- **`dracua mcp` cold boot (`initialize` + `tools/list`, 5 runs):** `9.0 ms` median (`5` runs); an
+  earlier benchmark that also included `resources/list` recorded a `10.0 ms` median (`8.8 ms` min). It
+  exposes `3` tools (`apps`, `browser`, and `computer`) with a `15,571`-byte measured `tools/list`
+  schema (`15.6–17.1 KB` full cold-boot response, `~4.3k` tokens; current `tools/list` schema `16,316`
+  bytes under the `18 KB` budget), compared against `~222 KB` / `60+` tools for a screenshot-first
+  baseline driver (`~13×` smaller tool-schema context tax; paired baseline cold-boot latency pending a
+  logged run).
 - **Cold-to-first-confirmed E2E (`start` + `inspect` + `ax_set_value`):** `235.4 ms`, `outcome:
   confirmed`, and `0` focus steals.
 - **Finder `Downloads` compact `inspect` (5 runs, no screenshot):** `135.9 ms` median (`5.5–9.1 KB`
@@ -219,8 +219,9 @@ and marker-verified profile cleanup.
 - macOS 26 and 27 guests in a virtual machine may not draw app windows.
 - **Multi-window `ax_press` diff scope (`#117`):** macOS layer-0 on-screen window listing omits floating
   and modal panels (non-zero window layers) as well as dialogs owned by helper processes (different PID or
-  bundle ID), so presses that spawn only those surfaces safely return `unverifiable` rather than a false
-  confirmation. An existing minimized or other-Space window of the same PID and bundle that reappears on
+  bundle ID), so presses that spawn only those surfaces return `suspected_noop` or `unverifiable`
+  (avoiding false `confirmed`, though an agent should inspect before retrying a press that may have opened
+  a panel). An existing minimized or other-Space window of the same PID and bundle that reappears on
   screen during post-action readback counts as newly visible.
 
 ## Windows (Phase 3)

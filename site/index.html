@@ -241,7 +241,7 @@
           <div class="bench-stat bench-stat-crimson" role="listitem">
             <span class="bench-stat-label">MCP Cold Boot (5 Runs)</span>
             <span class="bench-stat-val">9.0 ms</span>
-            <span class="bench-stat-sub">8.8 ms min · 3 tools · 15.6–17.1 KB (~4.3k tokens) · ~13× smaller tool-schema context tax vs. ~222 KB / 60+ tools (baseline latency pending)</span>
+            <span class="bench-stat-sub">median across 5 runs · 3 tools · 15.6–17.1 KB (~4.3k tokens) · ~13× smaller tool-schema context tax vs. ~222 KB / 60+ tools (baseline latency pending)</span>
           </div>
           <div class="bench-stat" role="listitem">
             <span class="bench-stat-label">100-Call Mixed Soak</span>
@@ -277,7 +277,7 @@
             <tbody>
               <tr>
                 <td>MCP cold boot (<code>initialize</code> + <code>tools/list</code>, 5 runs)</td>
-                <td><strong>9.0 ms</strong> median (8.8 ms min; distinct from earlier single run with <code>resources/list</code> at 10.0 ms), 3 tools (15,571-byte measured schema; 15.6–17.1 KB response, ~4.3k tokens; current <code>tools/list</code> schema 16,316 bytes under the 18 KB budget)</td>
+                <td><strong>9.0 ms</strong> median (5 runs); an earlier benchmark that also included <code>resources/list</code> recorded a 10.0 ms median (8.8 ms min); 3 tools (15,571-byte measured schema; 15.6–17.1 KB response, ~4.3k tokens; current <code>tools/list</code> schema 16,316 bytes under the 18 KB budget)</td>
                 <td>~222 KB / 60+ tools (~13× smaller tool-schema context tax; paired baseline cold-boot latency pending a logged run)</td>
               </tr>
               <tr>
