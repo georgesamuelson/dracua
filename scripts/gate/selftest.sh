@@ -161,6 +161,12 @@ fresh; sed -i '' 's|^    targets: \[|    dependencies: [.package(url: "https://e
 catches "outside dependency in Package.swift" "has an outside dependency" $APP_BUNDLE
 fresh; sed -i '' 's/guard reply.count + (end ?? n) <=/guard end != nil || reply.count + n <=/' apps/Dracua/Sources/DracuaAppCore/DaemonClient.swift
 catches "failing Swift test (reply limit skipped on the last piece)" "Swift tests failed" $APP_BUNDLE
+fresh; sed -i '' 's/xcrun stapler staple/true/' apps/Dracua/Scripts/build-app.sh
+catches "dropped stapler staple in build-app.sh" "missing xcrun stapler staple" $APP_BUNDLE
+fresh; sed -i '' 's/--options runtime //' apps/Dracua/Scripts/build-app.sh
+catches "dropped hardened runtime in build-app.sh" "missing hardened runtime" $APP_BUNDLE
+fresh; sed -i '' 's/--options runtime //' ffi/macos/codesign.sh
+catches "dropped hardened runtime in codesign.sh" "codesign.sh --release did not sign with --timestamp --options runtime" $APP_BUNDLE
 
 # BLOOD-TESTS
 printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n' > "$TMP/good.log"
