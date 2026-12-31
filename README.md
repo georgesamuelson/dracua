@@ -11,8 +11,8 @@ window, while you keep your mouse and keyboard. It works with any model because 
 
 > **Honest status (Tier 1 verified; final live macOS 27.2.1 Tier 2 results logged 2026-12-30).**
 > Blood `0.0.26` · MIT License · Protocol `1` (`contract/schema.json` `0.2.0-draft`) · macOS ABI `v4` ·
-> Windows ABI `v1` · Linux ABI `v1` · C embedding ABI `v1` · **`423` Tier 1 Blood tests** · **`17` blocking
-> gate rows (`FAILS: 0`)** · **`85` gate selftest cases (`0` wrong)**.
+> Windows ABI `v1` · Linux ABI `v1` · C embedding ABI `v1` · **`468` Tier 1 Blood tests** · **`42` Swift
+> tests** · **`17` blocking gate rows (`FAILS: 0`)** · **`91` gate selftest cases (`0` wrong)**.
 >
 > All deterministic Tier 1 tests, sanitizer checks, schema checks, C11 smoke tests, and `Dracua.app` bundle
 > checks pass locally on macOS. Live macOS `27.2.1` (`26B131`, `arm64`) Tier 2 background runs for `dracua
@@ -48,7 +48,7 @@ window, while you keep your mouse and keyboard. It works with any model because 
   are redacted in memory before any log, error, or opt-in JSONL trajectory reaches disk, with offline
   deterministic replay for regression checks.
 - **Compact MCP surface and pure C11 ABI:** three stdio MCP tools (`apps`, `browser`, and `computer`) sit
-  at `15,571` bytes under the `18 KB` `tools/list` ceiling, alongside a zero-allocation caller-buffer pure
+  at `16,316` bytes under the `18 KB` `tools/list` ceiling, alongside a zero-allocation caller-buffer pure
   C11 embedding ABI (`include/dracua_abi.h`, ABI `v1`, and `7` staticlib/cdylib symbols).
 
 ## Build and verify
@@ -64,7 +64,7 @@ blood build dracua.cli.main -o ./dracua
 ```
 
 `./scripts/check.sh` is the single blocking gate across all `17` rows and exits `0` only at `FAILS: 0`.
-Run `bash scripts/gate/selftest.sh` (`85` break-and-verify cases) after any gate change.
+Run `bash scripts/gate/selftest.sh` (`91` break-and-verify cases) after any gate change.
 
 ## Shipped commands
 
@@ -96,15 +96,15 @@ Exit codes match the contract: `0` ok or `confirmed`, `1` command error, `2` `re
 |---|---|---|
 | `packages/core` | `dracua.core` | Pure policy wall (`caps: []`, zero FFI, zero host services): 4-rung ladder, linear `ViewToken` and `CaptureToken` handles, `VerifyPredicate`, state-predicate waits, bounded `run_script`, in-memory redaction, trajectory recorder/replay, and `Substrates` rules |
 | `packages/daemon` | `dracua.daemon` | Concurrent `std.sys.Poll` Unix-socket (`0600`) daemon, inode-verified `flock` lockfile, session store, live cursor lease, `SubstrateManager` WAL lease journal, isolated Chrome CDP launcher, and opt-in redacted trajectory store |
-| `packages/mcp` | `dracua.mcp` | Stdio JSON-RPC 2.0 MCP server exposing `apps`, `browser`, and `computer` flattened from `contract/schema.json` (`15,571` / `18,000` bytes) |
+| `packages/mcp` | `dracua.mcp` | Stdio JSON-RPC 2.0 MCP server exposing `apps`, `browser`, and `computer` flattened from `contract/schema.json` (`16,316` / `18,000` bytes) |
 | `packages/cli` | `dracua.cli` | Zero-policy `dracua` CLI forwarding to the daemon and mapping outcomes to contract exit codes |
 | `packages/cabi` | `dracua.cabi` | Pure-C11 caller-buffer embedding ABI (`include/dracua_abi.h`, ABI `v1`, `7` symbols, staticlib + cdylib verified by `G4-CABI`) |
 | `ffi/macos` | `dracua.macos` | Thin Objective-C shim behind pure C11 header (ABI `v4`, `12` symbols, `547` ASan/UBSan shim checks: Accessibility, SkyLight per-PID events, ScreenCaptureKit, window frames, and one-shot foreground input) |
-| `ffi/windows` | `dracua.windows` | Pure-C11 Windows backend (ABI `v1`, `12` symbols, `167` C11 shim checks + `113` C++17 UIA worker checks, pairwise disjoint Per-Monitor V2 DPI math; live Win32/WGC runtime untested pending Windows CI) |
-| `ffi/linux` | `dracua.linux` | Pure-C11 Linux backend (ABI `v1`, `14` symbols, `142` C11 shim checks + `145` POSIX mock checks, `dlopen`-only linking `dl` and `pthread` with zero `$ORIGIN`; live AT-SPI2, PipeWire, and Wayland EIS paths remain fail-closed pending Linux CI) |
+| `ffi/windows` | `dracua.windows` | Pure-C11 Windows backend (ABI `v1`, `12` symbols, `329` C11 shim checks + `123` C++17 UIA worker checks, pairwise disjoint Per-Monitor V2 DPI math; live Win32/WGC runtime untested pending Windows CI) |
+| `ffi/linux` | `dracua.linux` | Pure-C11 Linux backend (ABI `v1`, `14` symbols, `142` C11 shim checks + `171` POSIX mock checks, `dlopen`-only linking `dl` and `pthread` with zero `$ORIGIN`; live AT-SPI2, PipeWire, and Wayland EIS paths remain fail-closed pending Linux CI) |
 
 Contract and C header artifacts live alongside the workspace in `contract/schema.json` (`50` `$defs`, with
-`18` valid and `20` invalid fixtures) and `include/dracua_abi.h`.
+`21` valid and `24` invalid fixtures) and `include/dracua_abi.h`.
 
 ## Live Mac & Isolated Chrome Stopwatch Benchmark
 
@@ -114,7 +114,7 @@ Measured `2026-12-30` on macOS `27.2.1` (`26B131`, `arm64`) via `Dracua.app`'s b
 
 | Benchmark Scenario | `dracua` | Screenshot-first baseline driver | Verification Status |
 |---|---|---|---|
-| MCP cold boot (`initialize` + `tools/list`, 5 runs) | `9.0 ms` median (`10.0 ms` earlier run including `resources/list`), `3` tools (`15,571 bytes` `tools/list` schema; `15.6–17.1 KB` full cold-boot response, `~4.3k` tokens) | `~222 KB` / `60+` tools (`~13×` smaller context tax, `~4.9×` faster cold boot) | Verified `2026-12-30` |
+| MCP cold boot (`initialize` + `tools/list`, 5 runs) | `9.0 ms` median (`8.8 ms` min; distinct from earlier single run including `resources/list` at `10.0 ms`), `3` tools (`15,571`-byte measured `tools/list` schema; `15.6–17.1 KB` full cold-boot response, `~4.3k` tokens; current `tools/list` schema `16,316` bytes under the `18 KB` budget) | `~222 KB` / `60+` tools (`~13×` smaller tool-schema context tax; paired baseline cold-boot latency pending a logged run) | Verified `2026-12-30` |
 | Cold-to-first-confirmed E2E (`start` + `inspect` + `ax_set_value`) | `235.4 ms`, `outcome: confirmed`, `0` focus steals | Pending paired run | Verified `2026-12-30` |
 | `Dracua.app` + embedded Blood daemon idle footprint | `40.2 MB` combined RSS (`32.4 MB` AppKit UI + `7.8 MB` Blood daemon at `0.0%` CPU) | Pending paired run | Verified `2026-12-30` |
 | Finder `Downloads` compact `inspect` (5 runs, no screenshot) | `135.9 ms` median (`5.5–9.1 KB` compact vs. `32.3 KB` verbose; earlier single verbose/uncompacted run `177.4 ms`, `15` elements), `surface_kind: native_appkit`, `echo_risk: false`, `0` focus steals (writes `Untested`) | Pending paired run | Verified `2026-12-30` |

@@ -132,11 +132,13 @@ steals.
 - **`Dracua.app` TCC inheritance and idle footprint:** Verified at `40.2 MB` combined RSS (`32.4 MB`
   AppKit UI plus `7.8 MB` Blood daemon at `0.0%` CPU), confirming child-process TCC attribution under the
   app bundle's identity.
-- **`dracua mcp` cold boot (`initialize` + `tools/list`, 5 runs):** `9.0 ms` median (`10.0 ms` earlier run
-  including `resources/list`, `8.8 ms` min), exposing `3` tools (`apps`, `browser`, and `computer`) with a
-  `15,571`-byte `tools/list` schema (`15.6–17.1 KB` full cold-boot response, `~4.3k` tokens), paired
-  against `~222 KB` / `60+` tools for a legacy screenshot-first baseline driver (`~13×` smaller context
-  tax, `~4.9×` faster cold boot).
+- **`dracua mcp` cold boot (`initialize` + `tools/list`, 5 runs):** `9.0 ms` median and `8.8 ms` min
+  across the 5-run `initialize` + `tools/list` cold boot (distinct from the earlier single cold boot
+  including `resources/list` at `10.0 ms`), exposing `3` tools (`apps`, `browser`, and `computer`) with a
+  `15,571`-byte measured `tools/list` schema (`15.6–17.1 KB` full cold-boot response, `~4.3k` tokens;
+  current `tools/list` schema `16,316` bytes under the `18 KB` budget), compared against `~222 KB` /
+  `60+` tools for a screenshot-first baseline driver (`~13×` smaller tool-schema context tax; paired
+  baseline cold-boot latency pending a logged run).
 - **Cold-to-first-confirmed E2E (`start` + `inspect` + `ax_set_value`):** `235.4 ms`, `outcome:
   confirmed`, and `0` focus steals.
 - **Finder `Downloads` compact `inspect` (5 runs, no screenshot):** `135.9 ms` median (`5.5–9.1 KB`
@@ -215,6 +217,11 @@ and marker-verified profile cleanup.
 - Window-local event points outside the window's edge can start a resize. Send only points you mean.
 - A virtual display can outlive its owner. Confirm removal against the list of online displays.
 - macOS 26 and 27 guests in a virtual machine may not draw app windows.
+- **Multi-window `ax_press` diff scope (`#117`):** macOS layer-0 on-screen window listing omits floating
+  and modal panels (non-zero window layers) as well as dialogs owned by helper processes (different PID or
+  bundle ID), so presses that spawn only those surfaces safely return `unverifiable` rather than a false
+  confirmation. An existing minimized or other-Space window of the same PID and bundle that reappears on
+  screen during post-action readback counts as newly visible.
 
 ## Windows (Phase 3)
 
@@ -255,8 +262,10 @@ Windows desktop runs require Windows CI and remain Untested.
 compilation and live desktop runs have not happened yet. Live AT-SPI2 tree walks and actions, PipeWire
 and X11 window capture, Wayland RemoteDesktop v2 EIS input, and live XInput2 or EIS human-event
 monitoring remain **Not implemented** and fail closed. On X11 and Xvfb, `dracua_linux_set_window_frame`
-issues a live `XMoveResizeWindow` call (mock-verified on macOS; **Untested** on real Linux; fails closed
-with `DRACUA_LINUX_ERR_UNSUPPORTED` on Wayland).
+ships with a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership check, `XMoveResizeWindow`, and
+250 ms post-move geometry readback (mock-verified on macOS), so live calls fail closed with
+`DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`) until a live human-event monitor ships (and always refuse Wayland
+and headless Wayland); real Linux remains **Untested**.
 
 - **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux`:** the pure C11
   header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as isolated Xvfb),
@@ -274,17 +283,18 @@ with `DRACUA_LINUX_ERR_UNSUPPORTED` on Wayland).
   `_NET_WM_PID` and `_NET_ACTIVE_WINDOW` format, PID, and focus checks (including 8-bit and 16-bit
   non-32-bit property rejection under AddressSanitizer), root-screen coordinate translation via
   `XTranslateCoordinates`, modifier press and reverse-order release tracking with fail-closed cleanup,
-  `dracua_linux_set_window_frame` invoking `XMoveResizeWindow` on X11 and Xvfb while refusing Wayland and
-  headless Wayland with `DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`), and fail-closed refusal of
-  `dracua_linux_human_events`, `dracua_linux_bg_event`, and `dracua_linux_foreground_event` when no live
-  human-event monitor is active.
+  `dracua_linux_set_window_frame` enforcing a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership
+  verification, `XMoveResizeWindow`, and 250 ms post-move geometry readback on X11 and Xvfb while refusing
+  Wayland and headless Wayland with `DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`), and fail-closed refusal of
+  `dracua_linux_human_events`, `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and
+  `dracua_linux_set_window_frame` when no live human-event monitor is active.
 - **Not implemented on live Linux yet (fail closed):** live AT-SPI2 tree walk (`dracua_linux_ax_snapshot_json`)
   and action execution (`dracua_linux_ax_perform`), Wayland ScreenCast / PipeWire MemFd and X11 window
   capture (`dracua_linux_capture_window_jpeg`), Wayland RemoteDesktop v2 EIS input
   (`dracua_linux_foreground_event` on Wayland), and the live XInput2 and EIS human-event monitor
   (`dracua_linux_human_events`). Because no live human-event monitor is active yet, live
-  `dracua_linux_bg_event` and `dracua_linux_foreground_event` fail closed with `DRACUA_LINUX_ERR_UNSUPPORTED`
-  (`-14`) so user-interference detection is never blinded.
+  `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and `dracua_linux_set_window_frame` fail closed
+  with `DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`) so user-interference detection is never blinded.
 - **Untested on real Linux:** native Linux CI compilation of `dracua_linux_posix.c` and all live desktop
   runs on X11, Xvfb, and Wayland compositors (including live `dracua_linux_set_window_frame`,
   `dracua_linux_doctor_probe`, `dracua_linux_list_displays`, `dracua_linux_list_windows_json`, and
