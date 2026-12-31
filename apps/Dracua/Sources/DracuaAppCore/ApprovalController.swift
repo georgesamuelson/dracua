@@ -60,14 +60,14 @@ public struct ClickOrigin: Equatable, Sendable {
 
     public var isHuman: Bool { isMouseOrKeyboard && sourceProcess == 0 && (0...1).contains(ageSeconds) && inApprovalPanel }
 
-    @MainActor static func current(in panel: NSPanel?) -> ClickOrigin {
+    @MainActor static func current(in window: NSWindow?) -> ClickOrigin {
         let none = ClickOrigin(isMouseOrKeyboard: false, sourceProcess: -1, ageSeconds: .infinity, inApprovalPanel: false)
-        guard let panel, let event = NSApp.currentEvent, let raw = event.cgEvent else { return none }
+        guard let window, let event = NSApp.currentEvent, let raw = event.cgEvent else { return none }
         return ClickOrigin(
             isMouseOrKeyboard: [.leftMouseUp, .leftMouseDown, .keyDown, .keyUp].contains(event.type),
             sourceProcess: raw.getIntegerValueField(.eventSourceUnixProcessID),
             ageSeconds: ProcessInfo.processInfo.systemUptime - event.timestamp,
-            inApprovalPanel: event.window === panel)
+            inApprovalPanel: event.window === window)
     }
 }
 

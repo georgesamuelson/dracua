@@ -12,7 +12,13 @@ public protocol HostedProcess: AnyObject, Sendable {
 }
 
 public protocol ProcessRunner: Sendable {
-    func run(_ program: URL, arguments: [String], onExit: @escaping @Sendable (Int32) -> Void) throws -> any HostedProcess
+    func run(_ program: URL, arguments: [String], stdinData: Data?, onExit: @escaping @Sendable (Int32) -> Void) throws -> any HostedProcess
+}
+
+public extension ProcessRunner {
+    func run(_ program: URL, arguments: [String], onExit: @escaping @Sendable (Int32) -> Void) throws -> any HostedProcess {
+        try run(program, arguments: arguments, stdinData: nil, onExit: onExit)
+    }
 }
 
 /// Runs the bundled daemon as a child of this app, so macOS asks for, and checks, the app's own permissions.
@@ -24,24 +30,75 @@ public protocol ProcessRunner: Sendable {
 
     public private(set) var state: State = .idle { didSet { onChange?() } }
     public var onChange: (() -> Void)?
+    public let humanSocketPath: String
+    /// Only exposed when this app owns a running child daemon (`state == .running`).
+    /// Returns `nil` when reusing an external daemon or when stopped, failing closed.
+    public var humanControl: HumanControlClient? { state == .running ? activeHumanControl : nil }
+
     private let socketPath: String
     private let helper: URL?
     private let runner: any ProcessRunner
     private let graceSeconds: Double
+    private let registerShared: Bool
     private let isLive: @Sendable () async -> Bool
     private var child: (any HostedProcess)?
+    private var activeHumanControl: HumanControlClient?
 
-    init(socketPath: String, helper: URL?, runner: any ProcessRunner, graceSeconds: Double = 2, isLive: @escaping @Sendable () async -> Bool) {
+    public static func defaultHumanSocketPath(for socketPath: String) -> String {
+        URL(fileURLWithPath: socketPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("dracua-human.sock")
+            .path
+    }
+
+    /// Generates a fresh 32-byte (64-hex-character) random in-memory capability secret with zero
+    /// external dependencies. Never written to disk, argv, or the environment.
+    public static func generateHumanToken() -> String {
+        var rng = SystemRandomNumberGenerator()
+        let hex: [UInt8] = Array("0123456789abcdef".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(64)
+        for _ in 0..<4 {
+            let word = rng.next()
+            for shift in stride(from: 60, through: 0, by: -4) {
+                let nibble = Int((word >> shift) & 0x0F)
+                out.append(hex[nibble])
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    init(
+        socketPath: String,
+        humanSocketPath: String? = nil,
+        helper: URL?,
+        runner: any ProcessRunner,
+        graceSeconds: Double = 2,
+        registerShared: Bool = false,
+        isLive: @escaping @Sendable () async -> Bool
+    ) {
         self.socketPath = socketPath
+        self.humanSocketPath = humanSocketPath ?? Self.defaultHumanSocketPath(for: socketPath)
         self.helper = helper
         self.runner = runner
         self.graceSeconds = graceSeconds
+        self.registerShared = registerShared
         self.isLive = isLive
     }
 
-    public convenience init(client: DaemonClient, runner: any ProcessRunner = SystemProcessRunner()) {
+    public convenience init(
+        client: DaemonClient,
+        humanSocketPath: String? = nil,
+        runner: any ProcessRunner = SystemProcessRunner()
+    ) {
         let probe = DaemonClient(socketPath: client.socketPath, timeoutMs: 2_000, doctorHelper: nil)
-        self.init(socketPath: client.socketPath, helper: client.doctorHelper, runner: runner) { await Self.answers(probe) }
+        self.init(
+            socketPath: client.socketPath,
+            humanSocketPath: humanSocketPath,
+            helper: client.doctorHelper,
+            runner: runner,
+            registerShared: true
+        ) { await Self.answers(probe) }
     }
 
     /// Only "nothing was sent" means that no daemon is there. A daemon that answers badly still holds the socket.
@@ -56,22 +113,47 @@ public protocol ProcessRunner: Sendable {
         case .idle, .helperMissing, .failed, .exited: break
         case .checking, .reusing, .running, .stopped: return
         }
+        clearHumanControl()
         state = .checking
         let live = await isLive()
         guard state == .checking else { return }
         if live { state = .reusing; return }
         guard let helper else { state = .helperMissing; return }
+        let token = Self.generateHumanToken()
+        let stdinPayload = Data((token + "\n").utf8)
+        let args = [
+            "daemon",
+            "--socket", socketPath,
+            "--human-socket", humanSocketPath,
+            "--human-token-stdin",
+        ]
         do {
-            child = try runner.run(helper, arguments: ["daemon", "--socket", socketPath]) { [weak self] status in
+            child = try runner.run(helper, arguments: args, stdinData: stdinPayload) { [weak self] status in
                 Task { @MainActor in self?.childExited(status) }
             }
+            let hc = HumanControlClient(socketPath: humanSocketPath, humanToken: token)
+            activeHumanControl = hc
             state = .running
-        } catch { state = .failed(explain(error)) }
+            if registerShared {
+                HostedHumanControlRegistry.register(hc, for: socketPath, owner: ObjectIdentifier(self))
+            }
+        } catch {
+            clearHumanControl()
+            state = .failed(explain(error))
+        }
+    }
+
+    private func clearHumanControl() {
+        activeHumanControl = nil
+        if registerShared {
+            HostedHumanControlRegistry.unregister(for: socketPath, owner: ObjectIdentifier(self))
+        }
     }
 
     private func childExited(_ status: Int32) {
         guard state == .running else { return }
         child = nil
+        clearHumanControl()
         state = .exited(status)
     }
 
@@ -79,6 +161,7 @@ public protocol ProcessRunner: Sendable {
     public func stop() {
         let old = child
         child = nil
+        clearHumanControl()
         state = .stopped
         guard let old, old.isRunning else { return }
         old.terminate()
@@ -102,15 +185,46 @@ public protocol ProcessRunner: Sendable {
 public struct SystemProcessRunner: ProcessRunner {
     public init() {}
 
-    public func run(_ program: URL, arguments: [String], onExit: @escaping @Sendable (Int32) -> Void) throws -> any HostedProcess {
+    public func run(
+        _ program: URL,
+        arguments: [String],
+        stdinData: Data?,
+        onExit: @escaping @Sendable (Int32) -> Void
+    ) throws -> any HostedProcess {
         let task = Process(), gone = DispatchSemaphore(value: 0)
         task.executableURL = program
         task.arguments = arguments
-        task.standardInput = FileHandle.nullDevice
+        var inputPipe: Pipe?
+        if stdinData != nil {
+            let pipe = Pipe()
+            task.standardInput = pipe
+            inputPipe = pipe
+        } else {
+            task.standardInput = FileHandle.nullDevice
+        }
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
         task.terminationHandler = { gone.signal(); onExit($0.terminationStatus) }
-        try task.run()
+        do {
+            try task.run()
+        } catch {
+            if let pipe = inputPipe {
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
+            }
+            throw error
+        }
+        if let pipe = inputPipe, let stdinData {
+            try? pipe.fileHandleForReading.close()
+            do {
+                try pipe.fileHandleForWriting.write(contentsOf: stdinData)
+            } catch {
+                try? pipe.fileHandleForWriting.close()
+                task.terminate()
+                throw error
+            }
+            try? pipe.fileHandleForWriting.close()
+        }
         return SystemChild(task, gone)
     }
 }

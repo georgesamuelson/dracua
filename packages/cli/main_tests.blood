@@ -1,0 +1,262 @@
+namespace dracua.cli
+
+// Tier 1 CLI parser and fail-closed validation tests for the human control daemon flags and
+// human-operator subcommands (`handoffs`, `confirm-handoff`, `approve-profile`).
+
+priv fn test_human_cap_value() -> str {
+    let out = ""
+    for _ in 0..32 { out.push("0a") }
+    out
+}
+
+priv fn run_dual_test_daemon(
+    main_sock: str,
+    human_sock: str,
+    token: str
+) -> bool needs {
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random
+    dracua.daemon.BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    let st = test_store()
+    st.browsers.set_persistent_profiles_root(.Some("/Users/george/Library/Application Support/dracua/profiles"))
+    let now = dracua.daemon.wall_ms()
+    let m = dracua.core.CapabilityManifest {
+        label: "cli-hc"
+        mode: .Background
+        allow_apps: ["com.google.Chrome"]
+        background_only: true
+        rung_ceiling: .BrowserCdp
+        grant_existing_browser_profile: true
+        profile_grant_expires_at_ms: .Some(now + 300_000)
+    }
+    let _ = st.create_session(m, "cli-caller-tok")
+    try {
+        dracua.daemon.serve_unix_socket_with_human_control(
+            mut st,
+            main_sock,
+            dracua.daemon.IpcServerConfig {},
+            .Some(dracua.daemon.HumanControlConfig {
+                socket_path: human_sock.clone()
+                token_hash: std.crypto.sha256(token)
+            })
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn wait_for_sock(path: str, timeout_ms: u64) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Clock } {
+    let deadline = dracua.daemon.mono_ms().saturating_add(timeout_ms)
+    while dracua.daemon.mono_ms() < deadline {
+        if (try std.sys.Unix.connect(path)) is .Ok(fd) {
+            let _ = try std.sys.Fs.close(move fd)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "daemon fails closed when --human-socket and --human-token-stdin are mismatched or token is short" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        let cap = test_human_cap_value()
+
+        // --human-socket without --human-token-stdin fails closed.
+        assert run_cli(["daemon", "--socket", "/tmp/a.sock", "--human-socket", "/tmp/h.sock"], mut st, MINE)? == 1
+        assert complained().contains("must be given together")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // --human-token-stdin without --human-socket fails closed.
+        std.sys.Stdio.Capture.feed_text("$cap\n")
+        assert run_cli(["daemon", "--socket", "/tmp/a.sock", "--human-token-stdin"], mut st, MINE)? == 1
+        assert complained().contains("must be given together")
+        std.sys.Stdio.Capture.clear_stderr()
+        // Drain unused stdin feed before subsequent checks.
+        let _ = std.sys.Stdio.read_all_bytes(1024)?
+
+        // --human-token argv flag does not exist and is rejected.
+        assert run_cli(["daemon", "--human-token", cap.clone()], mut st, MINE)? == 1
+        assert complained().contains("an option this command does not take")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // Empty stdin token fails closed.
+        std.sys.Stdio.Capture.feed_text("\n")
+        assert run_cli(
+            ["daemon", "--socket", "/tmp/a.sock", "--human-socket", "/tmp/h.sock", "--human-token-stdin"],
+            mut st, MINE
+        )? == 1
+        assert complained().contains("no human token")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // Short (< 32 byte) stdin token fails closed and never quotes the secret.
+        std.sys.Stdio.Capture.feed_text("too-short-secret-123\n")
+        assert run_cli(
+            ["daemon", "--socket", "/tmp/a.sock", "--human-socket", "/tmp/h.sock", "--human-token-stdin"],
+            mut st, MINE
+        )? == 1
+        let err_short = complained()
+        assert err_short.contains("at least 32 bytes")
+        assert !err_short.contains("too-short-secret-123")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // Identical --socket and --human-socket fails closed.
+        std.sys.Stdio.Capture.feed_text("$cap\n")
+        assert run_cli(
+            ["daemon", "--socket", "/tmp/same.sock", "--human-socket", "/tmp/same.sock", "--human-token-stdin"],
+            mut st, MINE
+        )? == 1
+        assert complained().contains("must be distinct")
+        std.sys.Stdio.Capture.clear_stderr()
+    }
+}
+
+test "human operator subcommands parse cleanly and refuse missing human-token-stdin or short tokens" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        // Parse handoffs options cleanly.
+        let .Ok(ho_opts) = parse_options(
+            ["--human-socket", "/tmp/h.sock", "--human-token-stdin", "--json"],
+            ["--human-socket", "--human-token-stdin", "--json"]
+        ) else { fail std.NotFound {} }
+        assert ho_opts.human_socket == .Some("/tmp/h.sock")
+        assert ho_opts.human_token_stdin
+        assert ho_opts.json
+
+        // Parse confirm-handoff options cleanly.
+        let .Ok(conf_opts) = parse_options(
+            [
+                "--session", "qa", "--handoff-id", "ho1.s1.1", "--human-socket", "/tmp/h.sock"
+                "--human-token-stdin", "--approved-by", "george", "--json"
+            ],
+            ["--session", "--handoff-id", "--human-socket", "--human-token-stdin", "--approved-by", "--json"]
+        ) else { fail std.NotFound {} }
+        assert conf_opts.session == .Some("qa")
+        assert conf_opts.handoff_id == .Some("ho1.s1.1")
+        assert conf_opts.approved_by == .Some("george")
+        assert conf_opts.human_token_stdin
+
+        // Parse approve-profile with repeated --allow-domain, --allow-visible, and --ttl-ms.
+        let .Ok(ap_opts) = parse_options(
+            [
+                "--session", "qa", "--profile", "work"
+                "--allow-domain", "example.com", "--allow-domain", "*.app.example.com"
+                "--allow-visible", "--ttl-ms", "60000"
+                "--human-socket", "/tmp/h.sock", "--human-token-stdin", "--approved-by", "george", "--json"
+            ],
+            [
+                "--session", "--profile", "--allow-domain", "--allow-visible", "--ttl-ms"
+                "--human-socket", "--human-token-stdin", "--approved-by", "--json"
+            ]
+        ) else { fail std.NotFound {} }
+        assert ap_opts.profile == .Some("work")
+        assert ap_opts.allow_domains == ["example.com", "*.app.example.com"]
+        assert ap_opts.allow_visible
+        assert ap_opts.ttl_ms == .Some(60_000)
+
+        let st = test_store()
+
+        // handoffs without --human-token-stdin fails closed.
+        assert run_cli(["handoffs", "--human-socket", "/tmp/h.sock"], mut st, MINE)? == 1
+        assert complained().contains("--human-token-stdin is required")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // confirm-handoff with short token fails closed.
+        std.sys.Stdio.Capture.feed_text("short\n")
+        assert run_cli(
+            [
+                "confirm-handoff", "--session", "qa", "--handoff-id", "ho1.1"
+                "--human-socket", "/tmp/h.sock", "--human-token-stdin"
+            ],
+            mut st, MINE
+        )? == 1
+        assert complained().contains("at least 32 bytes")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // approve-profile without --allow-domain fails closed.
+        let cap = test_human_cap_value()
+        std.sys.Stdio.Capture.feed_text("$cap\n")
+        assert run_cli(
+            [
+                "approve-profile", "--session", "qa", "--profile", "work"
+                "--human-socket", "/tmp/h.sock", "--human-token-stdin"
+            ],
+            mut st, MINE
+        )? == 1
+        assert complained().contains("--allow-domain")
+        std.sys.Stdio.Capture.clear_stderr()
+    }
+}
+
+test "CLI handoffs and approve-profile round-trip over the separate human control socket" {
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.tasks.PoolTasks
+        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform, dracua.macos.Native
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-cli-hc")
+        let base = "/tmp/dracua-cli-hc-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let main_sock = "$base/dracua.sock"
+        let human_sock = "$base/dracua-human.sock"
+        let st = test_store()
+
+        let ready = false
+        let handoffs_rc: u8 = 99
+        let handoffs_out = ""
+        let approve_rc: u8 = 99
+        let approve_out = ""
+        let srv_ok = false
+
+        scope {
+            let server = fork { run_dual_test_daemon(main_sock.clone(), human_sock.clone(), test_human_cap_value()) }
+            ready = wait_for_sock(main_sock, 2_000) && wait_for_sock(human_sock, 2_000)
+            if ready {
+                let cap = test_human_cap_value()
+                std.sys.Stdio.Capture.feed_text("$cap\n")
+                if (try run_cli(
+                    ["handoffs", "--human-socket", human_sock.clone(), "--human-token-stdin", "--json"],
+                    mut st, MINE
+                )) is .Ok(code) {
+                    handoffs_rc = code
+                    handoffs_out = printed()
+                    std.sys.Stdio.Capture.clear_stdout()
+                }
+
+                std.sys.Stdio.Capture.feed_text("$cap\n")
+                if (try run_cli(
+                    [
+                        "approve-profile", "--session", "cli-hc", "--profile", "work"
+                        "--allow-domain", "example.com", "--allow-domain", "*.app.example.com"
+                        "--allow-visible", "--ttl-ms", "60000"
+                        "--human-socket", human_sock.clone(), "--human-token-stdin"
+                        "--approved-by", "george", "--json"
+                    ],
+                    mut st, MINE
+                )) is .Ok(code) {
+                    approve_rc = code
+                    approve_out = printed()
+                    std.sys.Stdio.Capture.clear_stdout()
+                }
+
+                let _ = dracua.daemon.ipc_call(
+                    main_sock, dracua.daemon.IpcRequest { id: 9, method: "shutdown" }
+                )
+            }
+            srv_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready && srv_ok
+        assert handoffs_rc == 0 && handoffs_out == "[]\n"
+        assert approve_rc == 0
+        let receipt: dracua.daemon.ProfileGrantReceipt = std.json.decode(approve_out.trim())?
+        assert receipt.profile_name == "work"
+        assert receipt.allowed_domains == ["example.com", "*.app.example.com"]
+        assert receipt.allow_visible
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}

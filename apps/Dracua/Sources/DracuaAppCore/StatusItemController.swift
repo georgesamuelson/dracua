@@ -152,12 +152,19 @@ public enum BadgeState: Equatable, Sendable {
     public let monitor: DaemonMonitor
     public let permissions: PermissionsController
     public let approvals: ApprovalController
+    public let browserApprovals = BrowserApprovalController()
     public let panic: GlobalPanicController
     public let schedules: ScheduleController
     public let replay = ReplayController()
     public let allowlist = AllowlistController()
     public let overlay = OverlayController()
     public let peekIn = PeekInController()
+    /// Optional explicit human control channel (primarily for tests). When nil, uses the live
+    /// channel registered by a running `DaemonHostController` for the same daemon socket path.
+    public var humanControl: (any HumanControlChannel)? { didSet { changed() } }
+    public var effectiveHumanControl: (any HumanControlChannel)? {
+        humanControl ?? HostedHumanControlRegistry.client(for: monitor.socketPath)
+    }
     public private(set) var selectedSessionId: String?
     public private(set) var showAllEnded = false
     /// Why the app's own daemon is not running. It is shown only while no daemon answers.
@@ -171,22 +178,70 @@ public enum BadgeState: Equatable, Sendable {
     private let popover = Lazy { NSPopover() }
     private var drawn: [String] = []
 
-    public init(client: DaemonClient, panic: GlobalPanicController? = nil, approvals: ApprovalController? = nil, schedules: ScheduleController? = nil) {
+    public init(
+        client: DaemonClient,
+        panic: GlobalPanicController? = nil,
+        approvals: ApprovalController? = nil,
+        schedules: ScheduleController? = nil,
+        humanControl: (any HumanControlChannel)? = nil
+    ) {
         monitor = DaemonMonitor(client: client)
         permissions = PermissionsController(client: client)
         self.approvals = approvals ?? ApprovalController()
         self.panic = panic ?? GlobalPanicController(client: client)
         self.schedules = schedules ?? ScheduleController()
-        monitor.onChange = { [weak self] in self?.changed() }
+        self.humanControl = humanControl
+        monitor.onChange = { [weak self] in
+            guard let self else { return }
+            self.changed()
+            if self.monitor.link == .connected, self.effectiveHumanControl != nil {
+                Task { await self.refreshBrowserHandoffs() }
+            } else if self.monitor.link != .connected {
+                Task { await self.browserApprovals.refreshHandoffs(using: nil) }
+            }
+        }
         self.panic.onChange = { [weak self] in self?.changed() }
         self.approvals.onChange = { [weak self] in self?.changed() }
         self.approvals.onRequest = { [weak self] in if self?.item != nil { self?.approvals.present() } }
+        self.browserApprovals.onChange = { [weak self] in self?.changed() }
+        HostedHumanControlRegistry.observe(socketPath: client.socketPath, owner: ObjectIdentifier(self)) { [weak self] in
+            guard let self else { return }
+            self.changed()
+            if self.monitor.link == .connected {
+                Task { await self.refreshBrowserHandoffs() }
+            }
+        }
     }
 
-    /// What the app has a view for, but the daemon has no method or event for.
-    public static let missingNote = "Not supported by this daemon yet: approvals, takeover, live view, and changes to limits."
+    /// Shown when this app did not spawn the running daemon and therefore has no human control secret.
+    public static let restartForBrowserApprovalsNote = "Restart Dracua daemon from this app for 1-click browser approvals."
 
-    public var badge: BadgeState { .derive(panic: panic.phase, approvals: approvals.pending.count, sessions: monitor.sessions) }
+    /// What the app has a view for, but the daemon has no method or event for.
+    public static let missingNote = "Not supported by this daemon yet: foreground and destructive live push approvals, takeover, live view, and changes to limits."
+
+    /// Honest summary of what is unavailable right now.
+    public var statusNote: String {
+        if effectiveHumanControl == nil {
+            return "\(Self.restartForBrowserApprovalsNote) \(Self.missingNote)"
+        }
+        return Self.missingNote
+    }
+
+    public var badge: BadgeState {
+        .derive(
+            panic: panic.phase,
+            approvals: approvals.pending.count + browserApprovals.waitingHandoffs.count,
+            sessions: monitor.sessions
+        )
+    }
+
+    public func refreshBrowserHandoffs() async {
+        guard monitor.link == .connected else {
+            await browserApprovals.refreshHandoffs(using: nil)
+            return
+        }
+        await browserApprovals.refreshHandoffs(using: effectiveHumanControl)
+    }
 
     public var healthText: String {
         switch monitor.link {
@@ -258,6 +313,7 @@ public enum BadgeState: Equatable, Sendable {
     }
 
     public func uninstall() {
+        HostedHumanControlRegistry.stopObserving(owner: ObjectIdentifier(self))
         monitor.stopWatching()
         panic.disableShortcut()
         if let item { NSStatusBar.system.removeStatusItem(item) }
@@ -278,7 +334,12 @@ public enum BadgeState: Equatable, Sendable {
         popover.value.behavior = .transient
         draw()
         popover.value.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        Task { await permissions.refresh(); await schedules.refresh(); await monitor.refresh() }
+        Task {
+            await permissions.refresh()
+            await schedules.refresh()
+            await monitor.refresh()
+            await refreshBrowserHandoffs()
+        }
     }
 
     private var permissionLines: [String] {
@@ -286,7 +347,15 @@ public enum BadgeState: Equatable, Sendable {
     }
 
     private var summary: [String] {
-        [healthText, panic.text, selected?.sessionId ?? "", showAllEnded ? "all" : "capped"]
+        [
+            healthText,
+            panic.text,
+            selected?.sessionId ?? "",
+            showAllEnded ? "all" : "capped",
+            effectiveHumanControl != nil ? "hc-on" : "hc-off",
+            browserApprovals.lastError ?? "",
+        ]
+            + browserApprovals.waitingHandoffs.map { "\($0.handoff.handoffId):\($0.handoff.status)" }
             + visibleSessions.map(Self.sessionLine)
             + permissionLines
             + schedules.lines
@@ -299,6 +368,33 @@ public enum BadgeState: Equatable, Sendable {
         views.append(ActionButton("Panic stop  \(panic.shortcutActive ? GlobalPanicController.shortcutText : "")") { [weak self] in Task { await self?.panic.panic() } })
         if panic.phase != .ready {
             views += [textLine(panic.text), ActionButton("Clear") { [weak self] in self?.panic.acknowledge() }]
+        }
+        let waiting = browserApprovals.waitingHandoffs
+        if !waiting.isEmpty {
+            views.append(textLine("Browser handoffs", bold: true))
+            for entry in waiting {
+                views.append(textLine(BrowserApprovalController.handoffHeadline(for: entry)))
+                if let detail = BrowserApprovalController.handoffDetail(for: entry) {
+                    views.append(textLine(detail))
+                }
+                weak var confirmButtonRef: NSButton?
+                let confirmButton = ActionButton("Confirm & allow resume") { [weak self] in
+                    guard let self else { return }
+                    let origin = ClickOrigin.current(in: confirmButtonRef?.window)
+                    Task {
+                        _ = await self.browserApprovals.confirmHandoff(
+                            entry,
+                            using: self.effectiveHumanControl,
+                            origin: origin
+                        )
+                    }
+                }
+                confirmButtonRef = confirmButton
+                views.append(confirmButton)
+            }
+        }
+        if let err = browserApprovals.lastError {
+            views.append(textLine(err))
         }
         views.append(textLine("Sessions", bold: true))
         let shown = visibleSessions
@@ -313,13 +409,28 @@ public enum BadgeState: Equatable, Sendable {
             }
         }
         if let session = selected {
-            views.append(ActionButton("Limits…") { [weak self] in self?.allowlist.show(session: session, missingApps: self?.permissions.report?.authorizedTargetsMissing) })
+            var actions: [NSView] = [
+                ActionButton("Limits…") { [weak self] in
+                    self?.allowlist.show(session: session, missingApps: self?.permissions.report?.authorizedTargetsMissing)
+                }
+            ]
+            if session.isActive {
+                let approveProfileButton = ActionButton("Approve Chrome profile…") { [weak self] in
+                    guard let self else { return }
+                    self.browserApprovals.presentProfileApprovalPanel(for: session) { [weak self] in
+                        self?.effectiveHumanControl
+                    }
+                }
+                approveProfileButton.isEnabled = effectiveHumanControl != nil
+                actions.append(approveProfileButton)
+            }
+            views.append(row(actions))
         }
         views.append(textLine("Permissions", bold: true))
         views += permissionLines.map { textLine($0) }
         views.append(textLine("Schedules", bold: true))
         views += schedules.lines.map { textLine($0) }
-        views.append(textLine(Self.missingNote))
+        views.append(textLine(statusNote))
         views.append(row([ActionButton("Replay…") { [weak self] in self?.replay.chooseAndShow() }, ActionButton("Quit") { NSApp.terminate(nil) }]))
         let root = column(views, width: Self.popoverWidth)
         root.layoutSubtreeIfNeeded()

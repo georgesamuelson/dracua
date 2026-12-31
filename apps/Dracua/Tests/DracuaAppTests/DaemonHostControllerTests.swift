@@ -23,6 +23,7 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
     private let fails: Bool
     private let lock = NSLock()
     private var starts: [[String]] = []
+    private var stdins: [Data?] = []
     private var exitHandler: (@Sendable (Int32) -> Void)?
 
     init(ignoresTerminate: Bool = false, fails: Bool = false) {
@@ -31,9 +32,19 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
     }
 
     var launched: [[String]] { lock.withLock { starts } }
+    var stdinPayloads: [Data?] { lock.withLock { stdins } }
 
-    func run(_ program: URL, arguments: [String], onExit: @escaping @Sendable (Int32) -> Void) throws -> any HostedProcess {
-        lock.withLock { starts.append([program.path] + arguments); exitHandler = onExit }
+    func run(
+        _ program: URL,
+        arguments: [String],
+        stdinData: Data?,
+        onExit: @escaping @Sendable (Int32) -> Void
+    ) throws -> any HostedProcess {
+        lock.withLock {
+            starts.append([program.path] + arguments)
+            stdins.append(stdinData)
+            exitHandler = onExit
+        }
         if fails { throw DaemonError.failed("No permission to run it.") }
         return child
     }
@@ -48,18 +59,37 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
         DaemonHostController(socketPath: "/fake/d.sock", helper: helper, runner: runner) { live }
     }
 
-    @Test func itStartsOneChildAndEndsItOnQuit() async {
+    @Test func itStartsOneChildWithHumanControlSecretOverStdinAndEndsItOnQuit() async throws {
         let runner = FakeRunner(), host = host(runner, helper: helper)
+        #expect(host.humanControl == nil)
         await host.start()
         await host.start()
         #expect(host.state == .running && host.problem == nil)
-        #expect(runner.launched == [[helper.path, "daemon", "--socket", "/fake/d.sock"]])
+        #expect(runner.launched == [[
+            helper.path,
+            "daemon",
+            "--socket", "/fake/d.sock",
+            "--human-socket", "/fake/dracua-human.sock",
+            "--human-token-stdin",
+        ]])
+        let stdinData = try #require(runner.stdinPayloads.first ?? nil)
+        let stdinLine = String(decoding: stdinData, as: UTF8.self)
+        #expect(stdinLine.hasSuffix("\n"))
+        let token = String(stdinLine.dropLast())
+        #expect(token.count == 64)
+        #expect(token.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") })
+        // Secret must NEVER appear in argv.
+        #expect(!runner.launched[0].joined(separator: " ").contains(token))
+        let hc = try #require(host.humanControl)
+        #expect(hc.socketPath == "/fake/dracua-human.sock")
+        #expect(!"\(hc)".contains(token) && !String(reflecting: hc).contains(token))
 
         host.stop()
         host.stop()
+        #expect(host.humanControl == nil)
         #expect(runner.child.calls == ["term", "wait 2.0"])
         await host.start()
-        #expect(host.state == .stopped && runner.launched.count == 1)
+        #expect(host.state == .stopped && host.humanControl == nil && runner.launched.count == 1)
     }
 
     @Test func aChildThatIgnoresTheRequestIsKilledAfterTheWait() async {
@@ -75,6 +105,7 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
             let daemon = try FakeDaemon(path: path, answer: answerLikeTheDaemon)
             let host = DaemonHostController(client: DaemonClient(socketPath: path, doctorHelper: helper), runner: runner)
             await host.start()
+            #expect(host.state == .reusing && host.humanControl == nil)
             host.stop()
             #expect(runner.launched.isEmpty && runner.child.calls.isEmpty)
             #expect(await DaemonHostController.answers(client(path)))
@@ -115,7 +146,7 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
             runner.exit(9)
         }
         host.onChange = nil
-        #expect(host.state == .exited(9) && host.problem?.contains("status 9") == true)
+        #expect(host.state == .exited(9) && host.humanControl == nil && host.problem?.contains("status 9") == true)
         host.stop()
         #expect(runner.child.calls.isEmpty)
     }
@@ -134,7 +165,15 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
     }
 
     /// The real runner, with a harmless system command in place of the daemon.
-    @Test func theSystemRunnerEndsARealChildFromTheMainThread() throws {
+    @Test func theSystemRunnerPipesStdinAndEndsARealChildFromTheMainThread() throws {
+        let token = DaemonHostController.generateHumanToken()
+        let reader = try SystemProcessRunner().run(
+            URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "IFS= read -r tok && [ \"${#tok}\" -eq 64 ]"],
+            stdinData: Data((token + "\n").utf8)
+        ) { _ in }
+        #expect(reader.waitForExit(seconds: 5) && !reader.isRunning)
+
         let child = try SystemProcessRunner().run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"]) { _ in }
         #expect(child.isRunning && !child.waitForExit(seconds: 0))
         child.terminate()

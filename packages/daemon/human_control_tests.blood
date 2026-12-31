@@ -1,0 +1,517 @@
+namespace dracua.daemon
+
+// Deterministic Tier 1 tests for the separate capability-authenticated human control socket
+// (`dispatch_human_ipc` and `serve_unix_socket_with_human_control`) and fail-closed isolation
+// of the normal agent socket (`dispatch_ipc`).
+
+priv fn test_human_cap_value() -> str {
+    let out = ""
+    for _ in 0..32 { out.push("0a") }
+    out
+}
+
+priv const TEST_PERSISTENT_ROOT: str = "/Users/george/Library/Application Support/dracua/profiles"
+
+priv layer HumanTestBrowserLauncher: BrowserLauncher {
+    fn launch(
+        _binary: str,
+        _args: Vec<str>,
+        _profile_dir: str,
+        _debug_host: str,
+        _timeout_ms: u64
+    ) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        .Ok(SpawnedBrowser {
+            pid: 63_201
+            ws_url: "ws://127.0.0.1:9222/devtools/browser/human-ctrl-test"
+        })
+    }
+
+    fn terminate(_pid: u64, _grace_ms: u64) -> bool { true }
+
+    fn cdp_list_targets(
+        _ws_url: str,
+        _timeout_ms: u64
+    ) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        .Ok([
+            CdpPageTarget {
+                id: "tab-sso-1"
+                title: "Sign In"
+                url: "https://example.com/login"
+                ws_url: .Some("ws://127.0.0.1:9222/devtools/page/tab-sso-1")
+            }
+        ])
+    }
+
+    fn cdp_send(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        method: str,
+        _params_json: str,
+        _timeout_ms: u64
+    ) -> Result<str, dracua.core.RefusalCode> {
+        if method == "Page.navigate" { return .Ok("{\"frameId\":\"f-1\"}") }
+        .Ok("{}")
+    }
+
+    fn cdp_resolve_selector(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _selector: str,
+        _timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode> {
+        .Ok(11)
+    }
+
+    fn cdp_fetch_boxes(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _backend_ids: Vec<u64>,
+        _timeout_ms: u64
+    ) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> {
+        .Ok([])
+    }
+}
+
+priv fn hc_store() -> SessionStore {
+    let fixed: [u8; 16] = b"human-ctrl-seed!"
+    let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+    st.browsers.set_persistent_profiles_root(.Some(TEST_PERSISTENT_ROOT))
+    st
+}
+
+priv fn hc_persistent_manifest(label: str, now_ms: u64) -> dracua.core.CapabilityManifest {
+    dracua.core.CapabilityManifest {
+        label: label.clone()
+        mode: .Background
+        allow_apps: ["com.google.Chrome"]
+        background_only: true
+        rung_ceiling: .BrowserCdp
+        grant_existing_browser_profile: true
+        profile_grant_expires_at_ms: .Some(now_ms + 300_000)
+    }
+}
+
+test "normal dispatch_ipc stays closed to all human_* and self-grant browser methods" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = hc_store()
+        for m in [
+            "grant_browser_profile", "grant_persistent_browser_profile", "human_grant_persistent_profile"
+        ] {
+            let resp = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest { id: 1, method: m.clone(), session_label: .Some("qa") })
+            )
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == .ProfileGrantRequired
+            assert env.failure_stage == .Policy
+        }
+        for m in ["confirm_browser_handoff", "browser_handoff_confirm", "human_confirm_handoff"] {
+            let resp = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest { id: 2, method: m.clone(), session_label: .Some("qa") })
+            )
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == .UserInterference
+            assert env.failure_stage == .Policy
+        }
+        for m in ["human_list_handoffs", "human_anything_else"] {
+            let resp = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest { id: 3, method: m.clone(), session_label: .Some("qa") })
+            )
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == .UnauthorizedCaller
+            assert env.failure_stage == .Policy
+        }
+    }
+}
+
+test "dispatch_human_ipc refuses missing or wrong token with UnauthorizedCaller and zero leak" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, HumanTestBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = hc_store()
+        let expected_hash = std.crypto.sha256(test_human_cap_value())
+
+        // Open a session with an active handoff so any leak would expose its label or ID.
+        let now = wall_ms()
+        let .Ok(summary) = st.create_session(hc_persistent_manifest("secret-sess", now), "caller-tok") else {
+            fail std.NotFound {}
+        }
+        assert st.open_browser(
+            summary.session_id, "caller-tok", BrowserOpenConfig { base_temp_dir: "/tmp/hc-auth" }
+        ).is_ok()
+        assert handle_browser_handoff(
+            mut st,
+            summary.session_id,
+            "caller-tok",
+            BrowserHandoffParams { reason: .Login, message: .Some("Enter corporate SSO") }
+        ).is_ok()
+
+        // Missing token, empty token, and mismatched token all return UnauthorizedCaller with zero leak.
+        let missing_line = "{\"id\":10,\"method\":\"human_list_handoffs\"}"
+        let empty_line = std.json.encode(HumanIpcRequest {
+            id: 11, human_token: "", method: "human_list_handoffs"
+        })
+        let wrong_line = std.json.encode(HumanIpcRequest {
+            id: 12
+            human_token: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            method: "human_confirm_handoff"
+            params: std.json.encode(HumanConfirmHandoffParams {
+                session_label: .Some("secret-sess")
+                handoff_id: "ho1.nope"
+                source: "menu_bar"
+                approved_by: "george"
+            })
+        })
+        for line in [missing_line, empty_line, wrong_line] {
+            let resp = dispatch_human_ipc(mut st, expected_hash, line)
+            assert !resp.ok
+            let .Some(env) = resp.error else { fail std.NotFound {} }
+            assert env.code == .UnauthorizedCaller
+            assert env.session_label.is_none()
+            assert env.session_id.is_none()
+            let encoded = std.json.encode(resp)
+            assert !encoded.contains("secret-sess")
+            assert !encoded.contains("corporate SSO")
+        }
+
+        // Valid token refuses unknown methods cleanly.
+        let unknown = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 13, human_token: test_human_cap_value(), method: "shutdown"
+            })
+        )
+        assert !unknown.ok
+        assert unknown.message == .Some("unknown human control method")
+    }
+}
+
+test "dispatch_human_ipc mints persistent ProfileGrant enforcing allowed_domains and allow_visible" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, HumanTestBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        std.sys.Fs.make_dir_all("$TEST_PERSISTENT_ROOT/work")?
+        std.sys.Fs.make_dir_all("$TEST_PERSISTENT_ROOT/headless-only")?
+
+        let st = hc_store()
+        let expected_hash = std.crypto.sha256(test_human_cap_value())
+        let now = wall_ms()
+        let .Ok(summary) = st.create_session(hc_persistent_manifest("pers-human", now), "caller-1") else {
+            fail std.NotFound {}
+        }
+        let sid = summary.session_id.clone()
+
+        // 1. Mint a visible persistent profile grant via dispatch_human_ipc.
+        let grant_resp = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 20
+                human_token: test_human_cap_value()
+                method: "human_grant_persistent_profile"
+                params: std.json.encode(HumanGrantPersistentProfileParams {
+                    session_label: .Some("pers-human")
+                    profile_name: "work"
+                    allowed_domains: ["Example.COM", "*.app.example.com"]
+                    allow_visible: true
+                    ttl_ms: .Some(120_000)
+                    source: "menu_bar"
+                    approved_by: "george"
+                })
+            })
+        )
+        assert grant_resp.ok
+        let receipt: ProfileGrantReceipt = std.json.decode(grant_resp.result)?
+        assert receipt.session_id == sid
+        assert receipt.profile_name == "work"
+        assert receipt.allowed_domains == ["example.com", "*.app.example.com"]
+        assert receipt.allow_visible
+        assert receipt.expires_at_ms == now + 120_000
+
+        // Disallowed initial URL host is refused even with the valid grant.
+        let bad_domain = st.open_browser(
+            sid,
+            "caller-1",
+            BrowserOpenConfig {
+                profile_mode: .Persistent
+                profile_name: .Some("work")
+                profile_grant_id: .Some(receipt.grant_id.clone())
+                headless: false
+                url: .Some("https://evil.example.org/phish")
+            }
+        )
+        assert bad_domain.is_err()
+
+        // Allowed domain + visible mode succeeds with the minted grant_id.
+        let opened = st.open_browser(
+            sid,
+            "caller-1",
+            BrowserOpenConfig {
+                profile_mode: .Persistent
+                profile_name: .Some("work")
+                profile_grant_id: .Some(receipt.grant_id.clone())
+                headless: false
+                url: .Some("https://example.com/dashboard")
+            }
+        )
+        assert opened.is_ok()
+
+        // 2. Mint a headless-only persistent grant (allow_visible: false) and prove headless: false is refused.
+        let hl_resp = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 21
+                human_token: test_human_cap_value()
+                method: "human_grant_persistent_profile"
+                params: std.json.encode(HumanGrantPersistentProfileParams {
+                    session_id: .Some(sid.clone())
+                    profile_name: "headless-only"
+                    allowed_domains: ["example.com"]
+                    allow_visible: false
+                    source: "local_tty"
+                    approved_by: "george"
+                })
+            })
+        )
+        assert hl_resp.ok
+        let hl_receipt: ProfileGrantReceipt = std.json.decode(hl_resp.result)?
+        assert !hl_receipt.allow_visible
+
+        let vis_refused = st.open_browser(
+            sid,
+            "caller-1",
+            BrowserOpenConfig {
+                profile_mode: .Persistent
+                profile_name: .Some("headless-only")
+                profile_grant_id: .Some(hl_receipt.grant_id.clone())
+                headless: false
+                url: .Some("https://example.com")
+            }
+        )
+        assert vis_refused.is_err()
+
+        let hl_ok = st.open_browser(
+            sid,
+            "caller-1",
+            BrowserOpenConfig {
+                profile_mode: .Persistent
+                profile_name: .Some("headless-only")
+                profile_grant_id: .Some(hl_receipt.grant_id)
+                headless: true
+                url: .Some("https://example.com")
+            }
+        )
+        assert hl_ok.is_ok()
+    }
+}
+
+test "dispatch_human_ipc lists redacted handoffs and confirms handoff so resume succeeds" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, HumanTestBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = hc_store()
+        let expected_hash = std.crypto.sha256(test_human_cap_value())
+        let now = wall_ms()
+
+        let .Ok(summary) = st.create_session(hc_persistent_manifest("ho-human", now), "caller-ho") else {
+            fail std.NotFound {}
+        }
+        let sid = summary.session_id.clone()
+        assert st.open_browser(
+            sid, "caller-ho", BrowserOpenConfig { base_temp_dir: "/tmp/hc-handoff" }
+        ).is_ok()
+
+        // Start a handoff carrying a sensitive phrase, then register that phrase as a session secret
+        // to prove human_list_handoffs re-redacts via redact_handoff.
+        let .Ok(ho) = handle_browser_handoff(
+            mut st,
+            sid,
+            "caller-ho",
+            BrowserHandoffParams {
+                reason: .TwoFactor
+                message: .Some("Approve OTP for top-secret-code-99")
+                url: .Some("https://example.com/2fa?hint=top-secret-code-99")
+            }
+        ) else {
+            fail std.NotFound {}
+        }
+        if session_context_of(st, sid) is .Some(ctx) {
+            ctx.remember_secret("top-secret-code-99")
+            update_session_context_of(mut st, sid, ctx, wall_ms())
+        }
+
+        // 1. human_list_handoffs returns the redacted waiting handoff paired with session_label.
+        let list_resp = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 30, human_token: test_human_cap_value(), method: "human_list_handoffs"
+            })
+        )
+        assert list_resp.ok
+        assert !list_resp.result.contains("top-secret-code-99")
+        let entries: Vec<HumanHandoffEntry> = std.json.decode(list_resp.result)?
+        assert entries.len() == 1
+        assert entries[0].session_label == "ho-human"
+        assert entries[0].handoff.handoff_id == ho.handoff.handoff_id
+        assert entries[0].handoff.status == .WaitingForHuman
+        assert (entries[0].handoff.message ?? "").contains("[redacted]")
+
+        // Resume before confirmation fails closed.
+        assert handle_browser_handoff_resume(
+            mut st,
+            sid,
+            "caller-ho",
+            BrowserHandoffResumeParams { handoff_id: ho.handoff.handoff_id.clone() }
+        ).is_err()
+
+        // 2. human_confirm_handoff constructs HumanApproval inside the daemon and confirms.
+        let conf_resp = dispatch_human_ipc(
+            mut st,
+            expected_hash,
+            std.json.encode(HumanIpcRequest {
+                id: 31
+                human_token: test_human_cap_value()
+                method: "human_confirm_handoff"
+                params: std.json.encode(HumanConfirmHandoffParams {
+                    session_label: .Some("ho-human")
+                    handoff_id: ho.handoff.handoff_id.clone()
+                    source: "menu_bar"
+                    approved_by: "george"
+                })
+            })
+        )
+        assert conf_resp.ok
+        assert !conf_resp.result.contains("top-secret-code-99")
+        let confirmed: dracua.core.BrowserHandoff = std.json.decode(conf_resp.result)?
+        assert confirmed.status == .ConfirmedReadyToResume
+        assert confirmed.human_confirmed
+
+        // 3. handle_browser_handoff_resume now succeeds.
+        let .Ok(resumed) = handle_browser_handoff_resume(
+            mut st,
+            sid,
+            "caller-ho",
+            BrowserHandoffResumeParams { handoff_id: ho.handoff.handoff_id.clone() }
+        ) else {
+            fail std.NotFound {}
+        }
+        assert resumed.handoff.status == .Resumed
+    }
+}
+
+priv fn wait_for_socket_ready(path: str, timeout_ms: u64) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Clock } {
+    let deadline = mono_ms().saturating_add(timeout_ms)
+    while mono_ms() < deadline {
+        if (try std.sys.Unix.connect(path)) is .Ok(fd) {
+            let _ = close_quiet(move fd)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "serve_unix_socket_with_human_control isolates normal and human channels and cleans up both sockets" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-hc-sock")
+        let base = "/tmp/dracua-hc-sock-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let main_sock = "$base/dracua.sock"
+        let human_sock = "$base/dracua-human.sock"
+        let expected_hash = std.crypto.sha256(test_human_cap_value())
+
+        let ready_main = false
+        let ready_human = false
+        let bad_tok_code: Option<dracua.core.RefusalCode> = .None
+        let good_list_ok = false
+        let normal_refused = false
+        let srv_ok = false
+
+        scope {
+            let server = fork {
+                let st = hc_store()
+                try {
+                    serve_unix_socket_with_human_control(
+                        mut st,
+                        main_sock.clone(),
+                        IpcServerConfig {},
+                        .Some(HumanControlConfig {
+                            socket_path: human_sock.clone()
+                            token_hash: expected_hash
+                        })
+                    )?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+
+            ready_main = wait_for_socket_ready(main_sock, 2_000)
+            ready_human = wait_for_socket_ready(human_sock, 2_000)
+
+            if ready_main && ready_human {
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest { id: 1, human_token: "wrong-token", method: "human_list_handoffs" }
+                ) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(env) { bad_tok_code = .Some(env.code) }
+                    }
+                }
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest {
+                        id: 2, human_token: test_human_cap_value(), method: "human_list_handoffs"
+                    }
+                ) is .Ok(r) {
+                    good_list_ok = r.ok && r.result == "[]"
+                }
+                if ipc_call(
+                    main_sock, IpcRequest { id: 3, method: "human_list_handoffs" }
+                ) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(env) { normal_refused = env.code == .UnauthorizedCaller }
+                    }
+                }
+                let _ = ipc_call(main_sock, IpcRequest { id: 4, method: "shutdown" })
+            }
+            srv_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready_main && ready_human
+        assert bad_tok_code == .Some(.UnauthorizedCaller)
+        assert good_list_ok
+        assert normal_refused
+        assert srv_ok
+        assert !(try std.sys.Fs.exists(main_sock)).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(human_sock)).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(lock_path_for(main_sock))).unwrap_or(true)
+        assert !(try std.sys.Fs.exists(lock_path_for(human_sock))).unwrap_or(true)
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}
