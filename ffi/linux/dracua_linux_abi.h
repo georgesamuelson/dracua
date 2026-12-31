@@ -64,6 +64,7 @@ extern "C" {
 #define DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE (-43)
 #define DRACUA_LINUX_ERR_X11_UNAVAILABLE (-44)
 #define DRACUA_LINUX_ERR_DLOPEN_MISSING (-45)
+#define DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE (-46)
 
 /* Internal failure status (-99). */
 #define DRACUA_LINUX_ERR_INTERNAL (-99)
@@ -266,7 +267,7 @@ int32_t dracua_linux_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *
  * refuses host Wayland and host X11 with DRACUA_LINUX_ERR_BACKGROUND_UNAVAILABLE.
  * Status: route policy, modifier handling, PID/focus checks, and root coordinate
  * translation are implemented and mock-tested; live dispatch fails closed with
- * DRACUA_LINUX_ERR_UNSUPPORTED until the live human-event monitor is implemented.
+ * DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE (-46) until the live human-event monitor is implemented.
  */
 int32_t dracua_linux_bg_event(const dracua_linux_event_t *event, const uint8_t *text_utf8,
                               size_t text_len);
@@ -276,8 +277,9 @@ int32_t dracua_linux_bg_event(const dracua_linux_event_t *event, const uint8_t *
  * Callers must hold a spent one-shot foreground grant. Wayland fails closed with
  * DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED when no active portal session exists.
  * Status: Wayland EIS input is Not implemented yet; X11 XTest dispatch guards are
- * mock-tested and live dispatch fails closed with DRACUA_LINUX_ERR_UNSUPPORTED until
- * the live human-event monitor is implemented.
+ * mock-tested and live dispatch fails closed with DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE (-46)
+ * until the live human-event monitor is implemented. Mid-input X11 errors after events start
+ * sending return DRACUA_LINUX_ERR_ACTION_FAILED so callers never double-type on retry.
  */
 int32_t dracua_linux_foreground_event(const dracua_linux_event_t *event, const uint8_t *text_utf8,
                                       size_t text_len);
@@ -286,11 +288,11 @@ int32_t dracua_linux_foreground_event(const dracua_linux_event_t *event, const u
  * 10. Non-activating window frame move/resize on X11 and Xvfb via XMoveResizeWindow
  * (mock-verified on macOS; Untested on real Linux). Wayland compositors do not
  * permit client-driven global placement and fail closed with DRACUA_LINUX_ERR_UNSUPPORTED.
- * Refuses with DRACUA_LINUX_ERR_UNSUPPORTED while no live human-event monitor runs (none ships in
- * ABI 1), and with DRACUA_LINUX_ERR_WINDOW_NOT_FOUND unless a 32-bit _NET_WM_PID matches frame->pid.
- * DRACUA_LINUX_OK means the client area was read back at the requested root position and size.
- * DRACUA_LINUX_ERR_ACTION_FAILED means the request was sent but never read back as asked, which can
- * include a window manager that offsets the client area by its own title bar and borders.
+ * Refuses with DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE (-46) while no live human-event monitor runs
+ * (none ships in ABI 1), and with DRACUA_LINUX_ERR_WINDOW_NOT_FOUND unless a 32-bit _NET_WM_PID
+ * matches frame->pid. DRACUA_LINUX_OK means the geometry was read back at the requested root
+ * position and size, accounting for 32-bit _NET_FRAME_EXTENTS on decorated windows.
+ * DRACUA_LINUX_ERR_ACTION_FAILED means the request was sent but never read back as asked.
  */
 int32_t dracua_linux_set_window_frame(const dracua_linux_frame_t *frame);
 
@@ -298,7 +300,7 @@ int32_t dracua_linux_set_window_frame(const dracua_linux_frame_t *frame);
  * 11. Monotonic human input event counter (XInput2 raw events excluding XTest, or EIS).
  * Status: live XInput2 and EIS human-event monitoring is Not implemented yet; fails
  * closed with DRACUA_LINUX_ERR_DLOPEN_MISSING (when libXi is absent on X11/Xvfb) or
- * DRACUA_LINUX_ERR_UNSUPPORTED so user-interference detection is never blinded.
+ * DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE (-46) so user-interference detection is never blinded.
  */
 int32_t dracua_linux_human_events(uint64_t window_id, uint64_t *out_count);
 

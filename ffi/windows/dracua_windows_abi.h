@@ -65,6 +65,7 @@ extern "C" {
 #define DRACUA_WINDOWS_ERR_WIN_UIA_TIMEOUT (-32)
 #define DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE (-33)
 #define DRACUA_WINDOWS_ERR_WIN_SURFACE_UNSUPPORTED (-34)
+#define DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE (-35)
 
 /* Shared internal error code. */
 #define DRACUA_WINDOWS_ERR_INTERNAL (-99)
@@ -177,8 +178,9 @@ int32_t dracua_windows_abi_version(void);
 
 /*
  * Read-only capability probe. Never prompts and never requests borderless capture consent.
- * app_buf receives the normalized executable path or application user model identifier.
- * *app_len receives the full UTF-8 byte length.
+ * Older Windows builds where GraphicsCaptureSession::IsSupported throws report wgc_available = 0
+ * instead of failing the probe. app_buf receives the normalized executable path or application
+ * user model identifier. *app_len receives the full UTF-8 byte length.
  */
 int32_t dracua_windows_doctor_probe(dracua_windows_doctor_t *out, uint8_t *app_buf, size_t app_cap,
                                     uint64_t *app_len);
@@ -251,7 +253,9 @@ int32_t dracua_windows_set_window_frame(int32_t pid, uint64_t window_id,
 
 /*
  * Monotonic count of non-injected human keyboard and mouse-button presses credited to
- * window_id (or the whole desktop when window_id == 0).
+ * window_id (or the whole desktop when window_id == 0). Fails closed with
+ * DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE (-35) if either low-level hook fails to install
+ * or the hook message loop is not running.
  */
 int32_t dracua_windows_human_events(uint64_t window_id, uint64_t *out_count);
 

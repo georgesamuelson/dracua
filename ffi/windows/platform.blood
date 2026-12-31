@@ -191,6 +191,7 @@ pub fn refusal_for(status: i32, fallback: dracua.core.RefusalCode) -> dracua.cor
     if status == ERR_WIN_UIA_TIMEOUT { return .WindowUnresponsive }
     if status == ERR_WIN_WGC_UNAVAILABLE { return .CaptureUnavailable }
     if status == ERR_WIN_SURFACE_UNSUPPORTED { return .BackgroundUnavailable }
+    if status == ERR_WIN_HOOK_UNAVAILABLE { return .SubstrateUnavailable }
     fallback
 }
 
@@ -676,20 +677,22 @@ priv fn plan_event(
 
 /// Reads one input attempt. The shim reports `ERR_ACTION_FAILED`, `ERR_INTERNAL`, and
 /// `ERR_USER_INTERFERENCE` when some or all of the input may already be out, so those are `.Unknown`:
-/// calling them "not delivered" would invite a retry that types the text twice.
+/// calling them "not delivered" would invite a retry that types the text twice. On `.ForegroundHid`
+/// mouse clicks, `pointer_moved` is also reported `true` because `SendInput` moves the cursor first.
 priv fn input_dispatch(
     route: dracua.core.Route,
     sent: Result<(), i32>,
     kind: u32,
     activated: bool
 ) -> dracua.core.Dispatch {
+    let may_move_pointer = route == .ForegroundHid && kind == EVENT_MOUSE_CLICK
     match sent {
         .Ok(_) => dracua.core.Dispatch {
             route: route
             delivered: .Delivered
             events_sent: 1
             activation_detected: activated
-            pointer_moved: route == .ForegroundHid && kind == EVENT_MOUSE_CLICK
+            pointer_moved: may_move_pointer
         },
         .Err(status) => {
             if status == ERR_ACTION_FAILED || status == ERR_INTERNAL || status == ERR_USER_INTERFERENCE {
@@ -698,6 +701,7 @@ priv fn input_dispatch(
                     delivered: .Unknown
                     events_sent: 1
                     activation_detected: activated
+                    pointer_moved: may_move_pointer
                     user_interference: status == ERR_USER_INTERFERENCE
                 }
             }
@@ -709,12 +713,39 @@ priv fn input_dispatch(
     }
 }
 
+/// Refuses input dispatch whenever the Windows low-level human-event hooks are unavailable so
+/// `ladder.blood` user-interference detection is never blinded by a silent zero count.
+pub fn verify_human_monitor(probe: Result<u64, i32>) -> Result<(), dracua.core.RefusalCode> {
+    match probe {
+        .Ok(_) => .Ok(()),
+        .Err(status) => .Err(refusal_for(status, .SubstrateUnavailable)),
+    }
+}
+
+/// Reads the Windows human-event counter and propagates FFI hook errors as contract refusals.
+pub fn read_human_events(window_id: u64) -> Result<u64, dracua.core.RefusalCode> needs { Native } {
+    try {
+        .Ok(count_human_events(window_id)?)
+    } catch {
+        NativeError { status } => .Err(refusal_for(status, .SubstrateUnavailable)),
+    }
+}
+
 priv fn send_input(
     route: dracua.core.Route,
     pid: u64,
     window_id: u64,
     action: dracua.core.InputAction
 ) -> dracua.core.Dispatch needs { Native } {
+    let monitor_probe: Result<u64, i32> = try {
+        .Ok(count_human_events(window_id)?)
+    } catch {
+        NativeError { status } => .Err(status),
+    }
+    match verify_human_monitor(monitor_probe) {
+        .Err(code) => return not_sent(route, code),
+        .Ok(_) => {}
+    }
     let .Some(w) = find_window(window_id) else { return not_sent(route, .WindowChanged) }
     if w.pid != pid { return not_sent(route, .WindowChanged) }
     let fg = route == .ForegroundHid
@@ -738,7 +769,23 @@ priv fn send_input(
     }
 }
 
+/// Room for one run of real event counts between two monitor failures.
+priv const MONITOR_FAILURE_STRIDE: u64 = 4_294_967_296
+
+/// Folds monitor failures into the event count so a broken or uninstalled hook monitor never
+/// returns a silent `0` to `ladder.blood`. Each failure advances into a new monotonic band.
+priv fn guarded_event_count(probe: Result<u64, i32>, mut failures: u64) -> u64 {
+    match probe {
+        .Ok(count) => failures * MONITOR_FAILURE_STRIDE + std.num.min(count, MONITOR_FAILURE_STRIDE - 2),
+        .Err(_) => {
+            failures += 1
+            failures * MONITOR_FAILURE_STRIDE - 1
+        }
+    }
+}
+
 pub layer WinInput: dracua.core.Input needs { Native } {
+    let failures: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
     fn post_background(pid: u64, window_id: u64, action: dracua.core.InputAction) -> dracua.core.Dispatch {
         send_input(.Win32Message, pid, window_id, action)
     }
@@ -746,7 +793,12 @@ pub layer WinInput: dracua.core.Input needs { Native } {
         send_input(.ForegroundHid, pid, window_id, action)
     }
     fn human_events(window_id: u64) -> u64 {
-        try { count_human_events(window_id)? } catch { NativeError { .. } => 0 }
+        let probe: Result<u64, i32> = try {
+            .Ok(count_human_events(window_id)?)
+        } catch {
+            NativeError { status } => .Err(status),
+        }
+        failures.with { mut n => guarded_event_count(probe, mut n) }
     }
 }
 

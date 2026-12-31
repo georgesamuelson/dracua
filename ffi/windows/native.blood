@@ -36,6 +36,7 @@ pub const ERR_WIN_SECURE_DESKTOP: i32 = -31
 pub const ERR_WIN_UIA_TIMEOUT: i32 = -32
 pub const ERR_WIN_WGC_UNAVAILABLE: i32 = -33
 pub const ERR_WIN_SURFACE_UNSUPPORTED: i32 = -34
+pub const ERR_WIN_HOOK_UNAVAILABLE: i32 = -35
 
 /// Internal error status.
 pub const ERR_INTERNAL: i32 = -99

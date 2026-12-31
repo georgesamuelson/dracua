@@ -423,6 +423,21 @@ static void test_offered_actions_match_what_perform_runs(void) {
     CHECK(dracua_win_check_ax_action(99) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
 }
 
+static void test_human_hook_verification(void) {
+    CHECK(DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE == -35);
+    CHECK(DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE != DRACUA_WINDOWS_ERR_USER_INTERFERENCE);
+
+    /* Both WH_KEYBOARD_LL and WH_MOUSE_LL hooks AND an active message loop are required. */
+    CHECK(dracua_win_check_human_hooks(1, 1, 1) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_check_human_hooks(0, 0, 0) == DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE);
+    CHECK(dracua_win_check_human_hooks(1, 0, 1) == DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE);
+    CHECK(dracua_win_check_human_hooks(0, 1, 1) == DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE);
+    CHECK(dracua_win_check_human_hooks(1, 1, 0) == DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE);
+    CHECK(dracua_win_check_human_hooks(1, 0, 0) == DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE);
+    CHECK(dracua_win_check_human_hooks(0, 1, 0) == DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE);
+    CHECK(dracua_win_check_human_hooks(0, 0, 1) == DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE);
+}
+
 int main(void) {
     test_multimonitor_dip_scaling();
     test_sendinput_virtual_desk_clamping();
@@ -433,6 +448,7 @@ int main(void) {
     test_buffer_protocol_and_host_stubs();
     test_modifiers_and_ax_action_allowlist();
     test_offered_actions_match_what_perform_runs();
+    test_human_hook_verification();
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

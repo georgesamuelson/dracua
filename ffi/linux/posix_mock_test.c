@@ -143,6 +143,15 @@ typedef struct mock_posix_state {
     int move_resize_lag_reads;   /* reads that still see the old frame after a move */
     int move_resize_pending;
     int fail_attrs_after_move;
+    int has_frame_extents;
+    int frame_extents_fmt;
+    unsigned long frame_extents_nitems;
+    long frame_ext_left;
+    long frame_ext_right;
+    long frame_ext_top;
+    long frame_ext_bottom;
+    int move_resize_extra_offset_x;
+    int move_resize_extra_offset_y;
     X11Window last_mr_win;
     int last_mr_x;
     int last_mr_y;
@@ -171,6 +180,7 @@ static int g_fake_display_obj = 99;
 #define ATOM_CLIENT_LIST 101ul
 #define ATOM_WM_PID 102ul
 #define ATOM_ACTIVE_WINDOW 103ul
+#define ATOM_FRAME_EXTENTS 104ul
 
 /* Fake keysyms / keycodes. */
 #define KS_SUPER 0xFFEBul
@@ -225,6 +235,8 @@ static void mock_reset(void) {
 
     g_mock.target_pid = 4242;
     g_mock.target_pid_fmt = 32;
+    g_mock.frame_extents_fmt = 32;
+    g_mock.frame_extents_nitems = 4ul;
 
     g_mock.attr_x = 5;
     g_mock.attr_y = 25;
@@ -593,6 +605,9 @@ static X11Atom mock_XInternAtom(X11Display *dpy, const char *name, int only_if_e
     if (strcmp(name, "_NET_ACTIVE_WINDOW") == 0) {
         return ATOM_ACTIVE_WINDOW;
     }
+    if (strcmp(name, "_NET_FRAME_EXTENTS") == 0) {
+        return ATOM_FRAME_EXTENTS;
+    }
     return 0ul;
 }
 
@@ -678,6 +693,40 @@ static int mock_XGetWindowProperty(X11Display *dpy, X11Window w, X11Atom prop, l
         *data = small;
         return 0;
     }
+    if (w == g_mock.target_win && prop == ATOM_FRAME_EXTENTS && g_mock.has_frame_extents != 0) {
+        if (g_mock.frame_extents_fmt == 32) {
+            unsigned long count = g_mock.frame_extents_nitems;
+            size_t alloc_count = (count > 0ul) ? (size_t)count : 1u;
+            long *buf = (long *)calloc(alloc_count, sizeof(long));
+            if (buf == NULL) {
+                return 1;
+            }
+            if (count > 0ul) buf[0] = g_mock.frame_ext_left;
+            if (count > 1ul) buf[1] = g_mock.frame_ext_right;
+            if (count > 2ul) buf[2] = g_mock.frame_ext_top;
+            if (count > 3ul) buf[3] = g_mock.frame_ext_bottom;
+            *actual_type = 6ul;
+            *actual_fmt = 32;
+            *nitems = count;
+            *data = (unsigned char *)buf;
+            return 0;
+        }
+        /* Small allocation for format 8/16 so ASan traps any unsafe 4*sizeof(long) read. */
+        size_t sz = (g_mock.frame_extents_fmt == 16) ? 2u : 1u;
+        uint8_t *small = (uint8_t *)malloc(sz);
+        if (small == NULL) {
+            return 1;
+        }
+        small[0] = 4u;
+        if (sz > 1u) {
+            small[1] = 28u;
+        }
+        *actual_type = 6ul;
+        *actual_fmt = g_mock.frame_extents_fmt;
+        *nitems = g_mock.frame_extents_nitems;
+        *data = small;
+        return 0;
+    }
     return 1;
 }
 
@@ -690,8 +739,14 @@ static void mock_apply_pending_move(void) {
         return;
     }
     g_mock.move_resize_pending = 0;
-    g_mock.root_x = g_mock.last_mr_x;
-    g_mock.root_y = g_mock.last_mr_y;
+    g_mock.root_x = g_mock.last_mr_x + g_mock.move_resize_extra_offset_x;
+    g_mock.root_y = g_mock.last_mr_y + g_mock.move_resize_extra_offset_y;
+    if (g_mock.has_frame_extents != 0 && g_mock.frame_extents_fmt == 32 &&
+        g_mock.frame_extents_nitems >= 4ul && g_mock.frame_ext_left >= 0 &&
+        g_mock.frame_ext_top >= 0) {
+        g_mock.root_x += (int)g_mock.frame_ext_left;
+        g_mock.root_y += (int)g_mock.frame_ext_top;
+    }
     g_mock.attr_w = (int)g_mock.last_mr_w;
     g_mock.attr_h = (int)g_mock.last_mr_h;
 }
@@ -1108,13 +1163,14 @@ static void test_b4_human_events_and_input_refusal_without_monitor(void) {
     CHECK(dracua_linux_human_events(g_mock.target_win, &count) == DRACUA_LINUX_ERR_DLOPEN_MISSING);
     CHECK(count == 0u);
 
-    /* With libXi loaded but no live human-event monitor running, fail closed with -14. */
+    /* With libXi loaded but no live human-event monitor running, fail closed with -46. */
     mock_reset();
     count = 99u;
-    CHECK(dracua_linux_human_events(g_mock.target_win, &count) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_human_events(g_mock.target_win, &count) ==
+          DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
     CHECK(count == 0u);
 
-    /* Foreground input MUST refuse cleanly when no live human-event monitor is active. */
+    /* Foreground input MUST refuse cleanly with -46 when no live human-event monitor is active. */
     dracua_linux_event_t ev = {
         .pid = 4242,
         .kind = DRACUA_LINUX_EVENT_KEY_NAME,
@@ -1127,14 +1183,14 @@ static void test_b4_human_events_and_input_refusal_without_monitor(void) {
         .flags = 0u,
     };
     const uint8_t key_c[] = "c";
-    CHECK(dracua_linux_foreground_event(&ev, key_c, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_foreground_event(&ev, key_c, 1u) == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
     CHECK(g_mock.event_count == 0);
 
-    /* Scoped Xvfb bg_event MUST also refuse when no live human-event monitor is active. */
+    /* Scoped Xvfb bg_event MUST also refuse with -46 when no live human-event monitor is active. */
     mock_reset();
     g_mock.env_display = ":99";
     g_mock.env_xvfb = "1";
-    CHECK(dracua_linux_bg_event(&ev, key_c, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_bg_event(&ev, key_c, 1u) == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
     CHECK(g_mock.event_count == 0);
 
     /* When a live monitor IS active (mocked), human_events returns OK and its monotonic count. */
@@ -1222,11 +1278,11 @@ static void test_b2_modifiers_press_release_and_fail_closed(void) {
     CHECK(dracua_linux_foreground_event(&ctrl_c, key_z, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED);
     CHECK(g_mock.event_count == 0);
 
-    /* Mid-dispatch X11 error still releases every pressed modifier cleanly. */
+    /* Mid-dispatch X11 error reports ACTION_FAILED (partial input possible) and releases modifiers. */
     mock_reset();
     dracua_posix_test_set_human_monitor(1, 0u);
     g_mock.x11_error_on_event_index = 1; /* error on 'c' key down while Control is held */
-    CHECK(dracua_linux_foreground_event(&ctrl_c, key_c, 1u) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+    CHECK(dracua_linux_foreground_event(&ctrl_c, key_c, 1u) == DRACUA_LINUX_ERR_ACTION_FAILED);
     int ctrl_down = 0;
     int ctrl_up = 0;
     for (int i = 0; i < g_mock.event_count; i++) {
@@ -1425,9 +1481,9 @@ static void test_set_window_frame_owner_monitor_and_readback(void) {
         .height = 480.0,
     };
 
-    /* No live human-event monitor: refuse before anything moves. */
+    /* No live human-event monitor: refuse with -46 before anything moves. */
     mock_reset();
-    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
     CHECK(g_mock.move_resize_calls == 0);
 
     /* The window now belongs to another process: refuse before anything moves. */
@@ -1466,6 +1522,41 @@ static void test_set_window_frame_owner_monitor_and_readback(void) {
     CHECK(g_mock.move_resize_calls == 1);
     CHECK(g_mock.move_resize_pending == 0);
     CHECK(g_mock.root_x == 120 && g_mock.root_y == 80);
+
+    /* #121: Decorated window with _NET_FRAME_EXTENTS [4, 4, 28, 4] lands at client (x+4, y+28). */
+    mock_reset();
+    dracua_posix_test_set_human_monitor(1, 0u);
+    g_mock.has_frame_extents = 1;
+    g_mock.frame_ext_left = 4;
+    g_mock.frame_ext_right = 4;
+    g_mock.frame_ext_top = 28;
+    g_mock.frame_ext_bottom = 4;
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_OK);
+    CHECK(g_mock.move_resize_calls == 1);
+    CHECK(g_mock.root_x == 124 && g_mock.root_y == 108);
+
+    /* #121: Decorated window that lands off by extra drift is still rejected (ACTION_FAILED). */
+    mock_reset();
+    dracua_posix_test_set_human_monitor(1, 0u);
+    g_mock.has_frame_extents = 1;
+    g_mock.frame_ext_left = 4;
+    g_mock.frame_ext_right = 4;
+    g_mock.frame_ext_top = 28;
+    g_mock.frame_ext_bottom = 4;
+    g_mock.move_resize_extra_offset_x = 12;
+    CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_ERR_ACTION_FAILED);
+    CHECK(g_mock.move_resize_calls == 1);
+
+    /* #121: Malformed 8-bit/16-bit _NET_FRAME_EXTENTS must not over-read under ASan. */
+    for (int fmt = 8; fmt <= 16; fmt += 8) {
+        mock_reset();
+        dracua_posix_test_set_human_monitor(1, 0u);
+        g_mock.has_frame_extents = 1;
+        g_mock.frame_extents_fmt = fmt;
+        g_mock.frame_extents_nitems = 4ul;
+        CHECK(dracua_linux_set_window_frame(&frame) == DRACUA_LINUX_OK);
+        CHECK(g_mock.root_x == 120 && g_mock.root_y == 80);
+    }
 }
 
 static void test_bonus_xvfb_display_zero_not_isolated(void) {

@@ -61,7 +61,7 @@ priv fn fingerprint(text: str) -> u64 {
 
 // ---------------------------------------------------------------- status mapping
 
-/// Maps every Linux shim status code (`0..-19`, `-40..-45`, `-99`) to a contract `RefusalCode`.
+/// Maps every Linux shim status code (`0..-19`, `-40..-46`, `-99`) to a contract `RefusalCode`.
 pub fn refusal_for(status: i32, fallback: dracua.core.RefusalCode) -> dracua.core.RefusalCode {
     if status == ERR_PERMISSION_MISSING { return .PermissionMissing }
     if status == ERR_AX_NOT_AUTHORIZED_TARGET { return .AxNotAuthorizedForTarget }
@@ -85,6 +85,7 @@ pub fn refusal_for(status: i32, fallback: dracua.core.RefusalCode) -> dracua.cor
     if status == ERR_LINUX_PIPEWIRE_UNAVAILABLE { return .CaptureUnavailable }
     if status == ERR_LINUX_X11_UNAVAILABLE { return .BackgroundUnavailable }
     if status == ERR_LINUX_DLOPEN_MISSING { return .SubstrateUnavailable }
+    if status == ERR_LINUX_MONITOR_UNAVAILABLE { return .SubstrateUnavailable }
     fallback
 }
 
@@ -701,20 +702,32 @@ pub fn input_dispatch(
     kind: u32,
     activated: bool
 ) -> dracua.core.Dispatch {
+    let may_move_pointer = (route == .ForegroundHid || route == .X11Xtest || route == .PortalEis)
+        && kind == EVENT_MOUSE_CLICK
     match sent {
         .Ok(_) => dracua.core.Dispatch {
             route: route
             delivered: .Delivered
             events_sent: 1
             activation_detected: activated
-            pointer_moved: (route == .ForegroundHid || route == .X11Xtest || route == .PortalEis)
-                && kind == EVENT_MOUSE_CLICK
+            pointer_moved: may_move_pointer
         },
-        .Err(status) => dracua.core.Dispatch {
-            activation_detected: activated
-            user_interference: status == ERR_USER_INTERFERENCE
-            ..not_sent(route, refusal_for(status, .UnsupportedAction))
-        },
+        .Err(status) => {
+            if status == ERR_ACTION_FAILED || status == ERR_INTERNAL || status == ERR_USER_INTERFERENCE {
+                return dracua.core.Dispatch {
+                    route: route
+                    delivered: .Unknown
+                    events_sent: 1
+                    activation_detected: activated
+                    pointer_moved: may_move_pointer
+                    user_interference: status == ERR_USER_INTERFERENCE
+                }
+            }
+            dracua.core.Dispatch {
+                activation_detected: activated
+                ..not_sent(route, refusal_for(status, .UnsupportedAction))
+            }
+        }
     }
 }
 
@@ -723,7 +736,17 @@ pub fn input_dispatch(
 pub fn verify_human_monitor(probe: Result<u64, i32>) -> Result<(), dracua.core.RefusalCode> {
     match probe {
         .Ok(_) => .Ok(()),
-        .Err(status) => .Err(refusal_for(status, .UnsupportedAction)),
+        .Err(status) => .Err(refusal_for(status, .SubstrateUnavailable)),
+    }
+}
+
+/// Reads the Linux human-event counter and maps unavailable monitors to a distinct refusal
+/// (`SubstrateUnavailable`, never `UserInterference`).
+pub fn read_human_events(window_id: u64) -> Result<u64, dracua.core.RefusalCode> needs { Native } {
+    try {
+        .Ok(count_human_events(window_id)?)
+    } catch {
+        NativeError { status } => .Err(refusal_for(status, .SubstrateUnavailable)),
     }
 }
 
