@@ -75,6 +75,14 @@ pub struct IpcServerConfig {
     pub write_timeout_ms: u64 = DEFAULT_IPC_WRITE_TIMEOUT_MS
     pub max_connections: u64 = MAX_IPC_CONNECTIONS
     pub max_human_connections: u64 = MAX_HUMAN_IPC_CONNECTIONS
+    pub require_human_start: bool = false
+}
+
+/// Authorization policy enforced by `dispatch_ipc_with_policy` on `dracua.sock`.
+@derive(Copy, Eq, Show)
+pub struct IpcAuthPolicy {
+    pub require_operator_auth: bool = false
+    pub require_human_start: bool = false
 }
 
 /// One newline-delimited IPC request from a local client to the daemon.
@@ -258,17 +266,43 @@ pub fn dispatch_ipc(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
-    dispatch_ipc_with_auth(mut st, line, false)
+    dispatch_ipc_with_policy(mut st, line, IpcAuthPolicy {})
 }
 
-/// Handles one newline-delimited JSON IPC request against `st`. When `require_operator_auth` is
-/// `true` (human control socket configured), unauthenticated `start`, `shutdown`, and full `ps`
-/// are unconditionally refused on `dracua.sock`; `ps` is allowed only with a valid `caller_token`
-/// scoped to that caller's own session, while `ping` and tokenless `panic` stop remain open.
+/// Handles one newline-delimited JSON IPC request against `st` with backwards-compatible strict
+/// operator auth semantics: when `require_operator_auth` is `true`, unauthenticated `start`,
+/// `shutdown`, and full `ps` are refused on `dracua.sock`, while caller-scoped `ps`, `ping`, and
+/// tokenless `panic` stop remain open.
 pub fn dispatch_ipc_with_auth(
     mut st: SessionStore,
     line: str,
     require_operator_auth: bool
+) -> IpcResponse needs {
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
+    dispatch_ipc_with_policy(
+        mut st,
+        line,
+        IpcAuthPolicy {
+            require_operator_auth: require_operator_auth
+            require_human_start: require_operator_auth
+        }
+    )
+}
+
+/// Handles one newline-delimited JSON IPC request against `st`. When `policy.require_operator_auth`
+/// is `true` (human control socket configured), `shutdown` and unauthenticated full `ps` are refused
+/// on `dracua.sock`, while caller-scoped `ps`, `ping`, and tokenless `panic` stop remain open.
+/// When `policy.require_human_start` is `true`, `start` on `dracua.sock` is also refused
+/// unconditionally with `UnauthorizedCaller`. When `policy.require_operator_auth` is `true` and
+/// `policy.require_human_start` is `false` (default local-owner mode), same-UID `start` is allowed
+/// on `dracua.sock` only for safe `background_only` manifests, refusing any privileged escalation.
+pub fn dispatch_ipc_with_policy(
+    mut st: SessionStore,
+    line: str,
+    policy: IpcAuthPolicy
 ) -> IpcResponse needs {
     std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
@@ -323,14 +357,14 @@ pub fn dispatch_ipc_with_auth(
         return ok_resp(id, "{\"protocol\":${protocol()},\"status\":\"ok\"}")
     }
     if m == "shutdown" {
-        if require_operator_auth {
+        if policy.require_operator_auth {
             return env_err(id, refused_anonymous(.UnauthorizedCaller, .Policy))
         }
         let _ = st.panic_stop_and_reap()
         return ok_resp(id, "{\"shutdown\":true}")
     }
     if m == "ps" {
-        if require_operator_auth {
+        if policy.require_operator_auth {
             let res = st.summary_for_authorized_caller(req.session_id, req.session_label, req.caller_token ?? "")
             let _ = st.reap_pending_browsers()
             return match res {
@@ -500,11 +534,29 @@ pub fn dispatch_ipc_with_auth(
         }
     }
     if m == "start" {
-        if require_operator_auth {
+        if policy.require_human_start {
             return env_err(id, refused_anonymous(.UnauthorizedCaller, .Policy))
         }
         let .Ok(params) = try std.json.decode<StartParams>(req.params) else {
             return msg_err(id, "invalid start parameters")
+        }
+        if policy.require_operator_auth {
+            let man = params.manifest.clone()
+            if !man.background_only || man.guest_hid {
+                return env_err(id, dracua.core.refusal_envelope(.BackgroundOnlyViolation, .Policy, man.label))
+            }
+            if man.foreground_grant.is_some() {
+                return env_err(id, dracua.core.refusal_envelope(.ForegroundGrantRequired, .Policy, man.label))
+            }
+            if man.allow_destructive {
+                return env_err(id, dracua.core.refusal_envelope(.DestructiveConfirmationRequired, .Policy, man.label))
+            }
+            if man.grant_existing_browser_profile || man.profile_grant_expires_at_ms.is_some() {
+                return env_err(id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, man.label))
+            }
+            if !man.redact_secrets || man.allow_clipboard {
+                return env_err(id, dracua.core.refusal_envelope(.UnauthorizedCaller, .Policy, man.label))
+            }
         }
         let .Ok(rand_bytes) = try std.sys.Random.bytes(32) else {
             return msg_err(id, "could not generate caller token")
@@ -1154,6 +1206,7 @@ priv fn normalize_server_config(cfg: IpcServerConfig) -> IpcServerConfig {
         } else {
             cfg.max_human_connections
         }
+        require_human_start: cfg.require_human_start
     }
 }
 
@@ -1265,7 +1318,14 @@ priv fn handle_client_line(
         }
         return false
     }
-    let resp = dispatch_ipc_with_auth(mut st, trimmed, human_token_hash.is_some())
+    let resp = dispatch_ipc_with_policy(
+        mut st,
+        trimmed,
+        IpcAuthPolicy {
+            require_operator_auth: human_token_hash.is_some()
+            require_human_start: cfg.require_human_start
+        }
+    )
     let is_shutdown = resp.ok && match try std.json.decode<IpcRequest>(trimmed) {
         .Ok(req) => req.method == "shutdown",
         .Err(_) => false,

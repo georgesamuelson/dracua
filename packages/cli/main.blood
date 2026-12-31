@@ -4,7 +4,7 @@ namespace dracua.cli
 // no policy: it never opens a session or builds an allowlist from its own flags, because then a flag would
 // grant itself permission.
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// The command itself failed. Every other status is `dracua.core.outcome_exit_code` or 0.
 const EXIT_ERROR: u8 = 1
@@ -32,7 +32,7 @@ priv const USAGE: str = """
     usage: dracua <command> [options]
 
     commands:
-      daemon  [stop] [--socket <path>] [--human-socket <path> --human-token-stdin] [--json]
+      daemon  [stop] [--socket <path>] [--human-socket <path> --human-token-stdin [--require-human-start]] [--json]
               Run the local Unix-socket daemon (mode 0600, local-only), or shut
               down a running daemon cleanly with 'dracua daemon stop'.
       mcp     [--session <label>] [--socket <path>] [--token <token>]
@@ -131,6 +131,7 @@ priv struct Options {
     secret_stdin: bool = false
     human_socket: Option<str> = .None
     human_token_stdin: bool = false
+    require_human_start: bool = false
     handoff_id: Option<str> = .None
     approved_by: Option<str> = .None
     profile: Option<str> = .None
@@ -176,6 +177,10 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
         }
         if flag == "--human-token-stdin" {
             o.human_token_stdin = true
+            continue
+        }
+        if flag == "--require-human-start" {
+            o.require_human_start = true
             continue
         }
         if flag == "--allow-visible" {
@@ -548,6 +553,9 @@ priv fn daemon_cmd(
         if sub != "stop" {
             return command_error("daemon", "unexpected subcommand; use 'dracua daemon' or 'dracua daemon stop'")
         }
+        if o.require_human_start {
+            return command_error("daemon", "--require-human-start is not supported with 'dracua daemon stop'")
+        }
         if o.human_socket.is_some() && !o.human_token_stdin {
             return command_error("daemon", "--human-token-stdin is required with --human-socket")
         }
@@ -590,6 +598,9 @@ priv fn daemon_cmd(
     if o.human_socket.is_some() != o.human_token_stdin {
         return command_error("daemon", "--human-socket and --human-token-stdin must be given together")
     }
+    if o.require_human_start && (o.human_socket.is_none() || !o.human_token_stdin) {
+        return command_error("daemon", "--require-human-start requires --human-socket and --human-token-stdin")
+    }
     let human_cfg: Option<dracua.daemon.HumanControlConfig> = .None
     if o.human_socket is .Some(raw_hpath) {
         let hpath = raw_hpath.trim()
@@ -617,7 +628,7 @@ priv fn daemon_cmd(
     }
     try {
         dracua.daemon.serve_unix_socket_with_human_control(
-            mut store, path, dracua.daemon.IpcServerConfig {}, human_cfg
+            mut store, path, dracua.daemon.IpcServerConfig { require_human_start: o.require_human_start }, human_cfg
         )?
         let _ = store.reap_all_browsers()
         EXIT_OK
@@ -1210,7 +1221,7 @@ priv fn run_with_mode(
         return EXIT_ERROR
     }
     let allowed: Vec<str> = if verb == "daemon" {
-        [BODY, "--socket", "--human-socket", "--human-token-stdin", "--json"]
+        [BODY, "--socket", "--human-socket", "--human-token-stdin", "--require-human-start", "--json"]
     } else if verb == "mcp" {
         ["--session", "--socket", "--token"]
     } else if verb == "start" {

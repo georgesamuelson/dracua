@@ -201,4 +201,32 @@ func client(_ path: String, timeoutMs: UInt64 = 5_000) -> DaemonClient { DaemonC
         await approvals.decide("a", .approveOnce, origin: ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 0, inApprovalPanel: true))
         #expect(approvals.tickets[0].state == .failed("This daemon does not support approvals from the app."))
     }
+
+    @Test func directCaptureNotDeterminedIsInformationalWhileOtherStatesStayHonest() throws {
+        func parseReport(screenRecording: String, directCapture: String) throws -> DoctorReport {
+            let json = """
+            {"accessibility_scope":"all_apps","screen_recording":"\(screenRecording)","direct_capture":"\(directCapture)","codesign_kind":"developer_id","bundle_id":"com.dracua.app"}
+            """
+            return try DoctorReport.parse(Data(json.utf8))
+        }
+
+        let undetermined = PermissionsController.rows(for: try parseReport(screenRecording: "not_determined", directCapture: "not_determined"))
+        #expect(undetermined[1] == PermissionsController.Row(title: "Screen Recording", detail: "not allowed yet", level: .attention))
+        #expect(undetermined[2] == PermissionsController.Row(title: "Direct capture", detail: "checked on first capture (no extra setting needed)", level: .info))
+
+        let granted = PermissionsController.rows(for: try parseReport(screenRecording: "granted", directCapture: "granted"))
+        #expect(granted[2] == PermissionsController.Row(title: "Direct capture", detail: "allowed", level: .good))
+
+        let denied = PermissionsController.rows(for: try parseReport(screenRecording: "granted", directCapture: "denied"))
+        #expect(denied[2] == PermissionsController.Row(title: "Direct capture", detail: "off. Turn it on in System Settings, under Privacy & Security.", level: .attention))
+
+        let required = PermissionsController.rows(for: try parseReport(screenRecording: "granted", directCapture: "required"))
+        #expect(required[2] == PermissionsController.Row(title: "Direct capture", detail: "not allowed yet", level: .attention))
+
+        let notApplicable = PermissionsController.rows(for: try parseReport(screenRecording: "granted", directCapture: "not_applicable"))
+        #expect(notApplicable[2] == PermissionsController.Row(title: "Direct capture", detail: "not needed here", level: .good))
+
+        let unknown = PermissionsController.rows(for: try parseReport(screenRecording: "granted", directCapture: "custom_state"))
+        #expect(unknown[2] == PermissionsController.Row(title: "Direct capture", detail: "reported as custom_state", level: .attention))
+    }
 }
