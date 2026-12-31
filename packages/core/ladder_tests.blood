@@ -1445,3 +1445,55 @@ test "ax_set_value does not confirm from a spawned window" {
         assert a.evidence.kind == .ValueReadback
     }
 }
+
+priv layer Windows.TransientEmptyList: Windows needs { FakeDesktop, ExtraWindows } {
+    fn list_apps() -> Vec<AppInfo> {
+        let out: Vec<AppInfo> = []
+        for w in collect_windows_with_spawns() {
+            out.push(AppInfo { pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind })
+        }
+        out
+    }
+    fn list_windows() -> Vec<WindowMeta> {
+        // Simulate a transient empty list_windows() read before the press is sent, followed by a normal
+        // window list afterward containing a pre-existing sibling window.
+        if FakeDesktop.load().sent.is_empty() { return [] }
+        collect_windows_with_spawns()
+    }
+    fn find(window_id: u64) -> Option<WindowMeta> {
+        for w in collect_windows_with_spawns() {
+            if w.window_id == window_id { return .Some(w.clone()) }
+        }
+        .None
+    }
+    fn traits_of(window_id: u64) -> SurfaceTraits {
+        let w = FakeDesktop.load()
+        assert window_id > 0
+        w.traits_known
+    }
+    fn frontmost_pid() -> Option<u64> { FakeDesktop.load().frontmost_pid }
+    fn set_frame(window_id: u64, frame: NormalizedRect) -> Dispatch {
+        assert window_id > 0 && frame.width >= 0.0
+        Dispatch { route: .AxValue, delivered: .NotDelivered }
+    }
+}
+
+test "transient empty list_windows before ax_press never falsely confirms from a pre-existing sibling" {
+    let sibling = fake_spawned_window(900, FAKE_PID, "com.apple.TextEdit", "Pre-existing Sibling")
+    let spawns: Vec<SpawnedWindowSpec> = [
+        SpawnedWindowSpec { min_sent: 0, min_reads: 0, window: sibling }
+    ]
+    provide {
+        FakeDesktop.Memory(fake_textedit())
+        ExtraWindows.Fixed(move spawns)
+        Ticker.Fake, Accessibility.Fake, Windows.TransientEmptyList, Input.Fake, Capture.Fake, Displays.Fake, Browser.Fake
+    } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert a.evidence.kind == .AxDiff
+    }
+}
