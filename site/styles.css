@@ -1490,6 +1490,8 @@ code {
 .setup-step .code-block {
   margin: 0.65rem 0;
   font-size: 0.72rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .setup-step .setup-note {
