@@ -428,11 +428,39 @@ priv fn parse_check_state(raw: Option<str>, role: str, value: Option<str>) -> Op
     .None
 }
 
+/// Renames AT-SPI2 actions to the canonical names `dracua.core` expects, deduplicating aliases
+/// mapped to `AXPress`. `set_value` has its own call carrying text so it is omitted here.
+pub fn core_actions(offered: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in offered {
+        let name = std.text.lower(raw)
+        if name == "click" || name == "press" || name == "activate" || name == "toggle" {
+            if !out.contains("AXPress") { out.push("AXPress") }
+        } else if name == "select" {
+            if !out.contains("AXPick") { out.push("AXPick") }
+        } else if name != "set_value" {
+            if !out.contains(raw.clone()) { out.push(raw.clone()) }
+        }
+    }
+    out
+}
+
+/// Maps a core action name to the Linux shim action name, refusing focus-stealing actions on Rung 1.
+pub fn shim_action(action: str) -> Result<str, dracua.core.RefusalCode> {
+    if action == "AXPress" { return .Ok("press") }
+    if action == "AXPick" { return .Ok("select") }
+    let name = std.text.lower(action)
+    if name == "focus" || name == "axfocus" { return .Err(.BackgroundOnlyViolation) }
+    if name == "set_value" { return .Err(.UnsupportedAction) }
+    .Ok(action.clone())
+}
+
 priv fn ui_element(
     e: ShimElement,
     parent_id: Option<u64>,
     display_id: str,
-    sensitive: bool
+    sensitive: bool,
+    echo_risk: bool
 ) -> dracua.core.UIElement {
     let bounds: Option<dracua.core.NormalizedRect> = .None
     if e.x is .Some(x) {
@@ -473,9 +501,9 @@ priv fn ui_element(
         interactive: .Some(!e.actions.is_empty())
         bounds_known: e.x.is_some()
         bounds: bounds
-        echo_risk: false
+        echo_risk: echo_risk
         ax_identifier: e.identifier.clone()
-        actions: e.actions.clone()
+        actions: core_actions(e.actions)
     }
 }
 
@@ -487,14 +515,12 @@ priv fn truncation(reason: u32) -> Option<dracua.core.TruncationReason> {
     .None
 }
 
-/// Decodes an AT-SPI2 snapshot JSON array into a `TreeRead`.
-/// Enforces monotonic 53-bit ID validity, parent ordering, and sensitive-descendant redaction
-/// inheritance so a password field's children can never leak raw text.
-pub fn decode_tree(
+priv fn decode_tree_with_echo_risk(
     json: str,
     stats: AxStats,
     budget: dracua.core.SnapshotBudget,
-    display_id: str
+    display_id: str,
+    echo_risk: bool
 ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
     let .Ok(rows) = try std.json.decode<Vec<ShimElement>>(json) else { return .Err(.AxTreeUnavailable) }
     let elements: Vec<dracua.core.UIElement> = []
@@ -517,7 +543,7 @@ pub fn decode_tree(
             || is_atspi_sensitive_node(e.role, e.subrole.clone(), e.title.clone(), e.value_redacted ?? false)
         sensitive_flags.push(sensitive)
         if e.focused ?? false { focus = .Some(e.element_id) }
-        elements.push(ui_element(e, parent_id, display_id, sensitive))
+        elements.push(ui_element(e, parent_id, display_id, sensitive, echo_risk))
     }
     let visited = stats.nodes_visited.to_u64()
     let pending = stats.nodes_pending.to_u64()
@@ -533,6 +559,18 @@ pub fn decode_tree(
         truncation_reason: truncation(stats.truncation_reason)
         focus_element_id: focus
     })
+}
+
+/// Decodes an AT-SPI2 snapshot JSON array into a `TreeRead`.
+/// Enforces monotonic 53-bit ID validity, parent ordering, and sensitive-descendant redaction
+/// inheritance so a password field's children can never leak raw text.
+pub fn decode_tree(
+    json: str,
+    stats: AxStats,
+    budget: dracua.core.SnapshotBudget,
+    display_id: str
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+    decode_tree_with_echo_risk(json, stats, budget, display_id, false)
 }
 
 priv fn ax_dispatch(route: dracua.core.Route, status: i32, activated: bool) -> dracua.core.Dispatch {
@@ -554,6 +592,8 @@ priv fn read_ax(
     budget: dracua.core.SnapshotBudget
 ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { Native } {
     let .Some(w) = find_window(window_id) else { return .Err(.WindowChanged) }
+    let kind = infer_linux_surface_kind(w)
+    let native_atspi = kind == .AtspiGtk3 || kind == .AtspiGtk4 || kind == .AtspiQt
     let req = AxRequest {
         pid: w.pid.to_i32()
         node_budget: budget.node_budget.to_u32()
@@ -563,7 +603,7 @@ priv fn read_ax(
     }
     try {
         let snap = snapshot_ax_json(req)?
-        decode_tree(snap.json, snap.stats, budget, w.display_id)
+        decode_tree_with_echo_risk(snap.json, snap.stats, budget, w.display_id, !native_atspi)
     } catch {
         NativeError { status } => .Err(refusal_for(status, .AxTreeUnavailable)),
     }
@@ -655,10 +695,16 @@ pub layer LinuxAccessibility: dracua.core.Accessibility needs { Native, std.sys.
         if dracua.core.ax_action_requires_foreground(action) {
             return not_sent(.AxAction, .BackgroundOnlyViolation)
         }
-        perform_on(.AxAction, window_id, element_id, action, "")
+        match shim_action(action) {
+            .Ok(mapped) => perform_on(.AxAction, window_id, element_id, mapped, ""),
+            .Err(code) => not_sent(.AxAction, code),
+        }
     }
     fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
-        perform_on(.AxAction, window_id, element_id, action, "")
+        match shim_action(action) {
+            .Ok(mapped) => perform_on(.AxAction, window_id, element_id, mapped, ""),
+            .Err(code) => not_sent(.AxAction, code),
+        }
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
         perform_on(.AxValue, window_id, element_id, "set_value", value)

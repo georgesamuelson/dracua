@@ -484,3 +484,30 @@ test "#121 mid-input X11 errors map to Unknown to prevent double typing on retry
         assert !pre.pointer_moved
     }
 }
+
+test "AT-SPI2 core_actions and shim_action map semantic actions and refuse focus/set_value" {
+    let mapped = core_actions(["click", "press", "activate", "toggle", "select", "set_value", "custom"])
+    assert mapped == ["AXPress", "AXPick", "custom"]
+
+    assert shim_action("AXPress") == .Ok("press")
+    assert shim_action("AXPick") == .Ok("select")
+    assert shim_action("custom") == .Ok("custom")
+    assert shim_action("focus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("AXFocus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("set_value") == .Err(.UnsupportedAction)
+}
+
+test "decode_tree maps offered actions and applies caller echo_risk flag" {
+    let budget = dracua.core.SnapshotOptions {}.budget()
+    let .Ok(native_tree) = decode_tree_with_echo_risk(ATSPI_TREE_JSON, walk_stats(5, 0, 0), budget, "1", false) else {
+        fail std.NotFound {}
+    }
+    assert !native_tree.elements[4].echo_risk
+    assert native_tree.elements[4].actions == ["AXPress"]
+
+    let .Ok(web_tree) = decode_tree_with_echo_risk(ATSPI_TREE_JSON, walk_stats(5, 0, 0), budget, "1", true) else {
+        fail std.NotFound {}
+    }
+    assert web_tree.elements[4].echo_risk
+    assert web_tree.elements[4].actions == ["AXPress"]
+}

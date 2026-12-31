@@ -25,7 +25,12 @@ Package {
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
         linux: Link {
-            c_sources: ["dracua_linux_core.c", "dracua_linux_posix.c"]
+            c_sources: [
+                "dracua_linux_core.c"
+                "dracua_linux_posix.c"
+                "dracua_linux_atspi.c"
+                "dracua_linux_capture.c"
+            ]
             include_dirs: ["."]
             c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"]
             libs: ["dl", "pthread"]
