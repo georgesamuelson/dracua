@@ -1,0 +1,16 @@
+{
+  "expect_fail": {
+    "keyword": "enum",
+    "path": "/source",
+    "reason": "approval source must be menu_bar, local_tty, or system_dialog"
+  },
+  "data": {
+    "session_label": "demo",
+    "profile_name": "work",
+    "allowed_domains": [
+      "example.com"
+    ],
+    "source": "agent_rpc",
+    "approved_by": "local_operator"
+  }
+}

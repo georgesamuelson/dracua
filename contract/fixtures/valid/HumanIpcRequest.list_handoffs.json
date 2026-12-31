@@ -1,0 +1,5 @@
+{
+  "id": 1,
+  "human_token": "example-local-human-cap-placeholder-32ch",
+  "method": "human_list_handoffs"
+}

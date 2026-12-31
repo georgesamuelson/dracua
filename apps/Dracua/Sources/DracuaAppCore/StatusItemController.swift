@@ -426,7 +426,7 @@ public enum BadgeState: Equatable, Sendable {
                 weak var confirmButtonRef: NSButton?
                 let confirmButton = ActionButton("Confirm & allow resume") { [weak self] in
                     guard let self else { return }
-                    let origin = ClickOrigin.current(in: confirmButtonRef?.window)
+                    let origin = ClickOrigin.current(in: confirmButtonRef?.window, button: confirmButtonRef)
                     Task {
                         _ = await self.browserApprovals.confirmHandoff(
                             entry,
@@ -441,6 +441,11 @@ public enum BadgeState: Equatable, Sendable {
         }
         if let err = browserApprovals.lastError {
             views.append(textLine(err))
+            if browserApprovals.lastActionError != nil {
+                views.append(ActionButton("Dismiss") { [weak self] in
+                    self?.browserApprovals.clearError()
+                })
+            }
         }
         views.append(textLine("Sessions", bold: true))
         let shown = visibleSessions

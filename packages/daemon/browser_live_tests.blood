@@ -681,10 +681,10 @@ test "browser handoff enforces hard pause gate across all mutating, DOM, eval, a
         assert confirmed.human_confirmed
         assert confirmed.confirmed_at_ms.is_some()
 
-        // Calling handoff again while already paused preserves human_confirmed without wiping it.
+        // Calling handoff again with the same reason while already paused preserves human_confirmed without wiping it.
         let .Ok(idempotent) = handle_browser_handoff(
             mut st, sess.session_id, "tok-ho"
-            BrowserHandoffParams { reason: .Login, message: .Some("Should not overwrite") }
+            BrowserHandoffParams { reason: .TwoFactor, message: .Some("Should not overwrite") }
         ) else { fail std.NotFound {} }
         assert idempotent.handoff.handoff_id == started.handoff.handoff_id
         assert idempotent.handoff.human_confirmed
@@ -859,6 +859,9 @@ priv struct MultiWindowDeskState {
     ax_reads: u64 = 0
     captures: u64 = 0
     dispatches: u64 = 0
+    list_windows_calls: u64 = 0
+    swap_front_two_on_list: bool = false
+    last_captured_window_id: Option<u64> = .None
 }
 
 priv shareable service MultiWindowDeskBus {
@@ -919,7 +922,20 @@ priv layer MultiDeskWindows: dracua.core.Windows needs { MultiWindowDeskBus } {
         }
         out
     }
-    fn list_windows() -> Vec<dracua.core.WindowMeta> { MultiWindowDeskBus.load().windows }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> {
+        let s = MultiWindowDeskBus.load()
+        s.list_windows_calls += 1
+        let out = s.windows.clone()
+        if s.swap_front_two_on_list && s.windows.len() >= 2 {
+            let first = s.windows[0].clone()
+            let second = s.windows[1].clone()
+            s.windows[0] = second
+            s.windows[1] = first
+            s.swap_front_two_on_list = false
+        }
+        MultiWindowDeskBus.store(s)
+        out
+    }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
         for w in MultiWindowDeskBus.load().windows {
             if w.window_id == window_id { return .Some(w.clone()) }
@@ -1012,6 +1028,7 @@ priv layer MultiDeskCapture: dracua.core.Capture needs { MultiWindowDeskBus } {
     fn capture_window(window_id: u64, _max_edge: u64) -> Result<dracua.core.CaptureFrame, dracua.core.RefusalCode> {
         let s = MultiWindowDeskBus.load()
         s.captures += 1
+        s.last_captured_window_id = .Some(window_id)
         MultiWindowDeskBus.store(s)
         for w in s.windows {
             if w.window_id == window_id {
@@ -1357,11 +1374,20 @@ test "browser handoff redacts secrets in tab_id and late-registered secrets acro
         assert !early_env_json.contains(initial_secret)
         assert !early_env_json.contains(late_secret)
 
-        // 4. After human confirmation, resume output also redacts late_secret.
+        // 4. After human confirmation, confirm_browser_handoff return value AND resume output redact both early and late secrets.
         let .Some(approval) = HumanApproval.record(.LocalTty, "george", wall_ms()) else {
             fail std.NotFound {}
         }
-        assert st.confirm_browser_handoff(sess.session_id, started.handoff.handoff_id, approval).is_ok()
+        let .Ok(confirmed) = st.confirm_browser_handoff(sess.session_id, started.handoff.handoff_id, approval) else {
+            fail std.NotFound {}
+        }
+        let confirmed_json = std.json.encode(confirmed)
+        assert !confirmed_json.contains(initial_secret)
+        assert !confirmed_json.contains(late_secret)
+        assert (confirmed.tab_id ?? "").contains("[redacted]")
+        assert (confirmed.message ?? "").contains("[redacted]")
+        assert (confirmed.url ?? "").contains("[redacted]")
+
         let .Ok(resumed) = handle_browser_handoff_resume(
             mut st, sess.session_id, "tok-red"
             BrowserHandoffResumeParams {
@@ -1504,5 +1530,283 @@ test "allowed_domains fails closed on live tab redirects, link clicks, and off-l
             assert env.code == .ProfileGrantRequired
         }
         assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before_redir
+    }
+}
+
+test "browser handoff with a different reason replaces an active or confirmed handoff and resets confirmation" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("ho-reason"), "tok-hr") else {
+            fail std.NotFound {}
+        }
+        assert st.open_browser(sess.session_id, "tok-hr", BrowserOpenConfig {
+            base_temp_dir: "/tmp/ho-reason"
+        }).is_ok()
+
+        // 1. Start a login handoff and have the human confirm it.
+        let .Ok(login_ho) = handle_browser_handoff(
+            mut st, sess.session_id, "tok-hr"
+            BrowserHandoffParams { reason: .Login, message: .Some("Sign in to continue.") }
+        ) else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", wall_ms()) else {
+            fail std.NotFound {}
+        }
+        let .Ok(confirmed_login) = st.confirm_browser_handoff(
+            sess.session_id, login_ho.handoff.handoff_id, approval
+        ) else { fail std.NotFound {} }
+        assert confirmed_login.status == .ConfirmedReadyToResume
+        assert confirmed_login.human_confirmed
+
+        // 2. Requesting a different reason (payment) MUST replace the confirmed login handoff and reset confirmation.
+        let .Ok(pay_ho) = handle_browser_handoff(
+            mut st, sess.session_id, "tok-hr"
+            BrowserHandoffParams { reason: .Payment, message: .Some("Confirm payment step.") }
+        ) else { fail std.NotFound {} }
+        assert pay_ho.handoff.reason == .Payment
+        assert pay_ho.handoff.status == .WaitingForHuman
+        assert !pay_ho.handoff.human_confirmed
+        assert pay_ho.handoff.confirmed_at_ms.is_none()
+        assert pay_ho.handoff.handoff_id != login_ho.handoff.handoff_id
+        assert pay_ho.handoff.message == .Some("Confirm payment step.")
+
+        // Old confirmed login handoff_id can no longer resume.
+        assert handle_browser_handoff_resume(
+            mut st, sess.session_id, "tok-hr"
+            BrowserHandoffResumeParams { handoff_id: login_ho.handoff.handoff_id.clone() }
+        ).is_err()
+
+        // New payment handoff requires fresh confirmation before resume.
+        assert handle_browser_handoff_resume(
+            mut st, sess.session_id, "tok-hr"
+            BrowserHandoffResumeParams { handoff_id: pay_ho.handoff.handoff_id.clone() }
+        ).is_err()
+
+        let .Some(approval2) = HumanApproval.record(.LocalTty, "george", wall_ms()) else {
+            fail std.NotFound {}
+        }
+        let .Ok(confirmed_pay) = st.confirm_browser_handoff(
+            sess.session_id, pay_ho.handoff.handoff_id, approval2
+        ) else { fail std.NotFound {} }
+        assert confirmed_pay.reason == .Payment
+        assert confirmed_pay.human_confirmed
+
+        let .Ok(resumed_pay) = handle_browser_handoff_resume(
+            mut st, sess.session_id, "tok-hr"
+            BrowserHandoffResumeParams { handoff_id: pay_ho.handoff.handoff_id }
+        ) else { fail std.NotFound {} }
+        assert resumed_pay.handoff.status == .Resumed
+        assert resumed_pay.handoff.reason == .Payment
+    }
+}
+
+test "handle_inspect and handle_capture reuse resolved WindowMeta across front-window swap during handoff guard" {
+    let desk = make_multi_window_desk(61_002, 61_001)
+    // Window 1001 has pid 61_002 (unpaused bt2), Window 1002 has pid 61_001 (paused bt1).
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+        MultiWindowDeskBus.Memory(move desk)
+        MultiDeskWindows, MultiDeskAccessibility, MultiDeskCapture, MultiDeskDisplays, MultiDeskInput
+        DaemonBrowser
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let ma = dracua.core.CapabilityManifest {
+            label: "toctou-a"
+            mode: .Background
+            allow_apps: ["com.google.Chrome"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let .Ok(sa) = st.create_session(ma, "tok-t") else { fail std.NotFound {} }
+        let .Ok(bt1) = st.open_browser(sa.session_id, "tok-t", BrowserOpenConfig { base_temp_dir: "/tmp/toctou-1" }) else {
+            fail std.NotFound {}
+        }
+        let .Ok(bt2) = st.open_browser(sa.session_id, "tok-t", BrowserOpenConfig { base_temp_dir: "/tmp/toctou-2" }) else {
+            fail std.NotFound {}
+        }
+        assert bt1.pid == 61_001
+        assert bt2.pid == 61_002
+
+        // Pause bt1 (pid 61_001, window_id 1002); keep bt2 (pid 61_002, window_id 1001) unpaused and first.
+        assert handle_browser_handoff(
+            mut st, sa.session_id, "tok-t"
+            BrowserHandoffParams { target_id: .Some(bt1.target_id.clone()), reason: .Login }
+        ).is_ok()
+
+        let by_app = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.google.Chrome") }
+
+        // Arm one-shot swap so a second resolve_target call would silently pick paused window 1002 (pid 61_001)!
+        let d1 = MultiWindowDeskBus.load()
+        d1.list_windows_calls = 0
+        d1.swap_front_two_on_list = true
+        MultiWindowDeskBus.store(d1)
+
+        let .Ok(view) = handle_inspect(mut st, sa.session_id, "tok-t", by_app, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert view.window_id == 1001
+        assert MultiWindowDeskBus.load().list_windows_calls == 1
+
+        // Reset window order (unpaused 1001 first, paused 1002 second) and test handle_capture.
+        let d2 = make_multi_window_desk(61_002, 61_001)
+        d2.swap_front_two_on_list = true
+        MultiWindowDeskBus.store(d2)
+
+        let .Ok(_) = handle_capture(mut st, sa.session_id, "tok-t", by_app, 1280) else {
+            fail std.NotFound {}
+        }
+        let after_cap = MultiWindowDeskBus.load()
+        assert after_cap.last_captured_window_id == .Some(1001)
+        assert after_cap.list_windows_calls == 1
+    }
+}
+
+test "browser handoff blocks pre-handoff cross-session view and capture IDs and mixed view plus capture calls without spending tokens" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+        MultiWindowDeskBus.Memory(make_multi_window_desk(61_001, 61_002))
+        MultiDeskWindows, MultiDeskAccessibility, MultiDeskCapture, MultiDeskDisplays, MultiDeskInput
+        DaemonBrowser
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+
+        let ma = dracua.core.CapabilityManifest {
+            label: "owner-a"
+            mode: .Background
+            allow_apps: ["com.google.Chrome", "com.apple.TextEdit"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let mb = dracua.core.CapabilityManifest {
+            label: "peer-b"
+            mode: .Background
+            allow_apps: ["com.google.Chrome", "com.apple.TextEdit"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let .Ok(sa) = st.create_session(ma, "tok-a") else { fail std.NotFound {} }
+        let .Ok(sb) = st.create_session(mb, "tok-b") else { fail std.NotFound {} }
+
+        let .Ok(bt1) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig { base_temp_dir: "/tmp/mix-bt1" }) else {
+            fail std.NotFound {}
+        }
+        let .Ok(bt2) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig { base_temp_dir: "/tmp/mix-bt2" }) else {
+            fail std.NotFound {}
+        }
+        assert bt1.pid == 61_001
+        assert bt2.pid == 61_002
+
+        let bt1_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(bt1.pid) }
+        let bt2_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(bt2.pid) }
+
+        // Mint pre-handoff tokens for BOTH Session A (bt1 & bt2) and Session B (bt1) BEFORE Session A pauses bt1.
+        let .Ok(a_bt1_view) = handle_inspect(mut st, sa.session_id, "tok-a", bt1_sel, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        let .Ok(a_bt1_cap) = handle_capture(mut st, sa.session_id, "tok-a", bt1_sel, 1280) else {
+            fail std.NotFound {}
+        }
+        let .Ok(a_bt2_view) = handle_inspect(mut st, sa.session_id, "tok-a", bt2_sel, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        let .Ok(a_bt2_cap) = handle_capture(mut st, sa.session_id, "tok-a", bt2_sel, 1280) else {
+            fail std.NotFound {}
+        }
+        let .Ok(b_bt1_view) = handle_inspect(mut st, sb.session_id, "tok-b", bt1_sel, dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        let .Ok(b_bt1_cap) = handle_capture(mut st, sb.session_id, "tok-b", bt1_sel, 1280) else {
+            fail std.NotFound {}
+        }
+
+        // Session A starts a private payment handoff on bt1.
+        let .Ok(ho) = handle_browser_handoff(
+            mut st, sa.session_id, "tok-a"
+            BrowserHandoffParams {
+                target_id: .Some(bt1.target_id.clone())
+                reason: .Payment
+                message: .Some("Approve private card tx-778.")
+                url: .Some("https://pay.private.example/tx/778")
+            }
+        ) else { fail std.NotFound {} }
+
+        let disp_before = MultiWindowDeskBus.load().dispatches
+        let cdp_before = LiveBrowserTestBus.load().cdp_calls.len()
+
+        // 1. Cross-session pre-handoff view_id and capture_id from Session B MUST refuse UserInterference
+        //    through both handle_act and handle_act_live with zero leak and unspent tokens.
+        let b_view_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep { op: .Click, element_id: .Some(702) }]
+            view_id: .Some(b_bt1_view.view_id.clone())
+        }
+        let b_cap_call = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .Click, x: .Some(80.0), y: .Some(80.0), coord_space: .Some(.CapturePixels)
+            }]
+            capture_id: .Some(b_bt1_cap.capture_id.clone())
+        }
+        for res in [
+            handle_act(mut st, sb.session_id, "tok-b", b_view_call).err()
+            handle_act_live(mut st, sb.session_id, "tok-b", b_view_call).err()
+            handle_act(mut st, sb.session_id, "tok-b", b_cap_call).err()
+            handle_act_live(mut st, sb.session_id, "tok-b", b_cap_call).err()
+        ] {
+            let .Some(env) = res else { fail std.NotFound {} }
+            assert env.code == .UserInterference
+            let enc = std.json.encode(env)
+            assert !enc.contains(ho.handoff.handoff_id)
+            assert !enc.contains("owner-a")
+            assert !enc.contains("tx-778")
+            assert !enc.contains("pay.private.example")
+        }
+        assert st.tokens.peek_view(b_bt1_view.view_id, sb.session_id, wall_ms()).is_ok()
+        assert st.tokens.peek_capture(b_bt1_cap.capture_id, sb.session_id, wall_ms()).is_ok()
+
+        // 2. Mixed view_id + capture_id calls (unpaused view + paused capture AND paused view + unpaused capture)
+        //    MUST refuse UserInterference through both handle_act and handle_act_live without spending either token.
+        let unpaused_view_paused_cap = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .Click, x: .Some(50.0), y: .Some(50.0), coord_space: .Some(.CapturePixels)
+            }]
+            view_id: .Some(a_bt2_view.view_id.clone())
+            capture_id: .Some(a_bt1_cap.capture_id.clone())
+        }
+        let paused_view_unpaused_cap = dracua.core.ActionCall {
+            steps: [dracua.core.ActionStep {
+                op: .Click, x: .Some(50.0), y: .Some(50.0), coord_space: .Some(.CapturePixels)
+            }]
+            view_id: .Some(a_bt1_view.view_id.clone())
+            capture_id: .Some(a_bt2_cap.capture_id.clone())
+        }
+        for res in [
+            handle_act(mut st, sa.session_id, "tok-a", unpaused_view_paused_cap).err()
+            handle_act_live(mut st, sa.session_id, "tok-a", unpaused_view_paused_cap).err()
+            handle_act(mut st, sa.session_id, "tok-a", paused_view_unpaused_cap).err()
+            handle_act_live(mut st, sa.session_id, "tok-a", paused_view_unpaused_cap).err()
+        ] {
+            let .Some(env) = res else { fail std.NotFound {} }
+            assert env.code == .UserInterference
+            assert env.hint.reason.contains(ho.handoff.handoff_id)
+        }
+
+        assert MultiWindowDeskBus.load().dispatches == disp_before
+        assert LiveBrowserTestBus.load().cdp_calls.len() == cdp_before
+        assert st.tokens.peek_view(a_bt1_view.view_id, sa.session_id, wall_ms()).is_ok()
+        assert st.tokens.peek_capture(a_bt1_cap.capture_id, sa.session_id, wall_ms()).is_ok()
+        assert st.tokens.peek_view(a_bt2_view.view_id, sa.session_id, wall_ms()).is_ok()
+        assert st.tokens.peek_capture(a_bt2_cap.capture_id, sa.session_id, wall_ms()).is_ok()
     }
 }

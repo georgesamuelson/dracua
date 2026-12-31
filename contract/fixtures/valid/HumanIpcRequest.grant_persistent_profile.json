@@ -1,0 +1,17 @@
+{
+  "id": 3,
+  "human_token": "example-local-human-cap-placeholder-32ch",
+  "method": "human_grant_persistent_profile",
+  "params": {
+    "session_label": "demo",
+    "profile_name": "work",
+    "allowed_domains": [
+      "example.com",
+      "*.app.example.com"
+    ],
+    "allow_visible": true,
+    "ttl_ms": 1800000,
+    "source": "local_tty",
+    "approved_by": "local_operator"
+  }
+}

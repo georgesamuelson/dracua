@@ -953,15 +953,17 @@ pub fn handle_inspect(
         return .Err(refused(.UnknownSession, .Policy, "", session_id))
     }
     let label = s.context.session_label.clone()
+    let w = match dracua.core.resolve_target(s.context.manifest, target) {
+        .Ok(found) => found,
+        .Err(code) => { return .Err(refused(code, read_stage(code), label, session_id)) }
+    }
     if st.live_browser_handoffs() > 0 {
-        if dracua.core.resolve_target(s.context.manifest, target) is .Ok(w) {
-            if paused_handoff_refusal_for_pid(st, session_id, label, w.pid) is .Some(env) {
-                return .Err(env)
-            }
+        if paused_handoff_refusal_for_pid(st, session_id, label, w.pid) is .Some(env) {
+            return .Err(env)
         }
     }
     provide { HostTicker } {
-        match dracua.core.take_snapshot(mut st.tokens, s.context, target, options) {
+        match dracua.core.take_snapshot_for_window(mut st.tokens, s.context, w, options) {
             .Ok(view) => .Ok(view.clone()),
             .Err(code) => .Err(refused(code, read_stage(code), label, session_id)),
         }
@@ -984,15 +986,17 @@ pub fn handle_capture(
         return .Err(refused(.UnknownSession, .Policy, "", session_id))
     }
     let label = s.context.session_label.clone()
+    let w = match dracua.core.resolve_target(s.context.manifest, target) {
+        .Ok(found) => found,
+        .Err(code) => { return .Err(refused(code, read_stage(code), label, session_id)) }
+    }
     if st.live_browser_handoffs() > 0 {
-        if dracua.core.resolve_target(s.context.manifest, target) is .Ok(w) {
-            if paused_handoff_refusal_for_pid(st, session_id, label, w.pid) is .Some(env) {
-                return .Err(env)
-            }
+        if paused_handoff_refusal_for_pid(st, session_id, label, w.pid) is .Some(env) {
+            return .Err(env)
         }
     }
     provide { HostTicker } {
-        match dracua.core.take_window_capture(mut st.tokens, s.context, target, max_image_edge) {
+        match dracua.core.take_window_capture_for_window(mut st.tokens, s.context, w, max_image_edge) {
             .Ok(image) => .Ok(image.clone()),
             .Err(code) => .Err(refused(code, read_stage(code), label, session_id)),
         }

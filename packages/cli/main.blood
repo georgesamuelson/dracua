@@ -61,14 +61,14 @@ priv const USAGE: str = """
               Do one step, such as {"op":"ax_press","element_token":"..."}, and
               report what a fresh read shows. --secret-stdin reads the text to
               type from standard input, so it never appears in the arguments.
-      handoffs --human-socket <path> --human-token-stdin [--json]
+      handoffs [--human-socket <path>] [--socket <path>] --human-token-stdin [--json]
               List active blocking browser handoffs over the human control socket.
-      confirm-handoff --session <label> --handoff-id <id> --human-socket <path>
-              --human-token-stdin [--approved-by <name>] [--json]
+      confirm-handoff --session <label> --handoff-id <id> [--human-socket <path>]
+              [--socket <path>] --human-token-stdin [--approved-by <name>] [--json]
               Confirm a waiting browser handoff so the session may resume.
       approve-profile --session <label> --profile <name> --allow-domain <domain>
-              [--allow-visible] [--ttl-ms <ms>] --human-socket <path>
-              --human-token-stdin [--approved-by <name>] [--json]
+              [--allow-visible] [--ttl-ms <ms>] [--human-socket <path>]
+              [--socket <path>] --human-token-stdin [--approved-by <name>] [--json]
               Approve a persistent Chrome profile grant for one active session.
       version Print the version, the protocol, and the macOS ABI. Also --version.
       help    Print this text. Also --help.
@@ -506,14 +506,24 @@ priv fn daemon_cmd(
     }
 }
 
+/// Resolves the human control Unix socket path: explicit `--human-socket`, or derived from
+/// `--socket` / `DRACUA_SOCKET` / default socket filename via `dracua.daemon.human_socket_path_for`.
+priv fn resolve_human_socket(o: Options) -> Result<str, str> needs { std.sys.Env } {
+    if o.human_socket is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { return .Err("--human-socket must not be empty") }
+        return .Ok(trimmed)
+    }
+    .Ok(dracua.daemon.human_socket_path_for(resolve_socket(o).path))
+}
+
 priv fn handoffs_cmd(
     o: Options
-) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(raw_hpath) = o.human_socket else {
-        return command_error("handoffs", "--human-socket is required")
+) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    let hpath = match resolve_human_socket(o) {
+        .Ok(p) => p,
+        .Err(what) => { return command_error("handoffs", what) }
     }
-    let hpath = raw_hpath.trim()
-    if hpath.is_empty() { return command_error("handoffs", "--human-socket must not be empty") }
     if !o.human_token_stdin {
         return command_error("handoffs", "--human-token-stdin is required")
     }
@@ -552,11 +562,10 @@ priv fn confirm_handoff_cmd(
     let .Some(handoff_id) = o.handoff_id else {
         return command_error("confirm-handoff", "--handoff-id is required")
     }
-    let .Some(raw_hpath) = o.human_socket else {
-        return command_error("confirm-handoff", "--human-socket is required")
+    let hpath = match resolve_human_socket(o) {
+        .Ok(p) => p,
+        .Err(what) => { return command_error("confirm-handoff", what) }
     }
-    let hpath = raw_hpath.trim()
-    if hpath.is_empty() { return command_error("confirm-handoff", "--human-socket must not be empty") }
     if !o.human_token_stdin {
         return command_error("confirm-handoff", "--human-token-stdin is required")
     }
@@ -609,11 +618,10 @@ priv fn approve_profile_cmd(
     if o.allow_domains.is_empty() {
         return command_error("approve-profile", "at least one --allow-domain <domain> is required")
     }
-    let .Some(raw_hpath) = o.human_socket else {
-        return command_error("approve-profile", "--human-socket is required")
+    let hpath = match resolve_human_socket(o) {
+        .Ok(p) => p,
+        .Err(what) => { return command_error("approve-profile", what) }
     }
-    let hpath = raw_hpath.trim()
-    if hpath.is_empty() { return command_error("approve-profile", "--human-socket must not be empty") }
     if !o.human_token_stdin {
         return command_error("approve-profile", "--human-token-stdin is required")
     }
@@ -1036,13 +1044,13 @@ priv fn run_with_mode(
     } else if verb == "act" {
         ["--session", BODY, "--secret-stdin", "--token", "--socket", "--json"]
     } else if verb == "handoffs" {
-        ["--human-socket", "--human-token-stdin", "--json"]
+        ["--human-socket", "--socket", "--human-token-stdin", "--json"]
     } else if verb == "confirm-handoff" {
-        ["--session", "--handoff-id", "--human-socket", "--human-token-stdin", "--approved-by", "--json"]
+        ["--session", "--handoff-id", "--human-socket", "--socket", "--human-token-stdin", "--approved-by", "--json"]
     } else if verb == "approve-profile" {
         [
             "--session", "--profile", "--allow-domain", "--allow-visible", "--ttl-ms"
-            "--human-socket", "--human-token-stdin", "--approved-by", "--json"
+            "--human-socket", "--socket", "--human-token-stdin", "--approved-by", "--json"
         ]
     } else {
         [] // version and help

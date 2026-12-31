@@ -49,6 +49,28 @@ public struct DaemonClient: Sendable {
         return "/tmp/dracua.sock"
     }
 
+    /// Derives the sibling human-control Unix socket path from the main daemon socket filename
+    /// (synced with `dracua.daemon.human_socket_path_for`) so two daemons in the same directory
+    /// never collide on one fixed `dracua-human.sock` name.
+    public static func defaultHumanSocketPath(for socketPath: String) -> String {
+        let trimmed = socketPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "dracua-human.sock" }
+        let ns = trimmed as NSString
+        let dir = ns.deletingLastPathComponent
+        let base = ns.lastPathComponent
+        let humanBase: String
+        if base.isEmpty || base == "/" {
+            humanBase = "dracua-human.sock"
+        } else if base.hasSuffix(".sock"), base.count > 5 {
+            humanBase = String(base.dropLast(5)) + "-human.sock"
+        } else {
+            humanBase = base + "-human.sock"
+        }
+        if dir.isEmpty { return humanBase }
+        if dir == "/" { return "/" + humanBase }
+        return dir + "/" + humanBase
+    }
+
     /// The command line inside the app bundle. It is not in `Contents/MacOS`, where a disk that ignores case
     /// could confuse it with the app. There is no search of `PATH`.
     public static func bundledHelper() -> URL? {

@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "enum",
+    "path": "/method",
+    "reason": "shutdown is not a valid human control RPC method"
+  },
+  "data": {
+    "id": 1,
+    "human_token": "example-local-human-cap-placeholder-32ch",
+    "method": "shutdown"
+  }
+}

@@ -5,11 +5,16 @@ import Testing
 
 private actor FakeHumanControl: HumanControlChannel {
     var handoffs: [HumanHandoffEntry]
+    var nextExpiresAtMs: UInt64
     private(set) var confirmCalls: [(sessionId: String, handoffId: String, approvedBy: String)] = []
     private(set) var grantCalls: [(sessionId: String, profileName: String, domains: [String], allowVisible: Bool)] = []
 
-    init(handoffs: [HumanHandoffEntry] = []) {
+    init(
+        handoffs: [HumanHandoffEntry] = [],
+        nextExpiresAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000) + BrowserApprovalController.defaultProfileGrantTtlMs
+    ) {
         self.handoffs = handoffs
+        self.nextExpiresAtMs = nextExpiresAtMs
     }
 
     func listHandoffs() async throws -> [HumanHandoffEntry] { handoffs }
@@ -47,12 +52,12 @@ private actor FakeHumanControl: HumanControlChannel {
     ) async throws -> ProfileGrantReceipt {
         grantCalls.append((sessionId, profileName, allowedDomains, allowVisible))
         return ProfileGrantReceipt(
-            grantId: "pg1.\(sessionId).1",
+            grantId: "pg1.\(sessionId).\(grantCalls.count)",
             sessionId: sessionId,
             profileName: profileName,
             allowedDomains: allowedDomains,
             allowVisible: allowVisible,
-            expiresAtMs: 900_000
+            expiresAtMs: nextExpiresAtMs
         )
     }
 }
@@ -239,7 +244,7 @@ private actor FakeHumanControl: HumanControlChannel {
             defer: false
         )
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 160))
-        let approveButton = NSButton(title: "Approve once", target: nil, action: nil)
+        let approveButton = NSButton(title: BrowserApprovalController.approveProfileButtonTitle, target: nil, action: nil)
         approveButton.frame = NSRect(x: 20, y: 20, width: 120, height: 32)
         let closeButton = NSButton(title: "Close", target: nil, action: nil)
         closeButton.frame = NSRect(x: 160, y: 20, width: 100, height: 32)
@@ -399,6 +404,159 @@ private actor FakeHumanControl: HumanControlChannel {
         #expect(ClickOrigin.evaluate(event: insideConfirm, in: window, button: nil, nowUptime: now).isHuman)
         #expect(!ClickOrigin.evaluate(event: insideLimits, in: window, button: nil, nowUptime: now).isHuman)
         #expect(!ClickOrigin.evaluate(event: keyEvent, in: window, button: nil, nowUptime: now).isHuman)
+    }
+
+    @Test func handoffConfirmationErrorSurvivesRefreshTickUntilClearedOrConfirmed() async throws {
+        let entry = HumanHandoffEntry(
+            sessionLabel: "demo",
+            handoff: BrowserHandoff(
+                handoffId: "ho1.s-1.1",
+                sessionId: "s-1",
+                targetId: "cdp_1",
+                reason: "login",
+                message: "Sign in",
+                url: "https://example.com/login",
+                status: "waiting_for_human"
+            )
+        )
+        let fakeChannel = FakeHumanControl(handoffs: [entry])
+        let syntheticClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 4242, ageSeconds: 0.1, inApprovalPanel: true)
+        let humanClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 0.1, inApprovalPanel: true)
+
+        let controller = BrowserApprovalController()
+        await controller.refreshHandoffs(using: fakeChannel)
+        let okSynthetic = await controller.confirmHandoff(entry, using: fakeChannel, origin: syntheticClick, approvedBy: "george")
+        #expect(!okSynthetic)
+        #expect(controller.lastError == "Handoff confirmation requires a direct click.")
+
+        // Simulate the 2-second refresh tick returning the same waiting handoff list.
+        await controller.refreshHandoffs(using: fakeChannel)
+        #expect(controller.lastError == "Handoff confirmation requires a direct click.")
+
+        // Popover still displays the preserved confirmation error alongside a Dismiss action.
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path, answer: answerLikeTheDaemon)
+            defer { daemon.stop() }
+            let status = StatusItemController(
+                client: client(path),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer },
+                humanControl: fakeChannel
+            )
+            await status.monitor.refresh()
+            await status.refreshBrowserHandoffs()
+            let rejected = await status.browserApprovals.confirmHandoff(
+                entry, using: fakeChannel, origin: syntheticClick, approvedBy: "george"
+            )
+            #expect(!rejected)
+            await status.refreshBrowserHandoffs()
+            #expect(status.browserApprovals.lastError == "Handoff confirmation requires a direct click.")
+            let popoverViews = collectViews(in: status.makePopoverContentView())
+            let labels = popoverViews.compactMap { ($0 as? NSTextField)?.stringValue }
+            let buttons = popoverViews.compactMap { ($0 as? NSButton)?.title }
+            #expect(labels.contains("Handoff confirmation requires a direct click."))
+            #expect(buttons.contains("Dismiss"))
+            status.browserApprovals.clearError()
+            #expect(status.browserApprovals.lastError == nil)
+        }
+
+        // Genuine confirmation clears the preserved error.
+        let okHuman = await controller.confirmHandoff(entry, using: fakeChannel, origin: humanClick, approvedBy: "george")
+        #expect(okHuman)
+        #expect(controller.lastError == nil)
+    }
+
+    @Test func profileApprovalGuardsDuplicateGrantsAndShowsExpiryWording() async throws {
+        final class TestClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: UInt64
+            init(_ start: UInt64) { value = start }
+            func now() -> UInt64 { lock.withLock { value } }
+            func set(_ next: UInt64) { lock.withLock { value = next } }
+        }
+        let clock = TestClock(100_000)
+        let fakeChannel = FakeHumanControl(nextExpiresAtMs: 100_000 + BrowserApprovalController.defaultProfileGrantTtlMs)
+        let humanClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 0.1, inApprovalPanel: true)
+        let controller = BrowserApprovalController(wallClock: { clock.now() })
+
+        // Panel button title explicitly names the expiry window instead of "Approve once".
+        #expect(BrowserApprovalController.approveProfileButtonTitle == "Approve for 30 min")
+        #expect(BrowserApprovalController.approveProfileButtonTitle != "Approve once")
+        let sampleSession = SessionSummary(
+            sessionLabel: "demo",
+            sessionId: "s-1",
+            mode: "background",
+            state: "active",
+            backgroundOnly: true,
+            createdAtMs: 100,
+            lastActivityMs: 100
+        )
+        let panelView = controller.makeProfileApprovalContentView(for: sampleSession, using: { fakeChannel })
+        let panelButtons = collectViews(in: panelView).compactMap { $0 as? NSButton }
+        #expect(panelButtons.contains { $0.title == "Approve for 30 min" })
+        #expect(!panelButtons.contains { $0.title == "Approve once" })
+
+        let first = await controller.approvePersistentProfile(
+            sessionId: "s-1",
+            profileName: "work",
+            domainsText: "example.com",
+            allowVisible: false,
+            using: fakeChannel,
+            origin: humanClick,
+            approvedBy: "george"
+        )
+        #expect(first != nil)
+
+        // Second identical click while grant is active must not mint a duplicate grant.
+        let duplicate = await controller.approvePersistentProfile(
+            sessionId: "s-1",
+            profileName: "work",
+            domainsText: "EXAMPLE.COM",
+            allowVisible: false,
+            using: fakeChannel,
+            origin: humanClick,
+            approvedBy: "george"
+        )
+        #expect(duplicate == nil)
+        #expect(controller.lastError?.contains("already has an active grant") == true)
+        #expect(await fakeChannel.grantCalls.count == 1)
+
+        // A different profile name is still allowed immediately.
+        let other = await controller.approvePersistentProfile(
+            sessionId: "s-1",
+            profileName: "personal",
+            domainsText: "example.com",
+            allowVisible: false,
+            using: fakeChannel,
+            origin: humanClick,
+            approvedBy: "george"
+        )
+        #expect(other != nil)
+        #expect(await fakeChannel.grantCalls.count == 2)
+
+        // Once the grant expires, renewing the original profile succeeds.
+        clock.set(100_000 + BrowserApprovalController.defaultProfileGrantTtlMs + 1)
+        let renewed = await controller.approvePersistentProfile(
+            sessionId: "s-1",
+            profileName: "work",
+            domainsText: "example.com",
+            allowVisible: false,
+            using: fakeChannel,
+            origin: humanClick,
+            approvedBy: "george"
+        )
+        #expect(renewed != nil)
+        #expect(await fakeChannel.grantCalls.count == 3)
+    }
+
+    @Test func defaultHumanSocketPathDerivesPerSocketFilenameWithoutDirectoryCollision() {
+        #expect(DaemonClient.defaultHumanSocketPath(for: "/tmp/dracua.sock") == "/tmp/dracua-human.sock")
+        #expect(DaemonClient.defaultHumanSocketPath(for: "/tmp/work-a.sock") == "/tmp/work-a-human.sock")
+        #expect(DaemonClient.defaultHumanSocketPath(for: "/tmp/work-b.sock") == "/tmp/work-b-human.sock")
+        #expect(DaemonClient.defaultHumanSocketPath(for: "/tmp/work-a.sock") != DaemonClient.defaultHumanSocketPath(for: "/tmp/work-b.sock"))
+        #expect(DaemonClient.defaultHumanSocketPath(for: "/tmp/custom") == "/tmp/custom-human.sock")
+        #expect(DaemonClient.defaultHumanSocketPath(for: "/tmp/.sock") == "/tmp/.sock-human.sock")
+        #expect(DaemonClient.defaultHumanSocketPath(for: "dracua.sock") == "dracua-human.sock")
+        #expect(DaemonClient.defaultHumanSocketPath(for: "/dracua.sock") == "/dracua-human.sock")
     }
 
     private func collectViews(in root: NSView) -> [NSView] {

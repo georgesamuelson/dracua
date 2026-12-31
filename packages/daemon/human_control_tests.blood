@@ -515,3 +515,229 @@ test "serve_unix_socket_with_human_control isolates normal and human channels an
         std.sys.Fs.remove_tree(base)?
     }
 }
+
+priv fn wait_for_human_ready(
+    path: str,
+    token: str,
+    timeout_ms: u64
+) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Clock } {
+    let deadline = mono_ms().saturating_add(timeout_ms)
+    while mono_ms() < deadline {
+        if human_ipc_call(
+            path, HumanIpcRequest { id: 0, human_token: token.clone(), method: "human_list_handoffs" }
+        ) is .Ok(r) {
+            if r.ok { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn wait_until_agent_pool_full(
+    main_sock: str,
+    timeout_ms: u64
+) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Clock } {
+    let deadline = mono_ms().saturating_add(timeout_ms)
+    while mono_ms() < deadline {
+        if ipc_call(main_sock, IpcRequest { id: 99, method: "ping" }).is_err() {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn wait_until_human_pool_full(
+    human_sock: str,
+    token: str,
+    timeout_ms: u64
+) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Clock } {
+    let deadline = mono_ms().saturating_add(timeout_ms)
+    while mono_ms() < deadline {
+        if human_ipc_call(
+            human_sock, HumanIpcRequest { id: 98, human_token: token.clone(), method: "human_list_handoffs" }
+        ).is_err() {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn wait_until_shutdown(
+    main_sock: str,
+    timeout_ms: u64
+) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Clock } {
+    let deadline = mono_ms().saturating_add(timeout_ms)
+    while mono_ms() < deadline {
+        if ipc_call(main_sock, IpcRequest { id: 2, method: "shutdown" }) is .Ok(r) {
+            if r.ok { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "busy agents saturating max_connections cannot starve the dedicated human control socket quota" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-hc-quota")
+        let base = "/tmp/dracua-hc-quota-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let main_sock = "$base/work-a.sock"
+        let human_sock = human_socket_path_for(main_sock)
+        let expected_hash = std.crypto.sha256(test_human_cap_value())
+
+        let ready_main = false
+        let ready_human = false
+        let third_agent_rejected = false
+        let human_served_under_load = false
+        let srv_ok = false
+
+        scope {
+            let server = fork {
+                let st = hc_store()
+                let cfg = IpcServerConfig {
+                    read_timeout_ms: 5_000
+                    write_timeout_ms: 5_000
+                    max_connections: 2
+                }
+                try {
+                    serve_unix_socket_with_human_control(
+                        mut st,
+                        main_sock.clone(),
+                        cfg,
+                        .Some(HumanControlConfig {
+                            socket_path: human_sock.clone()
+                            token_hash: expected_hash
+                        })
+                    )?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+
+            ready_main = wait_for_daemon_ready(main_sock, 2_000)
+            ready_human = wait_for_human_ready(human_sock, test_human_cap_value(), 2_000)
+
+            if ready_main && ready_human {
+                // Saturate the 2-connection agent pool with two idle agent connections.
+                let idle1 = try std.sys.Unix.connect(main_sock)
+                let idle2 = try std.sys.Unix.connect(main_sock)
+                assert idle1.is_ok() && idle2.is_ok()
+                third_agent_rejected = wait_until_agent_pool_full(main_sock, 1_000)
+
+                // While the agent pool is completely full, human control requests MUST still succeed.
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest {
+                        id: 1, human_token: test_human_cap_value(), method: "human_list_handoffs"
+                    }
+                ) is .Ok(r) {
+                    human_served_under_load = r.ok && r.result == "[]"
+                }
+
+                if move idle1 is .Ok(fd1) { let _ = close_quiet(move fd1) }
+                if move idle2 is .Ok(fd2) { let _ = close_quiet(move fd2) }
+                let _ = wait_until_shutdown(main_sock, 2_000)
+            }
+            srv_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready_main && ready_human
+        assert third_agent_rejected
+        assert human_served_under_load
+        assert srv_ok
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "human_socket_path_for derives distinct per-socket filenames in the same directory" {
+    assert human_socket_path_for("/tmp/dracua.sock") == "/tmp/dracua-human.sock"
+    assert human_socket_path_for("/tmp/work-a.sock") == "/tmp/work-a-human.sock"
+    assert human_socket_path_for("/tmp/work-b.sock") == "/tmp/work-b-human.sock"
+    assert human_socket_path_for("/tmp/work-a.sock") != human_socket_path_for("/tmp/work-b.sock")
+    assert human_socket_path_for("/tmp/custom") == "/tmp/custom-human.sock"
+    assert human_socket_path_for("/tmp/.sock") == "/tmp/.sock-human.sock"
+    assert human_socket_path_for("dracua.sock") == "dracua-human.sock"
+    assert human_socket_path_for("/dracua.sock") == "/dracua-human.sock"
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("DRACUA_SOCKET", "/var/tmp/session-alpha.sock")
+        assert default_human_socket_path() == "/var/tmp/session-alpha-human.sock"
+    }
+}
+
+test "human control connection quota enforces its own cap without starving agent connections" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-hc-hcap")
+        let base = "/tmp/dracua-hc-hcap-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let main_sock = "$base/work-b.sock"
+        let human_sock = human_socket_path_for(main_sock)
+        let expected_hash = std.crypto.sha256(test_human_cap_value())
+
+        let ready_main = false
+        let ready_human = false
+        let extra_human_rejected = false
+        let agent_ping_ok = false
+        let srv_ok = false
+
+        scope {
+            let server = fork {
+                let st = hc_store()
+                let cfg = IpcServerConfig {
+                    read_timeout_ms: 5_000
+                    write_timeout_ms: 5_000
+                    max_connections: 2
+                    max_human_connections: 1
+                }
+                try {
+                    serve_unix_socket_with_human_control(
+                        mut st,
+                        main_sock.clone(),
+                        cfg,
+                        .Some(HumanControlConfig {
+                            socket_path: human_sock.clone()
+                            token_hash: expected_hash
+                        })
+                    )?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+
+            ready_main = wait_for_daemon_ready(main_sock, 2_000)
+            ready_human = wait_for_human_ready(human_sock, test_human_cap_value(), 2_000)
+
+            if ready_main && ready_human {
+                // Saturate the 1-connection human quota with one idle human connection.
+                let hidle = try std.sys.Unix.connect(human_sock)
+                assert hidle.is_ok()
+                extra_human_rejected = wait_until_human_pool_full(human_sock, test_human_cap_value(), 1_000)
+                // Even while the human quota is full, the agent pool still serves pings cleanly.
+                if ipc_call(main_sock, IpcRequest { id: 11, method: "ping" }) is .Ok(pr) {
+                    agent_ping_ok = pr.ok
+                }
+                if move hidle is .Ok(hfd) { let _ = close_quiet(move hfd) }
+                let _ = wait_until_shutdown(main_sock, 2_000)
+            }
+            srv_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready_main && ready_human
+        assert extra_human_rejected
+        assert agent_ping_ok
+        assert srv_ok
+        std.sys.Fs.remove_tree(base)?
+    }
+}

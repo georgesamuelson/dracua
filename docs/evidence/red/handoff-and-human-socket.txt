@@ -1,0 +1,62 @@
+Red-first failing test evidence captured before applying fixes for #112, #113, #114, #129, #130, and #131.
+Date: 2026-12-31
+Base commit: db71387ad0c9955d88da949da350ff98739b986f
+Branch: antigravity/p4-handoff-human-socket
+
+=== RED #112 (Blood: second browser handoff with different reason replaces active/confirmed handoff) ===
+$ blood test -k "browser handoff with a different reason replaces an active or confirmed handoff"
+query-v2 test scope=workspace
+dracua.daemon.browser handoff with a different reason replaces an active or confirmed handoff and resets confirmation (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.browser handoff with a different reason replaces an active or confirmed handoff and resets confirmation (packages/daemon/browser_live_tests.blood:1562)
+
+  rerun: blood test 'dracua.daemon.browser handoff with a different reason replaces an active or confirmed handoff and resets confirmation' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+=== RED #113 (Blood: handle_inspect and handle_capture reuse resolved WindowMeta across front-window swap) ===
+$ blood test -k "handle_inspect and handle_capture reuse resolved WindowMeta"
+query-v2 test scope=workspace
+dracua.daemon.handle_inspect and handle_capture reuse resolved WindowMeta across front-window swap during handoff guard (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.handle_inspect and handle_capture reuse resolved WindowMeta across front-window swap during handoff guard (packages/daemon/browser_live_tests.blood:1647)
+1002 != 1001
+
+  rerun: blood test 'dracua.daemon.handle_inspect and handle_capture reuse resolved WindowMeta across front-window swap during handoff guard' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+=== RED #114 (Blood: Rung 3 browser handoff refusal separated from headless_vm guest_hid pause) ===
+$ blood test -k "Rung 3 browser handoff refusal does not pause headless_vm guest_hid"
+query-v2 test scope=workspace
+dracua.core.Rung 3 browser handoff refusal does not pause headless_vm guest_hid while real human takeover still pauses (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.Rung 3 browser handoff refusal does not pause headless_vm guest_hid while real human takeover still pauses (packages/core/substrates_tests.blood:629)
+
+  rerun: blood test 'dracua.core.Rung 3 browser handoff refusal does not pause headless_vm guest_hid while real human takeover still pauses' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+=== RED #129 (Swift: profile approval duplicate-grant guard and handoff error preservation across refresh) ===
+$ swift test --package-path apps/Dracua -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing --filter "handoffConfirmationErrorSurvivesRefreshTickUntilClearedOrConfirmed|profileApprovalGuardsDuplicateGrantsAndShowsExpiryWording"
+✘ Test profileApprovalGuardsDuplicateGrantsAndShowsExpiryWording() recorded an issue at HumanControlTests.swift:463:9: Expectation failed: duplicate == nil
+↳ duplicate == nil → false
+↳   duplicate → ProfileGrantReceipt(grantId: "pg1.s-1.1", sessionId: "s-1", profileName: "work", allowedDomains: ["example.com"], allowVisible: false, expiresAtMs: 900000)
+✘ Test handoffConfirmationErrorSurvivesRefreshTickUntilClearedOrConfirmed() recorded an issue at HumanControlTests.swift:429:9: Expectation failed: controller.lastError == "Handoff confirmation requires a direct click."
+↳ controller.lastError == "Handoff confirmation requires a direct click." → false
+↳   controller.lastError → nil
+✘ Test profileApprovalGuardsDuplicateGrantsAndShowsExpiryWording() failed after 0.005 seconds with 2 issues.
+✘ Test handoffConfirmationErrorSurvivesRefreshTickUntilClearedOrConfirmed() failed after 0.005 seconds with 1 issue.
+✘ Test run with 2 tests in 1 suite failed after 0.005 seconds with 3 issues.
+
+=== RED #130 (Blood: MCP explicit human_* refusal checks) ===
+$ blood test -k "MCP explicitly refuses all human_"
+query-v2 test scope=workspace
+dracua.mcp.MCP explicitly refuses all human_* actions, methods, and backend calls with policy refusal envelopes (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.MCP explicitly refuses all human_* actions, methods, and backend calls with policy refusal envelopes (packages/mcp/server_tests.blood:1649)
+
+  rerun: blood test 'dracua.mcp.MCP explicitly refuses all human_* actions, methods, and backend calls with policy refusal envelopes' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+=== RED #131 (Blood: busy agents saturating max_connections starve human control socket) ===
+$ BLOOD_NO_VERDICT_CACHE=1 blood test dracua.daemon -k "busy agents saturating max_connections cannot starve"
+query-v2 test scope=reaching
+dracua.daemon.busy agents saturating max_connections cannot starve the dedicated human control socket quota (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.busy agents saturating max_connections cannot starve the dedicated human control socket quota (packages/daemon/human_control_tests.blood:601)
+
+  rerun: blood test 'dracua.daemon.busy agents saturating max_connections cannot starve the dedicated human control socket quota' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

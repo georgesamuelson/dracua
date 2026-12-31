@@ -227,6 +227,9 @@ priv struct StepRun {
     /// The last good read, which becomes the caller's next view.
     after: Option<TreeRead> = .None
     warnings: Vec<str> = []
+    /// True when this step was refused by a Rung 3 browser handoff pause gate (without host or
+    /// guest HID takeover), keeping browser handoff refusals separate from `headless_vm` `guest_hid` pauses.
+    browser_handoff_refusal: bool = false
 }
 
 priv fn refuse(code: RefusalCode, stage: FailureStage, rung: Rung, surface: SurfaceKind, label: str) -> StepRun {
@@ -237,6 +240,13 @@ priv fn refuse(code: RefusalCode, stage: FailureStage, rung: Rung, surface: Surf
         code: .Some(code)
         stage: .Some(stage)
         hint: .Some(refusal_hint(code, label))
+    }
+}
+
+priv fn refuse_browser_handoff(surface: SurfaceKind, label: str) -> StepRun {
+    StepRun {
+        browser_handoff_refusal: true
+        ..refuse(.UserInterference, .Dispatch, .BrowserCdp, surface, label)
     }
 }
 
@@ -478,13 +488,31 @@ priv fn pause_if_interference_code(mut ctx: SessionContext, code: Option<Refusal
 }
 
 /// Choke-point for every `StepRun` exit (`run_step`, `run_wait_step`, and script guards).
+/// Browser handoff refusals on Rung 3 CDP stay separate from `headless_vm` `guest_hid` takeover pausing.
 priv fn finalize_step_run(mut ctx: SessionContext, run: StepRun) -> StepRun {
-    pause_if_interference_code(mut ctx, run.code)
+    if !run.browser_handoff_refusal {
+        pause_if_interference_code(mut ctx, run.code)
+    }
     run.clone()
+}
+
+/// True when `resp` is a Rung 3 browser handoff pause refusal (not a host or guest HID takeover).
+priv fn is_browser_handoff_refusal_response(resp: ActionResponse) -> bool {
+    let had_hid_interference = match resp.delivery_receipt {
+        .Some(r) => r.user_interference == .Some(true),
+        .None => false,
+    }
+    resp.rung_used == .BrowserCdp
+        && resp.refusal_code == .Some(.UserInterference)
+        && resp.failure_stage == .Some(.Dispatch)
+        && !had_hid_interference
 }
 
 /// Choke-point for every `ActionResponse` exit (`execute_batch` and `execute_script`).
 priv fn apply_interference_pause(mut ctx: SessionContext, resp: ActionResponse) -> ActionResponse {
+    if is_browser_handoff_refusal_response(resp) {
+        return resp.clone()
+    }
     pause_if_interference_code(mut ctx, resp.refusal_code)
     for sr in resp.step_results {
         pause_if_interference_code(mut ctx, sr.refusal_code)
@@ -647,7 +675,12 @@ priv fn run_step_inner(
     if rung == .BrowserCdp {
         let page = match Browser.read_page(window_id, bound.budget) {
             .Ok(t) => ctx.redact_tree(t),
-            .Err(code) => { return refuse(code, .Dispatch, rung, surface, label) }
+            .Err(code) => {
+                if code == .UserInterference {
+                    return refuse_browser_handoff(surface, label)
+                }
+                return refuse(code, .Dispatch, rung, surface, label)
+            }
         }
         let live_after_page = Windows.find(window_id)
         if watch_window(bound.window, bound.display_generation, live_after_page, Displays.generation()) is .Err(code) {
@@ -824,6 +857,9 @@ priv fn run_step_inner(
     while !done_reading {
         if samples > 0 {
             if Input.human_events(window_id) != touched {
+                if run.receipt is .Some(prev_r) {
+                    run.receipt = .Some(DeliveryReceipt { user_interference: .Some(true), ..prev_r })
+                }
                 run.code = .Some(.UserInterference)
                 run.stage = .Some(.Dispatch)
                 run.hint = .Some(refusal_hint(.UserInterference, label))
@@ -980,6 +1016,9 @@ priv fn run_step_inner(
     }
     if nothing_sent {
         let code = sent.refusal ?? .UnsupportedAction
+        if rung == .BrowserCdp && code == .UserInterference {
+            return refuse_browser_handoff(surface, label)
+        }
         return refuse(code, .Dispatch, rung, surface, label)
     }
     if seen.changed {
@@ -1027,7 +1066,11 @@ priv fn judge_unread(
     let out = run.clone()
     if nothing_sent {
         let surface = run.evidence.surface_kind ?? .Unknown
-        return refuse(sent.refusal ?? .UnsupportedAction, .Dispatch, run.rung, surface, label)
+        let code = sent.refusal ?? .UnsupportedAction
+        if run.rung == .BrowserCdp && code == .UserInterference {
+            return refuse_browser_handoff(surface, label)
+        }
+        return refuse(code, .Dispatch, run.rung, surface, label)
     }
     let closed = Windows.find(window_id).is_none()
     if closed && !set_value && !has_expect && sent.delivered == .Delivered {
