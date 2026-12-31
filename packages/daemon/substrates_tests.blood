@@ -318,3 +318,93 @@ test "dispatch_ipc start fails closed with substrate_unavailable for unbacked no
         assert st.list_sessions().len() == 1
     }
 }
+
+test "Xvfb pure helpers validate binaries, runtime dirs, /proc/stat start ticks, and MIT-MAGIC-COOKIE-1" {
+    assert validate_xvfb_binary("/usr/bin/Xvfb")
+    assert validate_xvfb_binary("/usr/local/bin/Xvfb")
+    assert !validate_xvfb_binary("/tmp/Xvfb")
+    assert !validate_xvfb_binary("Xvfb")
+
+    assert is_safe_xvfb_runtime_dir("/tmp/dracua-xvfb-1-abcdef0123456789")
+    assert !is_safe_xvfb_runtime_dir("/tmp/dracua-xvfb-1-a/../b")
+    assert !is_safe_xvfb_runtime_dir("/tmp/dracua-xvfb-1-a/sub")
+    assert !is_safe_xvfb_runtime_dir("/tmp/other-1")
+
+    // Process name containing spaces and nested parentheses still yields field 22 starttime (987654).
+    let stat = "4242 (Xorg (Xvfb) test) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 123456 789"
+    assert parse_proc_stat_start_ticks(stat) == .Some(987654)
+    assert parse_proc_stat_start_ticks("4242 (short) S 1") == .None
+
+    let cookie: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let xauth = encode_xauth_mit_cookie(101, cookie)
+    // FamilyWild (0xFF, 0xFF) at offset 0.
+    assert xauth.len() > 24 && xauth[0] == 255 && xauth[1] == 255
+    // Cookie bytes sit at the tail.
+    assert xauth[xauth.len() - 16] == 1 && xauth[xauth.len() - 1] == 16
+}
+
+test "XvfbRunner backs zero-friction IPC start/stop, panic reap, and startup WAL orphan reaping" {
+    let xvfb_state = FakeXvfbRunnerState { live_owner_pids: [300] }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        FakeXvfbRunnerStore.Memory(move xvfb_state), FakeXvfbRunner
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Clock.TestControl.advance(std.time.millis(5_000))
+        let now = mono_ms()
+        let wal = "/run/dracua/xvfb.wal"
+        std.sys.Fs.make_dir_all("/run/dracua")?
+
+        // Seed WAL with dead-owner Xvfb (owner 100) and live-owner Xvfb (owner 300).
+        let dead = WalLeaseRecord {
+            lease_id: 1, session_id: "s_dead", session_label: "dead-x", substrate: .Xvfb
+            state: .Active, owner_pid: 100, created_ms: 1_000, expires_at_ms: now + 60_000
+            shares_host_hid: false, display_ids: ["xvfb-:101"]
+            socket_path: .Some("/tmp/.X11-unix/X101"), server_pid: .Some(55_001)
+            proc_start_ticks: .Some(777), runtime_dir: .Some("/tmp/dracua-xvfb-1-dead")
+        }
+        let live = WalLeaseRecord {
+            lease_id: 2, session_id: "s_live", session_label: "live-x", substrate: .Xvfb
+            state: .Active, owner_pid: 300, created_ms: 2_000, expires_at_ms: now + 60_000
+            shares_host_hid: false, display_ids: ["xvfb-:102"]
+            socket_path: .Some("/tmp/.X11-unix/X102"), server_pid: .Some(55_002)
+            proc_start_ticks: .Some(888), runtime_dir: .Some("/tmp/dracua-xvfb-2-live")
+        }
+        std.sys.Fs.write(wal, std.bytes.of_str("${std.json.encode(dead)}\n${std.json.encode(live)}\n"))?
+
+        let st = SessionStore.new(sub_mgr_key())
+        st.enable_xvfb_substrate(sub_mgr_key(), wal, 300)
+        let .Ok(orphans) = st.reap_orphaned_substrates() else { fail std.NotFound {} }
+        assert orphans.reaped_total == 1
+        assert orphans.reaped_linux_headless == 1
+        assert orphans.preserved_live == 1
+        assert FakeXvfbRunnerStore.load().stopped_pids == [55_001]
+        assert FakeXvfbRunnerStore.load().stopped_displays == [101]
+
+        // Zero-friction local IPC start with substrate: xvfb succeeds under default policy.
+        let start_line = std.json.encode(IpcRequest {
+            id: 1, method: "start"
+            params: std.json.encode(StartParams { manifest: manifest_for("xvfb-qa", .Xvfb, false, false) })
+        })
+        let start_resp = dispatch_ipc_with_policy_and_xvfb(mut st, start_line, IpcAuthPolicy {})
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        assert started.session.session_label == "xvfb-qa"
+        assert FakeXvfbRunnerStore.load().started.len() == 1
+        let spawned_pid = FakeXvfbRunnerStore.load().started[0].server_pid
+        let spawned_disp = FakeXvfbRunnerStore.load().started[0].display_num
+        assert spawned_disp >= MIN_XVFB_DISPLAY_NUM
+
+        // Panic stop tears down both the newly started Xvfb and the preserved live lease.
+        let panic_resp = dispatch_ipc_with_policy_and_xvfb(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 2, method: "stop", params: std.json.encode(StopParams { panic: true })
+            }),
+            IpcAuthPolicy {}
+        )
+        assert panic_resp.ok
+        assert FakeXvfbRunnerStore.load().stopped_pids.contains(spawned_pid)
+        assert FakeXvfbRunnerStore.load().stopped_pids.contains(55_002)
+    }
+}

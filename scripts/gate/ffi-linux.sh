@@ -15,6 +15,7 @@ CORE=$DIR/dracua_linux_core.c
 POSIX=$DIR/dracua_linux_posix.c
 ATSPI=$DIR/dracua_linux_atspi.c
 CAPTURE=$DIR/dracua_linux_capture.c
+PORTAL=$DIR/dracua_linux_portal.c
 UNIT=$DIR/shim_unit_test.c
 POSIX_MOCK=$DIR/posix_mock_test.c
 MANIFEST=$DIR/package.blood
@@ -22,7 +23,7 @@ NATIVE=$DIR/native.blood
 
 fail() { echo "$1"; exit 1; }
 
-for f in "$HDR" "$INTERNAL" "$RUNTIME" "$CORE" "$POSIX" "$ATSPI" "$CAPTURE" "$UNIT" "$POSIX_MOCK" "$MANIFEST" "$NATIVE"; do
+for f in "$HDR" "$INTERNAL" "$RUNTIME" "$CORE" "$POSIX" "$ATSPI" "$CAPTURE" "$PORTAL" "$UNIT" "$POSIX_MOCK" "$MANIFEST" "$NATIVE"; do
   [ -f "$f" ] || fail "missing $f"
 done
 
@@ -48,7 +49,7 @@ fi
 
 # 3. Compile checks under strict C11.
 clang -x c -fsyntax-only -std=c11 -Wall -Wextra -Werror "$HDR"
-for src in "$POSIX" "$ATSPI" "$CAPTURE"; do
+for src in "$POSIX" "$ATSPI" "$CAPTURE" "$PORTAL"; do
   clang -std=c11 -Wall -Wextra -Werror -fsyntax-only -I"$DIR" "$src"
 done
 
@@ -63,7 +64,7 @@ UNAME_S=$(uname -s 2>/dev/null || echo unknown)
 
 if [ "$UNAME_S" = "Linux" ]; then
   OBJS=()
-  for src in "$CORE" "$POSIX" "$ATSPI" "$CAPTURE"; do
+  for src in "$CORE" "$POSIX" "$ATSPI" "$CAPTURE" "$PORTAL"; do
     obj="$TMP/$(basename "$src" .c).o"
     clang -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fvisibility=hidden -fPIC -c -I"$DIR" "$src" -o "$obj"
     OBJS+=("$obj")

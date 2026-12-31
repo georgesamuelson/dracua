@@ -287,6 +287,7 @@ priv fn linux_setup_report(f: dracua.linux.DoctorFacts) -> SetupReport {
                 [
                     "Wayland capture and foreground input require org.freedesktop.portal.Desktop with ScreenCast and RemoteDesktop v2."
                     "Dracua never opens a portal consent prompt during doctor or setup reads."
+                    "Run 'dracua setup --grant-portal' interactively when you are ready to approve the Wayland portal."
                 ]
             )
             setup_step(
@@ -302,6 +303,72 @@ priv fn linux_setup_report(f: dracua.linux.DoctorFacts) -> SetupReport {
         ]
         mcp_server_available: serves_mcp()
         mcp_client_config: one_line(MCP_CLIENT_CONFIG)
+    }
+}
+
+/// Redacted summary emitted by `dracua setup --grant-portal`. Raw restore tokens are never exposed.
+@derive(Eq, Show, std.Json)
+priv struct PortalGrantReport {
+    portal_grant: str
+    remote_desktop_active: bool
+    screencast_active: bool
+    eis_connected: bool
+    has_restore_token: bool
+    persist_mode: u32
+}
+
+priv fn portal_grant_name(code: i32) -> str {
+    if code == dracua.linux.PORTAL_GRANTED { return "granted" }
+    if code == dracua.linux.PORTAL_DENIED { return "denied" }
+    if code == dracua.linux.PORTAL_REQUIRED { return "required" }
+    "not_applicable"
+}
+
+priv fn portal_grant_report(g: dracua.linux.PortalGrant) -> PortalGrantReport {
+    PortalGrantReport {
+        portal_grant: portal_grant_name(g.state.portal_grant_state)
+        remote_desktop_active: g.state.remote_desktop_active != 0
+        screencast_active: g.state.screencast_active != 0
+        eis_connected: g.state.eis_connected != 0
+        has_restore_token: g.state.has_restore_token != 0
+        persist_mode: g.state.persist_mode
+    }
+}
+
+priv fn portal_grant_text(r: PortalGrantReport) -> str {
+    let rd = if r.remote_desktop_active { "yes" } else { "no" }
+    let sc = if r.screencast_active { "yes" } else { "no" }
+    let eis = if r.eis_connected { "yes" } else { "no" }
+    let tok = if r.has_restore_token { "stored" } else { "none" }
+    "portal_grant ${r.portal_grant}\nremote_desktop $rd\nscreencast $sc\neis_connected $eis\nrestore_token $tok\npersist_mode ${r.persist_mode}\n"
+}
+
+/// Operator-initiated Wayland portal consent command (`dracua setup --grant-portal`).
+/// Only executes on Linux; refuses on other platforms and never prints raw restore tokens.
+priv fn grant_linux_portal(
+    os: std.os.Os,
+    json: bool
+) -> u8 needs { std.sys.Stdio, dracua.linux.Native } fails { std.sys.IoError } {
+    if os != .Linux {
+        return command_error("setup", "--grant-portal is only supported on Linux")
+    }
+    let want = dracua.linux.PORTAL_WANT_REMOTE_DESKTOP | dracua.linux.PORTAL_WANT_SCREENCAST
+    let granted = try {
+        .Ok(dracua.linux.open_portal(want, 2, 60_000)?)
+    } catch {
+        dracua.linux.NativeError { status } => .Err(status),
+    }
+    match granted {
+        .Ok(g) => {
+            let report = portal_grant_report(g)
+            if json {
+                print_json(std.json.encode(report))?
+            } else {
+                std.sys.Stdio.write_out(portal_grant_text(report))?
+            }
+            EXIT_OK
+        }
+        .Err(status) => command_error("setup", "Wayland portal grant failed with status $status"),
     }
 }
 

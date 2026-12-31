@@ -251,62 +251,48 @@ and live Windows desktop runs require Windows CI and remain Untested.
 
 | App or framework | Desktop | Rung 1 AT-SPI2 | Rung 2 background event | Rung 4 foreground | Surface kind | Notes | Verified |
 |---|---|---|---|---|---|---|---|
-| GTK 4 | X11 or Wayland | Not implemented | Not implemented | Not implemented | `atspi_gtk4` | Live AT-SPI2 walk and human-event monitor are not implemented yet | Not implemented |
-| GTK 3 | X11 | Not implemented | Not implemented | Not implemented | `atspi_gtk3` | Chunked BFS budget helpers are tested in C11; live AT-SPI2 walk is not implemented yet | Not implemented |
-| Qt | X11 or Wayland | Not implemented | Not implemented | Not implemented | `atspi_qt` | Live AT-SPI2 walk and human-event monitor are not implemented yet | Not implemented |
-| Chromium and Electron | Any | Not implemented | Not implemented | Not implemented | `chromium` | Use Rung 3 | Not implemented |
-| GNOME Mutter | Wayland | Not implemented | Refused (`background_unavailable`) | Not implemented (Portal EIS) | `portal` | Portal grant state machine is tested in C11; live EIS input and PipeWire capture are not implemented yet | Not implemented |
-| KDE KWin | Wayland | Not implemented | Refused (`background_unavailable`) | Not implemented (Portal EIS) | `portal` | Restore tokens stay redacted; live EIS input and PipeWire capture are not implemented yet | Not implemented |
-| wlroots compositors | Wayland | Not implemented | Refused | Refused (`background_unavailable`) | `portal` | ScreenCast only; no RemoteDesktop input | Not implemented |
-| Any app | Xvfb (non-`:0`) | Not implemented | Not implemented (requires live human-event monitor) | Not implemented (requires live human-event monitor) | | Host display `:0` is never treated as isolated Xvfb; live input fails closed without a monitor | Not implemented |
+| GTK 4 | X11 or Wayland | Wire mock-verified; GI bridge Untested | Live Xvfb verified | Mock-verified (Portal EIS); live compositor Untested | `atspi_gtk4` | `at-spi-bus-launcher` and `gir1.2-gtk-4.0` are not installed in this VM | 2026-12-31, 0.1.2 (wire/Xvfb only) |
+| GTK 3 | X11 | Wire mock-verified; GI bridge Untested | Live Xvfb verified | Live Xvfb verified | `atspi_gtk3` | Chunked BFS fallback (4 to 8 children per chunk) verified on live `dbus-run-session` wire; GI bridge Untested | 2026-12-31, 0.1.2 (wire/Xvfb only) |
+| Qt | X11 or Wayland | Wire mock-verified; live Qt Untested | Untested | Untested | `atspi_qt` | `echo_risk: false` for native AT-SPI2 toolkits; live Qt app Untested | Untested |
+| Chromium and Electron | Any | Cache skipped by design | Untested | Untested | `chromium` | Use Rung 3 CDP; `echo_risk: true` for web content | Untested |
+| GNOME Mutter | Wayland | Wire mock-verified | Refused (`background_unavailable`) | Mock-verified (Portal EIS) | `portal` | Handshake, `0700`/`0600` restore-token vault, and `EI_EVENT_DEVICE_PAUSED` verified in POSIX mocks; live compositor Untested | Untested (mock-verified) |
+| KDE KWin | Wayland | Wire mock-verified | Refused (`background_unavailable`) | Mock-verified (Portal EIS) | `portal` | Restore tokens stay redacted and never cross the C ABI; live compositor Untested | Untested (mock-verified) |
+| wlroots compositors | Wayland | Wire mock-verified | Refused | Refused (`ERR_UNSUPPORTED` / `background_unavailable`) | `portal` | ScreenCast-only fallback verified in POSIX mocks when both RemoteDesktop and ScreenCast are requested; live compositor Untested | Untested (mock-verified) |
+| Any app | Xvfb (non-`:0`) | Wire mock-verified | Confirmed (smoke harness) | Confirmed (smoke harness) | | Isolated `:101+` Xvfb with `0700` dir, `0600` MIT-MAGIC-COOKIE-1 auth, and SIGTERM zero-orphan reap verified in `scripts/test-linux-xvfb.sh`; host `:0` is never treated as isolated Xvfb | 2026-12-31, 0.1.2 |
 
-### What Linux ABI 1 implements today (Untested on live Linux)
+### What Linux ABI 2 implements and verifies today
 
-2026-12-31, dracua 0.1.0-dev, Linux ABI 1 (`ffi/linux`). **Untested on real Linux:** real Linux CI
-compilation and live desktop runs have not happened yet. Live AT-SPI2 tree walks and actions, PipeWire
-and X11 window capture, Wayland RemoteDesktop v2 EIS input, and live XInput2 or EIS human-event
-monitoring remain **Not implemented** and fail closed. On X11 and Xvfb, `dracua_linux_set_window_frame`
-ships with a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership check, C `int` frame bounds
-validation, `XMoveResizeWindow`, and 250 ms post-move geometry readback (accounting for 32-bit
-`_NET_FRAME_EXTENTS` borders on decorated windows, mock-verified on macOS), so live calls fail closed
-with `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) until a live human-event monitor ships (and always
-refuse Wayland and headless Wayland); real Linux remains **Untested**.
+2026-12-31, Ubuntu 24.04 (`x86_64`), dracua `0.1.2`, Linux ABI 2 (`ffi/linux`, `15` ABI symbols). The native
+shared library `libdracua_linux.so` compiles under `clang -std=c11 -Wall -Wextra -Werror`, links strictly
+`dl` and `pthread` (zero `-lm`, zero `$ORIGIN`, and zero `RPATH`/`RUNPATH`), and passes `G2-FFI-LINUX`
+under AddressSanitizer and UndefinedBehaviorSanitizer.
 
-- **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux`:** the pure C11
-  header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as isolated Xvfb),
-  AT-SPI2 password role (`40`, distinct from `ATSPI_ROLE_ICON = 26`) and sensitive-descendant redaction,
-  GTK3 chunk, depth, and time budgets, Wayland portal grant state machine, opaque restore-token redaction,
-  input route selector, C `int` frame bounds validation, and monotonic 53-bit element ID table. All are
-  built and verified on macOS (`arm64`) under AddressSanitizer, UndefinedBehaviorSanitizer
-  (`ffi/linux/shim_unit_test.c`), and Tier 1 Blood tests.
-- **Mock-verified POSIX runtime (`dracua_linux_posix.c`):** compiled and tested on macOS under
-  AddressSanitizer and UndefinedBehaviorSanitizer against in-memory fake `dlopen` and `dlsym` handles for
-  `libdbus-1.so.3`, `libX11.so.6`, `libXtst.so.6`, and `libXi.so.6` (`ffi/linux/posix_mock_test.c`, run
-  inside `scripts/gate/ffi-linux.sh`). Verified behavior includes non-activating D-Bus `NameHasOwner` probes
-  for `org.a11y.Bus` and `org.freedesktop.portal.Desktop` (never `StartServiceByName`), portal version
-  propagation in `dracua_linux_doctor_probe` for both present and absent portals with call-counter and
-  zero-leak assertions, lazy `dlopen` loading with zero `$ORIGIN` flags (`dl` and `pthread` only), 32-bit
-  `_NET_WM_PID` and `_NET_ACTIVE_WINDOW` format, PID, and focus checks (including 8-bit and 16-bit
-  non-32-bit property rejection under AddressSanitizer), root-screen coordinate translation via
-  `XTranslateCoordinates`, modifier press and reverse-order release tracking with fail-closed cleanup and
-  `DRACUA_LINUX_ERR_ACTION_FAILED` reporting on mid-input X11 errors, `dracua_linux_set_window_frame`
-  enforcing a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership verification,
-  `XMoveResizeWindow`, and 250 ms post-move geometry readback (including 32-bit `_NET_FRAME_EXTENTS`
-  decorated-window offsets) on X11 and Xvfb while refusing Wayland and headless Wayland with
-  `DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`), and fail-closed refusal of `dracua_linux_human_events`,
-  `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and `dracua_linux_set_window_frame` with
-  `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) when no live human-event monitor is active.
-- **Not implemented on live Linux yet (fail closed):** live AT-SPI2 tree walk (`dracua_linux_ax_snapshot_json`)
-  and action execution (`dracua_linux_ax_perform`), Wayland ScreenCast / PipeWire MemFd and X11 window
-  capture (`dracua_linux_capture_window_jpeg`), Wayland RemoteDesktop v2 EIS input
-  (`dracua_linux_foreground_event` on Wayland), and the live XInput2 and EIS human-event monitor
-  (`dracua_linux_human_events`). Because no live human-event monitor is active yet, live
-  `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and `dracua_linux_set_window_frame` fail closed
-  with `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) so user-interference detection is never blinded.
-- **Untested on real Linux:** native Linux CI compilation of `dracua_linux_posix.c` and all live desktop
-  runs on X11, Xvfb, and Wayland compositors (including live `dracua_linux_set_window_frame`,
-  `dracua_linux_doctor_probe`, `dracua_linux_list_displays`, `dracua_linux_list_windows_json`, and
-  `dracua_linux_frontmost_pid`).
+- **Verified in portable C11 (`dracua_linux_core.c`) and `dracua_linux_capture.c`:** pure C11 header
+  discipline, session classifier rejecting `:0` as isolated Xvfb, AT-SPI2 password role (`40`, distinct from
+  icon `26`), sensitive-descendant redaction without treating `ATSPI_STATE_SENSITIVE` as secret,
+  monotonic 4,096-entry element ID table, pure-C11 baseline sRGB JPEG encoder (zero `libm`) and bilinear
+  `max_edge` downscaler, and `764` ASan/UBSan shim checks (`0` failed).
+- **Verified in POSIX mocks (`ffi/linux/posix_mock_test.c`):** `313` ASan/UBSan checks (`0` failed)
+  covering dedicated XInput2 raw input monitoring (excluding XTEST slaves, `XI_HierarchyChanged` refresh,
+  and 64-slot `_NET_ACTIVE_WINDOW` attribution), full X11 metadata and bare-Xvfb `XQueryTree` fallback,
+  strict UTF-8 `EVENT_TEXT_UNICODE`, Hover/Scroll/Drag events, non-activating `org.a11y.Bus` discovery,
+  `Cache.GetItems` (`a(so)` and `ii` layouts) and chunked BFS fallback, live role/parent revalidation
+  returning `-13` on drift, `Action.DoAction`, `EditableText.SetTextContents` with `dracua_secure_zero`,
+  X11 `XComposite`+`XShm` and bare-Xvfb `XGetImage` capture, PipeWire `MemFd` capture refusing
+  `DMA-BUF`-only streams with `-8`, Wayland `xdg-desktop-portal` handshake with `Request.Response`
+  subscribed before portal calls, atomic `0700`/`0600` restore-token vault (`O_CREAT|O_EXCL|O_NOFOLLOW`),
+  wlroots ScreenCast-only fallback, and `libei.so.1` EIS `EI_EVENT_DEVICE_PAUSED` (`-16`) and
+  `EI_EVENT_DISCONNECT` (`-40`) handling.
+- **Verified live on Ubuntu 24.04 (`scripts/test-linux-xvfb.sh`):** live Xvfb smoke harness with
+  `DRACUA_XVFB=1`, XInput2 monitor, XTest dispatch, frame move and readback, live Xvfb JPEG capture with
+  SOF0 dimension check, live `dbus-run-session` AT-SPI2 wire checks (`Cache.GetItems`, BFS fallback,
+  password sentinel redaction, `DoAction`, `SetTextContents` readback, and live stale `-13`), and live
+  `:101+` Xvfb spawn with `0700` runtime directory, `0600` MIT-MAGIC-COOKIE-1 auth, monotonic readiness,
+  `/proc/<pid>/stat` start-ticks check, and zero-orphan SIGTERM reap.
+- **Untested in this VM (deferred to host/CI):** `blood --json check`, `blood lint`, `blood test`,
+  `G4-CABI`, and live `dracua` binary Xvfb panic-reap (Blood `0.0.26` is not installed in this VM); live GI
+  GTK 3/4 AT-SPI2 bridge (`at-spi-bus-launcher` and `gir1.2-gtk-*` are not installed in this VM); and
+  live GNOME Mutter, KDE KWin, and wlroots Wayland compositors (`Mock-verified; live compositor Untested`).
 
 ## Pacing
 

@@ -16,6 +16,7 @@
 #include "dracua_linux_posix.c"
 #include "dracua_linux_atspi.c"
 #include "dracua_linux_capture.c"
+#include "dracua_linux_portal.c"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -111,6 +112,24 @@ typedef struct mock_posix_state {
     int have_xext;
     int have_xcomp;
     int have_pw;
+    int have_ei;
+    const char *env_xdg_state;
+    const char *env_home;
+
+    /* Portal / EIS mock configuration. */
+    int portal_mode; /* 0=off, 1=allow, 2=cancel(1), 3=wlroots sc-only */
+    int portal_match_subscribed;
+    int portal_create_calls;
+    int portal_match_before_create;
+    int portal_start_calls;
+    int portal_pop_step;
+    int portal_last_resp_status;
+    char portal_last_req_path[128];
+    const char *portal_reply_token;
+    int ei_attach_calls;
+    int ei_send_calls;
+    int ei_close_calls;
+    int32_t ei_next_event;
 
     /* AT-SPI2 mock configuration. */
     int atspi_mode; /* 0=off, 1=cache a(so), 2=BFS fallback, 3=cache ii */
@@ -249,6 +268,7 @@ static int g_handle_xrandr_tag = 4;
 static int g_handle_xext_tag = 5;
 static int g_handle_xcomp_tag = 6;
 static int g_handle_pw_tag = 7;
+static int g_handle_ei_tag = 8;
 static int g_fake_display_obj = 99;
 
 /* Fake atoms. */
@@ -909,6 +929,53 @@ static DBusMessage *mock_dbus_connection_send_with_reply_and_block(DBusConnectio
         }
     }
 
+    if (g_mock.portal_mode > 0 && strcmp(msg->destination, "org.freedesktop.portal.Desktop") == 0 &&
+        strcmp(msg->path, "/org/freedesktop/portal/desktop") == 0) {
+        if (strcmp(msg->method, "CreateSession") == 0) {
+            g_mock.portal_create_calls++;
+            if (g_mock.portal_match_subscribed) {
+                g_mock.portal_match_before_create = 1;
+            }
+            g_mock.portal_pop_step = 1;
+            mock_copy_str(g_mock.portal_last_req_path, sizeof(g_mock.portal_last_req_path),
+                          "/org/freedesktop/portal/desktop/request/1/create");
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_OBJECT_PATH,
+                              g_mock.portal_last_req_path, 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->method, "SelectDevices") == 0 || strcmp(msg->method, "SelectSources") == 0) {
+            g_mock.portal_pop_step = 2;
+            mock_copy_str(g_mock.portal_last_req_path, sizeof(g_mock.portal_last_req_path),
+                          "/org/freedesktop/portal/desktop/request/1/select");
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_OBJECT_PATH,
+                              g_mock.portal_last_req_path, 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->method, "Start") == 0) {
+            g_mock.portal_start_calls++;
+            g_mock.portal_pop_step = 3;
+            mock_copy_str(g_mock.portal_last_req_path, sizeof(g_mock.portal_last_req_path),
+                          "/org/freedesktop/portal/desktop/request/1/start");
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_OBJECT_PATH,
+                              g_mock.portal_last_req_path, 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->method, "ConnectToEIS") == 0) {
+            int pfd[2];
+            int fd = -1;
+            if (pipe(pfd) == 0) {
+                close(pfd[1]);
+                fd = pfd[0];
+            }
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UNIX_FD, NULL, 0u, fd, 0u);
+            return r;
+        }
+    }
+
     if (err != NULL) {
         err->name = "org.freedesktop.DBus.Error.UnknownMethod";
         err->message = "unexpected mock D-Bus method";
@@ -976,7 +1043,7 @@ static void mock_dbus_message_iter_get_basic(DBusMessageIter *iter, void *value)
             *(const char **)value = n->sval;
         } else if (n->type == DRACUA_DBUS_TYPE_UINT32) {
             *(uint32_t *)value = n->uval;
-        } else if (n->type == DRACUA_DBUS_TYPE_INT32) {
+        } else if (n->type == DRACUA_DBUS_TYPE_INT32 || n->type == DRACUA_DBUS_TYPE_UNIX_FD) {
             *(int32_t *)value = n->ival;
         } else if (n->type == DRACUA_DBUS_TYPE_BOOLEAN) {
             *(uint32_t *)value = n->bval;
@@ -1799,6 +1866,89 @@ static int32_t mock_pw_grab_frame(uint32_t timeout_ms, dracua_pw_frame_info_t *o
     return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
 }
 
+static void mock_dbus_bus_add_match(DBusConnection *conn, const char *rule, DBusError *err) {
+    (void)conn; (void)err;
+    if (rule != NULL && strstr(rule, "org.freedesktop.portal.Request") != NULL) {
+        g_mock.portal_match_subscribed = 1;
+    }
+}
+
+static int mock_dbus_connection_read_write(DBusConnection *conn, int timeout_ms) {
+    (void)conn; (void)timeout_ms;
+    return 1;
+}
+
+static DBusMessage *mock_dbus_connection_pop_message(DBusConnection *conn) {
+    (void)conn;
+    if (g_mock.portal_pop_step == 0) {
+        return NULL;
+    }
+    int step = g_mock.portal_pop_step;
+    g_mock.portal_pop_step = 0;
+
+    DBusMessage *sig = mock_new_tree_reply();
+    sig->msg_type = DRACUA_DBUS_MESSAGE_TYPE_SIGNAL;
+    mock_copy_str(sig->iface, sizeof(sig->iface), "org.freedesktop.portal.Request");
+    mock_copy_str(sig->method, sizeof(sig->method), "Response");
+    mock_copy_str(sig->path, sizeof(sig->path), g_mock.portal_last_req_path);
+
+    uint32_t status = (g_mock.portal_mode == 2 && step == 3) ? 1u : 0u;
+    g_mock.portal_last_resp_status = (int)status;
+    int n0 = mock_msg_add_node(sig, -1, DRACUA_DBUS_TYPE_UINT32, NULL, status, 0, 0u);
+    int arr = mock_msg_add_node(sig, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+    sig->nodes[n0].next_sibling = arr;
+    if (status == 0u && step == 1) {
+        int ent = mock_msg_add_node(sig, arr, DRACUA_DBUS_TYPE_DICT_ENTRY, NULL, 0u, 0, 0u);
+        mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_STRING, "session_handle", 0u, 0, 0u);
+        int var = mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+        mock_msg_add_node(sig, var, DRACUA_DBUS_TYPE_STRING,
+                          "/org/freedesktop/portal/desktop/session/1/dracua", 0u, 0, 0u);
+    } else if (status == 0u && step == 3 && g_mock.portal_reply_token != NULL) {
+        int ent = mock_msg_add_node(sig, arr, DRACUA_DBUS_TYPE_DICT_ENTRY, NULL, 0u, 0, 0u);
+        mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_STRING, "restore_token", 0u, 0, 0u);
+        int var = mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+        mock_msg_add_node(sig, var, DRACUA_DBUS_TYPE_STRING, g_mock.portal_reply_token, 0u, 0, 0u);
+    }
+    return sig;
+}
+
+static int mock_dbus_message_is_signal(DBusMessage *msg, const char *iface, const char *member) {
+    if (msg == NULL || iface == NULL || member == NULL) {
+        return 0;
+    }
+    return (msg->msg_type == DRACUA_DBUS_MESSAGE_TYPE_SIGNAL && strcmp(msg->iface, iface) == 0 &&
+            strcmp(msg->method, member) == 0);
+}
+
+static const char *mock_dbus_message_get_path(DBusMessage *msg) {
+    return (msg != NULL) ? msg->path : NULL;
+}
+
+static int32_t mock_ei_attach_fd(int fd) {
+    g_mock.ei_attach_calls++;
+    if (fd >= 0) {
+        close(fd);
+    }
+    return DRACUA_LINUX_OK;
+}
+
+static int32_t mock_ei_poll_event(void) {
+    int32_t ev = g_mock.ei_next_event;
+    g_mock.ei_next_event = DRACUA_EI_EVENT_NONE;
+    return ev;
+}
+
+static int32_t mock_ei_send_event(const dracua_linux_event_t *event, const uint8_t *text_utf8,
+                                  size_t text_len) {
+    (void)event; (void)text_utf8; (void)text_len;
+    g_mock.ei_send_calls++;
+    return DRACUA_LINUX_OK;
+}
+
+static void mock_ei_close(void) {
+    g_mock.ei_close_calls++;
+}
+
 /* ---------------------------------------------------------------- mock dlopen / dlsym / getenv */
 
 static void *dracua_mock_dlopen(const char *filename, int flag) {
@@ -1829,6 +1979,9 @@ static void *dracua_mock_dlopen(const char *filename, int flag) {
     }
     if (strcmp(filename, "libpipewire-0.3.so.0") == 0) {
         return g_mock.have_pw ? &g_handle_pw_tag : NULL;
+    }
+    if (strcmp(filename, "libei.so.1") == 0) {
+        return g_mock.have_ei ? &g_handle_ei_tag : NULL;
     }
     return NULL;
 }
@@ -1869,6 +2022,15 @@ static void *dracua_mock_dlsym(void *handle, const char *symbol) {
             return (void *)mock_dbus_message_iter_recurse;
         if (strcmp(symbol, "dbus_message_iter_next") == 0)
             return (void *)mock_dbus_message_iter_next;
+        if (strcmp(symbol, "dbus_bus_add_match") == 0) return (void *)mock_dbus_bus_add_match;
+        if (strcmp(symbol, "dbus_connection_read_write") == 0)
+            return (void *)mock_dbus_connection_read_write;
+        if (strcmp(symbol, "dbus_connection_pop_message") == 0)
+            return (void *)mock_dbus_connection_pop_message;
+        if (strcmp(symbol, "dbus_message_is_signal") == 0)
+            return (void *)mock_dbus_message_is_signal;
+        if (strcmp(symbol, "dbus_message_get_path") == 0)
+            return (void *)mock_dbus_message_get_path;
     } else if (handle == &g_handle_x11_tag) {
         if (strcmp(symbol, "XInitThreads") == 0) return (void *)mock_XInitThreads;
         if (strcmp(symbol, "XOpenDisplay") == 0) return (void *)mock_XOpenDisplay;
@@ -1942,6 +2104,8 @@ static const char *dracua_mock_getenv(const char *name) {
     if (strcmp(name, "XDG_SESSION_TYPE") == 0) return g_mock.env_xdg_session;
     if (strcmp(name, "DRACUA_XVFB") == 0) return g_mock.env_xvfb;
     if (strcmp(name, "AT_SPI_BUS_ADDRESS") == 0) return g_mock.env_atspi;
+    if (strcmp(name, "XDG_STATE_HOME") == 0) return g_mock.env_xdg_state;
+    if (strcmp(name, "HOME") == 0) return g_mock.env_home;
     return NULL;
 }
 
@@ -2886,6 +3050,128 @@ static void test_194_capture_x11_xshm_fallback_and_pipewire(void) {
           DRACUA_LINUX_ERR_CAPTURE_TIMEOUT);
 }
 
+static void test_195_portal_handshake_vault_wlroots_and_eis(void) {
+    char state_tmpl[] = "/tmp/dracua-state-XXXXXX";
+    char *state_dir = mkdtemp(state_tmpl);
+    CHECK(state_dir != NULL);
+    if (state_dir == NULL) {
+        return;
+    }
+
+    /* 1. Full Wayland portal handshake, Request.Response match before CreateSession, 0700/0600 vault, and EIS. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.have_ei = 1;
+    g_mock.dbus_own_portal_desktop = 1;
+    g_mock.dbus_ver_remote_desktop = 2u;
+    g_mock.dbus_ver_screencast = 5u;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.env_xdg_state = state_dir;
+    g_mock.portal_mode = 1;
+    g_mock.portal_reply_token = "opaque-test-restore-tok-99";
+    dracua_ensure_runtime_init();
+    g_pw.ei_attach_fd = mock_ei_attach_fd;
+    g_pw.ei_poll_event = mock_ei_poll_event;
+    g_pw.ei_send_event = mock_ei_send_event;
+    g_pw.ei_close = mock_ei_close;
+
+    /* Doctor probe must NEVER invoke CreateSession or Start. */
+    dracua_linux_doctor_t doc;
+    uint8_t fbuf[512];
+    uint64_t flen = 0u;
+    CHECK(dracua_linux_doctor_probe(&doc, fbuf, sizeof(fbuf) - 1u, &flen) == DRACUA_LINUX_OK);
+    fbuf[flen] = '\0';
+    CHECK(g_mock.portal_create_calls == 0 && g_mock.portal_start_calls == 0);
+    CHECK(strstr((const char *)fbuf, "opaque-test-restore-tok-99") == NULL);
+
+    uint64_t ph = 0u;
+    dracua_linux_portal_state_t pstate;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP |
+                                       DRACUA_LINUX_PORTAL_WANT_SCREENCAST,
+                                   2u, 5000u, &ph, &pstate) == DRACUA_LINUX_OK);
+    CHECK(ph != 0u);
+    CHECK(g_mock.portal_match_before_create == 1);
+    CHECK(g_mock.portal_create_calls == 1 && g_mock.portal_start_calls == 1);
+    CHECK(g_mock.ei_attach_calls == 1);
+    CHECK(pstate.portal_grant_state == DRACUA_LINUX_PORTAL_GRANTED);
+    CHECK(pstate.remote_desktop_active == 1 && pstate.screencast_active == 1);
+    CHECK(pstate.eis_connected == 1 && pstate.has_restore_token == 1);
+    CHECK(g_mock.dbus_live_messages == 0);
+
+    /* Verify vault directory is 0700 and token file is 0600. */
+    char vdir[512];
+    char vfile[576];
+    snprintf(vdir, sizeof(vdir), "%s/dracua", state_dir);
+    snprintf(vfile, sizeof(vfile), "%s/dracua/portal_restore.token", state_dir);
+    struct stat st_dir, st_file;
+    CHECK(stat(vdir, &st_dir) == 0 && (st_dir.st_mode & 0777) == 0700);
+    CHECK(stat(vfile, &st_file) == 0 && (st_file.st_mode & 0777) == 0600);
+
+    /* Foreground EIS send succeeds, then DEVICE_PAUSED -> user interference (-16) & counter bump. */
+    dracua_linux_event_t ev = {
+        .pid = 4242, .kind = DRACUA_LINUX_EVENT_MOUSE_CLICK, .window_id = 1u,
+        .local_x = 10.0, .local_y = 20.0, .button = 0u, .click_count = 1u,
+        .modifiers = 0u, .flags = 0u,
+    };
+    uint64_t h0 = 99u;
+    CHECK(dracua_linux_human_events(0u, &h0) == DRACUA_LINUX_OK && h0 == 0u);
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_OK);
+    CHECK(g_mock.ei_send_calls == 1);
+
+    g_mock.ei_next_event = DRACUA_EI_EVENT_DEVICE_PAUSED;
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_USER_INTERFERENCE);
+    uint64_t h1 = 0u;
+    CHECK(dracua_linux_human_events(0u, &h1) == DRACUA_LINUX_OK && h1 >= 1u);
+
+    /* EIS DISCONNECT closes EIS, revokes portal session, and returns -40. */
+    g_mock.ei_next_event = DRACUA_EI_EVENT_DISCONNECT;
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED);
+    CHECK(g_mock.ei_close_calls == 1);
+    CHECK(dracua_linux_portal_query(&pstate) == DRACUA_LINUX_OK);
+    CHECK(pstate.eis_connected == 0 && pstate.portal_grant_state == DRACUA_LINUX_PORTAL_REQUIRED);
+
+    /* 2. User cancel (response == 1) -> PORTAL_DENIED + -40 + unlink stale token file. */
+    g_mock.portal_mode = 2;
+    g_mock.portal_pop_step = 0;
+    ph = 0u;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP |
+                                       DRACUA_LINUX_PORTAL_WANT_SCREENCAST,
+                                   2u, 5000u, &ph, &pstate) ==
+          DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED);
+    CHECK(pstate.portal_grant_state == DRACUA_LINUX_PORTAL_DENIED);
+    CHECK(stat(vfile, &st_file) != 0); /* stale token deleted */
+
+    /* 3. wlroots ScreenCast-only: RD-only refused with UNSUPPORTED; both -> SC-only granted. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_portal_desktop = 1;
+    g_mock.dbus_ver_remote_desktop = 0u;
+    g_mock.dbus_ver_screencast = 5u;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.env_xdg_state = state_dir;
+    g_mock.portal_mode = 3;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP, 0u, 5000u, &ph,
+                                   &pstate) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP |
+                                       DRACUA_LINUX_PORTAL_WANT_SCREENCAST,
+                                   0u, 5000u, &ph, &pstate) == DRACUA_LINUX_OK);
+    CHECK(pstate.remote_desktop_active == 0 && pstate.screencast_active == 1);
+    CHECK(dracua_linux_portal_close(ph) == DRACUA_LINUX_OK);
+
+    /* Reject ".." path traversal in XDG_STATE_HOME (never writes token). */
+    g_mock.env_xdg_state = "/tmp/../etc";
+    g_mock.portal_reply_token = "must-not-write";
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_SCREENCAST, 2u, 5000u, &ph, &pstate) ==
+          DRACUA_LINUX_OK);
+    CHECK(pstate.has_restore_token == 0);
+    CHECK(dracua_linux_portal_close(ph) == DRACUA_LINUX_OK);
+
+    (void)rmdir(vdir);
+    (void)rmdir(state_dir);
+}
+
 int main(void) {
     test_b1_password_role_constant();
     test_dbus_non_activating_probes_and_doctor();
@@ -2900,6 +3186,7 @@ int main(void) {
     test_193_unicode_hover_scroll_and_drag_xtest();
     test_194_atspi_cache_bfs_redaction_and_perform();
     test_194_capture_x11_xshm_fallback_and_pipewire();
+    test_195_portal_handshake_vault_wlroots_and_eis();
     mock_reset();
 
     printf("%d posix mock checks, %d failed\n", g_checks, g_failures);

@@ -72,8 +72,13 @@ fi
 "$BLOOD_BIN" build dracua.cabi --emit cdylib -o "$CDYLIB" >/dev/null
 
 # Verify exported symbols in both compiled libraries match include/dracua_abi.h 1:1.
-nm -gU "$STATIC_LIB" | awk '{print $NF}' | sed 's/^_//' | grep -E '^dracua_[a-z0-9_]+$' | sort -u > "$TMP/static_syms"
-nm -gU "$CDYLIB" | awk '{print $NF}' | sed 's/^_//' | grep -E '^dracua_[a-z0-9_]+$' | sort -u > "$TMP/cdylib_syms"
+if [ "$(uname -s)" = "Darwin" ]; then
+  nm -gU "$STATIC_LIB" | awk '{print $NF}' | sed 's/^_//' | grep -E '^dracua_[a-z0-9_]+$' | sort -u > "$TMP/static_syms"
+  nm -gU "$CDYLIB" | awk '{print $NF}' | sed 's/^_//' | grep -E '^dracua_[a-z0-9_]+$' | sort -u > "$TMP/cdylib_syms"
+else
+  nm -g --defined-only "$STATIC_LIB" | awk '{print $NF}' | grep -E '^dracua_[a-z0-9_]+$' | sort -u > "$TMP/static_syms"
+  nm -g -D --defined-only "$CDYLIB" | awk '{print $NF}' | grep -E '^dracua_[a-z0-9_]+$' | sort -u > "$TMP/cdylib_syms"
+fi
 for side in static_syms cdylib_syms; do
   diff "$TMP/header" "$TMP/$side" > "$TMP/diff" \
     || { cat "$TMP/diff"; fail "header and $side disagree on ABI symbols"; }
@@ -198,7 +203,11 @@ int main(void) {
 }
 EOF
 
-"$CC_BIN" -std=c11 -Wall -Wextra -Werror -Iinclude -I"$TMP" "$TMP/cabi_smoke.c" "$STATIC_LIB" -o "$TMP/smoke_static"
+if [ "$(uname -s)" = "Darwin" ]; then
+  "$CC_BIN" -std=c11 -Wall -Wextra -Werror -Iinclude -I"$TMP" "$TMP/cabi_smoke.c" "$STATIC_LIB" -o "$TMP/smoke_static"
+else
+  "$CC_BIN" -std=c11 -Wall -Wextra -Werror -Iinclude -I"$TMP" "$TMP/cabi_smoke.c" "$STATIC_LIB" -lm -ldl -pthread -o "$TMP/smoke_static"
+fi
 "$TMP/smoke_static"
 
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -Iinclude -I"$TMP" "$TMP/cabi_smoke.c" "$CDYLIB" -Wl,-rpath,"$TMP" -o "$TMP/smoke_cdylib"

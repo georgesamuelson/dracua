@@ -51,7 +51,8 @@ priv fn sample_facts() -> dracua.macos.DoctorFacts {
 
 priv bundle TestDesk = {
     std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
-    std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, dracua.daemon.NoopBrowserLauncher
+    std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+    dracua.daemon.NoopBrowserLauncher, dracua.daemon.NoopXvfbRunner
     dracua.core.FakePlatform, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
 }
 
@@ -945,5 +946,55 @@ test "Windows and Linux setup formatters report platform steps and MCP config" {
                 std.sys.Stdio.Capture.clear_stderr()
             }
         }
+    }
+}
+
+test "setup --grant-portal is scoped to setup on Linux, and start --substrate accepts host_desktop or xvfb" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        // --grant-portal is refused outside setup.
+        assert run(["doctor", "--grant-portal"], mut st, MINE)? == 1
+        assert run(["start", "--label", "qa", "--allow", APP, "--grant-portal"], mut st, MINE)? == 1
+        assert run(["ps", "--grant-portal"], mut st, MINE)? == 1
+
+        // grant_linux_portal refuses non-Linux targets without opening any portal prompt.
+        assert grant_linux_portal(.MacOs, true)? == 1
+        assert complained().contains("--grant-portal is only supported on Linux")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert grant_linux_portal(.Windows, false)? == 1
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // --substrate accepts host_desktop and xvfb on start, and refuses invalid values or other commands.
+        let allowed_start: Vec<str> = ["--label", "--allow", "--mode", "--substrate", "--socket", "--json"]
+        let .Ok(o_host) = parse_options(["--label", "qa", "--allow", APP, "--substrate", "host_desktop"], allowed_start.clone())
+            else { fail std.NotFound {} }
+        assert o_host.substrate == .HostDesktop
+        let .Ok(o_xvfb) = parse_options(["--label", "qa", "--allow", APP, "--substrate", "xvfb"], allowed_start)
+            else { fail std.NotFound {} }
+        assert o_xvfb.substrate == .Xvfb
+
+        assert run(["start", "--label", "qa", "--allow", APP, "--substrate", "headless_vm"], mut st, MINE)? == 1
+        assert run(["start", "--label", "qa", "--allow", APP, "--substrate", "bad"], mut st, MINE)? == 1
+        assert run(["setup", "--substrate", "xvfb"], mut st, MINE)? == 1
+        assert run(["doctor", "--substrate", "xvfb"], mut st, MINE)? == 1
+
+        // Portal grant formatter never emits a raw token field.
+        let report = portal_grant_report(dracua.linux.PortalGrant {
+            session_handle: 7
+            state: dracua.linux.PortalState {
+                session_kind: dracua.linux.SESSION_WAYLAND
+                portal_grant_state: dracua.linux.PORTAL_GRANTED
+                remote_desktop_active: 1
+                screencast_active: 1
+                eis_connected: 1
+                has_restore_token: 1
+                persist_mode: 2
+                reserved: 0
+            }
+        })
+        let text = portal_grant_text(report)
+        assert text.contains("portal_grant granted")
+        assert text.contains("restore_token stored")
+        assert !text.contains("secret")
     }
 }
