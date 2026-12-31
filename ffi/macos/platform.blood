@@ -35,6 +35,7 @@ priv struct ShimElement {
     subrole: Option<str> = .None
     title: Option<str> = .None
     description: Option<str> = .None
+    placeholder: Option<str> = .None
     identifier: Option<str> = .None
     enabled: Option<bool> = .None
     focused: Option<bool> = .None
@@ -45,6 +46,7 @@ priv struct ShimElement {
     height: Option<f64> = .None
     value: Option<str> = .None
     value_truncated: Option<bool> = .None
+    value_chars: Option<u64> = .None
     value_redacted: Option<bool> = .None
     actions: Vec<str> = []
 }
@@ -239,11 +241,11 @@ priv fn can_post_background(caps: MacEventCaps, traits: dracua.core.SurfaceTrait
 
 /// Classifies a macOS bundle identifier into surface traits.
 ///
-/// Only the three live-tested native Apple AppKit bundles (`com.apple.TextEdit`, `com.apple.finder`, and
-/// `com.apple.calculator`) mark `echo_risk: false` so readback of `ax_set_value` can confirm.
-/// `com.apple.Safari`, `com.apple.Notes`, `com.apple.mail`, `com.apple.MobileSMS`, Chromium, Electron,
-/// and arbitrary unknown bundles (including Outlook) keep `echo_risk: true` so `dracua.core` confirms
-/// only on a trustworthy fresh read (otherwise returning `suspected_noop` or `unverifiable`).
+/// General macOS bundles (`NativeAppkit`, `Catalyst`, `Chromium`, `Electron`, and `Unknown`) mark
+/// `echo_risk: false` so honest attribute-backed readback in `dracua.core` (actual value change,
+/// placeholder rejection, truncated prefix plus `value_chars` checks, and two agreeing post-settle
+/// reads) governs confirmation across real apps without a hardcoded bundle whitelist. Absent
+/// windows still fall back to `untested_traits()` (`echo_risk: true`).
 ///
 /// `accepts_background_events` is enabled for general macOS surfaces so Rung 2 background events can be
 /// attempted when the host supports them (gated by `traits_for_bundle_on_host` via `MacEventCaps`).
@@ -252,21 +254,17 @@ priv fn can_post_background(caps: MacEventCaps, traits: dracua.core.SurfaceTrait
 pub fn traits_for_bundle(bundle_id: str) -> dracua.core.SurfaceTraits {
     if bundle_id == "com.apple.TextEdit"
         || bundle_id == "com.apple.finder"
-        || bundle_id == "com.apple.calculator" {
+        || bundle_id == "com.apple.calculator"
+        || bundle_id == "com.apple.Safari"
+        || bundle_id == "com.apple.Notes"
+        || bundle_id == "com.apple.mail" {
         return dracua.core.SurfaceTraits {
             surface_kind: .NativeAppkit, echo_risk: false, accepts_background_events: true
         }
     }
-    if bundle_id == "com.apple.Safari"
-        || bundle_id == "com.apple.Notes"
-        || bundle_id == "com.apple.mail" {
-        return dracua.core.SurfaceTraits {
-            surface_kind: .NativeAppkit, echo_risk: true, accepts_background_events: true
-        }
-    }
     if bundle_id == "com.apple.MobileSMS" {
         return dracua.core.SurfaceTraits {
-            surface_kind: .Catalyst, echo_risk: true, accepts_background_events: true
+            surface_kind: .Catalyst, echo_risk: false, accepts_background_events: true
         }
     }
     if bundle_id == "com.google.Chrome"
@@ -276,18 +274,18 @@ pub fn traits_for_bundle(bundle_id: str) -> dracua.core.SurfaceTraits {
         || bundle_id == "com.microsoft.edgemac"
         || bundle_id == "company.thebrowser.Browser" {
         return dracua.core.SurfaceTraits {
-            surface_kind: .Chromium, echo_risk: true, accepts_background_events: true
+            surface_kind: .Chromium, echo_risk: false, accepts_background_events: true
         }
     }
     if bundle_id == "com.microsoft.VSCode"
         || bundle_id == "com.tinyspeck.slackmacgap"
         || bundle_id == "com.hnc.Discord" {
         return dracua.core.SurfaceTraits {
-            surface_kind: .Electron, echo_risk: true, accepts_background_events: true
+            surface_kind: .Electron, echo_risk: false, accepts_background_events: true
         }
     }
     dracua.core.SurfaceTraits {
-        surface_kind: .Unknown, echo_risk: true, accepts_background_events: true
+        surface_kind: .Unknown, echo_risk: false, accepts_background_events: true
     }
 }
 
@@ -390,6 +388,9 @@ priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str, echo
     if e.x is .Some(x) {
         bounds = .Some(screen_rect(x, e.y ?? 0.0, e.width ?? 0.0, e.height ?? 0.0, display_id))
     }
+    let redacted = (e.value_redacted ?? false)
+        || e.role == "AXSecureTextField"
+        || e.subrole == .Some("AXSecureTextField")
     dracua.core.UIElement {
         element_token: ""
         element_id: e.element_id
@@ -399,8 +400,10 @@ priv fn ui_element(e: ShimElement, parent_id: Option<u64>, display_id: str, echo
         subrole: e.subrole.clone()
         title: e.title.clone()
         description: e.description.clone()
+        placeholder: if redacted { .None } else { e.placeholder.clone() }
         value: e.value.clone()
         value_truncated: e.value_truncated
+        value_chars: if redacted { .None } else { e.value_chars }
         value_redacted: e.value_redacted
         enabled: e.enabled
         focused: e.focused

@@ -284,6 +284,13 @@ pub fn redact_element_for_trajectory(e: UIElement, secrets: [str]) -> (UIElement
         safe_value = .Some(safe)
     }
 
+    let safe_value_chars: Option<u64> = if password_like || value_redacted == .Some(true) {
+        .None
+    } else {
+        e.value_chars
+    }
+    if safe_value_chars != e.value_chars { changed = true }
+
     let cleaned = UIElement {
         role: safe_role
         title: title
@@ -291,6 +298,7 @@ pub fn redact_element_for_trajectory(e: UIElement, secrets: [str]) -> (UIElement
         help: help
         placeholder: placeholder
         value: safe_value
+        value_chars: safe_value_chars
         value_redacted: value_redacted
         actions: safe_actions
         ..e.clone()
@@ -631,6 +639,7 @@ pub fn TrajectoryRecorder.record_snapshot(
             let masked_value: Option<str> = if e.value.is_some() { .Some(REDACTED.clone()) } else { .None }
             stored_elements.push(UIElement {
                 value: masked_value
+                value_chars: .None
                 value_redacted: .Some(true)
                 ..e.clone()
             })

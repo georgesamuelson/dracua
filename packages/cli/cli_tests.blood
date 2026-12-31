@@ -652,6 +652,32 @@ test "start and stop validate required flags before touching any socket" {
     }
 }
 
+test "#242 parse_options splits comma-separated --allow, deduplicates case-insensitively, and rejects empty entries" {
+    // Mixed comma-separated + repeated flags with whitespace and case-insensitive duplicates.
+    let .Ok(o) = parse_options(
+        ["--allow", "com.apple.TextEdit, com.apple.Notes", "--allow", "COM.APPLE.TEXTEDIT,com.apple.MobileSMS"]
+        ["--allow"]
+    ) else { fail std.NotFound {} }
+    assert o.allow == ["com.apple.TextEdit", "com.apple.Notes", "com.apple.MobileSMS"]
+
+    // Pure comma-separated form.
+    let .Ok(comma_only) = parse_options(["--allow", "com.apple.Notes,com.apple.mail"], ["--allow"]) else {
+        fail std.NotFound {}
+    }
+    assert comma_only.allow == ["com.apple.Notes", "com.apple.mail"]
+
+    // Repeatable form still works and deduplicates case-insensitively.
+    let .Ok(rep) = parse_options(["--allow", "com.apple.Notes", "--allow", "COM.APPLE.NOTES"], ["--allow"]) else {
+        fail std.NotFound {}
+    }
+    assert rep.allow == ["com.apple.Notes"]
+
+    for bad in ["", ",", "com.apple.TextEdit,,com.apple.Notes", "com.apple.TextEdit,", " , "] {
+        assert parse_options(["--allow", bad.clone()], ["--allow"])
+            == .Err("--allow must not contain empty bundle IDs")
+    }
+}
+
 test "each outcome has its own exit status, apart from the command error" {
     assert dracua.core.outcome_exit_code(.Confirmed) == EXIT_OK
     assert dracua.core.outcome_exit_code(.Refused) == 2

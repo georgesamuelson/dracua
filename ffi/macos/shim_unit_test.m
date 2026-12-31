@@ -419,6 +419,42 @@ static void the_layout_in_use_gives_one_answer_on_any_thread(void) {
     CHECK(key_for_name('-', true) == NO_KEY);
 }
 
+static void chromium_and_electron_manual_ax_helpers(void) {
+    CHECK(is_chromium_or_electron_bundle(@"com.google.Chrome"));
+    CHECK(is_chromium_or_electron_bundle(@"COM.GOOGLE.CHROME.CANARY"));
+    CHECK(is_chromium_or_electron_bundle(@"org.chromium.Chromium"));
+    CHECK(is_chromium_or_electron_bundle(@"com.brave.Browser"));
+    CHECK(is_chromium_or_electron_bundle(@"com.microsoft.edgemac"));
+    CHECK(is_chromium_or_electron_bundle(@"company.thebrowser.Browser"));
+    CHECK(is_chromium_or_electron_bundle(@"com.microsoft.VSCode"));
+    CHECK(is_chromium_or_electron_bundle(@"com.tinyspeck.slackmacgap"));
+    CHECK(is_chromium_or_electron_bundle(@"com.hnc.Discord"));
+    CHECK(is_chromium_or_electron_bundle(@"com.github.Electron"));
+    CHECK(is_chromium_or_electron_bundle(@"com.todesktop.230313mzl4w4u92"));
+    CHECK(is_chromium_or_electron_bundle(@"notion.id"));
+    CHECK(is_chromium_or_electron_bundle(@"com.figma.Desktop"));
+    CHECK(is_chromium_or_electron_bundle(@"md.obsidian"));
+    CHECK(is_chromium_or_electron_bundle(@"com.linear"));
+    CHECK(is_chromium_or_electron_bundle(@"com.spotify.client"));
+    CHECK(!is_chromium_or_electron_bundle(nil));
+    CHECK(!is_chromium_or_electron_bundle(@""));
+    CHECK(!is_chromium_or_electron_bundle(@"com.apple.TextEdit"));
+    CHECK(!is_chromium_or_electron_bundle(@"com.apple.MobileSMS"));
+
+    memset(g_shim.manual_ax_pids, 0, sizeof g_shim.manual_ax_pids);
+    g_shim.manual_ax_next = 0;
+    CHECK(manual_ax_seen_or_record(0));
+    CHECK(manual_ax_seen_or_record(-5));
+    CHECK(!manual_ax_seen_or_record(1001));
+    CHECK(manual_ax_seen_or_record(1001));
+    // Fill the ring buffer completely and verify wrap-around evicts the oldest entry cleanly.
+    for (int32_t i = 0; i < MANUAL_AX_PIDS_CAP; i++) {
+        CHECK(!manual_ax_seen_or_record(2000 + i));
+    }
+    CHECK(manual_ax_seen_or_record(2000));
+    CHECK(!manual_ax_seen_or_record(1001));
+}
+
 int main(void) {
     @autoreleasepool {
         labels_follow_what_names_an_element();
@@ -438,6 +474,7 @@ int main(void) {
         a_frame_must_be_finite_and_have_a_size();
         letters_follow_the_layout();
         the_layout_in_use_gives_one_answer_on_any_thread();
+        chromium_and_electron_manual_ax_helpers();
     }
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -1105,3 +1105,80 @@ test "trajectory events call before encode_jsonl is non-destructive for late phr
         assert !ev.step_summary.contains("staple")
     }
 }
+
+test "trajectory redaction clears value_chars on password and secret-redacted elements" {
+    // 1. redact_element_for_trajectory clears value_chars on password elements.
+    let pw = UIElement {
+        value: .Some("s3cr3t")
+        value_chars: .Some(6)
+        ..fake_element(10, "AXSecureTextField", "Password", [])
+    }
+    let (pw_clean, pw_changed) = redact_element_for_trajectory(pw.clone(), [])
+    assert pw_changed
+    assert pw_clean.value == .Some(REDACTED)
+    assert pw_clean.value_redacted == .Some(true)
+    assert pw_clean.value_chars.is_none()
+
+    // 2. redact_element_for_trajectory clears value_chars on secret-redacted non-password elements.
+    let secret_field = UIElement {
+        value: .Some("secret-alpha")
+        value_chars: .Some(12)
+        ..fake_element(11, "AXTextField", "Notes", [])
+    }
+    let (sec_clean, sec_changed) = redact_element_for_trajectory(secret_field, ["secret-alpha"])
+    assert sec_changed
+    assert sec_clean.value == .Some(REDACTED)
+    assert sec_clean.value_redacted == .Some(true)
+    assert sec_clean.value_chars.is_none()
+
+    // 3. redact_element_for_trajectory preserves value_chars on non-redacted non-password elements.
+    let plain_field = UIElement {
+        value: .Some("plain text")
+        value_chars: .Some(10)
+        ..fake_element(12, "AXTextField", "Document", [])
+    }
+    let (plain_clean, plain_changed) = redact_element_for_trajectory(plain_field.clone(), ["secret-alpha"])
+    assert !plain_changed
+    assert plain_clean.value == .Some("plain text")
+    assert plain_clean.value_chars == .Some(10)
+
+    // 4. TrajectoryRecorder.record_snapshot clears value_chars in stored entries for password and already-redacted elements.
+    let already_redacted = UIElement {
+        value: .Some("hidden")
+        value_chars: .Some(6)
+        value_redacted: .Some(true)
+        ..fake_element(13, "AXTextField", "Private", [])
+    }
+    let cfg = TrajectoryConfig { record_trajectory: true, record_images: false, max_events: 100 }
+    let rec = TrajectoryRecorder.new(cfg, "qa", "sess_vchars", 5_000)
+    let snap = ViewSnapshot {
+        session_label: "qa"
+        session_id: "sess_vchars"
+        view_id: "v1.sess_vchars.1.4821"
+        view_generation: 1
+        ui_tree_revision: 10
+        captured_at_ms: 1_798_560_000_010
+        pid: FAKE_PID
+        window_id: FAKE_WINDOW
+        window_title: .Some("Login")
+        surface_kind: .NativeAppkit
+        truncated: false
+        budget: SnapshotOptions {}.budget()
+        elements: [pw, already_redacted, plain_field]
+    }
+    assert rec.record_snapshot(traj_now(10), snap, []).is_some()
+    assert rec.entries.len() == 1
+    match rec.entries[0].payload {
+        .Snapshot { data } => {
+            assert data.elements.len() == 3
+            assert data.elements[0].value == .Some(REDACTED)
+            assert data.elements[0].value_redacted == .Some(true)
+            assert data.elements[0].value_chars.is_none()
+            assert data.elements[1].value == .Some(REDACTED)
+            assert data.elements[1].value_redacted == .Some(true)
+            assert data.elements[1].value_chars.is_none()
+            assert data.elements[2].value_chars == .Some(10)
+        }
+        _ => { fail std.NotFound {} }
+    }
+}

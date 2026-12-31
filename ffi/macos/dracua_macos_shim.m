@@ -41,6 +41,7 @@
 #define WINDOW_DEADLINE_MS 2000 // for finding, moving, or raising one window
 #define FRONT_POLL_US 5000      // between two looks at whether a window has come to the front
 #define OWN_PRESS_WAIT_MS 500   // how late macOS may count a press that dracua sent
+#define MANUAL_AX_PIDS_CAP 32   // cached PIDs that already received AXManualAccessibility
 
 // ---------------------------------------------------------------- shared state
 
@@ -57,6 +58,8 @@ static struct {
     dispatch_queue_t ax_queue;
     dispatch_queue_t capture_queue;
     dispatch_queue_t deadline_queue;
+    int32_t manual_ax_pids[MANUAL_AX_PIDS_CAP]; // guarded by ax_queue
+    size_t manual_ax_next;                      // guarded by ax_queue
 } g_shim;
 
 static CFStringRef string_symbol(const char *name) {
@@ -761,9 +764,53 @@ static NSString *read_value(AXUIElementRef element, int64_t characters, bool *cu
     return nil;
 }
 
+static bool is_chromium_or_electron_bundle(NSString *bundle) {
+    if (!bundle.length) return false;
+    static NSString *const known[] = {
+        @"com.google.Chrome",
+        @"com.google.Chrome.canary",
+        @"org.chromium.Chromium",
+        @"com.brave.Browser",
+        @"com.microsoft.edgemac",
+        @"company.thebrowser.Browser",
+        @"com.microsoft.VSCode",
+        @"com.tinyspeck.slackmacgap",
+        @"com.hnc.Discord",
+        @"com.github.Electron",
+        @"com.todesktop.230313mzl4w4u92",
+        @"notion.id",
+        @"com.figma.Desktop",
+        @"md.obsidian",
+        @"com.linear",
+        @"com.spotify.client",
+    };
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) {
+        if ([bundle caseInsensitiveCompare:known[i]] == NSOrderedSame) return true;
+    }
+    return false;
+}
+
+static bool manual_ax_seen_or_record(int32_t pid) {
+    if (pid <= 0) return true;
+    for (size_t i = 0; i < MANUAL_AX_PIDS_CAP; i++) {
+        if (g_shim.manual_ax_pids[i] == pid) return true;
+    }
+    g_shim.manual_ax_pids[g_shim.manual_ax_next] = pid;
+    g_shim.manual_ax_next = (g_shim.manual_ax_next + 1) % MANUAL_AX_PIDS_CAP;
+    return false;
+}
+
+static void enable_manual_accessibility_if_needed(AXUIElementRef app, int32_t pid, uint64_t deadline) {
+    NSString *bundle = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier;
+    if (!is_chromium_or_electron_bundle(bundle)) return;
+    if (manual_ax_seen_or_record(pid)) return;
+    set_timeout(app, deadline);
+    (void)AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+}
+
 enum {
     ATTR_ROLE, ATTR_SUBROLE, ATTR_TITLE, ATTR_DESCRIPTION, ATTR_IDENTIFIER, ATTR_ENABLED, ATTR_FOCUSED,
-    ATTR_SELECTED, ATTR_POSITION, ATTR_SIZE, ATTR_CHARACTERS, ATTR_CHILDREN
+    ATTR_SELECTED, ATTR_POSITION, ATTR_SIZE, ATTR_CHARACTERS, ATTR_PLACEHOLDER, ATTR_CHILDREN
 };
 
 // One waiting element, stored as [element, parent index, depth, lazy]. A lazy element is a
@@ -778,6 +825,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
 
     id app = CFBridgingRelease(AXUIElementCreateApplication(req->pid));
     if (!app) return DRACUA_MACOS_ERR_INTERNAL;
+    enable_manual_accessibility_if_needed((__bridge AXUIElementRef)app, req->pid, deadline);
     id root = app;
     if (req->window_id != 0) {
         root = nil;
@@ -791,7 +839,8 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
         (__bridge NSString *)kAXIdentifierAttribute, (__bridge NSString *)kAXEnabledAttribute,
         (__bridge NSString *)kAXFocusedAttribute, (__bridge NSString *)kAXSelectedAttribute,
         (__bridge NSString *)kAXPositionAttribute, (__bridge NSString *)kAXSizeAttribute,
-        (__bridge NSString *)kAXNumberOfCharactersAttribute, (__bridge NSString *)kAXChildrenAttribute
+        (__bridge NSString *)kAXNumberOfCharactersAttribute, (__bridge NSString *)kAXPlaceholderValueAttribute,
+        (__bridge NSString *)kAXChildrenAttribute
     ];
     NSArray *lazy_names = [eager_names subarrayWithRange:NSMakeRange(0, ATTR_CHILDREN)];
 
@@ -878,14 +927,23 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
 
             if (secure) {
                 put(out, ",\"value\":\"[redacted]\",\"value_redacted\":true");
-            } else if (role_has_value(role)) {
-                id count = v[ATTR_CHARACTERS];
-                bool cut = false;
-                set_timeout(element, deadline);
-                NSString *value =
-                    read_value(element, is_type(count, CFNumberGetTypeID()) ? [count longLongValue] : 0, &cut);
-                if (value && put_text(out, "value", value)) cut = true;
-                if (cut) put(out, ",\"value_truncated\":true");
+            } else {
+                NSString *placeholder = as_text(v[ATTR_PLACEHOLDER]);
+                if (placeholder.length) put_text(out, "placeholder", placeholder);
+                if (role_has_value(role)) {
+                    id count = v[ATTR_CHARACTERS];
+                    bool has_chars = is_type(count, CFNumberGetTypeID());
+                    int64_t chars = has_chars ? [count longLongValue] : -1;
+                    bool cut = false;
+                    set_timeout(element, deadline);
+                    NSString *value = read_value(element, chars > 0 ? chars : 0, &cut);
+                    if (value && put_text(out, "value", value)) cut = true;
+                    if (cut) put(out, ",\"value_truncated\":true");
+                    if (has_chars && chars >= 0) {
+                        put(out, ",");
+                        put_int(out, "value_chars", chars);
+                    }
+                }
             }
 
             if (![role isEqualToString:(__bridge NSString *)kAXStaticTextRole]) {

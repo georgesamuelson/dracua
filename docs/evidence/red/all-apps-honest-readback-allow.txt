@@ -1,0 +1,74 @@
+# Red-first pre-fix failing outputs for All-Apps PR 1 (#238, #242, #244, U54)
+# Pre-fix HEAD: eac559f
+
+## 1. #238: ax_set_value on Catalyst (com.apple.MobileSMS) and Unknown (com.microsoft.Outlook) returns Unverifiable due to blanket echo_risk
+$ blood test 'Catalyst MobileSMS and Unknown Outlook confirm ax_set_value via attribute-backed readback'
+query-v2 test scope=reaching
+dracua.macos.Catalyst MobileSMS and Unknown Outlook confirm ax_set_value via attribute-backed readback (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.Catalyst MobileSMS and Unknown Outlook confirm ax_set_value via attribute-backed readback (ffi/macos/platform_tests.blood:505)
+
+  rerun: blood test 'dracua.macos.Catalyst MobileSMS and Unknown Outlook confirm ax_set_value via attribute-backed readback' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 2. #238: surface_may_echo blanket Catalyst override prevents ax_set_value confirmation in dracua.core
+$ blood test '#238 Catalyst and Unknown surfaces confirm ax_set_value when echo_risk is false'
+query-v2 test scope=reaching
+dracua.core.#238 Catalyst and Unknown surfaces confirm ax_set_value when echo_risk is false (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#238 Catalyst and Unknown surfaces confirm ax_set_value when echo_risk is false (packages/core/ladder_tests.blood:831)
+
+  rerun: blood test 'dracua.core.#238 Catalyst and Unknown surfaces confirm ax_set_value when echo_risk is false' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 3. #238: value > 512 chars truncated readback fails to confirm
+$ blood test '#238 truncated value over 512 chars confirms only with matching prefix and value_chars'
+query-v2 test scope=reaching
+dracua.core.#238 truncated value over 512 chars confirms only with matching prefix and value_chars (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#238 truncated value over 512 chars confirms only with matching prefix and value_chars (packages/core/ladder_tests.blood:853)
+
+  rerun: blood test 'dracua.core.#238 truncated value over 512 chars confirms only with matching prefix and value_chars' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 4. #238: placeholder text matching sent value falsely confirms
+$ blood test '#238 placeholder text matching sent value does not falsely confirm'
+query-v2 test scope=reaching
+dracua.core.#238 placeholder text matching sent value does not falsely confirm (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#238 placeholder text matching sent value does not falsely confirm (packages/core/ladder_tests.blood:873)
+
+  rerun: blood test 'dracua.core.#238 placeholder text matching sent value does not falsely confirm' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 5. #238: sibling interactive state change fails to confirm targeted press
+$ blood test '#238 sibling interactive state change confirms targeted press'
+query-v2 test scope=reaching
+dracua.core.#238 sibling interactive state change confirms targeted press (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#238 sibling interactive state change confirms targeted press (packages/core/ladder_tests.blood:886)
+
+  rerun: blood test 'dracua.core.#238 sibling interactive state change confirms targeted press' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 6. #244: truncated tree with one extra tail node falsely confirms instead of returning Unverifiable
+$ blood test '#244 truncated tree with one extra tail node stays unverifiable instead of confirming'
+query-v2 test scope=reaching
+dracua.core.#244 truncated tree with one extra tail node stays unverifiable instead of confirming (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#244 truncated tree with one extra tail node stays unverifiable instead of confirming (packages/core/ladder_tests.blood:901)
+
+  rerun: blood test 'dracua.core.#244 truncated tree with one extra tail node stays unverifiable instead of confirming' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 7. #242: comma-separated --allow does not split in CLI parse_options
+$ blood test '#242 parse_options splits comma-separated --allow, deduplicates case-insensitively, and rejects empty entries'
+query-v2 test scope=reaching
+dracua.cli.#242 parse_options splits comma-separated --allow, deduplicates case-insensitively, and rejects empty entries (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.cli:dracua.cli.#242 parse_options splits comma-separated --allow, deduplicates case-insensitively, and rejects empty entries (packages/cli/cli_tests.blood:660)
+
+  rerun: blood test 'dracua.cli.#242 parse_options splits comma-separated --allow, deduplicates case-insensitively, and rejects empty entries' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 8. #242: case-mismatched check_app rejects allowlisted bundle ID and HARD_DENY_APPS misses password managers
+$ blood test '#242 check_app matches allow_apps case-insensitively and hard-denies password managers'
+query-v2 test scope=reaching
+dracua.core.#242 check_app matches allow_apps case-insensitively and hard-denies password managers (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#242 check_app matches allow_apps case-insensitively and hard-denies password managers (packages/core/policy_tests.blood:297)
+
+  rerun: blood test 'dracua.core.#242 check_app matches allow_apps case-insensitively and hard-denies password managers' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

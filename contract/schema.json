@@ -1029,6 +1029,10 @@
         "value_truncated": {
           "type": "boolean"
         },
+        "value_chars": {
+          "type": "integer",
+          "minimum": 0
+        },
         "value_redacted": {
           "type": "boolean"
         },

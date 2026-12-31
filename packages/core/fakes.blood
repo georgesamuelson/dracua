@@ -9,7 +9,12 @@ namespace dracua.core
 pub enum FakeEffect {
     Nothing
     SetValue { element_id: u64, value: str }
+    SetTruncatedValue { element_id: u64, value: str, value_chars: Option<u64> }
+    SetTitle { element_id: u64, title: str }
+    SetFocus { element_id: Option<u64> }
     SetChecked { element_id: u64, state: CheckState }
+    SetSelected { element_id: u64, selected: bool }
+    SetExpanded { element_id: u64, expanded: bool }
     AddElement { element: UIElement }
     AddFocused { element: UIElement }
     RemoveElement { element_id: u64 }
@@ -56,6 +61,7 @@ pub struct FakeWorld {
     pub page_error: Option<RefusalCode> = .None
     pub reads: u64 = 0
     pub page_reads: u64 = 0
+    pub read_elapsed_step_ms: u64 = 0
     /// Everything that was sent, in order. A refusal must leave it empty.
     pub sent: Vec<str> = []
 }
@@ -67,8 +73,34 @@ pub fn FakeWorld.apply(mut w: FakeWorld, effect: FakeEffect) {
             for e in mut w.tree.elements { if e.element_id == element_id { e.value = .Some(value.clone()) } }
             w.tree.revision += 1
         }
+        .SetTruncatedValue { element_id, value, value_chars } => {
+            for e in mut w.tree.elements {
+                if e.element_id == element_id {
+                    e.value = .Some(value.clone())
+                    e.value_truncated = .Some(true)
+                    e.value_chars = value_chars
+                }
+            }
+            w.tree.revision += 1
+        }
+        .SetTitle { element_id, title } => {
+            for e in mut w.tree.elements { if e.element_id == element_id { e.title = .Some(title.clone()) } }
+            w.tree.revision += 1
+        }
+        .SetFocus { element_id } => {
+            w.tree.focus_element_id = element_id
+            w.tree.revision += 1
+        }
         .SetChecked { element_id, state } => {
             for e in mut w.tree.elements { if e.element_id == element_id { e.checked = .Some(state) } }
+            w.tree.revision += 1
+        }
+        .SetSelected { element_id, selected } => {
+            for e in mut w.tree.elements { if e.element_id == element_id { e.selected = .Some(selected) } }
+            w.tree.revision += 1
+        }
+        .SetExpanded { element_id, expanded } => {
+            for e in mut w.tree.elements { if e.element_id == element_id { e.expanded = .Some(expanded) } }
             w.tree.revision += 1
         }
         .AddElement { element } => {
@@ -151,7 +183,14 @@ pub layer Accessibility.Fake: Accessibility needs { FakeDesktop } {
         if w.tree_error is .Some(code) { return .Err(code) }
         let .Some(live) = w.window else { return .Err(.WindowChanged) }
         if live.window_id != window_id { return .Err(.WindowChanged) }
-        .Ok(TreeRead { budget: SnapshotBudget { nodes_visited: w.tree.elements.len(), ..budget }, ..w.tree.clone() })
+        .Ok(TreeRead {
+            budget: SnapshotBudget {
+                nodes_visited: w.tree.elements.len()
+                elapsed_ms: budget.elapsed_ms + w.reads * w.read_elapsed_step_ms
+                ..budget
+            }
+            ..w.tree.clone()
+        })
     }
     fn wait_settled(window_id: u64, timeout_ms: u64) {
         let w = FakeDesktop.load()

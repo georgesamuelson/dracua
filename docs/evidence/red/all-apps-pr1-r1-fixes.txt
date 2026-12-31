@@ -1,0 +1,52 @@
+query-v2 test scope=workspace
+dracua.core.#238 Type requires typed text to land and rejects wipe, partial text, and sibling-only changes (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#238 Type requires typed text to land and rejects wipe, partial text, and sibling-only changes (packages/core/ladder_tests.blood:1086)
+
+  rerun: blood test 'dracua.core.#238 Type requires typed text to land and rejects wipe, partial text, and sibling-only changes' --engine native
+dracua.core.#238 targeted press rejects sibling slider value drift and static text title ticks (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#238 targeted press rejects sibling slider value drift and static text title ticks (packages/core/ladder_tests.blood:1144)
+
+  rerun: blood test 'dracua.core.#238 targeted press rejects sibling slider value drift and static text title ticks' --engine native
+dracua.core.#238 varying read elapsed_ms still confirms ax_set_value and reports suspected_noop on ignored press (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#238 varying read elapsed_ms still confirms ax_set_value and reports suspected_noop on ignored press (packages/core/ladder_tests.blood:1057)
+
+  rerun: blood test 'dracua.core.#238 varying read elapsed_ms still confirms ax_set_value and reports suspected_noop on ignored press' --engine native
+dracua.core.#244 truncated tree focus change to a new tail element stays unverifiable while in-common focus move confirms (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#244 truncated tree focus change to a new tail element stays unverifiable while in-common focus move confirms (packages/core/ladder_tests.blood:1185)
+
+  rerun: blood test 'dracua.core.#244 truncated tree focus change to a new tail element stays unverifiable while in-common focus move confirms' --engine native
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.trajectory redaction clears value_chars on password and secret-redacted elements (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.trajectory redaction clears value_chars on password and secret-redacted elements (packages/core/trajectory_tests.blood:1120)
+
+  rerun: blood test 'dracua.core.trajectory redaction clears value_chars on password and secret-redacted elements' --engine native
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.macos.CannedMacShim ax_set_value confirms across two reads with varying elapsed_ms (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.CannedMacShim ax_set_value confirms across two reads with varying elapsed_ms (ffi/macos/platform_tests.blood:564)
+
+  rerun: blood test 'dracua.macos.CannedMacShim ax_set_value confirms across two reads with varying elapsed_ms' --engine native
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=541 executed=353 passed=535 failed=6 skipped=0 refused=0 cached=188

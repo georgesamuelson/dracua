@@ -132,5 +132,5 @@ pub service Browser {
 
 /// Whether a surface can repeat a value it never applied.
 pub fn surface_may_echo(t: SurfaceTraits) -> bool {
-    t.echo_risk || t.surface_kind == .Electron || t.surface_kind == .Catalyst
+    t.echo_risk
 }

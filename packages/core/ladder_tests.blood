@@ -160,8 +160,10 @@ test "a value that reads back is proof on a native field and never on one that m
     let cases: Vec<(SurfaceTraits, OutcomeStatus)> = [
         (native, .Confirmed)
         (SurfaceTraits { echo_risk: true, ..native }, .Unverifiable)
-        (SurfaceTraits { surface_kind: .Catalyst }, .Unverifiable)
-        (SurfaceTraits { surface_kind: .Electron }, .Unverifiable)
+        (SurfaceTraits { surface_kind: .Catalyst }, .Confirmed)
+        (SurfaceTraits { surface_kind: .Electron }, .Confirmed)
+        (SurfaceTraits { surface_kind: .Catalyst, echo_risk: true }, .Unverifiable)
+        (SurfaceTraits { surface_kind: .Electron, echo_risk: true }, .Unverifiable)
     ]
     for c in cases {
         provide { FakeDesktop.Memory(world_on(c.0, [echo.clone()])), FakePlatform } {
@@ -815,6 +817,391 @@ test "an unrelated ticking clock change does not falsely confirm a targeted pres
         assert_honest(a)
         assert a.outcome != .Confirmed
         assert a.outcome == .Unverifiable
+    }
+}
+
+test "#238 Catalyst and Unknown surfaces confirm ax_set_value when echo_risk is false" {
+    let step_fx = FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }
+    for kind in [SurfaceKind.Catalyst, SurfaceKind.Unknown] {
+        let traits = SurfaceTraits { surface_kind: kind, accepts_background_events: true }
+        provide { FakeDesktop.Memory(world_on(traits, [step_fx.clone()])), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some("hello"), ..on(.AxSetValue, 2) })
+            assert_honest(a)
+            assert a.outcome == .Confirmed
+            assert a.evidence.kind == .ValueReadback
+        }
+    }
+}
+
+test "#238 truncated value over 512 chars confirms only with matching prefix and value_chars" {
+    let prefix = std.text.repeat("a", 512)
+    let full = "${prefix}${std.text.repeat("b", 88)}"
+
+    // Matching 512-char prefix + exact value_chars (600) confirms across two agreeing reads.
+    let w_ok = world_with([
+        FakeStep { effect: .SetTruncatedValue { element_id: 2, value: prefix.clone(), value_chars: .Some(600) } }
+    ])
+    provide { FakeDesktop.Memory(w_ok), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some(full.clone()), ..on(.AxSetValue, 2) })
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.evidence.stable_samples == .Some(2)
+    }
+
+    // Missing value_chars (.None) MUST NOT confirm a truncated write.
+    let w_none = world_with([
+        FakeStep { effect: .SetTruncatedValue { element_id: 2, value: prefix.clone(), value_chars: .None } }
+    ])
+    provide { FakeDesktop.Memory(w_none), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some(full.clone()), ..on(.AxSetValue, 2) })
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // Mismatched value_chars (599 != 600) MUST NOT confirm.
+    let w_wrong = world_with([
+        FakeStep { effect: .SetTruncatedValue { element_id: 2, value: prefix, value_chars: .Some(599) } }
+    ])
+    provide { FakeDesktop.Memory(w_wrong), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some(full), ..on(.AxSetValue, 2) })
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "#238 reverting or disagreeing two-read value write never confirms" {
+    // 1. Sample 1 sees "hello", sample 2 reverts to "Draft note" -> Unverifiable (never Confirmed).
+    let w_revert = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }])
+    w_revert.timeline = [FakeTiming { read: 4, effect: .SetValue { element_id: 2, value: "Draft note" } }]
+    provide { FakeDesktop.Memory(w_revert), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some("hello"), ..on(.AxSetValue, 2) })
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 2. Sample 1 sees partial "hel", sample 2 sees "hello" -> reads disagree -> Unverifiable.
+    let w_drift = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hel" } }])
+    w_drift.timeline = [FakeTiming { read: 4, effect: .SetValue { element_id: 2, value: "hello" } }]
+    provide { FakeDesktop.Memory(w_drift), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some("hello"), ..on(.AxSetValue, 2) })
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 3. Two agreeing reads with steady value confirm with stable_samples == 2.
+    let w_steady = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }])
+    provide { FakeDesktop.Memory(w_steady), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some("hello"), ..on(.AxSetValue, 2) })
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.evidence.stable_samples == .Some(2)
+    }
+}
+
+test "#238 placeholder text matching sent value does not falsely confirm" {
+    // 1. ax_set_value reading back placeholder text stays Unverifiable.
+    let w = fake_textedit()
+    for e in mut w.tree.elements {
+        if e.element_id == 2 {
+            e.placeholder = .Some("Type a message")
+        }
+    }
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Type a message" } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(
+            mut r, mut ctx, view, ActionStep { value: .Some("Type a message"), ..on(.AxSetValue, 2) }
+        )
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 2. type reading back placeholder text also stays Unverifiable.
+    let wt = fake_textedit()
+    for e in mut wt.tree.elements {
+        if e.element_id == 2 {
+            e.placeholder = .Some("Type a message")
+        }
+    }
+    wt.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Type a message" } }]
+    provide { FakeDesktop.Memory(wt), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(
+            mut r, mut ctx, view, ActionStep { text: .Some("Type a message"), ..on(.Type, 2) }
+        )
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "#238 sibling interactive state change confirms targeted press" {
+    for effect in [
+        FakeEffect.SetChecked { element_id: 3, state: .Checked }
+        FakeEffect.SetSelected { element_id: 3, selected: true }
+        FakeEffect.SetExpanded { element_id: 3, expanded: true }
+    ] {
+        let w = world_with([FakeStep { effect: effect.clone() }])
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+            assert_honest(a)
+            assert a.outcome == .Confirmed
+        }
+    }
+
+    // Sibling state change alone does NOT confirm a value write without value_landed on target.
+    let w_val = world_with([check_wrap()])
+    provide { FakeDesktop.Memory(w_val), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some("hello"), ..on(.AxSetValue, 2) })
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "#244 truncated tree with one extra tail node stays unverifiable instead of confirming" {
+    // 1. Truncated tree gaining one extra tail node stays Unverifiable.
+    let w = fake_textedit()
+    w.tree.truncated = true
+    w.tree.truncation_reason = .Some(.NodeBudget)
+    w.script = [FakeStep { effect: .AddElement { element: fake_element(99, "AXStaticText", "Extra tail node", []) } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 2. Truncated tree losing one tail node stays Unverifiable.
+    let w_rem = fake_textedit()
+    w_rem.tree.truncated = true
+    w_rem.tree.truncation_reason = .Some(.NodeBudget)
+    w_rem.script = [FakeStep { effect: .RemoveElement { element_id: 5 } }]
+    provide { FakeDesktop.Memory(w_rem), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 3. Real in-common target update STILL confirms even on a truncated tree.
+    let w_real = fake_textedit()
+    w_real.tree.truncated = true
+    w_real.tree.truncation_reason = .Some(.NodeBudget)
+    w_real.script = [check_wrap()]
+    provide { FakeDesktop.Memory(w_real), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 3))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+    }
+}
+
+test "#238 varying read elapsed_ms still confirms ax_set_value and reports suspected_noop on ignored press" {
+    // 1. ax_set_value on TextEdit and Unknown confirms across two reads with different elapsed_ms telemetry.
+    let step_fx = FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }
+    for kind in [SurfaceKind.NativeAppkit, SurfaceKind.Unknown] {
+        let traits = SurfaceTraits { surface_kind: kind, accepts_background_events: true }
+        let w = world_on(traits, [step_fx.clone()])
+        w.read_elapsed_step_ms = 1
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, ActionStep { value: .Some("hello"), ..on(.AxSetValue, 2) })
+            assert_honest(a)
+            assert a.outcome == .Confirmed
+            assert a.evidence.stable_samples == .Some(2)
+        }
+    }
+
+    // 2. Ignored ax_press still reports SuspectedNoop when read elapsed_ms varies between reads.
+    let w_noop = fake_textedit()
+    w_noop.read_elapsed_step_ms = 1
+    provide { FakeDesktop.Memory(w_noop), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .SuspectedNoop
+        assert a.evidence.stable_samples == .Some(2)
+    }
+}
+
+test "#238 Type requires typed text to land and rejects wipe, partial text, and sibling-only changes" {
+    // 1. Type "hello" on Unknown traits when field is wiped to "" stays Unverifiable.
+    let unknown_traits = SurfaceTraits { surface_kind: .Unknown, accepts_background_events: true }
+    let w_wipe = world_on(unknown_traits, [FakeStep { effect: .SetValue { element_id: 2, value: "" } }])
+    provide { FakeDesktop.Memory(w_wipe), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 2. Type "hello" on TextEdit when field only gets partial "Draft noteh" stays Unverifiable.
+    let w_partial = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "Draft noteh" } }])
+    provide { FakeDesktop.Memory(w_partial), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 3. Type "hello" when target is unchanged and sibling checkbox 3 flips stays Unverifiable.
+    let w_sib = world_with([check_wrap()])
+    provide { FakeDesktop.Memory(w_sib), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 4. Positive check: appending to "Draft notehello" and full replacement "hello" confirm with varying elapsed_ms.
+    for landed_val in ["Draft notehello", "hello"] {
+        let w_ok = world_with([FakeStep { effect: .SetValue { element_id: 2, value: landed_val.clone() } }])
+        w_ok.read_elapsed_step_ms = 1
+        provide { FakeDesktop.Memory(w_ok), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+            assert_honest(a)
+            assert a.outcome == .Confirmed
+            assert a.evidence.stable_samples == .Some(2)
+        }
+    }
+}
+
+test "#238 targeted press rejects sibling slider value drift and static text title ticks" {
+    // 1. Sibling AXSlider value change ("61" -> "62") does not confirm a targeted press.
+    let w_slider = fake_textedit()
+    w_slider.tree.elements.push(UIElement { value: .Some("61"), ..fake_element(9, "AXSlider", "Progress", []) })
+    w_slider.script = [FakeStep { effect: .SetValue { element_id: 9, value: "62" } }]
+    provide { FakeDesktop.Memory(w_slider), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+
+    // 2. Sibling AXStaticText title tick ("10:00:01" -> "10:00:02") does not confirm a targeted press.
+    let w_title = fake_textedit()
+    w_title.tree.elements.push(fake_element(9, "AXStaticText", "10:00:01", []))
+    w_title.script = [FakeStep { effect: .SetTitle { element_id: 9, title: "10:00:02" } }]
+    provide { FakeDesktop.Memory(w_title), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome != .Confirmed
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+    }
+}
+
+test "#244 truncated tree focus change to a new tail element stays unverifiable while in-common focus move confirms" {
+    let tail_elem = fake_element(99, "AXTextField", "Tail field", [])
+    let start_focuses: Vec<Option<u64>> = [.None, .Some(2)]
+    let steps: Vec<ActionStep> = [
+        on(.AxPress, 1)
+        ActionStep { text: .Some("hello"), ..on(.Type, 2) }
+    ]
+    for initial_focus in start_focuses {
+        for step in steps {
+            let w = fake_textedit()
+            w.tree.truncated = true
+            w.tree.truncation_reason = .Some(.NodeBudget)
+            w.tree.focus_element_id = initial_focus
+            w.script = [FakeStep { effect: .AddFocused { element: tail_elem.clone() } }]
+            provide { FakeDesktop.Memory(w), FakePlatform } {
+                let r = registry()
+                let ctx = context()
+                let view = look(mut r, ctx)
+                let a = execute_step(mut r, mut ctx, view, step.clone())
+                assert_honest(a)
+                assert a.outcome != .Confirmed
+                assert a.outcome == .Unverifiable
+                assert !a.evidence.trustworthy
+            }
+        }
+    }
+
+    // Positive check: focus moving between two elements present in both truncated reads still confirms a press.
+    let w_common = fake_textedit()
+    w_common.tree.truncated = true
+    w_common.tree.truncation_reason = .Some(.NodeBudget)
+    w_common.tree.focus_element_id = .Some(2)
+    w_common.script = [FakeStep { effect: .SetFocus { element_id: .Some(3) } }]
+    provide { FakeDesktop.Memory(w_common), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, on(.AxPress, 1))
+        assert_honest(a)
+        assert a.outcome == .Confirmed
     }
 }
 
