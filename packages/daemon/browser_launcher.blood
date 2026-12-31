@@ -90,7 +90,8 @@ pub struct SpawnedBrowser {
     pub ws_url: str
 }
 
-/// One live browser process and DevTools channel tracked by `BrowserSessionManager`.
+/// One live browser process and DevTools channel tracked internally by `BrowserSessionManager`.
+/// `ws_url`, `profile_dir`, `job_root`, `pid`, and `grant_expires_at_ms` stay strictly daemon-internal.
 @derive(Eq, Show, std.Json)
 pub struct BrowserTarget {
     pub target_id: str
@@ -103,6 +104,40 @@ pub struct BrowserTarget {
     pub started_at_ms: u64
     @std.Json(omit_empty) pub allowed_domains: Vec<str> = []
     pub headless: bool = true
+    @std.Json(omit_empty) pub grant_expires_at_ms: Option<u64> = .None
+}
+
+/// Redacted caller-facing summary of a live browser target returned by `browser_open` and
+/// `browser_list` across daemon IPC, MCP, and CLI. Never exposes daemon-internal `ws_url`,
+/// `profile_dir`, `job_root`, or `pid`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserTargetSummary {
+    pub target_id: str
+    pub session_id: str
+    pub profile_mode: dracua.core.BrowserProfileMode
+    pub started_at_ms: u64
+    pub allowed_domains: Vec<str> = []
+    pub headless: bool = true
+}
+
+/// Projects an internal `BrowserTarget` into its caller-safe `BrowserTargetSummary`.
+pub fn BrowserTarget.summary(t: BrowserTarget) -> BrowserTargetSummary {
+    BrowserTargetSummary {
+        target_id: t.target_id.clone()
+        session_id: t.session_id.clone()
+        profile_mode: t.profile_mode
+        started_at_ms: t.started_at_ms
+        allowed_domains: t.allowed_domains.clone()
+        headless: t.headless
+    }
+}
+
+/// Returns `true` when `t` carries a profile grant expiry that has elapsed at `now_wall_ms`.
+pub fn is_browser_target_grant_expired(t: BrowserTarget, now_wall_ms: u64) -> bool {
+    match t.grant_expires_at_ms {
+        .Some(exp) => now_wall_ms >= exp,
+        .None => false,
+    }
 }
 
 /// Configuration for opening a session-scoped browser target.
@@ -693,7 +728,7 @@ pub fn spawn_browser_with_config(
     persistent_profiles_root: Option<str>
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
     spawn_browser_with_config_checked(
-        manifest, session_id, cfg, grant, now_ms, daemon_configured_bin, persistent_profiles_root, []
+        manifest, session_id, cfg, grant, now_ms, daemon_configured_bin, persistent_profiles_root, [], 1
     )
 }
 
@@ -705,7 +740,8 @@ priv fn spawn_browser_with_config_checked(
     now_ms: u64,
     daemon_configured_bin: Option<str>,
     persistent_profiles_root: Option<str>,
-    in_use_profile_dirs: Vec<str>
+    in_use_profile_dirs: Vec<str>,
+    target_seq: u64
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
     let binary = discover_chrome_binary_with_config(cfg.binary_path, daemon_configured_bin)?
     let startup_timeout_ms = clamp_startup_timeout_ms(cfg.startup_timeout_ms)
@@ -833,8 +869,18 @@ priv fn spawn_browser_with_config_checked(
         return .Err(code)
     }
 
+    let grant_expires_at_ms: Option<u64> = match cfg.profile_mode {
+        .Isolated => .None,
+        .Persistent | .ExistingSignedIn => match (grant, manifest.profile_grant_expires_at_ms) {
+            (.Some(g), .Some(m_exp)) => .Some(std.num.min(g.expires_at_ms, m_exp)),
+            (.Some(g), .None) => .Some(g.expires_at_ms),
+            (.None, .Some(m_exp)) => .Some(m_exp),
+            (.None, .None) => .None,
+        },
+    }
+
     .Ok(BrowserTarget {
-        target_id: "cdp_${session_id}_${spawned.pid}"
+        target_id: "cdp_${session_id}_${target_seq}"
         session_id: session_id.clone()
         pid: spawned.pid
         ws_url: spawned.ws_url
@@ -844,6 +890,7 @@ priv fn spawn_browser_with_config_checked(
         started_at_ms: now_ms
         allowed_domains: effective_domains
         headless: spec.headless
+        grant_expires_at_ms: grant_expires_at_ms
     })
 }
 
@@ -897,14 +944,18 @@ pub fn reap_browser_target(
 pub struct BrowserSessionManager {
     priv active: Vec<BrowserTarget> = []
     priv pending_reap: Vec<BrowserTarget> = []
+    priv expired_grant_targets: Vec<(str, str)> = []
+    priv expired_grant_pids: Vec<(str, u64)> = []
     priv configured_binary: Option<str> = .None
     priv persistent_profiles_root: Option<str> = .None
+    priv next_target_seq: u64 = 1
 }
 
 /// Creates an empty browser session manager.
 pub fn BrowserSessionManager.new() -> BrowserSessionManager {
     BrowserSessionManager {
-        active: [], pending_reap: [], configured_binary: .None, persistent_profiles_root: .None
+        active: [], pending_reap: [], expired_grant_targets: [], expired_grant_pids: []
+        configured_binary: .None, persistent_profiles_root: .None, next_target_seq: 1
     }
 }
 
@@ -1053,12 +1104,115 @@ pub fn BrowserSessionManager.open_for_session(
     grant: Option<dracua.core.ProfileGrant>,
     now_ms: u64
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
+    let seq = m.next_target_seq
     let target = spawn_browser_with_config_checked(
         manifest, session_id, cfg, grant, now_ms, m.configured_binary, m.persistent_profiles_root
-        m.in_use_profile_dirs()
+        m.in_use_profile_dirs(), seq
     )?
+    m.next_target_seq += 1
+    m.expired_grant_targets.retain { pair => pair.0 != session_id }
+    m.expired_grant_pids.retain { pair => pair.0 != session_id }
     m.active.push(target.clone())
     .Ok(target)
+}
+
+/// Moves every live target whose profile grant expired at or before `now_wall_ms` into the
+/// pending-reap queue and records `(session_id, target_id)` so subsequent browser calls report
+/// `ProfileGrantRequired`.
+pub fn BrowserSessionManager.queue_expired_grant_reap(
+    mut m: BrowserSessionManager,
+    now_wall_ms: u64
+) -> Vec<(str, str)> {
+    let expired: Vec<(str, str)> = []
+    let keep: Vec<BrowserTarget> = []
+    for t in m.active {
+        if is_browser_target_grant_expired(t, now_wall_ms) {
+            let pair = (t.session_id.clone(), t.target_id.clone())
+            expired.push(pair.clone())
+            if !m.expired_grant_targets.contains(pair) {
+                m.expired_grant_targets.push(pair)
+            }
+            if t.pid != 0 {
+                let pid_pair = (t.session_id.clone(), t.pid)
+                if !m.expired_grant_pids.contains(pid_pair) {
+                    m.expired_grant_pids.push(pid_pair)
+                }
+            }
+            m.pending_reap.push(t.clone())
+        } else {
+            keep.push(t.clone())
+        }
+    }
+    m.active = keep
+    expired
+}
+
+/// Terminates any live granted browser targets whose profile grant expired at or before
+/// `now_wall_ms` without needing `std.sys.Fs` (persistent and signed-in targets never delete
+/// directories on reap). Returns the expired `(session_id, target_id)` pairs.
+pub fn BrowserSessionManager.reap_expired_grants_no_fs(
+    mut m: BrowserSessionManager,
+    now_wall_ms: u64
+) -> Vec<(str, str)> needs { BrowserLauncher } {
+    let expired: Vec<(str, str)> = []
+    let keep: Vec<BrowserTarget> = []
+    for t in m.active {
+        if is_browser_target_grant_expired(t, now_wall_ms) {
+            let pair = (t.session_id.clone(), t.target_id.clone())
+            expired.push(pair.clone())
+            if !m.expired_grant_targets.contains(pair) {
+                m.expired_grant_targets.push(pair)
+            }
+            if t.pid != 0 {
+                let pid_pair = (t.session_id.clone(), t.pid)
+                if !m.expired_grant_pids.contains(pid_pair) {
+                    m.expired_grant_pids.push(pid_pair)
+                }
+            }
+            let needs_grace = t.profile_mode == .ExistingSignedIn || t.profile_mode == .Persistent
+            let grace = if needs_grace { SIGNED_IN_SIGTERM_GRACE_MS } else { 0 }
+            if t.pid != 0 {
+                let _ = BrowserLauncher.terminate(t.pid, grace)
+            }
+            if t.profile_mode == .Isolated {
+                m.pending_reap.push(BrowserTarget { pid: 0, ..t.clone() })
+            }
+        } else {
+            keep.push(t.clone())
+        }
+    }
+    m.active = keep
+    expired
+}
+
+/// Returns `true` when `session_id` (and optional `target_id`) had a browser target reaped due to
+/// an expired `ProfileGrant`.
+pub fn BrowserSessionManager.has_expired_grant_target(
+    m: BrowserSessionManager,
+    session_id: str,
+    target_id: Option<str>
+) -> bool {
+    for pair in m.expired_grant_targets {
+        if pair.0 != session_id { continue }
+        match target_id {
+            .Some(want) => { if pair.1 == want { return true } }
+            .None => { return true }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `pid` under `session_id` belonged to a browser target reaped due to an
+/// expired `ProfileGrant`.
+pub fn BrowserSessionManager.has_expired_grant_for_pid(
+    m: BrowserSessionManager,
+    session_id: str,
+    pid: u64
+) -> bool {
+    for pair in m.expired_grant_pids {
+        if pair.0 == session_id && pair.1 == pid { return true }
+    }
+    false
 }
 
 /// Moves one live target owned by `session_id` into the pending-reap queue.
@@ -1094,6 +1248,8 @@ pub fn BrowserSessionManager.queue_session_reap(mut m: BrowserSessionManager, se
         }
     }
     m.active = keep
+    m.expired_grant_targets.retain { pair => pair.0 != session_id }
+    m.expired_grant_pids.retain { pair => pair.0 != session_id }
     moved
 }
 
@@ -1102,6 +1258,8 @@ pub fn BrowserSessionManager.queue_all_reap(mut m: BrowserSessionManager) -> u64
     let moved = m.active.len()
     for t in m.active { m.pending_reap.push(t.clone()) }
     m.active = []
+    m.expired_grant_targets = []
+    m.expired_grant_pids = []
     moved
 }
 

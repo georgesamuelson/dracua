@@ -2,6 +2,9 @@ import Foundation
 
 /// Authenticated human-operator channel talking to the daemon's separate owner-only human socket.
 public protocol HumanControlChannel: Sendable {
+    func ps() async throws -> [SessionSummary]
+    func start(_ manifest: SessionManifest) async throws -> StartedSession
+    func shutdown() async throws -> Bool
     func listHandoffs() async throws -> [HumanHandoffEntry]
     func confirmHandoff(sessionId: String, handoffId: String, approvedBy: String) async throws -> BrowserHandoff
     func grantPersistentProfile(
@@ -31,6 +34,36 @@ public struct HumanControlClient: HumanControlChannel, Sendable, CustomStringCon
     public var description: String { "human control (\(socketPath))" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: ["socketPath": socketPath]) }
+
+    public func ps() async throws -> [SessionSummary] {
+        try await call("human_ps", params: NoParams?.none)
+    }
+
+    public func start(_ manifest: SessionManifest) async throws -> StartedSession {
+        struct Params: Encodable { let manifest: SessionManifest }
+        return try await call("human_start", params: Params(manifest: manifest))
+    }
+
+    public func shutdown() async throws -> Bool {
+        struct Ack: Decodable { let shutdown: Bool }
+        let ack: Ack = try await call("human_shutdown", params: NoParams?.none)
+        return ack.shutdown
+    }
+
+    /// Sends a synchronous short-timeout authenticated `human_shutdown` RPC over the human control
+    /// socket during app termination, returning `true` only when the daemon confirms `ok: true`.
+    public func requestShutdown(timeoutMs: UInt64? = nil) -> Bool {
+        let id = UInt64.random(in: 1...1_000_000_000)
+        guard var frame = try? Wire.encoder.encode(
+            Request<NoParams>(id: id, humanToken: humanToken, method: "human_shutdown", params: nil)
+        ) else { return false }
+        frame.append(0x0A)
+        let wait = timeoutMs ?? self.timeoutMs
+        guard let data = try? exchange(frame, path: socketPath, deadline: monotonicMs() + wait),
+              let reply = try? Wire.decoder.decode(Reply.self, from: data)
+        else { return false }
+        return reply.id == id && reply.ok
+    }
 
     public func listHandoffs() async throws -> [HumanHandoffEntry] {
         try await call("human_list_handoffs", params: NoParams?.none)

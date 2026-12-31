@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/params",
+    "reason": "human_start requires params"
+  },
+  "data": {
+    "id": 4,
+    "human_token": "example-local-human-cap-placeholder-32ch",
+    "method": "human_start"
+  }
+}

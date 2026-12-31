@@ -1,0 +1,8 @@
+{
+  "target_id": "cdp_sess_1_52001",
+  "session_id": "sess_1",
+  "profile_mode": "isolated",
+  "started_at_ms": 1798560000000,
+  "allowed_domains": [],
+  "headless": true
+}

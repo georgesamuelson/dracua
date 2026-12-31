@@ -258,6 +258,22 @@ pub fn dispatch_ipc(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
+    dispatch_ipc_with_auth(mut st, line, false)
+}
+
+/// Handles one newline-delimited JSON IPC request against `st`. When `require_operator_auth` is
+/// `true` (human control socket configured), unauthenticated `start`, `shutdown`, and full `ps`
+/// are unconditionally refused on `dracua.sock`; `ps` is allowed only with a valid `caller_token`
+/// scoped to that caller's own session, while `ping` and tokenless `panic` stop remain open.
+pub fn dispatch_ipc_with_auth(
+    mut st: SessionStore,
+    line: str,
+    require_operator_auth: bool
+) -> IpcResponse needs {
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
     let _ = st.tick_reap_idle_browsers()
     if line.len() > MAX_IPC_FRAME_BYTES {
         return msg_err(0, "IPC frame exceeds maximum size")
@@ -307,10 +323,24 @@ pub fn dispatch_ipc(
         return ok_resp(id, "{\"protocol\":${protocol()},\"status\":\"ok\"}")
     }
     if m == "shutdown" {
+        if require_operator_auth {
+            return env_err(id, refused_anonymous(.UnauthorizedCaller, .Policy))
+        }
         let _ = st.panic_stop_and_reap()
         return ok_resp(id, "{\"shutdown\":true}")
     }
     if m == "ps" {
+        if require_operator_auth {
+            let res = st.summary_for_authorized_caller(req.session_id, req.session_label, req.caller_token ?? "")
+            let _ = st.reap_pending_browsers()
+            return match res {
+                .Ok(one) => {
+                    let only: Vec<SessionSummary> = [one]
+                    ok_resp(id, std.json.encode(only))
+                }
+                .Err(code) => env_err(id, refused_anonymous(code, .Policy)),
+            }
+        }
         let lines = handle_ps(mut st)
         let _ = st.reap_pending_browsers()
         return ok_resp(id, std.json.encode(lines))
@@ -470,6 +500,9 @@ pub fn dispatch_ipc(
         }
     }
     if m == "start" {
+        if require_operator_auth {
+            return env_err(id, refused_anonymous(.UnauthorizedCaller, .Policy))
+        }
         let .Ok(params) = try std.json.decode<StartParams>(req.params) else {
             return msg_err(id, "invalid start parameters")
         }
@@ -620,7 +653,7 @@ pub fn dispatch_human_ipc(
     mut st: SessionStore,
     expected_token_hash: [u8; 32],
     line: str
-) -> IpcResponse needs { std.sys.Clock, std.sys.Fs, BrowserLauncher } {
+) -> IpcResponse needs { std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher } {
     if line.len() > MAX_IPC_FRAME_BYTES {
         return msg_err(0, "IPC frame exceeds maximum size")
     }
@@ -635,6 +668,35 @@ pub fn dispatch_human_ipc(
 
     let _ = st.tick_reap_idle_browsers()
     let m = req.method.clone()
+
+    if m == "human_start" {
+        let .Ok(params) = try std.json.decode<StartParams>(req.params) else {
+            return msg_err(id, "invalid human_start parameters")
+        }
+        let .Ok(rand_bytes) = try std.sys.Random.bytes(32) else {
+            return msg_err(id, "could not generate caller token")
+        }
+        let token = std.enc.hex_str(rand_bytes)
+        return match st.create_session(params.manifest, token) {
+            .Ok(summary) => ok_resp(id, std.json.encode(StartResult { session: summary.clone(), caller_token: token })),
+            .Err(.SubstrateUnavailable { .. }) => env_err(
+                id,
+                dracua.core.refusal_envelope(.SubstrateUnavailable, .Policy, params.manifest.label)
+            ),
+            .Err(err) => msg_err(id, open_error_message(err)),
+        }
+    }
+
+    if m == "human_shutdown" {
+        let _ = st.panic_stop_and_reap()
+        return ok_resp(id, "{\"shutdown\":true}")
+    }
+
+    if m == "human_ps" {
+        let lines = handle_ps(mut st)
+        let _ = st.reap_pending_browsers()
+        return ok_resp(id, std.json.encode(lines))
+    }
 
     if m == "human_list_handoffs" {
         let entries = st.list_active_browser_handoffs()
@@ -818,7 +880,7 @@ pub fn serve_connection(
         let trimmed = line.trim()
         if trimmed.is_empty() { continue }
         let resp = dispatch_ipc(mut st, trimmed)
-        let is_shutdown = match try std.json.decode<IpcRequest>(trimmed) {
+        let is_shutdown = resp.ok && match try std.json.decode<IpcRequest>(trimmed) {
             .Ok(req) => req.method == "shutdown",
             .Err(_) => false,
         }
@@ -1192,11 +1254,19 @@ priv fn handle_client_line(
             .Some(expected_hash) => dispatch_human_ipc(mut st, expected_hash, trimmed),
             .None => env_err(0, dracua.core.refusal_envelope(.UnauthorizedCaller, .Policy, "")),
         }
+        let is_human_shutdown = resp.ok && match try std.json.decode<HumanIpcRequest>(trimmed) {
+            .Ok(req) => req.method == "human_shutdown",
+            .Err(_) => false,
+        }
         enqueue_response(mut c, resp, now, cfg)
+        if is_human_shutdown {
+            c.close_after_write = true
+            return true
+        }
         return false
     }
-    let resp = dispatch_ipc(mut st, trimmed)
-    let is_shutdown = match try std.json.decode<IpcRequest>(trimmed) {
+    let resp = dispatch_ipc_with_auth(mut st, trimmed, human_token_hash.is_some())
+    let is_shutdown = resp.ok && match try std.json.decode<IpcRequest>(trimmed) {
         .Ok(req) => req.method == "shutdown",
         .Err(_) => false,
     }

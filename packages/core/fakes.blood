@@ -164,6 +164,13 @@ pub layer Accessibility.Fake: Accessibility needs { FakeDesktop } {
         FakeDesktop.store(w)
         d
     }
+    fn perform_foreground(window_id: u64, element_id: u64, action: str) -> Dispatch {
+        let w = FakeDesktop.load()
+        if w.window is .Some(win) { w.frontmost_pid = .Some(win.pid) }
+        let d = play(mut w, .AxAction, "ax-fg $window_id:$element_id $action")
+        FakeDesktop.store(w)
+        Dispatch { activation_detected: true, ..d }
+    }
     fn set_value(window_id: u64, element_id: u64, value: str) -> Dispatch {
         let w = FakeDesktop.load()
         let d = play(mut w, .AxValue, "value $window_id:$element_id $value")

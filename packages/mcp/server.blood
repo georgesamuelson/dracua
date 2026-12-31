@@ -527,7 +527,7 @@ priv fn dispatch_browser(
         if url is .Some(nav_url) {
             if open_res is .Ok(resp) {
                 if resp.ok {
-                    if (try std.json.decode<dracua.daemon.BrowserTarget>(resp.result)) is .Ok(opened) {
+                    if (try std.json.decode<dracua.daemon.BrowserTargetSummary>(resp.result)) is .Ok(opened) {
                         let nav_req = dracua.daemon.IpcRequest {
                             id: 2
                             method: "browser_navigate"

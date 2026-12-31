@@ -4,17 +4,58 @@ import Testing
 @testable import DracuaAppCore
 
 private actor FakeHumanControl: HumanControlChannel {
+    var sessions: [SessionSummary]
     var handoffs: [HumanHandoffEntry]
     var nextExpiresAtMs: UInt64
+    private(set) var psCalls = 0
+    private(set) var startCalls: [SessionManifest] = []
+    private(set) var shutdownCalls = 0
     private(set) var confirmCalls: [(sessionId: String, handoffId: String, approvedBy: String)] = []
     private(set) var grantCalls: [(sessionId: String, profileName: String, domains: [String], allowVisible: Bool)] = []
 
     init(
+        sessions: [SessionSummary] = [
+            SessionSummary(
+                sessionLabel: "demo",
+                sessionId: "s-1",
+                mode: "background",
+                state: "active",
+                backgroundOnly: true,
+                createdAtMs: 100,
+                lastActivityMs: 200
+            )
+        ],
         handoffs: [HumanHandoffEntry] = [],
         nextExpiresAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000) + BrowserApprovalController.defaultProfileGrantTtlMs
     ) {
+        self.sessions = sessions
         self.handoffs = handoffs
         self.nextExpiresAtMs = nextExpiresAtMs
+    }
+
+    func ps() async throws -> [SessionSummary] {
+        psCalls += 1
+        return sessions
+    }
+
+    func start(_ manifest: SessionManifest) async throws -> StartedSession {
+        startCalls.append(manifest)
+        let s = SessionSummary(
+            sessionLabel: manifest.label,
+            sessionId: "s-started-\(sessions.count + 1)",
+            mode: manifest.mode,
+            state: "active",
+            backgroundOnly: manifest.backgroundOnly,
+            createdAtMs: 100,
+            lastActivityMs: 100
+        )
+        sessions.append(s)
+        return StartedSession(session: s, callerToken: "tok-started-\(sessions.count)")
+    }
+
+    func shutdown() async throws -> Bool {
+        shutdownCalls += 1
+        return true
     }
 
     func listHandoffs() async throws -> [HumanHandoffEntry] { handoffs }
@@ -74,6 +115,12 @@ private actor FakeHumanControl: HumanControlChannel {
                 }
                 let params = request["params"] as? [String: Any]
                 switch request["method"] as? String {
+                case "human_ps":
+                    return ok(request, "[{\"session_label\":\"demo\",\"session_id\":\"s-1\",\"mode\":\"background\",\"state\":\"active\",\"background_only\":true,\"created_at_ms\":100,\"last_activity_ms\":200}]")
+                case "human_start":
+                    return ok(request, "{\"session\":{\"session_label\":\"started\",\"session_id\":\"s-2\",\"mode\":\"background\",\"state\":\"active\",\"background_only\":true,\"created_at_ms\":100,\"last_activity_ms\":100},\"caller_token\":\"tok-2\"}")
+                case "human_shutdown":
+                    return ok(request, "{\"shutdown\":true}")
                 case "human_list_handoffs":
                     return ok(request, "[{\"session_label\":\"demo\",\"handoff\":{\"handoff_id\":\"ho1.s-1.1\",\"session_id\":\"s-1\",\"target_id\":\"cdp_1\",\"reason\":\"login\",\"message\":\"Complete SSO\",\"url\":\"https://example.com/login\",\"status\":\"waiting_for_human\",\"human_confirmed\":false,\"started_at_ms\":100}}]")
                 case "human_confirm_handoff":
@@ -103,6 +150,16 @@ private actor FakeHumanControl: HumanControlChannel {
             #expect(handoffs[0].sessionLabel == "demo")
             #expect(handoffs[0].handoff.handoffId == "ho1.s-1.1")
             #expect(handoffs[0].isWaitingForHuman)
+
+            let listed = try await hc.ps()
+            #expect(listed.count == 1 && listed[0].sessionId == "s-1")
+
+            let started = try await hc.start(SessionManifest(label: "started", allowApps: ["com.apple.TextEdit"]))
+            #expect(started.session.sessionLabel == "started" && started.callerToken == "tok-2")
+
+            let shut = try await hc.shutdown()
+            #expect(shut)
+            #expect(hc.requestShutdown(timeoutMs: 1_000))
 
             let confirmed = try await hc.confirmHandoff(sessionId: "s-1", handoffId: "ho1.s-1.1", approvedBy: "george")
             #expect(confirmed.status == "confirmed_ready_to_resume" && confirmed.humanConfirmed)
@@ -557,6 +614,320 @@ private actor FakeHumanControl: HumanControlChannel {
         #expect(DaemonClient.defaultHumanSocketPath(for: "/tmp/.sock") == "/tmp/.sock-human.sock")
         #expect(DaemonClient.defaultHumanSocketPath(for: "dracua.sock") == "dracua-human.sock")
         #expect(DaemonClient.defaultHumanSocketPath(for: "/dracua.sock") == "/dracua-human.sock")
+    }
+
+    @Test func statusItemControllerUsesHumanPsWhenOwnedAndFallsBackToDaemonClientPsWhenReusing() async throws {
+        try await withSocketPath { mainPath in
+            // Main socket refuses unauthenticated ps (as when operator auth is enabled).
+            let lockedDaemon = try FakeDaemon(path: mainPath) { request in
+                if request["method"] as? String == "ps" {
+                    return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"error\":{\"code\":\"unauthorized_caller\",\"message\":\"Operator auth required\",\"hint\":{\"recommended_action\":\"abort\",\"reason\":\"Use human_ps\"},\"failure_stage\":\"policy\"}}"
+                }
+                return answerLikeTheDaemon(request)
+            }
+            defer { lockedDaemon.stop() }
+
+            let fakeChannel = FakeHumanControl()
+            let ownedStatus = StatusItemController(
+                client: client(mainPath),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer },
+                humanControl: fakeChannel
+            )
+            await ownedStatus.monitor.refresh()
+            #expect(ownedStatus.monitor.link == .connected)
+            #expect(ownedStatus.monitor.sessions.count == 1)
+            #expect(await fakeChannel.psCalls == 1)
+            #expect(lockedDaemon.lines.isEmpty)
+        }
+
+        try await withSocketPath { reusePath in
+            // Reused external daemon (humanControl == nil) falls back to DaemonClient.ps().
+            let extDaemon = try FakeDaemon(path: reusePath, answer: answerLikeTheDaemon)
+            defer { extDaemon.stop() }
+
+            let reusedStatus = StatusItemController(
+                client: client(reusePath),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer },
+                humanControl: nil
+            )
+            await reusedStatus.monitor.refresh()
+            #expect(reusedStatus.monitor.link == .connected)
+            #expect(reusedStatus.monitor.sessions.count == 1)
+            #expect(extDaemon.lines.contains { $0.contains("\"method\":\"ps\"") })
+        }
+    }
+
+    @Test func popoverExposesEnabledStartSessionButtonWhenHumanControlIsActive() async throws {
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path, answer: answerLikeTheDaemon)
+            defer { daemon.stop() }
+            let status = StatusItemController(
+                client: client(path),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer },
+                humanControl: nil
+            )
+            let disabledButtons = collectViews(in: status.makePopoverContentView()).compactMap { $0 as? NSButton }
+            #expect(disabledButtons.contains { $0.title == "Start session…" && !$0.isEnabled })
+
+            status.humanControl = FakeHumanControl()
+            let enabledButtons = collectViews(in: status.makePopoverContentView()).compactMap { $0 as? NSButton }
+            #expect(enabledButtons.contains { $0.title == "Start session…" && $0.isEnabled })
+        }
+    }
+
+    @Test func sessionStartControllerRejectsNonHumanClicksAndInvalidInputsAndWipesOneTimeTokenOnClose() async throws {
+        final class FakePasteboard: PasteboardWriter, @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String] = []
+            var copied: [String] { lock.withLock { values } }
+            @MainActor func copyString(_ value: String) { lock.withLock { values.append(value) } }
+        }
+
+        let pasteboard = FakePasteboard()
+        let controller = SessionStartController(pasteboard: pasteboard)
+        let fakeChannel = FakeHumanControl(sessions: [])
+        let humanClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 0.05, inApprovalPanel: true, inApprovalButton: true)
+        let syntheticPidClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 9999, ageSeconds: 0.05, inApprovalPanel: true, inApprovalButton: true)
+        let axClick = ClickOrigin(isMouseOrKeyboard: false, sourceProcess: 0, ageSeconds: 0.05, inApprovalPanel: true, inApprovalButton: true)
+        let wrongButtonClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 0.05, inApprovalPanel: true, inApprovalButton: false)
+        let staleClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 2.5, inApprovalPanel: true, inApprovalButton: true)
+
+        #expect(SessionStartController.panelStyle.hiddenFromScreenSharing)
+
+        // 1. All non-human clicks are rejected with zero daemon calls.
+        for badOrigin in [syntheticPidClick, axClick, wrongButtonClick, staleClick] {
+            let res = await controller.startSession(
+                label: "demo",
+                allowAppsText: "com.apple.TextEdit",
+                backgroundOnly: true,
+                using: fakeChannel,
+                origin: badOrigin
+            )
+            #expect(res == nil)
+            #expect(controller.lastError == "Starting a session requires a direct click.")
+        }
+
+        // 2. Empty label and empty allowlist are rejected cleanly before calling the daemon.
+        let emptyLabel = await controller.startSession(
+            label: "   ",
+            allowAppsText: "com.apple.TextEdit",
+            backgroundOnly: true,
+            using: fakeChannel,
+            origin: humanClick
+        )
+        #expect(emptyLabel == nil)
+        #expect(controller.lastError == "Enter a session label.")
+
+        let emptyAllow = await controller.startSession(
+            label: "demo",
+            allowAppsText: " , \n  ",
+            backgroundOnly: true,
+            using: fakeChannel,
+            origin: humanClick
+        )
+        #expect(emptyAllow == nil)
+        #expect(controller.lastError == "Enter at least one allowed app bundle ID.")
+        #expect(await fakeChannel.startCalls.isEmpty)
+
+        // 3. Content view has expected defaults ("demo", background_only checked) and wires Copy + Close.
+        let contentView = controller.makeStartSessionContentView(using: { fakeChannel })
+        let allViews = collectViews(in: contentView)
+        let fields = allViews.compactMap { $0 as? NSTextField }
+        let buttons = allViews.compactMap { $0 as? NSButton }
+        #expect(fields.contains { $0.identifier?.rawValue == "sessionStartLabelField" && $0.stringValue == "demo" })
+        #expect(buttons.contains { $0.identifier?.rawValue == "sessionStartBackgroundOnlyCheckbox" && $0.state == .on })
+        #expect(buttons.contains { $0.title == "Start session" && $0.isEnabled })
+        #expect(buttons.contains { $0.title == "Copy" && !$0.isEnabled })
+
+        // 4. Genuine human click starts session with parsed comma/newline allowlist, copies token once,
+        //    never leaks token via description/debugDescription, and wipes token on close/dismiss.
+        var refreshedCount = 0
+        controller.onSessionStarted = { refreshedCount += 1 }
+        let started = await controller.startSession(
+            label: "work-qa",
+            allowAppsText: "com.apple.TextEdit, com.apple.calculator\ncom.apple.TextEdit",
+            backgroundOnly: false,
+            using: fakeChannel,
+            origin: humanClick
+        )
+        let minted = try #require(started)
+        #expect(minted.session.sessionLabel == "work-qa")
+        #expect(!minted.session.backgroundOnly)
+        #expect(minted.session.mode == "live_desktop")
+        #expect(refreshedCount == 1)
+        #expect(controller.hasOneTimeCallerToken)
+        #expect(!"\(controller)".contains(minted.callerToken))
+        #expect(!String(reflecting: controller).contains(minted.callerToken))
+        let sentCalls = await fakeChannel.startCalls
+        #expect(sentCalls.count == 1)
+        #expect(sentCalls[0].allowApps == ["com.apple.TextEdit", "com.apple.calculator"])
+        #expect(!sentCalls[0].backgroundOnly)
+
+        #expect(controller.copyCallerToken())
+        #expect(pasteboard.copied == [minted.callerToken])
+
+        // Closing/dismissing wipes the one-time caller token from memory.
+        controller.dismissPanel()
+        #expect(!controller.hasOneTimeCallerToken)
+        #expect(controller.lastStartedSessionId == nil)
+        #expect(!controller.copyCallerToken())
+        #expect(pasteboard.copied.count == 1)
+    }
+
+    @Test func hostedDaemonRefusesMainSocketStartWhileStartSessionSucceedsOverAuthenticatedHumanSocket() async throws {
+        final class FakePasteboard: PasteboardWriter, @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String] = []
+            var copied: [String] { lock.withLock { values } }
+            @MainActor func copyString(_ value: String) { lock.withLock { values.append(value) } }
+        }
+        final class HostedFakeChild: HostedProcess, @unchecked Sendable {
+            private let lock = NSLock()
+            private var running = true
+            var isRunning: Bool { lock.withLock { running } }
+            func markExited() { lock.withLock { running = false } }
+            func terminate() { lock.withLock { running = false } }
+            func kill() { lock.withLock { running = false } }
+            func waitForExit(seconds: Double) -> Bool { !isRunning }
+        }
+        final class HostedFakeRunner: ProcessRunner, @unchecked Sendable {
+            let child = HostedFakeChild()
+            private let lock = NSLock()
+            private var args: [String] = []
+            private var stdinValue: Data?
+            var launchedArgs: [String] { lock.withLock { args } }
+            var stdinData: Data? { lock.withLock { stdinValue } }
+            func run(
+                _ program: URL,
+                arguments: [String],
+                stdinData: Data?,
+                onExit: @escaping @Sendable (Int32) -> Void
+            ) throws -> any HostedProcess {
+                lock.withLock {
+                    args = [program.path] + arguments
+                    stdinValue = stdinData
+                }
+                return child
+            }
+        }
+
+        try await withSocketPath { mainPath in
+            let humanPath = DaemonHostController.defaultHumanSocketPath(for: mainPath)
+            let stateLock = NSLock()
+            nonisolated(unsafe) var expectedHumanToken = ""
+            nonisolated(unsafe) var createdSessionsJson: [String] = []
+            let mintedToken = "minted-" + String(repeating: "b7", count: 16)
+
+            // Main agent socket refuses unauthenticated start and ps when human_control is active.
+            let mainDaemon = try FakeDaemon(path: mainPath) { request in
+                let method = request["method"] as? String
+                if method == "start" || method == "ps" || method == "shutdown" {
+                    return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"error\":{\"code\":\"unauthorized_caller\",\"message\":\"Operator auth required\",\"hint\":{\"recommended_action\":\"abort\",\"reason\":\"Use the authenticated human control socket\"},\"failure_stage\":\"policy\"}}"
+                }
+                return answerLikeTheDaemon(request)
+            }
+            defer { mainDaemon.stop() }
+
+            let runner = HostedFakeRunner()
+            let humanDaemon = try FakeDaemon(path: humanPath) { request in
+                let expected = stateLock.withLock { expectedHumanToken }
+                guard !expected.isEmpty, request["human_token"] as? String == expected else {
+                    return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"error\":{\"code\":\"unauthorized_caller\",\"message\":\"Bad token\",\"hint\":{\"recommended_action\":\"abort\",\"reason\":\"Invalid human token\"},\"failure_stage\":\"policy\"}}"
+                }
+                switch request["method"] as? String {
+                case "human_start":
+                    guard let params = request["params"] as? [String: Any],
+                          let manifest = params["manifest"] as? [String: Any],
+                          let label = manifest["label"] as? String,
+                          let allowApps = manifest["allow_apps"] as? [String],
+                          !allowApps.isEmpty
+                    else { return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"invalid human_start parameters\"}" }
+                    let bg = (manifest["background_only"] as? Bool) ?? true
+                    let mode = (manifest["mode"] as? String) ?? "background"
+                    let sessJson = "{\"session_label\":\"\(label)\",\"session_id\":\"s-live-1\",\"mode\":\"\(mode)\",\"state\":\"active\",\"background_only\":\(bg ? "true" : "false"),\"created_at_ms\":100,\"last_activity_ms\":100}"
+                    stateLock.withLock { createdSessionsJson.append(sessJson) }
+                    return ok(request, "{\"session\":\(sessJson),\"caller_token\":\"\(mintedToken)\"}")
+                case "human_ps":
+                    let list = stateLock.withLock { createdSessionsJson.joined(separator: ",") }
+                    return ok(request, "[\(list)]")
+                case "human_list_handoffs":
+                    return ok(request, "[]")
+                case "human_shutdown":
+                    runner.child.markExited()
+                    return ok(request, "{\"shutdown\":true}")
+                default:
+                    return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"unknown human control method\"}"
+                }
+            }
+            defer { humanDaemon.stop() }
+
+            let helper = URL(fileURLWithPath: "/fake/Dracua.app/Contents/Helpers/dracua")
+            let host = DaemonHostController(
+                socketPath: mainPath,
+                humanSocketPath: humanPath,
+                helper: helper,
+                runner: runner,
+                registerShared: true
+            ) { false }
+            defer { host.stop() }
+
+            await host.start()
+            #expect(host.state == .running)
+            #expect(runner.launchedArgs.contains("--human-socket"))
+            #expect(runner.launchedArgs.contains("--human-token-stdin"))
+            let stdinBytes = try #require(runner.stdinData)
+            let token = String(decoding: stdinBytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(token.count == 64)
+            stateLock.withLock { expectedHumanToken = token }
+
+            // Unauthenticated start on dracua.sock MUST remain refused.
+            await #expect(throws: DaemonError.refused(
+                code: "unauthorized_caller",
+                message: "Operator auth required",
+                hint: "Use the authenticated human control socket"
+            )) {
+                try await client(mainPath).start(SessionManifest(label: "rogue", allowApps: ["com.apple.TextEdit"]))
+            }
+
+            // StatusItemController automatically discovers the hosted humanControl channel via registry.
+            let pasteboard = FakePasteboard()
+            let startController = SessionStartController(pasteboard: pasteboard)
+            let status = StatusItemController(
+                client: client(mainPath),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer },
+                sessionStart: startController
+            )
+            defer { status.uninstall() }
+
+            #expect(status.effectiveHumanControl != nil)
+            let popoverButtons = collectViews(in: status.makePopoverContentView()).compactMap { $0 as? NSButton }
+            #expect(popoverButtons.contains { $0.title == "Start session…" && $0.isEnabled })
+
+            // Human click through Start session… succeeds over human_sock and immediately refreshes sessions.
+            let humanClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 0.05, inApprovalPanel: true, inApprovalButton: true)
+            let started = await status.sessionStart.startSession(
+                label: "demo",
+                allowAppsText: "com.apple.TextEdit",
+                backgroundOnly: true,
+                using: status.effectiveHumanControl,
+                origin: humanClick
+            )
+            let created = try #require(started)
+            #expect(created.session.sessionId == "s-live-1")
+            #expect(created.callerToken == mintedToken)
+            #expect(status.monitor.link == .connected)
+            #expect(status.monitor.sessions.map(\.sessionId) == ["s-live-1"])
+            #expect(status.sessionStart.copyCallerToken())
+            #expect(pasteboard.copied == [mintedToken])
+
+            // Closing wipes token; stopping host clears effectiveHumanControl and disables Start session….
+            status.sessionStart.dismissPanel()
+            #expect(!status.sessionStart.hasOneTimeCallerToken)
+            host.stop()
+            #expect(status.effectiveHumanControl == nil)
+            let afterStopButtons = collectViews(in: status.makePopoverContentView()).compactMap { $0 as? NSButton }
+            #expect(afterStopButtons.contains { $0.title == "Start session…" && !$0.isEnabled })
+        }
     }
 
     private func collectViews(in root: NSView) -> [NSView] {

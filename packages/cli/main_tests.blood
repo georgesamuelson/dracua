@@ -242,8 +242,9 @@ test "CLI handoffs and approve-profile round-trip over the separate human contro
                     std.sys.Stdio.Capture.clear_stdout()
                 }
 
-                let _ = dracua.daemon.ipc_call(
-                    main_sock, dracua.daemon.IpcRequest { id: 9, method: "shutdown" }
+                let _ = dracua.daemon.human_ipc_call(
+                    human_sock,
+                    dracua.daemon.HumanIpcRequest { id: 9, human_token: cap, method: "human_shutdown" }
                 )
             }
             srv_ok = std.tasks.Task.join_ok(move server)
@@ -295,8 +296,9 @@ test "CLI handoffs derives per-socket human socket filename from --socket when -
                     out = printed()
                     std.sys.Stdio.Capture.clear_stdout()
                 }
-                let _ = dracua.daemon.ipc_call(
-                    main_sock, dracua.daemon.IpcRequest { id: 9, method: "shutdown" }
+                let _ = dracua.daemon.human_ipc_call(
+                    human_sock,
+                    dracua.daemon.HumanIpcRequest { id: 9, human_token: cap, method: "human_shutdown" }
                 )
             }
             srv_ok = std.tasks.Task.join_ok(move server)
@@ -304,6 +306,97 @@ test "CLI handoffs derives per-socket human socket filename from --socket when -
 
         assert ready && srv_ok
         assert rc == 0 && out == "[]\n"
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "CLI start, ps, and daemon stop round-trip over --human-socket and --human-token-stdin" {
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.tasks.PoolTasks
+        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform, dracua.macos.Native
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-cli-hlife")
+        let base = "/tmp/dracua-cli-hlife-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let main_sock = "$base/dracua.sock"
+        let human_sock = dracua.daemon.human_socket_path_for(main_sock)
+        let st = test_store()
+        let cap = test_human_cap_value()
+
+        let ready = false
+        let unauth_start_rc: u8 = 0
+        let start_rc: u8 = 99
+        let start_out = ""
+        let ps_rc: u8 = 99
+        let ps_out = ""
+        let stop_rc: u8 = 99
+        let stop_out = ""
+        let srv_ok = false
+
+        scope {
+            let server = fork { run_dual_test_daemon(main_sock.clone(), human_sock.clone(), cap.clone()) }
+            ready = wait_for_sock(main_sock, 2_000) && wait_for_sock(human_sock, 2_000)
+            if ready {
+                // Unauthenticated start on main_sock is refused with exit code 2.
+                if (try run_cli(
+                    ["start", "--label", "unauth", "--allow", "com.apple.TextEdit", "--socket", main_sock.clone()],
+                    mut st, MINE
+                )) is .Ok(code) {
+                    unauth_start_rc = code
+                    std.sys.Stdio.Capture.clear_stderr()
+                }
+
+                // Authenticated start over human socket succeeds.
+                std.sys.Stdio.Capture.feed_text("$cap\n")
+                if (try run_cli(
+                    [
+                        "start", "--label", "op-sess", "--allow", "com.apple.TextEdit"
+                        "--socket", main_sock.clone(), "--human-token-stdin", "--json"
+                    ],
+                    mut st, MINE
+                )) is .Ok(code) {
+                    start_rc = code
+                    start_out = printed()
+                    std.sys.Stdio.Capture.clear_stdout()
+                }
+
+                // Authenticated ps over human socket lists both sessions.
+                std.sys.Stdio.Capture.feed_text("$cap\n")
+                if (try run_cli(
+                    ["ps", "--socket", main_sock.clone(), "--human-token-stdin", "--json"],
+                    mut st, MINE
+                )) is .Ok(code) {
+                    ps_rc = code
+                    ps_out = printed()
+                    std.sys.Stdio.Capture.clear_stdout()
+                }
+
+                // Authenticated daemon stop over human socket shuts down the daemon cleanly.
+                std.sys.Stdio.Capture.feed_text("$cap\n")
+                if (try run_cli(
+                    ["daemon", "stop", "--socket", main_sock.clone(), "--human-token-stdin", "--json"],
+                    mut st, MINE
+                )) is .Ok(code) {
+                    stop_rc = code
+                    stop_out = printed()
+                    std.sys.Stdio.Capture.clear_stdout()
+                }
+            }
+            srv_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready && srv_ok
+        assert unauth_start_rc == 2
+        assert start_rc == 0
+        let started: dracua.daemon.StartResult = std.json.decode(start_out.trim())?
+        assert started.session.session_label == "op-sess"
+        assert ps_rc == 0
+        let listed: Vec<dracua.daemon.SessionSummary> = std.json.decode(ps_out.trim())?
+        assert listed.len() == 2
+        assert stop_rc == 0 && stop_out == "{\"shutdown\":true}\n"
+
         std.sys.Fs.remove_tree(base)?
     }
 }

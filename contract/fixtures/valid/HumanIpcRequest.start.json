@@ -1,0 +1,15 @@
+{
+  "id": 4,
+  "human_token": "example-local-human-cap-placeholder-32ch",
+  "method": "human_start",
+  "params": {
+    "manifest": {
+      "label": "demo",
+      "mode": "background",
+      "allow_apps": [
+        "com.apple.TextEdit"
+      ],
+      "background_only": true
+    }
+  }
+}

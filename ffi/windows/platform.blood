@@ -566,6 +566,15 @@ pub layer WinAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
         }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        if dracua.core.ax_action_requires_foreground(action) {
+            return not_sent(.UiaPattern, .BackgroundOnlyViolation)
+        }
+        match shim_action(action) {
+            .Ok(name) => perform_on(.UiaPattern, window_id, element_id, name, ""),
+            .Err(code) => not_sent(.UiaPattern, code),
+        }
+    }
+    fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         match shim_action(action) {
             .Ok(name) => perform_on(.UiaPattern, window_id, element_id, name, ""),
             .Err(code) => not_sent(.UiaPattern, code),

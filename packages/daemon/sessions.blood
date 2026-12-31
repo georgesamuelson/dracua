@@ -645,11 +645,18 @@ pub fn SessionStore.reap_pending_browsers(
     st.browsers.reap_pending()
 }
 
-/// Proactively expires idle sessions and immediately kills/cleans their browser processes and temp profiles.
+/// Proactively expires idle sessions and expired browser profile grants, immediately killing and
+/// cleaning their browser processes and temporary profiles.
 pub fn SessionStore.tick_reap_idle_browsers(
     mut st: SessionStore
 ) -> BrowserReapReport needs { std.sys.Clock, BrowserLauncher, std.sys.Fs } {
     expire_idle(mut st)
+    let now = wall_ms()
+    let expired = st.browsers.queue_expired_grant_reap(now)
+    for pair in expired {
+        clear_browser_handoff_for_target(mut st, pair.0, pair.1)
+    }
+    st.profile_grants.retain { _, g => now < g.expires_at_ms }
     st.browsers.reap_pending()
 }
 
@@ -689,13 +696,14 @@ priv fn refused_anonymous(
     dracua.core.refusal_envelope(code, stage, "")
 }
 
-/// Opens a session-scoped browser target (isolated temp profile by default) for an authorized session.
+/// Opens a session-scoped browser target (isolated temp profile by default) for an authorized session,
+/// returning a caller-safe `BrowserTargetSummary` without internal `ws_url`, `profile_dir`, `job_root`, or `pid`.
 pub fn SessionStore.open_browser(
     mut st: SessionStore,
     session_id: str,
     caller_token: str,
     cfg: BrowserOpenConfig
-) -> Result<BrowserTarget, dracua.core.ErrorEnvelope> needs {
+) -> Result<BrowserTargetSummary, dracua.core.ErrorEnvelope> needs {
     std.sys.Clock, std.sys.Fs, std.sys.Random, BrowserLauncher
 } {
     let _ = st.tick_reap_idle_browsers()
@@ -796,21 +804,25 @@ pub fn SessionStore.open_browser(
         }
     }
     match st.browsers.open_for_session(manifest, session_id, cfg, grant, now) {
-        .Ok(target) => .Ok(target),
+        .Ok(target) => .Ok(target.summary()),
         .Err(code) => .Err(refused(code, .Policy, label, session_id)),
     }
 }
 
-/// Lists every live browser target owned by an authorized session.
+/// Lists caller-safe summaries of live browser targets owned by an authorized session.
 /// Wrong-credential refusals omit `session_id` so unauthenticated callers learn nothing about other sessions.
 pub fn SessionStore.list_browsers(
     mut st: SessionStore,
     session_id: str,
     caller_token: str
-) -> Result<Vec<BrowserTarget>, dracua.core.ErrorEnvelope> needs { std.sys.Clock } {
+) -> Result<Vec<BrowserTargetSummary>, dracua.core.ErrorEnvelope> needs { std.sys.Clock } {
     if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
     touch(mut st, session_id)
-    .Ok(st.browsers.list_for_session(session_id))
+    let out: Vec<BrowserTargetSummary> = []
+    for t in st.browsers.list_for_session(session_id) {
+        out.push(t.summary())
+    }
+    .Ok(out)
 }
 
 /// Closes and reaps one or all browser targets owned by an authorized session.
@@ -866,6 +878,45 @@ pub fn SessionStore.list_sessions(mut st: SessionStore) -> Vec<SessionSummary> n
 /// The answer to `dracua ps`.
 pub fn handle_ps(mut st: SessionStore) -> Vec<SessionSummary> needs { std.sys.Clock } { st.list_sessions() }
 
+/// Returns only the caller's own active `SessionSummary` when presented with a valid `caller_token`
+/// (optionally narrowed by `session_id` or `session_label`). Used when operator auth is configured
+/// so `ps` on `dracua.sock` never enumerates other sessions.
+pub fn SessionStore.summary_for_authorized_caller(
+    mut st: SessionStore,
+    session_id: Option<str>,
+    session_label: Option<str>,
+    caller_token: str
+) -> Result<SessionSummary, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    if caller_token.is_empty() { return .Err(.UnauthorizedCaller) }
+    if session_id is .Some(sid) {
+        if !sid.is_empty() {
+            st.authorize(sid, caller_token)?
+            let .Some(s) = st.sessions.get_view_str(sid) else { return .Err(.UnknownSession) }
+            return .Ok(summary(s))
+        }
+    }
+    if session_label is .Some(lbl) {
+        if !lbl.is_empty() {
+            let .Some(sid) = st.find_by_label(lbl) else { return .Err(.UnauthorizedCaller) }
+            st.authorize(sid, caller_token)?
+            let .Some(s) = st.sessions.get_view_str(sid) else { return .Err(.UnknownSession) }
+            return .Ok(summary(s))
+        }
+    }
+    let offered = std.crypto.sha256(caller_token)
+    for s in st.sessions.values_view() {
+        if std.crypto.ct_eq(offered, s.caller_hash) {
+            return match s.state {
+                .Active => .Ok(summary(s)),
+                .IdleExpired => .Err(.SessionIdleExpired),
+                .Ended | .PanicStopped => .Err(.SessionEnded),
+            }
+        }
+    }
+    .Err(.UnauthorizedCaller)
+}
+
 priv fn refused(
     code: dracua.core.RefusalCode,
     stage: dracua.core.FailureStage,
@@ -906,6 +957,31 @@ priv layer PausedBrowserLayer: dracua.core.Browser {
         _budget: dracua.core.SnapshotBudget
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
         .Err(.UserInterference)
+    }
+}
+
+/// Fail-closed `dracua.core.Browser` layer bound by `handle_act_live` when a session's granted
+/// browser target expired after launch, ensuring Rung 3 CDP steps refuse with `ProfileGrantRequired`
+/// and zero Chrome CDP commands while unrelated native apps keep running.
+priv layer ExpiredGrantBrowserLayer: dracua.core.Browser {
+    fn send(
+        _window_id: u64,
+        _element_id: Option<u64>,
+        _action: dracua.core.InputAction
+    ) -> dracua.core.Dispatch {
+        dracua.core.Dispatch {
+            route: .CdpInput
+            delivered: .NotDelivered
+            events_sent: 0
+            refusal: .Some(.ProfileGrantRequired)
+        }
+    }
+
+    fn read_page(
+        _window_id: u64,
+        _budget: dracua.core.SnapshotBudget
+    ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
+        .Err(.ProfileGrantRequired)
     }
 }
 
@@ -1132,7 +1208,21 @@ pub fn handle_act_live(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
     dracua.core.Browser
 } {
+    let now = wall_ms()
+    let expired = st.browsers.reap_expired_grants_no_fs(now)
+    for pair in expired {
+        clear_browser_handoff_for_target(mut st, pair.0, pair.1)
+    }
+    st.profile_grants.retain { _, g => now < g.expires_at_ms }
+
     let bound_pid = call_window_pids(st, session_id, call).get_cloned(0)
+    if bound_pid is .Some(bpid) {
+        if st.browsers.has_expired_grant_for_pid(session_id, bpid) {
+            return provide { ExpiredGrantBrowserLayer } {
+                handle_act(mut st, session_id, caller_token, call)
+            }
+        }
+    }
     let active_target = st.browsers.find_for_session(session_id, .None, bound_pid)
     if active_target is .Some(bt) {
         if active_browser_handoff_for_target(st, session_id, bt.target_id) is .Some(h) {
@@ -1147,6 +1237,11 @@ pub fn handle_act_live(
             .None => [],
         }
         return provide { LiveCdpBrowser(.Some(bt), .None, DEFAULT_CDP_TIMEOUT_MS, secrets) } {
+            handle_act(mut st, session_id, caller_token, call)
+        }
+    }
+    if st.browsers.has_expired_grant_target(session_id, .None) {
+        return provide { ExpiredGrantBrowserLayer } {
             handle_act(mut st, session_id, caller_token, call)
         }
     }

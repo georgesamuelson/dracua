@@ -2766,6 +2766,53 @@
         }
       }
     },
+    "BrowserTargetSummary": {
+      "type": "object",
+      "description": "Redacted caller-facing summary of a live browser target returned by browser_open and browser_list. Never exposes daemon-internal ws_url, profile_dir, job_root, or pid.",
+      "additionalProperties": false,
+      "required": [
+        "target_id",
+        "session_id",
+        "profile_mode",
+        "started_at_ms",
+        "allowed_domains",
+        "headless"
+      ],
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_mode": {
+          "type": "string",
+          "enum": [
+            "isolated",
+            "persistent",
+            "existing_signed_in"
+          ]
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "allowed_domains": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          }
+        },
+        "headless": {
+          "type": "boolean"
+        }
+      }
+    },
     "ApprovalSource": {
       "type": "string",
       "description": "Local human-facing surface that recorded an approval or handoff confirmation.",
@@ -2781,7 +2828,10 @@
       "enum": [
         "human_list_handoffs",
         "human_confirm_handoff",
-        "human_grant_persistent_profile"
+        "human_grant_persistent_profile",
+        "human_start",
+        "human_shutdown",
+        "human_ps"
       ]
     },
     "HumanConfirmHandoffParams": {
@@ -2935,6 +2985,28 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "human_start"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "params"
+            ],
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/StartParams"
+              }
+            }
+          }
         }
       ]
     },
@@ -3017,7 +3089,7 @@
           "type": "boolean"
         },
         "result": {
-          "description": "Human-channel result payload returned when ok is true (HumanHandoffEntry[], BrowserHandoff, or ProfileGrantReceipt)."
+          "description": "Human-channel result payload returned when ok is true (HumanHandoffEntry[], BrowserHandoff, ProfileGrantReceipt, StartResult, SessionSummary[], or shutdown acknowledgment)."
         },
         "error": {
           "$ref": "#/$defs/ErrorEnvelope"

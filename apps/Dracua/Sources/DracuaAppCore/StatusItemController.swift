@@ -153,6 +153,7 @@ public enum BadgeState: Equatable, Sendable {
     public let permissions: PermissionsController
     public let approvals: ApprovalController
     public let browserApprovals = BrowserApprovalController()
+    public let sessionStart: SessionStartController
     public let panic: GlobalPanicController
     public let schedules: ScheduleController
     public let replay = ReplayController()
@@ -188,14 +189,17 @@ public enum BadgeState: Equatable, Sendable {
         panic: GlobalPanicController? = nil,
         approvals: ApprovalController? = nil,
         schedules: ScheduleController? = nil,
-        humanControl: (any HumanControlChannel)? = nil
+        humanControl: (any HumanControlChannel)? = nil,
+        sessionStart: SessionStartController? = nil
     ) {
         monitor = DaemonMonitor(client: client)
         permissions = PermissionsController(client: client)
         self.approvals = approvals ?? ApprovalController()
+        self.sessionStart = sessionStart ?? SessionStartController()
         self.panic = panic ?? GlobalPanicController(client: client)
         self.schedules = schedules ?? ScheduleController()
         self.humanControl = humanControl
+        monitor.humanControlProvider = { [weak self] in self?.effectiveHumanControl }
         monitor.onChange = { [weak self] in
             guard let self else { return }
             self.changed()
@@ -209,11 +213,22 @@ public enum BadgeState: Equatable, Sendable {
         self.approvals.onChange = { [weak self] in self?.changed() }
         self.approvals.onRequest = { [weak self] in if self?.item != nil { self?.approvals.present() } }
         self.browserApprovals.onChange = { [weak self] in self?.changed() }
+        self.sessionStart.onChange = { [weak self] in self?.changed() }
+        self.sessionStart.onSessionStarted = { [weak self] in
+            guard let self else { return }
+            await self.monitor.refresh()
+            if self.monitor.link == .connected {
+                await self.refreshBrowserHandoffs()
+            }
+        }
         HostedHumanControlRegistry.observe(socketPath: client.socketPath, owner: ObjectIdentifier(self)) { [weak self] in
             guard let self else { return }
             self.changed()
-            if self.monitor.link == .connected {
-                Task { await self.refreshBrowserHandoffs() }
+            Task {
+                await self.monitor.refresh()
+                if self.monitor.link == .connected {
+                    await self.refreshBrowserHandoffs()
+                }
             }
         }
     }
@@ -332,6 +347,7 @@ public enum BadgeState: Equatable, Sendable {
 
     public func uninstall() {
         HostedHumanControlRegistry.stopObserving(owner: ObjectIdentifier(self))
+        sessionStart.dismissPanel()
         monitor.stopWatching()
         panic.disableShortcut()
         if let item { NSStatusBar.system.removeStatusItem(item) }
@@ -448,6 +464,17 @@ public enum BadgeState: Equatable, Sendable {
             }
         }
         views.append(textLine("Sessions", bold: true))
+        let startSessionButton = ActionButton(SessionStartController.startButtonTitle) { [weak self] in
+            guard let self else { return }
+            self.sessionStart.presentStartSessionPanel { [weak self] in
+                self?.effectiveHumanControl
+            }
+        }
+        startSessionButton.isEnabled = effectiveHumanControl != nil
+        if effectiveHumanControl == nil {
+            startSessionButton.toolTip = Self.restartForBrowserApprovalsNote
+        }
+        views.append(startSessionButton)
         let shown = visibleSessions
         let inactiveCount = monitor.sessions.filter { !$0.isActive }.count
         if shown.isEmpty {

@@ -179,15 +179,24 @@ public extension ProcessRunner {
         return reply.id == id && reply.ok
     }
 
-    /// Ends the child before the app quits: a short-timeout `"shutdown"` RPC for clean isolated
-    /// browser teardown, then SIGTERM, a short wait, and SIGKILL if it still will not exit.
+    /// Ends the child before the app quits: a short-timeout authenticated `"human_shutdown"` RPC
+    /// over the human control socket (falling back to `"shutdown"` on `dracua.sock` only when no
+    /// human control client exists) for clean isolated browser teardown, then SIGTERM, a short wait,
+    /// and SIGKILL if it still will not exit.
     public func stop() {
         let old = child
+        let hc = activeHumanControl
         child = nil
         clearHumanControl()
         state = .stopped
         guard let old, old.isRunning else { return }
-        if Self.requestShutdown(socketPath: socketPath, timeoutMs: shutdownTimeoutMs) {
+        let requested: Bool
+        if let hc {
+            requested = hc.requestShutdown(timeoutMs: shutdownTimeoutMs)
+        } else {
+            requested = Self.requestShutdown(socketPath: socketPath, timeoutMs: shutdownTimeoutMs)
+        }
+        if requested {
             if !old.isRunning || old.waitForExit(seconds: graceSeconds) { return }
         }
         guard old.isRunning else { return }

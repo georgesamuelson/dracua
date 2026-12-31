@@ -747,3 +747,54 @@ test "wait_settled_on_shim exits on timeout when shim revisions keep mutating" {
         }
     }
 }
+
+priv shareable service PerformSpy {
+    fn record(action: str);
+    fn calls() -> Vec<str>;
+}
+
+priv layer PerformSpy.Memory: PerformSpy {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn record(action: str) { log.with { mut v => v.push(action.clone()) } }
+    fn calls() -> Vec<str> { log.with { v => v.clone() } }
+}
+
+priv layer SpyMacShim: MacShim needs { PerformSpy } {
+    fn list_windows_json(_flags: u32) -> Result<str, i32> {
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
+    }
+    fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
+    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> { .Err(ERR_UNSUPPORTED) }
+    fn perform_ax(_pid: i32, _window_id: u64, action: str, _value: str, _element_id: u64) -> AxOutcome {
+        PerformSpy.record(action)
+        AxOutcome { status: 0, ax_error: 0 }
+    }
+    fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
+        ERR_UNSUPPORTED
+    }
+}
+
+test "MacAccessibilityOnShim perform rejects AXRaise as defense in depth" {
+    let rig = SettleRigState { mono_ms: 1_000, tick_step_ms: 10 }
+    provide { SettleRig.Memory(move rig), PerformSpy.Memory } {
+        provide { AdvancingMacTicker, SpyMacShim } {
+            provide { MacAccessibilityOnShim } {
+                let raised = dracua.core.Accessibility.perform(912, 40, "AXRaise")
+                assert raised.delivered == .NotDelivered
+                assert raised.refusal == .Some(.BackgroundOnlyViolation)
+                assert raised.events_sent == 0
+                assert PerformSpy.calls().is_empty()
+
+                let raised_lower = dracua.core.Accessibility.perform(912, 40, "axraise")
+                assert raised_lower.delivered == .NotDelivered
+                assert raised_lower.refusal == .Some(.BackgroundOnlyViolation)
+                assert PerformSpy.calls().is_empty()
+
+                // Legitimate background AX actions still pass through cleanly.
+                let pressed = dracua.core.Accessibility.perform(912, 41, "AXPress")
+                assert pressed.delivered == .Delivered
+                assert PerformSpy.calls() == ["AXPress"]
+            }
+        }
+    }
+}

@@ -575,13 +575,19 @@ test "MCP browser tool wires open, tabs, navigate, dom_snapshot, click, type, ev
         assert r_cross.contains("\"isError\":true")
         assert r_cross.contains("session_label_mismatch")
 
-        // 3. Authorized open creates isolated Chrome target.
+        // 3. Authorized open creates isolated Chrome target without leaking internal ws_url/profile_dir/pid.
         let open_req = "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"open\",\"url\":\"https://example.com/start\"}}}"
         let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
         assert r_open.contains("\"isError\":false")
-        let opened: dracua.daemon.BrowserTarget = std.json.decode(extract_tool_text(r_open)?)?
+        let open_body = extract_tool_text(r_open)?
+        assert !open_body.contains("ws_url")
+        assert !open_body.contains("profile_dir")
+        assert !open_body.contains("job_root")
+        assert !open_body.contains("\"pid\"")
+        let opened: dracua.daemon.BrowserTargetSummary = std.json.decode(open_body)?
         assert opened.session_id == s_qa.session_id
         assert opened.profile_mode == .Isolated
+        let opened_pid = st.browsers.list_for_session(s_qa.session_id)[0].pid
 
         // 4. tabs lists the session's page tab (and rejects wrong credentials without leaking session_id).
         let tabs_req = "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"tabs\"}}}"
@@ -624,7 +630,13 @@ test "MCP browser tool wires open, tabs, navigate, dom_snapshot, click, type, ev
         assert r_del.contains("\"isError\":true")
         assert r_del.contains("destructive_confirmation_required")
 
-        // 8. type with secret: true registers secret and redacts subsequent dom_snapshot!
+        // 8. eval_readonly executes read-only Runtime.evaluate on an isolated target before secrets exist.
+        let eval_req = "{\"jsonrpc\":\"2.0\",\"id\":69,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"eval_readonly\",\"expression\":\"document.readyState\"}}}"
+        let .Some(r_eval) = handle_line(cfg, mut st, eval_req) else { fail std.NotFound {} }
+        assert r_eval.contains("\"isError\":false")
+        assert r_eval.contains("ready")
+
+        // 9. type with secret: true registers secret, redacts subsequent dom_snapshot, and disables eval_readonly!
         let type_req = "{\"jsonrpc\":\"2.0\",\"id\":68,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"type\",\"element_ref\":\"cdp_dom:502\",\"text\":\"top-secret-phrase\",\"secret\":true}}}"
         let .Some(r_type) = handle_line(cfg, mut st, type_req) else { fail std.NotFound {} }
         assert r_type.contains("\"isError\":false")
@@ -635,11 +647,9 @@ test "MCP browser tool wires open, tabs, navigate, dom_snapshot, click, type, ev
         assert !r_snap2.contains("top-secret-phrase")
         assert r_snap2.contains("[redacted]")
 
-        // 9. eval_readonly executes read-only Runtime.evaluate.
-        let eval_req = "{\"jsonrpc\":\"2.0\",\"id\":69,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"eval_readonly\",\"expression\":\"document.readyState\"}}}"
-        let .Some(r_eval) = handle_line(cfg, mut st, eval_req) else { fail std.NotFound {} }
-        assert r_eval.contains("\"isError\":false")
-        assert r_eval.contains("ready")
+        let .Some(r_eval_after_secret) = handle_line(cfg, mut st, eval_req) else { fail std.NotFound {} }
+        assert r_eval_after_secret.contains("\"isError\":true")
+        assert r_eval_after_secret.contains("unsupported_action")
 
         // 10. close reaps target PID and cleans up isolated job root; wrong credential is refused.
         let close_req = "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"close\"}}}"
@@ -650,7 +660,7 @@ test "MCP browser tool wires open, tabs, navigate, dom_snapshot, click, type, ev
         let .Some(r_close) = handle_line(cfg, mut st, close_req) else { fail std.NotFound {} }
         assert r_close.contains("\"isError\":false")
         assert st.browsers.count() == 0
-        assert McpFakeBrowserBus.load().killed_pids.contains(opened.pid)
+        assert McpFakeBrowserBus.load().killed_pids.contains(opened_pid)
     }
 }
 
@@ -693,9 +703,12 @@ test "MCP browser open existing_profile_granted requires daemon-side HumanApprov
         let valid = "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"signed-mcp\",\"action\":\"open\",\"profile_strategy\":\"existing_profile_granted\",\"profile_name\":\"/Users/me/SignedInProfile\",\"profile_grant_id\":\"$gid\"}}}"
         let .Some(r_valid) = handle_line(cfg, mut st, valid) else { fail std.NotFound {} }
         assert r_valid.contains("\"isError\":false")
-        let opened: dracua.daemon.BrowserTarget = std.json.decode(extract_tool_text(r_valid)?)?
+        let valid_body = extract_tool_text(r_valid)?
+        assert !valid_body.contains("ws_url")
+        assert !valid_body.contains("profile_dir")
+        let opened: dracua.daemon.BrowserTargetSummary = std.json.decode(valid_body)?
         assert opened.profile_mode == .ExistingSignedIn
-        assert opened.profile_dir == "/Users/me/SignedInProfile"
+        assert st.browsers.list_for_session(sess.session_id)[0].profile_dir == "/Users/me/SignedInProfile"
     }
 }
 
@@ -772,26 +785,21 @@ test "MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionD
         let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
         assert r_open.contains("\"isError\":false")
 
-        // Register a session-scoped sensitive value via secret: true.
-        let type_req = "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"type\",\"element_ref\":\"cdp_dom:502\",\"text\":\"eval-sensitive-xyz-42\",\"secret\":true}}}"
-        let .Some(r_type) = handle_line(cfg, mut st, type_req) else { fail std.NotFound {} }
-        assert r_type.contains("\"isError\":false")
-
-        // Simulate Chrome throwing EvalError due to throwOnSideEffect with the registered sensitive value in the description.
+        // Simulate Chrome throwing EvalError due to throwOnSideEffect with a credential-shaped value in the description.
         let bus = McpFakeBrowserBus.load()
         bus.eval_reply = .Some(
-            "{\"result\":{\"type\":\"object\",\"subtype\":\"error\"},\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"EvalError: Possible side-effect in debug-evaluate near eval-sensitive-xyz-42\"}}}"
+            "{\"result\":{\"type\":\"object\",\"subtype\":\"error\"},\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"EvalError: Possible side-effect in debug-evaluate near Bearer eval-sensitive-xyz-42\"}}}"
         )
         McpFakeBrowserBus.store(bus)
 
-        // 1. Daemon handle_browser_act MUST refuse cleanly (never .Ok) and redact the registered value.
+        // 1. Daemon handle_browser_act MUST refuse cleanly (never .Ok) and redact the credential shape.
         let daemon_res = dracua.daemon.handle_browser_act(
             mut st
             s_qa.session_id
             TEST_CALLER
             dracua.daemon.BrowserActParams {
                 action: "eval_readonly"
-                expression: .Some("document.querySelector('#delete').click()")
+                expression: .Some("document.querySelector('#status').textContent")
             }
         )
         assert daemon_res.is_err()
@@ -802,7 +810,7 @@ test "MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionD
         assert env.details.contains("[redacted]")
 
         // 2. MCP browser eval_readonly MUST return isError:true refusal with redacted details.
-        let eval_req = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"eval_readonly\",\"expression\":\"document.querySelector('#delete').click()\"}}}"
+        let eval_req = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"eval_readonly\",\"expression\":\"document.querySelector('#status').textContent\"}}}"
         let .Some(r_eval) = handle_line(cfg, mut st, eval_req) else { fail std.NotFound {} }
         assert r_eval.contains("\"isError\":true")
         assert r_eval.contains("unsupported_action")
@@ -820,6 +828,16 @@ test "MCP and daemon eval_readonly sets throwOnSideEffect and refuses exceptionD
             }
         }
         assert saw_throw_on_side_effect
+
+        // 4. Once a session-scoped secret is registered via secret: true, eval_readonly is refused before CDP.
+        let type_req = "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"eval-qa\",\"action\":\"type\",\"element_ref\":\"cdp_dom:502\",\"text\":\"eval-sensitive-xyz-42\",\"secret\":true}}}"
+        let .Some(r_type) = handle_line(cfg, mut st, type_req) else { fail std.NotFound {} }
+        assert r_type.contains("\"isError\":false")
+        let calls_after_secret = McpFakeBrowserBus.load().cdp_calls.len()
+        let .Some(r_eval_blocked) = handle_line(cfg, mut st, eval_req) else { fail std.NotFound {} }
+        assert r_eval_blocked.contains("\"isError\":true")
+        assert r_eval_blocked.contains("unsupported_action")
+        assert McpFakeBrowserBus.load().cdp_calls.len() == calls_after_secret
     }
 }
 
@@ -1112,9 +1130,12 @@ test "MCP browser open persistent works end-to-end with daemon-minted ProfileGra
         let ok_open = "{\"jsonrpc\":\"2.0\",\"id\":146,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"pers-mcp\",\"action\":\"open\",\"profile_strategy\":\"persistent\",\"profile_name\":\"work-acct\",\"profile_grant_id\":\"$gid\",\"headless\":false,\"allowed_domains\":[\"app.example.com\"],\"url\":\"https://app.example.com/home\"}}}"
         let .Some(r_ok) = handle_line(cfg, mut st, ok_open) else { fail std.NotFound {} }
         assert r_ok.contains("\"isError\":false")
-        let opened: dracua.daemon.BrowserTarget = std.json.decode(extract_tool_text(r_ok)?)?
+        let ok_body = extract_tool_text(r_ok)?
+        assert !ok_body.contains("ws_url")
+        assert !ok_body.contains("profile_dir")
+        let opened: dracua.daemon.BrowserTargetSummary = std.json.decode(ok_body)?
         assert opened.profile_mode == .Persistent
-        assert opened.profile_dir == profile_dir
+        assert st.browsers.list_for_session(sess.session_id)[0].profile_dir == profile_dir
         assert !opened.headless
         assert opened.allowed_domains == ["app.example.com"]
         std.sys.write_text("$profile_dir/Preferences", "{\"ok\":true}")?
@@ -1478,6 +1499,16 @@ priv layer DualDeskAccessibility: dracua.core.Accessibility needs { DualDeskBus 
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         let s = DualDeskBus.load()
         s.ax_sent.push("ax $window_id:$element_id $action")
+        if window_id == s.textedit_window.window_id && element_id == 3 {
+            s.textedit_checked = !s.textedit_checked
+            s.textedit_rev += 1
+        }
+        DualDeskBus.store(s)
+        dracua.core.Dispatch { route: .AxAction, delivered: .Delivered, events_sent: 1 }
+    }
+    fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        let s = DualDeskBus.load()
+        s.ax_sent.push("ax-fg $window_id:$element_id $action")
         if window_id == s.textedit_window.window_id && element_id == 3 {
             s.textedit_checked = !s.textedit_checked
             s.textedit_rev += 1

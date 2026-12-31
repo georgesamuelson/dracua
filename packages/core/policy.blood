@@ -39,11 +39,29 @@ pub struct SessionUsage {
 /// Bundle ID of Dracua's own macOS menu-bar app, which can never be automated by any session.
 pub const SELF_APP_BUNDLE_ID: str = "com.dracua.app"
 
+/// Bundle IDs that are unconditionally denied as automation targets across every session manifest,
+/// even if listed in `allow_apps`. Covers Dracua itself and macOS authentication prompt agents.
+pub const HARD_DENY_APPS: [str; 4] = [
+    "com.dracua.app"
+    "com.dracua.daemon"
+    "com.apple.SecurityAgent"
+    "com.apple.authorizationhost"
+]
+
+/// Returns `true` when `app_bundle_id` matches a hard-denylisted app (ASCII case-insensitive).
+pub fn is_hard_denied_app(app_bundle_id: str) -> bool {
+    let trimmed = app_bundle_id.trim()
+    for denied in HARD_DENY_APPS {
+        if std.text.eq_ignore_ascii_case(denied, trimmed) { return true }
+    }
+    false
+}
+
 /// Whether the manifest lets a session see or touch an app at all. Deny always wins, and it ignores case
-/// because macOS does. Dracua's own app (`com.dracua.app`) is unconditionally denied even when listed in
-/// `allow_apps`.
+/// because macOS does. Hard-denylisted apps (Dracua itself and macOS auth agents) are unconditionally
+/// denied even when listed in `allow_apps`.
 pub fn check_app(m: CapabilityManifest, app_bundle_id: str) -> Result<(), RefusalCode> {
-    if std.text.eq_ignore_ascii_case(SELF_APP_BUNDLE_ID, app_bundle_id.trim()) {
+    if is_hard_denied_app(app_bundle_id) {
         return .Err(.AppDenylisted)
     }
     for denied in m.deny_apps {
@@ -137,7 +155,9 @@ priv fn label_is_valid(label: str) -> bool {
 /// the ranges and the label pattern that a decoder does not.
 pub fn manifest_problem(m: CapabilityManifest) -> Option<str> {
     if !label_is_valid(m.label) { return .Some("label") }
-    if m.allow_apps.contains("") { return .Some("allow_apps") }
+    for allowed in m.allow_apps {
+        if allowed.is_empty() || is_hard_denied_app(allowed) { return .Some("allow_apps") }
+    }
     if m.deny_apps.contains("") { return .Some("deny_apps") }
     if m.background_only && m.rung_ceiling == .ForegroundHid { return .Some("rung_ceiling") }
     if m.guest_hid && m.execution_substrate != .HeadlessVm { return .Some("guest_hid") }

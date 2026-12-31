@@ -14,16 +14,18 @@ public struct SessionSummary: Codable, Equatable, Sendable {
     public var isActive: Bool { state == "active" }
 }
 
-/// The limits a new session asks for. The app only ever asks for background work.
+/// The limits a new session asks for. Defaults to background-only mode.
 public struct SessionManifest: Encodable, Equatable, Sendable {
     public let label: String
-    public let mode = "background"
+    public let mode: String
     public let allowApps: [String]
-    public let backgroundOnly = true
+    public let backgroundOnly: Bool
 
-    public init(label: String, allowApps: [String]) {
+    public init(label: String, allowApps: [String], backgroundOnly: Bool = true) {
         self.label = label
+        self.mode = backgroundOnly ? "background" : "live_desktop"
         self.allowApps = allowApps
+        self.backgroundOnly = backgroundOnly
     }
 }
 
