@@ -88,6 +88,7 @@ test "windows UIA3 tree decoder preserves checked, expanded, focus, and password
         fail std.NotFound {}
     }
     assert t.elements.len() == 4
+    assert t.elements[0].bounds == .Some(physical_rect(0.0, 0.0, 1200.0, 800.0, "1"))
     assert t.elements[1].checked == .Some(.Checked)
     assert t.elements[1].expanded == .Some(false)
     assert t.elements[2].value_redacted == .Some(true)

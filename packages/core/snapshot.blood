@@ -65,7 +65,13 @@ pub fn short_role(role: str) -> str {
 
 /// Whether an element holds a password. Its value is never read out.
 pub fn is_secure_field(e: UIElement) -> bool {
-    e.role == "AXSecureTextField" || e.subrole == .Some("AXSecureTextField")
+    e.role == "AXSecureTextField"
+        || e.subrole == .Some("AXSecureTextField")
+        || std.text.eq_ignore_ascii_case(e.role, "password_text")
+        || match e.subrole {
+            .Some(sub) => std.text.eq_ignore_ascii_case(sub, "password_text"),
+            .None => false,
+        }
 }
 
 priv fn hide(ctx: SessionContext, text: Option<str>) -> Option<str> {

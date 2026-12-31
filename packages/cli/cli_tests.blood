@@ -52,13 +52,17 @@ priv fn sample_facts() -> dracua.macos.DoctorFacts {
 priv bundle TestDesk = {
     std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
     std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, dracua.daemon.NoopBrowserLauncher
-    dracua.core.FakePlatform, dracua.macos.Native
+    dracua.core.FakePlatform, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
 }
 
 // ---------------------------------------------------------------- version and help
 
 test "the linked shim matches the version this package was built for" {
-    provide { dracua.macos.Native } { assert dracua.macos.abi_matches() }
+    provide { dracua.macos.Native, dracua.windows.Native, dracua.linux.Native } {
+        assert dracua.macos.abi_matches()
+        assert dracua.windows.abi_matches()
+        assert dracua.linux.abi_matches()
+    }
 }
 
 test "version has two spellings and one answer" {
@@ -106,7 +110,8 @@ test "an unknown command is a command error that prints nothing to standard outp
 /// Opens "qa", inspects the editor, and returns the address of one element in that view.
 priv fn address_of(mut st: dracua.daemon.SessionStore, element_id: u64) -> str needs {
     std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random
-    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, dracua.macos.Native, dracua.daemon.BrowserLauncher
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs
+    dracua.macos.Native, dracua.windows.Native, dracua.linux.Native, dracua.daemon.BrowserLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError, std.json.Bad } {
@@ -694,7 +699,8 @@ test "dracua daemon stop shuts down a live Unix-socket daemon cleanly and valida
     provide {
         std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
-        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform, dracua.macos.Native
+        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform
+        dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), std.tasks.PoolTasks
     } {
         let st = test_store()
@@ -748,5 +754,140 @@ test "dracua daemon stop shuts down a live Unix-socket daemon cleanly and valida
         assert !(try std.sys.Fs.exists(lock_path)).unwrap_or(true)
 
         std.sys.Fs.remove_tree(base)?
+    }
+}
+
+// ---------------------------------------------------------------- cross-OS dispatch (macOS, Windows, Linux)
+
+priv fn sample_windows_facts() -> dracua.windows.DoctorFacts {
+    let primary = dracua.core.NormalizedRect {
+        x: 0.0, y: 0.0, width: 3840.0, height: 2160.0, coord_space: .PhysicalPixels, display_id: "1"
+    }
+    dracua.windows.DoctorFacts {
+        abi_version: dracua.windows.EXPECTED_ABI_VERSION
+        protocol: dracua.core.PROTOCOL
+        accessibility_scope: .NotApplicable
+        screen_recording: .NotApplicable
+        direct_capture: .NotApplicable
+        app_id: "dracua.exe"
+        uia_available: true
+        wgc_available: true
+        wgc_borderless_available: false
+        displays: [
+            dracua.core.DisplayInfo {
+                display_id: "1", bounds_points: primary, pixel_width: 3840, pixel_height: 2160
+                scale_factor: 1.5, is_main: true
+            }
+        ]
+    }
+}
+
+priv fn sample_linux_facts(kind: dracua.linux.LinuxSessionKind) -> dracua.linux.DoctorFacts {
+    let primary = dracua.core.NormalizedRect {
+        x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, coord_space: .LogicalScreen, display_id: "1"
+    }
+    dracua.linux.DoctorFacts {
+        abi_version: dracua.linux.EXPECTED_ABI_VERSION
+        protocol: dracua.core.PROTOCOL
+        session_kind: kind
+        portal_desktop_owned: kind == .Wayland
+        remote_desktop_version: if kind == .Wayland { 2 } else { 0 }
+        screencast_version: if kind == .Wayland { 4 } else { 0 }
+        input_capture_version: 0
+        atspi_bus_reachable: true
+        xtest_available: kind == .X11 || kind == .Xvfb
+        xinput2_available: kind == .X11 || kind == .Xvfb
+        portal_grant: if kind == .Wayland { .Required } else { .NotApplicable }
+        displays: [
+            dracua.core.DisplayInfo {
+                display_id: "1", bounds_points: primary, pixel_width: 1920, pixel_height: 1080
+                scale_factor: 1.0, is_main: true
+            }
+        ]
+    }
+}
+
+test "version_line_for and platform_abi_version dispatch cleanly across macOS, Windows, and Linux" {
+    provide { dracua.macos.Native, dracua.windows.Native, dracua.linux.Native } {
+        assert platform_abi_version(.MacOs) == dracua.macos.EXPECTED_ABI_VERSION
+        assert platform_abi_version(.Windows) == dracua.windows.EXPECTED_ABI_VERSION
+        assert platform_abi_version(.Linux) == dracua.linux.EXPECTED_ABI_VERSION
+        assert version_line_for(.MacOs, platform_abi_version(.MacOs))
+            == "dracua 0.1.0-dev protocol=1 macos_abi=${dracua.macos.EXPECTED_ABI_VERSION}\n"
+        assert version_line_for(.Windows, platform_abi_version(.Windows))
+            == "dracua 0.1.0-dev protocol=1 windows_abi=${dracua.windows.EXPECTED_ABI_VERSION}\n"
+        assert version_line_for(.Linux, platform_abi_version(.Linux))
+            == "dracua 0.1.0-dev protocol=1 linux_abi=${dracua.linux.EXPECTED_ABI_VERSION}\n"
+    }
+}
+
+test "Windows and Linux doctor formatters emit exact JSON and human-readable text" {
+    provide { std.sys.Stdio.Capture } {
+        assert print_windows_doctor(.Ok(sample_windows_facts()), false)? == 0
+        let win_txt = printed()
+        assert win_txt.contains("windows_abi=${dracua.windows.EXPECTED_ABI_VERSION}\n")
+        assert win_txt.contains("ui automation:        available\n")
+        assert win_txt.contains("graphics capture:     available\n")
+        assert win_txt.contains("3840x2160 physical pixels at 0,0")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert print_windows_doctor(.Ok(sample_windows_facts()), true)? == 0
+        let win_back: dracua.windows.DoctorFacts = std.json.decode(printed())?
+        assert win_back == sample_windows_facts()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert print_windows_doctor(.Err(-14), true)? == 1
+        assert complained().contains("the Windows probe failed with status -14")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert print_linux_doctor(.Ok(sample_linux_facts(.Wayland)), false)? == 0
+        let lin_txt = printed()
+        assert lin_txt.contains("linux_abi=${dracua.linux.EXPECTED_ABI_VERSION}\n")
+        assert lin_txt.contains("session kind:         wayland\n")
+        assert lin_txt.contains("at-spi2 bus:          available\n")
+        assert lin_txt.contains("portal grant:         required\n")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert print_linux_doctor(.Ok(sample_linux_facts(.Xvfb)), true)? == 0
+        let lin_back: dracua.linux.DoctorFacts = std.json.decode(printed())?
+        assert lin_back == sample_linux_facts(.Xvfb)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert print_linux_doctor(.Err(-14), true)? == 1
+        assert complained().contains("the Linux probe failed with status -14")
+        std.sys.Stdio.Capture.clear_stderr()
+    }
+}
+
+test "Windows and Linux setup formatters report platform steps and MCP config" {
+    provide { std.sys.Stdio.Capture } {
+        assert print_windows_setup(.Ok(sample_windows_facts()), true)? == 0
+        let win_json = printed()
+        assert win_json.contains("\"id\":\"ui_automation\"")
+        assert win_json.contains("\"id\":\"graphics_capture\"")
+        assert win_json.contains("\"id\":\"integrity_level\"")
+        assert win_json.contains("\"mcpServers\":{\"dracua\":{\"command\":\"dracua\",\"args\":[\"mcp\"]}}")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert print_linux_setup(.Ok(sample_linux_facts(.Wayland)), false)? == 0
+        let lin_text = printed()
+        assert lin_text.contains("Detect Linux display session")
+        assert lin_text.contains("Enable the AT-SPI2 accessibility bus")
+        assert lin_text.contains("Verify xdg-desktop-portal")
+        assert lin_text.contains(MCP_CLIENT_CONFIG)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // On non-matching host OSes, foreign doctor/setup dispatch fails closed with -14.
+        provide { dracua.macos.Native, dracua.windows.Native, dracua.linux.Native } {
+            if std.os.target() == .MacOs {
+                assert run_doctor_for_os(.Windows, true)? == 1
+                assert complained().contains("Windows probe failed with status -14")
+                std.sys.Stdio.Capture.clear_stderr()
+
+                assert run_setup_for_os(.Linux, true)? == 1
+                assert complained().contains("Linux probe failed with status -14")
+                std.sys.Stdio.Capture.clear_stderr()
+            }
+        }
     }
 }

@@ -31,5 +31,10 @@ Package {
             libs: ["dl", "pthread"]
             ld_flags: ["-pthread"]
         }
+        windows: Link {
+            c_sources: ["dracua_linux_core.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
     }
 }

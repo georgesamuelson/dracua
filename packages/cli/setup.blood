@@ -172,3 +172,177 @@ priv fn print_setup(
         .Err(status) => command_error("setup", "the macOS probe failed with status $status"),
     }
 }
+
+priv const WINDOWS_SETUP_NOTE: str = "Dracua runs at the caller's integrity level on Windows. Elevated administrator windows are always refused by UIPI."
+
+priv const LINUX_SETUP_NOTE: str = "Dracua probes the active Linux session without auto-starting D-Bus services or opening a desktop portal prompt."
+
+priv fn windows_setup_report(f: dracua.windows.DoctorFacts) -> SetupReport {
+    let uia_state: SetupState = if f.uia_available { .Done } else { .Needed }
+    let wgc_state: SetupState = if f.wgc_available { .Done } else { .Needed }
+    SetupReport {
+        note: WINDOWS_SETUP_NOTE.clone()
+        steps: [
+            setup_step(
+                "ui_automation",
+                "Verify Windows UI Automation availability",
+                uia_state,
+                if f.uia_available { "available" } else { "not_available" },
+                [
+                    "Run dracua inside an interactive user desktop session (not Session 0)."
+                    "Confirm the Windows UI Automation service is available for standard-user desktop apps."
+                ]
+            )
+            setup_step(
+                "graphics_capture",
+                "Verify Windows Graphics Capture (WGC) availability",
+                wgc_state,
+                if f.wgc_available { "available" } else { "not_available" },
+                [
+                    "Windows Graphics Capture requires Windows 10 1903 or later with Desktop Window Manager active."
+                    "Dracua keeps the capture border enabled so capture never raises a surprise consent dialog."
+                ]
+            )
+            setup_step(
+                "integrity_level",
+                "Run target apps at standard user integrity (UIPI)",
+                .Check,
+                "standard_user",
+                [
+                    "Windows UIPI blocks medium-integrity automation from controlling elevated administrator windows."
+                    "Elevated targets are always refused with integrity_level_mismatch."
+                ]
+            )
+        ]
+        mcp_server_available: serves_mcp()
+        mcp_client_config: one_line(MCP_CLIENT_CONFIG)
+    }
+}
+
+priv fn linux_setup_report(f: dracua.linux.DoctorFacts) -> SetupReport {
+    let session_state: SetupState = if f.session_kind != .Unknown { .Done } else { .Needed }
+    let atspi_state: SetupState = if f.atspi_bus_reachable { .Done } else { .Needed }
+    let is_x11 = f.session_kind == .X11 || f.session_kind == .Xvfb
+    let is_wayland = f.session_kind == .Wayland || f.session_kind == .HeadlessWayland
+
+    let portal_state: SetupState = if is_x11 {
+        .Done
+    } else if f.portal_desktop_owned && f.portal_grant == .Granted {
+        .Done
+    } else if f.portal_desktop_owned {
+        .Check
+    } else {
+        .Needed
+    }
+    let portal_found: str = if is_x11 {
+        "not_applicable"
+    } else if !f.portal_desktop_owned {
+        "portal_missing"
+    } else {
+        plain(f.portal_grant)
+    }
+
+    let x11_state: SetupState = if is_wayland {
+        .Done
+    } else if f.xtest_available && f.xinput2_available {
+        .Done
+    } else {
+        .Needed
+    }
+    let x11_found: str = if is_wayland {
+        "not_applicable"
+    } else if f.xtest_available && f.xinput2_available {
+        "available"
+    } else {
+        "missing"
+    }
+
+    SetupReport {
+        note: LINUX_SETUP_NOTE.clone()
+        steps: [
+            setup_step(
+                "session_environment",
+                "Detect Linux display session (Wayland, X11, or isolated Xvfb)",
+                session_state,
+                plain(f.session_kind),
+                [
+                    "Start dracua inside a Wayland, X11, or isolated non-:0 Xvfb session (with DRACUA_XVFB=1)."
+                ]
+            )
+            setup_step(
+                "atspi2",
+                "Enable the AT-SPI2 accessibility bus",
+                atspi_state,
+                if f.atspi_bus_reachable { "reachable" } else { "not_reachable" },
+                [
+                    "Ensure org.a11y.Bus (at-spi-bus-launcher) is running in your user D-Bus session."
+                    "For Qt 6 apps, set QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 before launching the app."
+                ]
+            )
+            setup_step(
+                "desktop_portal",
+                "Verify xdg-desktop-portal for Wayland capture and input",
+                portal_state,
+                portal_found,
+                [
+                    "Wayland capture and foreground input require org.freedesktop.portal.Desktop with ScreenCast and RemoteDesktop v2."
+                    "Dracua never opens a portal consent prompt during doctor or setup reads."
+                ]
+            )
+            setup_step(
+                "x11_extensions",
+                "Verify X11 XTest and XInput2 extensions",
+                x11_state,
+                x11_found,
+                [
+                    "Install libXtst and libXi so XInput2 human-event monitoring and XTest dispatch can load dynamically."
+                    "For isolated Xvfb runs, pass +extension XTEST and +extension RANDR."
+                ]
+            )
+        ]
+        mcp_server_available: serves_mcp()
+        mcp_client_config: one_line(MCP_CLIENT_CONFIG)
+    }
+}
+
+priv fn print_windows_setup(
+    found: Result<dracua.windows.DoctorFacts, i32>,
+    json: bool
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match found {
+        .Ok(facts) => {
+            let report = windows_setup_report(facts)
+            if json { print_json(std.json.encode(report))? } else { std.sys.Stdio.write_out(setup_text(report))? }
+            EXIT_OK
+        }
+        .Err(status) => command_error("setup", "the Windows probe failed with status $status"),
+    }
+}
+
+priv fn print_linux_setup(
+    found: Result<dracua.linux.DoctorFacts, i32>,
+    json: bool
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match found {
+        .Ok(facts) => {
+            let report = linux_setup_report(facts)
+            if json { print_json(std.json.encode(report))? } else { std.sys.Stdio.write_out(setup_text(report))? }
+            EXIT_OK
+        }
+        .Err(status) => command_error("setup", "the Linux probe failed with status $status"),
+    }
+}
+
+priv fn run_setup_for_os(
+    os: std.os.Os,
+    json: bool
+) -> u8 needs {
+    std.sys.Stdio, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+} fails { std.sys.IoError } {
+    match os {
+        .MacOs => print_setup(dracua.macos.read_doctor(), json)?,
+        .Windows => print_windows_setup(dracua.windows.read_doctor(), json)?,
+        .Linux => print_linux_setup(dracua.linux.read_doctor(), json)?,
+        .Wasm => command_error("setup", "this target platform is not supported"),
+    }
+}

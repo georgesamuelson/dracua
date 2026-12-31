@@ -273,6 +273,27 @@ priv fn refuse_browser_handoff(surface: SurfaceKind, label: str) -> StepRun {
     }
 }
 
+/// Finds the positive finite DPI scale factor for a `.PhysicalPixels` window, preferring an
+/// explicit `window.window_bounds.scale_factor` and otherwise reading its display entry.
+priv fn physical_window_scale(window: WindowMeta, displays: Vec<DisplayInfo>) -> Result<f64, RefusalCode> {
+    if window.window_bounds.scale_factor is .Some(s) {
+        return if s.is_finite() && s > 0.0 { .Ok(s) } else { .Err(.InvalidCoordinates) }
+    }
+    let want_rect = window.window_bounds.display_id
+    let want_win = window.display_id
+    for d in displays {
+        if d.bounds_points.coord_space == .PhysicalPixels
+            && (d.display_id == want_rect || d.display_id == want_win) {
+            return if d.scale_factor.is_finite() && d.scale_factor > 0.0 {
+                .Ok(d.scale_factor)
+            } else {
+                .Err(.InvalidCoordinates)
+            }
+        }
+    }
+    .Err(.InvalidCoordinates)
+}
+
 /// The screen point a pointer step means, already checked and moved inside the window.
 priv fn resolve_point(
     x: Option<f64>,
@@ -285,13 +306,29 @@ priv fn resolve_point(
     let .Some(px) = x else { return .Err(.InvalidCoordinates) }
     let .Some(py) = y else { return .Err(.InvalidCoordinates) }
     let .Some(from) = space else { return .Err(.InvalidCoordinates) }
+    let win_space = window.window_bounds.coord_space
     let at: (f64, f64) = (px, py)
     match from {
-        .LogicalScreen => {}
-        .WindowLogical => { at = window_local_to_logical_screen(px, py, window.window_bounds) }
+        .LogicalScreen => {
+            if win_space != .LogicalScreen { return .Err(.InvalidCoordinates) }
+        }
+        .PhysicalPixels => {
+            if win_space != .PhysicalPixels { return .Err(.InvalidCoordinates) }
+        }
+        .WindowLogical => {
+            if win_space == .LogicalScreen {
+                at = window_local_to_logical_screen(px, py, window.window_bounds)
+            } else if win_space == .PhysicalPixels {
+                let scale = physical_window_scale(window, displays)?
+                at = (window.window_bounds.x + px * scale, window.window_bounds.y + py * scale)
+            } else {
+                return .Err(.InvalidCoordinates)
+            }
+        }
         .CapturePixels => {
             // Pixels mean nothing without the image they were measured on.
             let .Some(c) = capture else { return .Err(.StaleCaptureId) }
+            if c.window.window_bounds.coord_space != win_space { return .Err(.InvalidCoordinates) }
             at = capture_px_to_logical_screen(
                 px, py, window.window_bounds, c.pixel_to_logical_x, c.pixel_to_logical_y
             )
