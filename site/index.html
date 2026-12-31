@@ -41,6 +41,10 @@
         <span class="brand-word">DRACUA</span>
         <span class="brand-ver">0.1.0-dev</span>
       </a>
+      <div class="mode-switch-compact" role="group" aria-label="Switch reading mode">
+        <button class="mode-btn is-active" type="button" data-mode-switch="plain" aria-pressed="true">Get To The Point</button>
+        <button class="mode-btn" type="button" data-mode-switch="pro" aria-pressed="false">Pro Mode</button>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="#playground">3D Playground</a>
         <a href="#benchmarks">Benchmarks</a>
@@ -54,14 +58,30 @@
   <main id="main">
     <section id="top" class="hero">
       <div class="container">
+        <div class="mode-bar" id="mode-tabs" role="tablist" aria-label="Reading mode">
+          <button class="mode-btn is-active" type="button" role="tab" data-mode-switch="plain" aria-selected="true">Get To The Point</button>
+          <button class="mode-btn" type="button" role="tab" data-mode-switch="pro" aria-selected="false">Pro Mode</button>
+        </div>
+        <p id="mode-live-status" class="visually-hidden" aria-live="polite"></p>
+
         <div class="hero-top">
           <div class="hero-copy">
-            <p class="eyebrow">
+            <p class="eyebrow" data-mode-only="plain">
+              <span class="eyebrow-fang" aria-hidden="true">//</span>
+              Background-First Desktop Control · macOS &amp; Chrome
+            </p>
+            <p class="eyebrow" data-mode-only="pro" hidden>
               <span class="eyebrow-fang" aria-hidden="true">//</span>
               Written in Blood 0.0.26 · Model-Agnostic Computer-Use Driver
             </p>
-            <h1>Background-First <span class="hero-hit">Desktop Control</span> for AI Agents</h1>
-            <p class="hero-lead">
+            <h1>
+              <span data-mode-only="plain">Your AI shouldn't <span class="hero-hit">hijack your Mac.</span></span>
+              <span data-mode-only="pro" hidden>Background-First <span class="hero-hit">Desktop Control</span> for AI Agents</span>
+            </h1>
+            <p class="hero-lead" data-mode-only="plain">
+              Other desktop agents steal your mouse, jump in front of your active window, and guess whether a click worked. Dracua drives macOS apps and Chrome behind your active window — zero focus steals, verified clicks, and one menu-bar kill switch.
+            </p>
+            <p class="hero-lead" data-mode-only="pro" hidden>
               Drive macOS apps and isolated Chromium tabs behind your active window without stealing focus. Guarded by a daemon-enforced <code>background_only</code> wall, single-use view tokens, and falsifiable outcomes.
             </p>
           </div>
@@ -71,7 +91,7 @@
           </div>
         </div>
 
-        <div class="telemetry-strip" role="list" aria-label="Verified workspace telemetry">
+        <div class="telemetry-strip" role="list" aria-label="Verified workspace telemetry" data-mode-only="pro" hidden>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Toolchain</span>
             <span class="telemetry-value">Blood 0.0.26</span>
@@ -98,10 +118,53 @@
           </div>
         </div>
 
-        <p class="telemetry-status-note">
+        <p class="telemetry-status-note" data-mode-only="pro" hidden>
           <span class="status-tag">Verification status</span>
           Tier 1 deterministic tests pass (468 Blood tests, 42 Swift tests, and 547 macOS C shim checks across 17 gate rows), and 2026-12-30 live macOS 27.2.1 Tier 2 runs are logged below and in <code>docs/action-support.md</code>; Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code>.
         </p>
+
+        <section class="comparison-card" aria-labelledby="comparison-heading" data-mode-only="plain">
+          <h2 id="comparison-heading" class="comparison-title">Typical AI Agents vs. <span class="comparison-hit">Dracua</span></h2>
+          <table class="comparison-table" role="table" aria-labelledby="comparison-heading">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th scope="col" role="columnheader"><span class="visually-hidden">What matters</span></th>
+                <th scope="col" role="columnheader">Typical AI Agents</th>
+                <th scope="col" role="columnheader" class="comparison-us">Dracua</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup">
+              <tr role="row">
+                <th scope="row" role="rowheader">Focus &amp; Cursor</th>
+                <td role="cell" data-column="Typical AI Agents">Hijack your mouse and jump in front of your active window.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Runs behind your active window: <strong>50/50</strong> macOS TextEdit soak actions confirmed with <strong>0</strong> focus steals, under a daemon-enforced <code>background_only</code> wall.</td>
+              </tr>
+              <tr role="row">
+                <th scope="row" role="rowheader">Context Bloat</th>
+                <td role="cell" data-column="Typical AI Agents">Dump 60+ bloated tools (~222 KB) into context.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Exposes <strong>3</strong> compact MCP tools: <strong>16.3 KB</strong> schema and <strong>9.0 ms</strong> median cold boot across 5 runs.</td>
+              </tr>
+              <tr role="row">
+                <th scope="row" role="rowheader">Did the Click Work?</th>
+                <td role="cell" data-column="Typical AI Agents">Echo <code>"ok"</code> and hope the click landed.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Reads fresh state after every action and reports an honest outcome: <code>confirmed</code>, <code>suspected_noop</code>, <code>partial</code>, <code>refused</code>, or <code>unverifiable</code>.</td>
+              </tr>
+              <tr role="row">
+                <th scope="row" role="rowheader">Browser Safety</th>
+                <td role="cell" data-column="Typical AI Agents">Risk touching your signed-in cookies and tabs.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Defaults to an isolated Chrome profile, with explicit human approval and <code>handoff</code> for any persistent session.</td>
+              </tr>
+              <tr role="row">
+                <th scope="row" role="rowheader">Human Control</th>
+                <td role="cell" data-column="Typical AI Agents">Fight you for the cursor.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Includes a native macOS menu-bar host (<code>Dracua.app</code>) with 1-click approvals, human takeover, and an instant Panic Stop.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="comparison-footnote">
+            Live measurements were recorded on macOS 27.2.1 (2026-12-30) alongside 468 deterministic tests and 42 Swift tests. Live human-takeover interruption and the Windows runtime remain untested, and the live Linux runtime remains unimplemented. Switch to Pro Mode for full benchmarks and limits.
+          </p>
+        </section>
 
         <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground">
           <div class="chassis-hud-top">
@@ -224,10 +287,15 @@
             </div>
           </details>
         </div>
+
+        <div class="mode-cta" data-mode-only="plain">
+          <p class="mode-cta-text">Want the Blood 0.0.26 specs &amp; benchmarks?</p>
+          <button class="btn btn-primary" type="button" data-mode-switch="pro" data-scroll-target="benchmarks">Switch to Pro Mode →</button>
+        </div>
       </div>
     </section>
 
-    <section id="benchmarks" class="section" aria-labelledby="benchmarks-heading">
+    <section id="benchmarks" class="section" aria-labelledby="benchmarks-heading" data-mode-only="pro" hidden>
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Measured on macOS 27.2.1 (26B131, arm64) · Dracua.app · background_only: true</p>
@@ -341,7 +409,7 @@
       </div>
     </section>
 
-    <section id="architecture" class="section" aria-labelledby="arch-heading">
+    <section id="architecture" class="section" aria-labelledby="arch-heading" data-mode-only="pro" hidden>
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Blood 0.0.26 Workspace · Capability Isolation</p>
