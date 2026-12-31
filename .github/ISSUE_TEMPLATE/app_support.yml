@@ -52,3 +52,10 @@ body:
       description: >-
         Optional redacted output from `dracua inspect`, `dracua act`, or `dracua doctor --json`.
         Bundled `.zip` users on macOS can run `/Applications/Dracua.app/Contents/Helpers/dracua`.
+  - type: checkboxes
+    id: redaction_confirm
+    attributes:
+      label: Redaction Check
+      options:
+        - label: I have removed private values, cookies, personal emails, and auth strings from all pasted text and screenshots.
+          required: true

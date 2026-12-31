@@ -1,0 +1,46 @@
+Red-first failing test evidence captured before applying fixes for #104, #106, #107, and #128.
+Date: 2026-12-31
+Base commit: 9dcf8406809384bd6a769ca11e99cab5299c4ef8
+Branch: antigravity/p4-browser-human-site-fixes
+
+=== RED #128 (Blood: com.dracua.app self-target policy) ===
+$ blood test -k "com.dracua.app is unconditionally denied"
+query-v2 test scope=workspace
+dracua.core.com.dracua.app is unconditionally denied as an automation target even when allowlisted (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.com.dracua.app is unconditionally denied as an automation target even when allowlisted (packages/core/policy_tests.blood:56)
+
+  rerun: blood test 'dracua.core.com.dracua.app is unconditionally denied as an automation target even when allowlisted' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+=== RED #104 (Blood: allowed_domains across redirects and off-list tab_id) ===
+$ blood test -k "allowed_domains fails closed on live tab redirects"
+query-v2 test scope=workspace
+dracua.daemon.allowed_domains fails closed on live tab redirects, link clicks, and off-list tab_id attachment across all browser operations (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.allowed_domains fails closed on live tab redirects, link clicks, and off-list tab_id attachment across all browser operations (packages/daemon/browser_live_tests.blood:1438)
+
+  rerun: blood test 'dracua.daemon.allowed_domains fails closed on live tab redirects, link clicks, and off-list tab_id attachment across all browser operations' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+=== RED #106 (Blood: concurrent open of persistent profile + active handoff) ===
+$ blood test -k "concurrent open of an already-open persistent profile"
+query-v2 test scope=workspace
+dracua.daemon.concurrent open of an already-open persistent profile is refused before deleting DevToolsActivePort or launching Chrome, including during active handoff (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.concurrent open of an already-open persistent profile is refused before deleting DevToolsActivePort or launching Chrome, including during active handoff (packages/daemon/browser_launcher_tests.blood:1260)
+
+  rerun: blood test 'dracua.daemon.concurrent open of an already-open persistent profile is refused before deleting DevToolsActivePort or launching Chrome, including during active handoff' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+=== RED #107 (Blood: ExistingSignedIn symlink pointing to default Chrome) ===
+$ blood test -k "ExistingSignedIn profile path refuses symlink"
+query-v2 test scope=workspace
+dracua.daemon.ExistingSignedIn profile path refuses symlink pointing to default personal Chrome folder before launch (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.ExistingSignedIn profile path refuses symlink pointing to default personal Chrome folder before launch (packages/daemon/browser_launcher_tests.blood:1366)
+
+  rerun: blood test 'dracua.daemon.ExistingSignedIn profile path refuses symlink pointing to default personal Chrome folder before launch' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+=== RED #128 (Swift: ClickOrigin button bounds hit-test) ===
+$ swift test --package-path apps/Dracua --filter clickOriginRequiresHardwareMouseClickInsideSpecificApprovalButtonBounds
+apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:340:36: error: type 'ClickOrigin' has no member 'evaluate'
+        let okOrigin = ClickOrigin.evaluate(event: insideApprove, in: window, button: approveButton, nowUptime: now)
+error: Build failed
