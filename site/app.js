@@ -1286,6 +1286,100 @@ function setupQuickstartTabs() {
   setupTablistKeyboard(tablist, activate);
 }
 
+const SITE_MODE_LABELS = { plain: 'Get To The Point', pro: 'Pro Mode' };
+
+// The element a hash points to, but only when Pro Mode is needed to see it.
+function findProTarget(hash) {
+  const target = hash.length > 1 ? document.getElementById(hash.slice(1)) : null;
+  return target?.closest('[data-mode-only="pro"]') ? target : null;
+}
+
+function getInitialSiteMode() {
+  const requested = new URLSearchParams(window.location.search).get('mode')?.toLowerCase();
+  if (requested === 'plain' || requested === 'pro') return requested;
+  return findProTarget(window.location.hash) ? 'pro' : 'plain';
+}
+
+// Writes mode and hash in one step. `push` adds a history entry so Back returns to the previous spot.
+function syncSiteUrl(mode, { hash = window.location.hash, push = false } = {}) {
+  if (window.location.protocol === 'file:') return;
+  try {
+    const url = new URL(window.location.href);
+    if (mode === 'pro') url.searchParams.set('mode', 'pro');
+    else url.searchParams.delete('mode');
+    url.hash = hash;
+    if (push) window.history.pushState(null, '', url);
+    else window.history.replaceState(null, '', url);
+  } catch {
+    // The page still works when the browser refuses a history update.
+  }
+}
+
+function scrollToSection(id) {
+  const target = document.getElementById(id);
+  if (!target) return;
+  // Move focus too: the control that was clicked may have just been hidden.
+  target.setAttribute('tabindex', '-1');
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ behavior: appState.reducedMotion ? 'auto' : 'smooth', block: 'start' });
+}
+
+function setSiteMode(mode, { updateUrl = true, scrollTargetId = null } = {}) {
+  document.documentElement.dataset.siteMode = mode;
+  document.querySelectorAll('[data-mode-only]').forEach((el) => {
+    el.hidden = el.dataset.modeOnly !== mode;
+  });
+  document.querySelectorAll('[data-mode-switch]').forEach((btn) => {
+    const active = btn.dataset.modeSwitch === mode;
+    btn.classList.toggle('is-active', active);
+    for (const attr of ['aria-selected', 'aria-pressed']) {
+      if (btn.hasAttribute(attr)) btn.setAttribute(attr, String(active));
+    }
+  });
+  const status = document.getElementById('mode-live-status');
+  if (status) status.textContent = `Reading mode: ${SITE_MODE_LABELS[mode]}.`;
+  if (updateUrl) syncSiteUrl(mode);
+  // The layout height just changed, so let the canvas re-measure its stage.
+  window.dispatchEvent(new Event('resize'));
+  if (scrollTargetId) scrollToSection(scrollTargetId);
+}
+
+function setupSiteModes() {
+  const activate = (btn) => {
+    setSiteMode(btn.dataset.modeSwitch, { scrollTargetId: btn.dataset.scrollTarget ?? null });
+  };
+  document.querySelectorAll('[data-mode-switch]').forEach((btn) => {
+    btn.addEventListener('click', () => activate(btn));
+  });
+  const tablist = document.getElementById('mode-tabs');
+  if (tablist) setupTablistKeyboard(tablist, activate);
+
+  document.querySelectorAll('a[href^="#"]').forEach((link) => {
+    const hash = link.getAttribute('href');
+    const target = findProTarget(hash);
+    if (!target) return;
+    link.addEventListener('click', (event) => {
+      const opensElsewhere = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+      if (opensElsewhere || document.documentElement.dataset.siteMode === 'pro') return;
+      event.preventDefault();
+      syncSiteUrl('pro', { hash, push: true });
+      setSiteMode('pro', { updateUrl: false, scrollTargetId: target.id });
+    });
+  });
+
+  window.addEventListener('hashchange', () => {
+    const target = findProTarget(window.location.hash);
+    if (target) setSiteMode('pro', { scrollTargetId: target.id });
+    // An in-page link or Back can drop `?mode`, so keep the URL matching what is on screen.
+    else syncSiteUrl(document.documentElement.dataset.siteMode);
+  });
+
+  // The browser cannot jump to a section that was still hidden at load, so scroll there now.
+  const initialMode = getInitialSiteMode();
+  const initialTarget = initialMode === 'pro' ? findProTarget(window.location.hash) : null;
+  setSiteMode(initialMode, { updateUrl: false, scrollTargetId: initialTarget?.id ?? null });
+}
+
 function setupCopyButtons() {
   document.querySelectorAll('[data-copy-target]').forEach((btn) => {
     const originalLabel = btn.textContent;
@@ -1606,6 +1700,7 @@ async function init() {
     }
   });
 
+  setupSiteModes();
   setupQuickstartTabs();
   setupCopyButtons();
   setupCanvasEngine();
