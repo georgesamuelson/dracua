@@ -274,6 +274,9 @@ private func runDoctor(_ helper: URL) throws -> Data {
     public private(set) var sessions: [SessionSummary] = []
     public private(set) var reconnects = 0
     public var onChange: (() -> Void)?
+    /// Optional provider supplying the authenticated human-control channel when this app owns the
+    /// daemon. When present, `refresh()` queries `human_ps` instead of unauthenticated `ps`.
+    public var humanControlProvider: (() -> (any HumanControlChannel)?)?
     private let client: DaemonClient
     var socketPath: String { client.socketPath }
     private var wasConnected = false
@@ -287,7 +290,11 @@ private func runDoctor(_ helper: URL) throws -> Data {
         refreshing = true
         defer { refreshing = false }
         do {
-            sessions = try await client.ps()
+            if let hc = humanControlProvider?() {
+                sessions = try await hc.ps()
+            } else {
+                sessions = try await client.ps()
+            }
             if wasConnected, link != .connected { reconnects += 1 }
             wasConnected = true
             link = .connected

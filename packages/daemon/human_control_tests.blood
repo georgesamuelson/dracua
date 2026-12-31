@@ -497,7 +497,10 @@ test "serve_unix_socket_with_human_control isolates normal and human channels an
                         if r.error is .Some(env) { normal_refused = env.code == .UnauthorizedCaller }
                     }
                 }
-                let _ = ipc_call(main_sock, IpcRequest { id: 4, method: "shutdown" })
+                let _ = human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest { id: 4, human_token: test_human_cap_value(), method: "human_shutdown" }
+                )
             }
             srv_ok = std.tasks.Task.join_ok(move server)
         }
@@ -564,13 +567,17 @@ priv fn wait_until_human_pool_full(
     false
 }
 
-priv fn wait_until_shutdown(
-    main_sock: str,
+priv fn wait_until_human_shutdown(
+    human_sock: str,
+    token: str,
     timeout_ms: u64
 ) -> bool needs { std.sys.Unix, std.sys.Fs, std.sys.Clock } {
     let deadline = mono_ms().saturating_add(timeout_ms)
     while mono_ms() < deadline {
-        if ipc_call(main_sock, IpcRequest { id: 2, method: "shutdown" }) is .Ok(r) {
+        if human_ipc_call(
+            human_sock,
+            HumanIpcRequest { id: 2, human_token: token.clone(), method: "human_shutdown" }
+        ) is .Ok(r) {
             if r.ok { return true }
         }
         std.sys.Clock.sleep(std.time.millis(10))
@@ -643,7 +650,7 @@ test "busy agents saturating max_connections cannot starve the dedicated human c
 
                 if move idle1 is .Ok(fd1) { let _ = close_quiet(move fd1) }
                 if move idle2 is .Ok(fd2) { let _ = close_quiet(move fd2) }
-                let _ = wait_until_shutdown(main_sock, 2_000)
+                let _ = wait_until_human_shutdown(human_sock, test_human_cap_value(), 2_000)
             }
             srv_ok = std.tasks.Task.join_ok(move server)
         }
@@ -729,7 +736,7 @@ test "human control connection quota enforces its own cap without starving agent
                     agent_ping_ok = pr.ok
                 }
                 if move hidle is .Ok(hfd) { let _ = close_quiet(move hfd) }
-                let _ = wait_until_shutdown(main_sock, 2_000)
+                let _ = wait_until_human_shutdown(human_sock, test_human_cap_value(), 2_000)
             }
             srv_ok = std.tasks.Task.join_ok(move server)
         }
@@ -737,6 +744,178 @@ test "human control connection quota enforces its own cap without starving agent
         assert ready_main && ready_human
         assert extra_human_rejected
         assert agent_ping_ok
+        assert srv_ok
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "daemon with human_control refuses unauthenticated start, shutdown, and ps on dracua.sock while keeping daemon alive" {
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-hc-auth")
+        let base = "/tmp/dracua-hc-auth-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let main_sock = "$base/dracua.sock"
+        let human_sock = human_socket_path_for(main_sock)
+        let cap = test_human_cap_value()
+        let expected_hash = std.crypto.sha256(cap)
+
+        let ready_main = false
+        let ready_human = false
+        let start_refused = false
+        let ps_unauth_refused = false
+        let shutdown_refused = false
+        let still_alive_after_refused_shutdown = false
+        let human_start_ok = false
+        let human_ps_count: u64 = 0
+        let scoped_ps_ok = false
+        let panic_open_ok = false
+        let human_shutdown_ok = false
+        let srv_ok = false
+
+        scope {
+            let server = fork {
+                let st = hc_store()
+                try {
+                    serve_unix_socket_with_human_control(
+                        mut st,
+                        main_sock.clone(),
+                        IpcServerConfig {},
+                        .Some(HumanControlConfig {
+                            socket_path: human_sock.clone()
+                            token_hash: expected_hash
+                        })
+                    )?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+
+            ready_main = wait_for_daemon_ready(main_sock, 2_000)
+            ready_human = wait_for_human_ready(human_sock, cap, 2_000)
+
+            if ready_main && ready_human {
+                let manifest = dracua.core.CapabilityManifest {
+                    label: "rogue"
+                    mode: .Background
+                    allow_apps: ["com.apple.TextEdit"]
+                    background_only: true
+                }
+                if ipc_call(main_sock, IpcRequest {
+                    id: 1, method: "start", params: std.json.encode(StartParams { manifest: manifest.clone() })
+                }) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(env) { start_refused = env.code == .UnauthorizedCaller }
+                    }
+                }
+                if ipc_call(main_sock, IpcRequest { id: 2, method: "ps" }) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(env) { ps_unauth_refused = env.code == .UnauthorizedCaller }
+                    }
+                }
+                if ipc_call(main_sock, IpcRequest { id: 3, method: "shutdown" }) is .Ok(r) {
+                    if !r.ok {
+                        if r.error is .Some(env) { shutdown_refused = env.code == .UnauthorizedCaller }
+                    }
+                }
+                if ipc_call(main_sock, IpcRequest { id: 4, method: "ping" }) is .Ok(r) {
+                    still_alive_after_refused_shutdown = r.ok
+                }
+
+                // Authenticated human_start and human_ps succeed over human_sock; caller-scoped ps
+                // on dracua.sock returns only that caller's own session, and panic stop stays open.
+                let caller_tok_opt: Option<str> = .None
+                let started_sid = ""
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest {
+                        id: 10
+                        human_token: cap.clone()
+                        method: "human_start"
+                        params: std.json.encode(StartParams { manifest: manifest })
+                    }
+                ) is .Ok(sr) {
+                    if sr.ok {
+                        if (try std.json.decode<StartResult>(sr.result)) is .Ok(started) {
+                            human_start_ok = true
+                            caller_tok_opt = .Some(started.caller_token)
+                            started_sid = started.session.session_id
+                        }
+                    }
+                }
+
+                let s2_manifest = dracua.core.CapabilityManifest {
+                    label: "other-sess"
+                    mode: .Background
+                    allow_apps: ["com.apple.TextEdit"]
+                    background_only: true
+                }
+                let _ = human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest {
+                        id: 11
+                        human_token: cap.clone()
+                        method: "human_start"
+                        params: std.json.encode(StartParams { manifest: s2_manifest })
+                    }
+                )
+
+                if human_ipc_call(
+                    human_sock,
+                    HumanIpcRequest { id: 12, human_token: cap.clone(), method: "human_ps" }
+                ) is .Ok(hpsr) {
+                    if hpsr.ok {
+                        if (try std.json.decode<Vec<SessionSummary>>(hpsr.result)) is .Ok(all_sessions) {
+                            human_ps_count = all_sessions.len()
+                        }
+                    }
+                }
+
+                if caller_tok_opt is .Some(ctok) {
+                    if ipc_call(
+                        main_sock,
+                        IpcRequest { id: 13, method: "ps", caller_token: .Some(ctok) }
+                    ) is .Ok(spsr) {
+                        if spsr.ok && !spsr.result.contains("other-sess") {
+                            if (try std.json.decode<Vec<SessionSummary>>(spsr.result)) is .Ok(own_only) {
+                                scoped_ps_ok = own_only.len() == 1 && own_only[0].session_id == started_sid
+                            }
+                        }
+                    }
+                }
+
+                if ipc_call(
+                    main_sock,
+                    IpcRequest {
+                        id: 14, method: "stop", params: std.json.encode(StopParams { panic: true })
+                    }
+                ) is .Ok(pr) {
+                    panic_open_ok = pr.ok
+                }
+
+                if human_ipc_call(
+                    human_sock, HumanIpcRequest { id: 5, human_token: cap, method: "human_shutdown" }
+                ) is .Ok(shr) {
+                    human_shutdown_ok = shr.ok
+                }
+            }
+            srv_ok = std.tasks.Task.join_ok(move server)
+        }
+
+        assert ready_main && ready_human
+        assert start_refused
+        assert ps_unauth_refused
+        assert shutdown_refused
+        assert still_alive_after_refused_shutdown
+        assert human_start_ok
+        assert human_ps_count == 2
+        assert scoped_ps_ok
+        assert panic_open_ok
+        assert human_shutdown_ok
         assert srv_ok
         std.sys.Fs.remove_tree(base)?
     }

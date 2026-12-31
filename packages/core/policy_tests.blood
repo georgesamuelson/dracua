@@ -273,3 +273,22 @@ test "no background-only session ever reaches the foreground" (seed: u64, mut t:
     let used = SessionUsage { idle_ms: t.pick(2_000_000), actions_last_minute: t.pick(120), ..usage() }
     assert evaluate_policy(m, ask, used, NOW_MS + seed % 1000).is_err()
 }
+
+test "hard-denylisted dracua and macOS auth bundle IDs are rejected in check_app and manifest_problem" {
+    let forbidden: [str; 8] = [
+        "com.dracua.app", "COM.DRACUA.APP"
+        "com.dracua.daemon", "Com.Dracua.Daemon"
+        "com.apple.SecurityAgent", "com.apple.securityagent"
+        "com.apple.authorizationhost", " COM.APPLE.AUTHORIZATIONHOST "
+    ]
+    for bid in forbidden {
+        let m = CapabilityManifest {
+            allow_apps: [bid.clone(), APP]
+            deny_apps: []
+            ..fake_manifest("qa")
+        }
+        assert check_app(m, bid) == .Err(.AppDenylisted)
+        assert manifest_problem(m) == .Some("allow_apps")
+    }
+    assert manifest_problem(fake_manifest("qa")).is_none()
+}

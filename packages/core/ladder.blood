@@ -26,6 +26,16 @@ priv fn either(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() {
 
 priv fn is_web(s: SurfaceKind) -> bool { s == .Chromium || s == .Electron }
 
+/// Whether an accessibility action name raises or activates a window or opens a foreground menu
+/// and therefore requires foreground authorization instead of Rung 1 background execution.
+pub fn ax_action_requires_foreground(action: str) -> bool {
+    let trimmed = action.trim()
+    std.text.eq_ignore_ascii_case(trimmed, "AXRaise")
+        || std.text.eq_ignore_ascii_case(trimmed, "AXShowMenu")
+        || std.text.eq_ignore_ascii_case(trimmed, "AXShowDefaultUI")
+        || std.text.eq_ignore_ascii_case(trimmed, "AXShowAlternateUI")
+}
+
 /// The accessibility action that does what a step asks, if the element offers one.
 pub fn semantic_action(step: ActionStep, element: Option<UIElement>) -> Option<str> {
     let .Some(e) = element else { return .None }
@@ -38,7 +48,12 @@ pub fn semantic_action(step: ActionStep, element: Option<UIElement>) -> Option<s
         .Select => ["AXPick", "AXPress"],
         _ => [],
     }
-    for name in wanted { if !name.is_empty() && e.actions.contains(name) { return .Some(name.clone()) } }
+    for name in wanted {
+        if name.is_empty() { continue }
+        for offered in e.actions {
+            if std.text.eq_ignore_ascii_case(offered, name) { return .Some(offered.clone()) }
+        }
+    }
     .None
 }
 
@@ -77,8 +92,16 @@ priv fn select_rung_with_guest_hid(
         return .Ok(.Accessibility)
     }
     if step.op == .FocusWindow { return if can_try_rung4 { .Ok(.ForegroundHid) } else { .Err(needs_foreground) } }
+    if step.op == .AxAction && ax_action_requires_foreground(step.action ?? "") {
+        return if can_try_rung4 { .Ok(.ForegroundHid) } else { .Err(needs_foreground) }
+    }
 
-    let semantic = semantic_action(step, element).is_some() || (sets_value(step.op) && element.is_some())
+    let sem_name = semantic_action(step, element)
+    let sem_bg_safe = match sem_name {
+        .Some(name) => !ax_action_requires_foreground(name),
+        .None => false,
+    }
+    let semantic = sem_bg_safe || (sets_value(step.op) && element.is_some())
     let sendable = is_pointer(step.op) || is_keyboard(step.op)
     if is_web(known.surface_kind) {
         let page_op = sendable || sets_value(step.op) || step.op == .AxPress || step.op == .Select
@@ -647,6 +670,9 @@ priv fn run_step_inner(
     }
     let input = InputAction { op: step.op }
     let semantic = semantic_action(step, element)
+    if rung == .ForegroundHid && step.op == .AxAction && semantic.is_none() {
+        return refuse(.UnsupportedAction, .Policy, rung, surface, label)
+    }
     if rung != .Accessibility || sets_value(step.op) {
         match build_input(step, element, window, scope.capture, Displays.list(), rung) {
             .Ok(built) => { input = built.clone() }
@@ -774,7 +800,17 @@ priv fn run_step_inner(
         }
         .BackgroundPixel => Input.post_background(window.pid, window_id, input),
         .BrowserCdp => Browser.send(window_id, target, input),
-        .ForegroundHid => Input.post_foreground(window.pid, window_id, input),
+        .ForegroundHid => {
+            if step.op == .AxAction {
+                if semantic is .Some(name) {
+                    Accessibility.perform_foreground(window_id, target ?? 0, name)
+                } else {
+                    Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.UnsupportedAction) }
+                }
+            } else {
+                Input.post_foreground(window.pid, window_id, input)
+            }
+        }
     }
     let done_at = Ticker.now()
     let front_now = Windows.frontmost_pid()

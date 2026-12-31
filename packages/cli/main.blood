@@ -38,7 +38,7 @@ priv const USAGE: str = """
       mcp     [--session <label>] [--socket <path>] [--token <token>]
               Run the stdio JSON-RPC 2.0 MCP server (apps, browser, and computer).
       start   --label <label> --allow <bundle_id> [--mode background|observed|interactive]
-              [--socket <path>] [--json]
+              [--socket <path>] [--human-socket <path>] [--human-token-stdin] [--json]
               Open a labeled session in the running daemon and print its caller token once.
       stop    --session <label> [--token <token>] [--panic] [--socket <path>] [--json]
               End a session in the running daemon, or panic-stop every session.
@@ -47,7 +47,8 @@ priv const USAGE: str = """
       setup   [--json]
               List what is left to do on this Mac, and print the text that an
               MCP client needs. It changes nothing.
-      ps      [--socket <path>] [--json]
+      ps      [--socket <path>] [--human-socket <path>] [--human-token-stdin]
+              [--session <label>] [--token <token>] [--json]
               List live sessions from the daemon or this process.
       inspect --session <label> --app <bundle_id> [--window-id <id>]
               [--tree-format compact|json] [--elements]
@@ -447,11 +448,29 @@ priv fn daemon_cmd(
         if sub != "stop" {
             return command_error("daemon", "unexpected subcommand; use 'dracua daemon' or 'dracua daemon stop'")
         }
-        if o.human_socket.is_some() || o.human_token_stdin {
-            return command_error("daemon", "--human-socket and --human-token-stdin are not valid with 'dracua daemon stop'")
+        if o.human_socket.is_some() && !o.human_token_stdin {
+            return command_error("daemon", "--human-token-stdin is required with --human-socket")
         }
-        let req = dracua.daemon.IpcRequest { id: 1, method: "shutdown" }
-        return match dracua.daemon.ipc_call(path, req) {
+        let call_res = if o.human_token_stdin {
+            let hpath = match resolve_human_socket(o) {
+                .Ok(p) => p,
+                .Err(what) => { return command_error("daemon", what) }
+            }
+            let token = match read_human_token_stdin()? {
+                .Ok(t) => t,
+                .Err(what) => { return command_error("daemon", what) }
+            }
+            let hreq = dracua.daemon.HumanIpcRequest {
+                id: 1
+                human_token: token
+                method: "human_shutdown"
+            }
+            dracua.daemon.human_ipc_call(hpath, hreq)
+        } else {
+            let req = dracua.daemon.IpcRequest { id: 1, method: "shutdown" }
+            dracua.daemon.ipc_call(path, req)
+        }
+        return match call_res {
             .Err(msg) => command_error("daemon", msg),
             .Ok(resp) => {
                 if !resp.ok { return remote_error("daemon", resp, o.json)? }
@@ -488,6 +507,10 @@ priv fn daemon_cmd(
             socket_path: hpath
             token_hash: std.crypto.sha256(token)
         })
+    } else {
+        std.sys.Stdio.eprintln(
+            "warning: dracua daemon started without operator auth (--human-socket / --human-token-stdin); unauthenticated local callers on the main socket may invoke start, ps, and shutdown"
+        )
     }
     if store.browsers.persistent_profiles_root().is_none() {
         store.browsers.set_persistent_profiles_root(dracua.daemon.persistent_profiles_root_from_env())
@@ -670,19 +693,42 @@ priv fn start_cmd(
 ) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
     let .Some(label) = o.label else { return command_error("start", "--label is required") }
     if o.allow.is_empty() { return command_error("start", "at least one --allow <bundle_id> is required") }
+    if o.human_socket.is_some() && !o.human_token_stdin {
+        return command_error("start", "--human-token-stdin is required with --human-socket")
+    }
     let manifest = dracua.core.CapabilityManifest {
         label: label.clone()
         mode: o.mode
         allow_apps: o.allow.clone()
         background_only: true
     }
-    let path = resolve_socket(o).path
-    let req = dracua.daemon.IpcRequest {
-        id: 1
-        method: "start"
-        params: std.json.encode(dracua.daemon.StartParams { manifest: manifest })
+    let params_json = std.json.encode(dracua.daemon.StartParams { manifest: manifest })
+    let call_res = if o.human_token_stdin {
+        let hpath = match resolve_human_socket(o) {
+            .Ok(p) => p,
+            .Err(what) => { return command_error("start", what) }
+        }
+        let token = match read_human_token_stdin()? {
+            .Ok(t) => t,
+            .Err(what) => { return command_error("start", what) }
+        }
+        let hreq = dracua.daemon.HumanIpcRequest {
+            id: 1
+            human_token: token
+            method: "human_start"
+            params: params_json
+        }
+        dracua.daemon.human_ipc_call(hpath, hreq)
+    } else {
+        let path = resolve_socket(o).path
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "start"
+            params: params_json
+        }
+        dracua.daemon.ipc_call(path, req)
     }
-    match dracua.daemon.ipc_call(path, req) {
+    match call_res {
         .Err(msg) => command_error("start", msg),
         .Ok(resp) => {
             if !resp.ok { return remote_error("start", resp, o.json)? }
@@ -726,9 +772,50 @@ priv fn ps(
     mut store: dracua.daemon.SessionStore,
     prefer_local: bool
 ) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    if o.human_socket.is_some() && !o.human_token_stdin {
+        return command_error("ps", "--human-token-stdin is required with --human-socket")
+    }
+    if o.human_token_stdin {
+        let hpath = match resolve_human_socket(o) {
+            .Ok(p) => p,
+            .Err(what) => { return command_error("ps", what) }
+        }
+        let token = match read_human_token_stdin()? {
+            .Ok(t) => t,
+            .Err(what) => { return command_error("ps", what) }
+        }
+        let hreq = dracua.daemon.HumanIpcRequest {
+            id: 1
+            human_token: token
+            method: "human_ps"
+        }
+        return match dracua.daemon.human_ipc_call(hpath, hreq) {
+            .Err(msg) => command_error("ps", msg),
+            .Ok(resp) => {
+                if !resp.ok { return remote_error("ps", resp, o.json)? }
+                let .Ok(lines) = try std.json.decode<Vec<dracua.daemon.SessionSummary>>(resp.result) else {
+                    return command_error("ps", "daemon returned invalid session list")
+                }
+                if o.json { print_json(std.json.encode(lines))? } else { std.sys.Stdio.write_out(sessions_text(lines))? }
+                EXIT_OK
+            }
+        }
+    }
     let target = resolve_socket(o)
     if !prefer_local || target.explicit {
-        let req = dracua.daemon.IpcRequest { id: 1, method: "ps" }
+        let caller_tok: Option<str> = if o.token.is_some() {
+            o.token.clone()
+        } else if std.sys.Env.var("DRACUA_TOKEN") is .Some(env_t) {
+            if !env_t.is_empty() { .Some(env_t) } else { .None }
+        } else {
+            .None
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "ps"
+            session_label: o.session.clone()
+            caller_token: caller_tok
+        }
         return match dracua.daemon.ipc_call(target.path, req) {
             .Err(msg) => {
                 if !target.explicit && msg.starts_with("daemon is not running") {
@@ -1027,13 +1114,13 @@ priv fn run_with_mode(
     } else if verb == "mcp" {
         ["--session", "--socket", "--token"]
     } else if verb == "start" {
-        ["--label", "--allow", "--mode", "--socket", "--json"]
+        ["--label", "--allow", "--mode", "--socket", "--human-socket", "--human-token-stdin", "--json"]
     } else if verb == "stop" {
         ["--session", "--token", "--panic", "--socket", "--json"]
     } else if verb == "doctor" || verb == "setup" {
         ["--json"]
     } else if verb == "ps" {
-        ["--socket", "--json"]
+        ["--socket", "--human-socket", "--human-token-stdin", "--session", "--token", "--json"]
     } else if verb == "inspect" {
         [
             "--session", "--app", "--window-id", "--tree-format", "--elements", "--screenshot", "--token", "--socket"

@@ -1,0 +1,18 @@
+{
+  "expect_fail": {
+    "keyword": "additionalProperties",
+    "path": "/profile_dir",
+    "reason": "BrowserTargetSummary must never expose daemon-internal profile_dir"
+  },
+  "data": {
+    "target_id": "cdp_sess_1_52001",
+    "session_id": "sess_1",
+    "profile_mode": "persistent",
+    "started_at_ms": 1798560000000,
+    "allowed_domains": [
+      "example.com"
+    ],
+    "headless": false,
+    "profile_dir": "/Users/alice/Library/Application Support/dracua/profiles/work"
+  }
+}

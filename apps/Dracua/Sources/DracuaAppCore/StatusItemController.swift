@@ -196,6 +196,7 @@ public enum BadgeState: Equatable, Sendable {
         self.panic = panic ?? GlobalPanicController(client: client)
         self.schedules = schedules ?? ScheduleController()
         self.humanControl = humanControl
+        monitor.humanControlProvider = { [weak self] in self?.effectiveHumanControl }
         monitor.onChange = { [weak self] in
             guard let self else { return }
             self.changed()
@@ -212,8 +213,11 @@ public enum BadgeState: Equatable, Sendable {
         HostedHumanControlRegistry.observe(socketPath: client.socketPath, owner: ObjectIdentifier(self)) { [weak self] in
             guard let self else { return }
             self.changed()
-            if self.monitor.link == .connected {
-                Task { await self.refreshBrowserHandoffs() }
+            Task {
+                await self.monitor.refresh()
+                if self.monitor.link == .connected {
+                    await self.refreshBrowserHandoffs()
+                }
             }
         }
     }

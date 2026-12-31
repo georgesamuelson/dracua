@@ -88,6 +88,9 @@ pub service Accessibility {
     /// Waits until the tree stops changing or the deadline passes. It is a state wait, never a fixed one.
     fn wait_settled(window_id: u64, timeout_ms: u64);
     fn perform(window_id: u64, element_id: u64, action: str) -> Dispatch;
+    /// Performs a foreground-requiring accessibility action (such as `AXRaise`) only after the core
+    /// has verified and spent foreground authorization. Never called for `background_only` sessions.
+    fn perform_foreground(window_id: u64, element_id: u64, action: str) -> Dispatch;
     fn set_value(window_id: u64, element_id: u64, value: str) -> Dispatch;
 }
 

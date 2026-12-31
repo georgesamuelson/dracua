@@ -441,8 +441,12 @@ priv fn perform_on(
     window_id: u64,
     element_id: u64,
     action: str,
-    value: str
+    value: str,
+    allow_foreground: bool
 ) -> dracua.core.Dispatch needs { MacShim } {
+    if !allow_foreground && dracua.core.ax_action_requires_foreground(action) {
+        return not_sent(route, .BackgroundOnlyViolation)
+    }
     let .Some(w) = find_window_shim(window_id) else { return not_sent(route, .WindowChanged) }
     let before = front_pid_shim()
     let done = MacShim.perform_ax(w.pid.to_i32(), window_id, action, value, element_id)
@@ -498,10 +502,13 @@ priv layer MacAccessibilityOnShim: dracua.core.Accessibility needs { MacShim, dr
         wait_settled_on_shim(window_id, timeout_ms) { => dracua.core.Ticker.now().mono_ms.saturating_mul(1_000_000) }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
-        perform_on(.AxAction, window_id, element_id, action, "")
+        perform_on(.AxAction, window_id, element_id, action, "", false)
+    }
+    fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        perform_on(.AxAction, window_id, element_id, action, "", true)
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
-        perform_on(.AxValue, window_id, element_id, "set_value", value)
+        perform_on(.AxValue, window_id, element_id, "set_value", value, false)
     }
 }
 
@@ -523,10 +530,13 @@ pub layer MacAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
         provide { LiveMacShim } { wait_settled_on_shim(window_id, timeout_ms) { => std.sys.Clock.now() } }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
-        provide { LiveMacShim } { perform_on(.AxAction, window_id, element_id, action, "") }
+        provide { LiveMacShim } { perform_on(.AxAction, window_id, element_id, action, "", false) }
+    }
+    fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        provide { LiveMacShim } { perform_on(.AxAction, window_id, element_id, action, "", true) }
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
-        provide { LiveMacShim } { perform_on(.AxValue, window_id, element_id, "set_value", value) }
+        provide { LiveMacShim } { perform_on(.AxValue, window_id, element_id, "set_value", value, false) }
     }
 }
 

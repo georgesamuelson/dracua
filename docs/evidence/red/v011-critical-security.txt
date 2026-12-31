@@ -1,0 +1,64 @@
+# Red-first pre-fix failing outputs for Wave 3 PR F (#149, #150, #151, #152)
+# Base HEAD: da184a28bb2282668a07423e2dbe6a5f0a9f9b7d
+
+## 1. #149 (CRIT-01): AXRaise in background_only + FFI defense-in-depth
+query-v2 test scope=workspace
+dracua.core.AXRaise ax_action is refused in background_only and without foreground grant, and succeeds only with active grant (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.AXRaise ax_action is refused in background_only and without foreground grant, and succeeds only with active grant (packages/core/ladder_tests.blood:1526)
+
+  rerun: blood test 'dracua.core.AXRaise ax_action is refused in background_only and without foreground grant, and succeeds only with active grant' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+query-v2 test scope=workspace
+dracua.macos.MacAccessibilityOnShim perform rejects AXRaise as defense in depth (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.MacAccessibilityOnShim perform rejects AXRaise as defense in depth (ffi/macos/platform_tests.blood:783)
+
+  rerun: blood test 'dracua.macos.MacAccessibilityOnShim perform rejects AXRaise as defense in depth' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 2. #150 (CRIT-03): browser_open and browser_list leak ws_url, profile_dir, job_root, pid
+query-v2 test scope=workspace
+dracua.daemon.IPC browser_open and browser_list never expose ws_url, profile_dir, job_root, or pid (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.IPC browser_open and browser_list never expose ws_url, profile_dir, job_root, or pid (packages/daemon/browser_launcher_tests.blood:1445)
+
+  rerun: blood test 'dracua.daemon.IPC browser_open and browser_list never expose ws_url, profile_dir, job_root, or pid' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 3. #151 (CRIT-04): eval_readonly hardening and action recording for eval_readonly/screenshot
+query-v2 test scope=workspace
+dracua.daemon.eval_readonly is refused on Persistent and ExistingSignedIn targets and when session secrets exist (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.eval_readonly is refused on Persistent and ExistingSignedIn targets and when session secrets exist (packages/daemon/browser_live_tests.blood:1868)
+
+  rerun: blood test 'dracua.daemon.eval_readonly is refused on Persistent and ExistingSignedIn targets and when session secrets exist' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+query-v2 test scope=workspace
+dracua.daemon.eval_readonly blocks cookie, storage, password, and JS obfuscation expressions (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.eval_readonly blocks cookie, storage, password, and JS obfuscation expressions (packages/daemon/browser_live_tests.blood:1954)
+
+  rerun: blood test 'dracua.daemon.eval_readonly blocks cookie, storage, password, and JS obfuscation expressions' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+query-v2 test scope=workspace
+dracua.daemon.eval_readonly and screenshot record actions and enforce max_actions_per_minute (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.eval_readonly and screenshot record actions and enforce max_actions_per_minute (packages/daemon/browser_live_tests.blood:1997)
+
+  rerun: blood test 'dracua.daemon.eval_readonly and screenshot record actions and enforce max_actions_per_minute' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 4. #152 (CRIT-02 / CRIT-05): hard-denylist, ProfileGrant expiry, and operator auth on dracua.sock
+query-v2 test scope=workspace
+dracua.core.hard-denylisted dracua and macOS auth bundle IDs are rejected in check_app and manifest_problem (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.hard-denylisted dracua and macOS auth bundle IDs are rejected in check_app and manifest_problem (packages/core/policy_tests.blood:291)
+
+  rerun: blood test 'dracua.core.hard-denylisted dracua and macOS auth bundle IDs are rejected in check_app and manifest_problem' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+query-v2 test scope=workspace
+dracua.daemon.expired ProfileGrant reaps live browser target and refuses subsequent browser and Rung 3 act calls (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.expired ProfileGrant reaps live browser target and refuses subsequent browser and Rung 3 act calls (packages/daemon/browser_live_tests.blood:2044)
+
+  rerun: blood test 'dracua.daemon.expired ProfileGrant reaps live browser target and refuses subsequent browser and Rung 3 act calls' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+query-v2 test scope=workspace
+dracua.daemon.daemon with human_control refuses unauthenticated start, shutdown, and ps on dracua.sock while keeping daemon alive (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.daemon with human_control refuses unauthenticated start, shutdown, and ps on dracua.sock while keeping daemon alive (packages/daemon/human_control_tests.blood:831)
+
+  rerun: blood test 'dracua.daemon.daemon with human_control refuses unauthenticated start, shutdown, and ps on dracua.sock while keeping daemon alive' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

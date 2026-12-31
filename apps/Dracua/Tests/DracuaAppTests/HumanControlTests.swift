@@ -4,17 +4,56 @@ import Testing
 @testable import DracuaAppCore
 
 private actor FakeHumanControl: HumanControlChannel {
+    var sessions: [SessionSummary]
     var handoffs: [HumanHandoffEntry]
     var nextExpiresAtMs: UInt64
+    private(set) var psCalls = 0
+    private(set) var shutdownCalls = 0
     private(set) var confirmCalls: [(sessionId: String, handoffId: String, approvedBy: String)] = []
     private(set) var grantCalls: [(sessionId: String, profileName: String, domains: [String], allowVisible: Bool)] = []
 
     init(
+        sessions: [SessionSummary] = [
+            SessionSummary(
+                sessionLabel: "demo",
+                sessionId: "s-1",
+                mode: "background",
+                state: "active",
+                backgroundOnly: true,
+                createdAtMs: 100,
+                lastActivityMs: 200
+            )
+        ],
         handoffs: [HumanHandoffEntry] = [],
         nextExpiresAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000) + BrowserApprovalController.defaultProfileGrantTtlMs
     ) {
+        self.sessions = sessions
         self.handoffs = handoffs
         self.nextExpiresAtMs = nextExpiresAtMs
+    }
+
+    func ps() async throws -> [SessionSummary] {
+        psCalls += 1
+        return sessions
+    }
+
+    func start(_ manifest: SessionManifest) async throws -> StartedSession {
+        let s = SessionSummary(
+            sessionLabel: manifest.label,
+            sessionId: "s-started-\(sessions.count + 1)",
+            mode: manifest.mode,
+            state: "active",
+            backgroundOnly: manifest.backgroundOnly,
+            createdAtMs: 100,
+            lastActivityMs: 100
+        )
+        sessions.append(s)
+        return StartedSession(session: s, callerToken: "tok-started")
+    }
+
+    func shutdown() async throws -> Bool {
+        shutdownCalls += 1
+        return true
     }
 
     func listHandoffs() async throws -> [HumanHandoffEntry] { handoffs }
@@ -74,6 +113,12 @@ private actor FakeHumanControl: HumanControlChannel {
                 }
                 let params = request["params"] as? [String: Any]
                 switch request["method"] as? String {
+                case "human_ps":
+                    return ok(request, "[{\"session_label\":\"demo\",\"session_id\":\"s-1\",\"mode\":\"background\",\"state\":\"active\",\"background_only\":true,\"created_at_ms\":100,\"last_activity_ms\":200}]")
+                case "human_start":
+                    return ok(request, "{\"session\":{\"session_label\":\"started\",\"session_id\":\"s-2\",\"mode\":\"background\",\"state\":\"active\",\"background_only\":true,\"created_at_ms\":100,\"last_activity_ms\":100},\"caller_token\":\"tok-2\"}")
+                case "human_shutdown":
+                    return ok(request, "{\"shutdown\":true}")
                 case "human_list_handoffs":
                     return ok(request, "[{\"session_label\":\"demo\",\"handoff\":{\"handoff_id\":\"ho1.s-1.1\",\"session_id\":\"s-1\",\"target_id\":\"cdp_1\",\"reason\":\"login\",\"message\":\"Complete SSO\",\"url\":\"https://example.com/login\",\"status\":\"waiting_for_human\",\"human_confirmed\":false,\"started_at_ms\":100}}]")
                 case "human_confirm_handoff":
@@ -103,6 +148,16 @@ private actor FakeHumanControl: HumanControlChannel {
             #expect(handoffs[0].sessionLabel == "demo")
             #expect(handoffs[0].handoff.handoffId == "ho1.s-1.1")
             #expect(handoffs[0].isWaitingForHuman)
+
+            let listed = try await hc.ps()
+            #expect(listed.count == 1 && listed[0].sessionId == "s-1")
+
+            let started = try await hc.start(SessionManifest(label: "started", allowApps: ["com.apple.TextEdit"]))
+            #expect(started.session.sessionLabel == "started" && started.callerToken == "tok-2")
+
+            let shut = try await hc.shutdown()
+            #expect(shut)
+            #expect(hc.requestShutdown(timeoutMs: 1_000))
 
             let confirmed = try await hc.confirmHandoff(sessionId: "s-1", handoffId: "ho1.s-1.1", approvedBy: "george")
             #expect(confirmed.status == "confirmed_ready_to_resume" && confirmed.humanConfirmed)
@@ -557,6 +612,47 @@ private actor FakeHumanControl: HumanControlChannel {
         #expect(DaemonClient.defaultHumanSocketPath(for: "/tmp/.sock") == "/tmp/.sock-human.sock")
         #expect(DaemonClient.defaultHumanSocketPath(for: "dracua.sock") == "dracua-human.sock")
         #expect(DaemonClient.defaultHumanSocketPath(for: "/dracua.sock") == "/dracua-human.sock")
+    }
+
+    @Test func statusItemControllerUsesHumanPsWhenOwnedAndFallsBackToDaemonClientPsWhenReusing() async throws {
+        try await withSocketPath { mainPath in
+            // Main socket refuses unauthenticated ps (as when operator auth is enabled).
+            let lockedDaemon = try FakeDaemon(path: mainPath) { request in
+                if request["method"] as? String == "ps" {
+                    return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"error\":{\"code\":\"unauthorized_caller\",\"message\":\"Operator auth required\",\"hint\":{\"recommended_action\":\"abort\",\"reason\":\"Use human_ps\"},\"failure_stage\":\"policy\"}}"
+                }
+                return answerLikeTheDaemon(request)
+            }
+            defer { lockedDaemon.stop() }
+
+            let fakeChannel = FakeHumanControl()
+            let ownedStatus = StatusItemController(
+                client: client(mainPath),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer },
+                humanControl: fakeChannel
+            )
+            await ownedStatus.monitor.refresh()
+            #expect(ownedStatus.monitor.link == .connected)
+            #expect(ownedStatus.monitor.sessions.count == 1)
+            #expect(await fakeChannel.psCalls == 1)
+            #expect(lockedDaemon.lines.isEmpty)
+        }
+
+        try await withSocketPath { reusePath in
+            // Reused external daemon (humanControl == nil) falls back to DaemonClient.ps().
+            let extDaemon = try FakeDaemon(path: reusePath, answer: answerLikeTheDaemon)
+            defer { extDaemon.stop() }
+
+            let reusedStatus = StatusItemController(
+                client: client(reusePath),
+                panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer },
+                humanControl: nil
+            )
+            await reusedStatus.monitor.refresh()
+            #expect(reusedStatus.monitor.link == .connected)
+            #expect(reusedStatus.monitor.sessions.count == 1)
+            #expect(extDaemon.lines.contains { $0.contains("\"method\":\"ps\"") })
+        }
     }
 
     private func collectViews(in root: NSView) -> [NSView] {

@@ -1497,3 +1497,85 @@ test "transient empty list_windows before ax_press never falsely confirms from a
         assert a.evidence.kind == .AxDiff
     }
 }
+
+test "AXRaise ax_action is refused in background_only and without foreground grant, and succeeds only with active grant" {
+    let base_world = fake_textedit()
+    let win_elem = UIElement {
+        bounds_known: true
+        bounds: .Some(NormalizedRect {
+            x: 100.0, y: 100.0, width: 840.0, height: 620.0, coord_space: .LogicalScreen, display_id: "main"
+        })
+        ..fake_element(90, "AXWindow", "Untitled", ["AXRaise"])
+    }
+    let elements = base_world.tree.elements.clone()
+    elements.push(win_elem)
+    let raise_world = FakeWorld {
+        tree: TreeRead { elements: elements, ..base_world.tree.clone() }
+        ..base_world
+    }
+
+    // 1. background_only: true MUST refuse AXRaise (in any case) with BackgroundOnlyViolation and zero dispatch.
+    for action_name in ["AXRaise", "axraise", "AXShowMenu"] {
+        provide { FakeDesktop.Memory(raise_world.clone()), FakePlatform } {
+            let r = registry()
+            let ctx = context_for(fake_manifest("qa"))
+            let view = look(mut r, ctx)
+            let step = ActionStep { op: .AxAction, action: .Some(action_name.clone()), element_id: .Some(90) }
+            let a = execute_step(mut r, mut ctx, view, step)
+            assert_honest(a)
+            assert a.outcome == .Refused
+            assert a.refusal_code == .Some(.BackgroundOnlyViolation)
+            assert a.rung_used == .ForegroundHid
+            assert FakeDesktop.load().sent.is_empty()
+        }
+    }
+
+    // 2. background_only: false WITHOUT a foreground grant MUST refuse with ForegroundGrantRequired.
+    let open = CapabilityManifest {
+        background_only: false
+        rung_ceiling: .ForegroundHid
+        foreground_grant: .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: true })
+        ..fake_manifest("qa")
+    }
+    provide { FakeDesktop.Memory(raise_world.clone()), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(open.clone())
+        let view = look(mut r, ctx)
+        let step = ActionStep { op: .AxAction, action: .Some("AXRaise"), element_id: .Some(90) }
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.ForegroundGrantRequired)
+        assert a.rung_used == .ForegroundHid
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 3. background_only: false WITH an active one-shot foreground grant succeeds once, then refuses reuse.
+    let mark = FakeStep { effect: .AddElement { element: fake_element(91, "AXStaticText", "Raised", []) } }
+    let grant_world = FakeWorld { script: [mark], ..raise_world }
+    provide { FakeDesktop.Memory(grant_world), FakePlatform } {
+        let r = registry()
+        let ctx = context_for(open)
+        let now = FakeDesktop.load().now.wall_ms
+        let grant_id = r.issue_grant("s1", .Foreground, "", true, now + 10_000)
+
+        let view = look(mut r, ctx)
+        let step = ActionStep {
+            op: .AxAction
+            action: .Some("AXRaise")
+            element_id: .Some(90)
+            foreground_grant_id: .Some(grant_id)
+        }
+        let first = execute_step(mut r, mut ctx, view, step.clone())
+        assert_honest(first)
+        assert first.outcome == .Confirmed
+        assert first.rung_used == .ForegroundHid
+        assert FakeDesktop.load().sent.len() == 1
+
+        let second = execute_step(mut r, mut ctx, first.new_view_id, step)
+        assert_honest(second)
+        assert second.outcome == .Refused
+        assert second.refusal_code == .Some(.ForegroundGrantConsumed)
+        assert FakeDesktop.load().sent.len() == 1
+    }
+}

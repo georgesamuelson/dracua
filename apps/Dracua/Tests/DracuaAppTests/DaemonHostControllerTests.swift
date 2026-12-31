@@ -105,43 +105,60 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
         #expect(runner.child.calls == ["term", "wait 2.0", "kill", "wait 1.0"])
     }
 
-    @Test func stopSendsShutdownRpcBeforeFallingBackToTerminate() async throws {
+    @Test func stopSendsAuthenticatedHumanShutdownRpcBeforeFallingBackToTerminate() async throws {
         try await withSocketPath { path in
+            let humanPath = DaemonHostController.defaultHumanSocketPath(for: path)
             let runner = FakeRunner()
-            let daemon = try FakeDaemon(path: path) { request in
-                if request["method"] as? String == "shutdown" {
+            let mainDaemon = try FakeDaemon(path: path) { request in
+                return answerLikeTheDaemon(request)
+            }
+            defer { mainDaemon.stop() }
+
+            let expectedTokenBox = NSLock()
+            nonisolated(unsafe) var expectedToken = ""
+            let humanDaemon = try FakeDaemon(path: humanPath) { request in
+                let tok = expectedTokenBox.withLock { expectedToken }
+                if request["method"] as? String == "human_shutdown",
+                   request["human_token"] as? String == tok {
                     runner.child.markExited()
                     return ok(request, "{\"shutdown\":true}")
                 }
-                return answerLikeTheDaemon(request)
+                return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"error\":{\"code\":\"unauthorized_caller\",\"message\":\"Bad token\",\"hint\":{\"recommended_action\":\"abort\",\"reason\":\"Invalid\"},\"failure_stage\":\"policy\"}}"
             }
-            defer { daemon.stop() }
+            defer { humanDaemon.stop() }
 
-            let host = DaemonHostController(socketPath: path, helper: helper, runner: runner) { false }
+            let host = DaemonHostController(socketPath: path, humanSocketPath: humanPath, helper: helper, runner: runner) { false }
             await host.start()
+            let stdinData = try #require(runner.stdinPayloads.first ?? nil)
+            let token = String(decoding: stdinData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            expectedTokenBox.withLock { expectedToken = token }
+
             #expect(host.state == .running)
             host.stop()
             #expect(host.state == .stopped)
-            #expect(daemon.lines.contains { $0.contains("\"method\":\"shutdown\"") })
+            #expect(humanDaemon.lines.contains { $0.contains("\"method\":\"human_shutdown\"") })
+            #expect(!mainDaemon.lines.contains { $0.contains("\"method\":\"shutdown\"") })
             #expect(!runner.child.calls.contains("term"))
             #expect(!runner.child.calls.contains("kill"))
         }
     }
 
     @Test func stopFallsBackToTerminateAndKillWhenShutdownDoesNotExitChildOrTimesOut() async throws {
-        // 1. Daemon answers shutdown ok, but the child refuses to exit -> wait, SIGTERM, wait, SIGKILL, wait.
+        // 1. Daemon answers human_shutdown ok, but the child refuses to exit -> wait, SIGTERM, wait, SIGKILL, wait.
         try await withSocketPath { path in
+            let humanPath = DaemonHostController.defaultHumanSocketPath(for: path)
             let runner = FakeRunner(ignoresTerminate: true)
-            let daemon = try FakeDaemon(path: path) { request in
-                if request["method"] as? String == "shutdown" {
+            let humanDaemon = try FakeDaemon(path: humanPath) { request in
+                if request["method"] as? String == "human_shutdown" {
                     return ok(request, "{\"shutdown\":true}")
                 }
                 return answerLikeTheDaemon(request)
             }
-            defer { daemon.stop() }
+            defer { humanDaemon.stop() }
 
             let host = DaemonHostController(
                 socketPath: path,
+                humanSocketPath: humanPath,
                 helper: helper,
                 runner: runner,
                 graceSeconds: 0.1,
@@ -149,21 +166,23 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
             ) { false }
             await host.start()
             host.stop()
-            #expect(daemon.lines.contains { $0.contains("\"method\":\"shutdown\"") })
+            #expect(humanDaemon.lines.contains { $0.contains("\"method\":\"human_shutdown\"") })
             #expect(runner.child.calls == ["wait 0.1", "term", "wait 0.1", "kill", "wait 1.0"])
         }
 
-        // 2. Daemon drops the shutdown connection without replying -> falls back straight to SIGTERM -> SIGKILL.
+        // 2. Daemon drops the human_shutdown connection without replying -> falls back straight to SIGTERM -> SIGKILL.
         try await withSocketPath { path in
+            let humanPath = DaemonHostController.defaultHumanSocketPath(for: path)
             let runner = FakeRunner(ignoresTerminate: true)
-            let daemon = try FakeDaemon(path: path) { request in
-                if request["method"] as? String == "shutdown" { return nil }
+            let humanDaemon = try FakeDaemon(path: humanPath) { request in
+                if request["method"] as? String == "human_shutdown" { return nil }
                 return answerLikeTheDaemon(request)
             }
-            defer { daemon.stop() }
+            defer { humanDaemon.stop() }
 
             let host = DaemonHostController(
                 socketPath: path,
+                humanSocketPath: humanPath,
                 helper: helper,
                 runner: runner,
                 graceSeconds: 0.1,
@@ -171,7 +190,7 @@ private final class FakeRunner: ProcessRunner, @unchecked Sendable {
             ) { false }
             await host.start()
             host.stop()
-            #expect(daemon.lines.contains { $0.contains("\"method\":\"shutdown\"") })
+            #expect(humanDaemon.lines.contains { $0.contains("\"method\":\"human_shutdown\"") })
             #expect(runner.child.calls == ["term", "wait 0.1", "kill", "wait 1.0"])
         }
     }

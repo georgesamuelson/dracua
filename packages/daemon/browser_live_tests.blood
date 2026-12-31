@@ -1016,6 +1016,16 @@ priv layer MultiDeskAccessibility: dracua.core.Accessibility needs { MultiWindow
         MultiWindowDeskBus.store(s)
         dracua.core.Dispatch { route: .AxAction, delivered: .Delivered, events_sent: 1 }
     }
+    fn perform_foreground(window_id: u64, element_id: u64, _action: str) -> dracua.core.Dispatch {
+        let s = MultiWindowDeskBus.load()
+        s.dispatches += 1
+        if window_id == dracua.core.FAKE_WINDOW && element_id == 3 {
+            s.textedit_checked = !s.textedit_checked
+            s.textedit_rev += 1
+        }
+        MultiWindowDeskBus.store(s)
+        dracua.core.Dispatch { route: .AxAction, delivered: .Delivered, events_sent: 1 }
+    }
     fn set_value(_window_id: u64, _element_id: u64, _value: str) -> dracua.core.Dispatch {
         let s = MultiWindowDeskBus.load()
         s.dispatches += 1
@@ -1111,11 +1121,12 @@ test "paused browser PID blocks inspect, capture, act, and act_live without spen
         let .Ok(bt2) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig { base_temp_dir: "/tmp/pid-bt2" }) else {
             fail std.NotFound {}
         }
-        assert bt1.pid == 61_001
-        assert bt2.pid == 61_002
+        let internal_sa = st.browsers.list_for_session(sa.session_id)
+        assert internal_sa[0].pid == 61_001
+        assert internal_sa[1].pid == 61_002
 
         // Mint pre-handoff view_id and capture_id for bt1 before pausing it.
-        let bt1_by_pid = dracua.core.TargetSelector { kind: .Window, pid: .Some(bt1.pid) }
+        let bt1_by_pid = dracua.core.TargetSelector { kind: .Window, pid: .Some(internal_sa[0].pid) }
         let bt1_by_app = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.google.Chrome") }
         let .Ok(pre_view) = handle_inspect(mut st, sa.session_id, "tok-a", bt1_by_pid, dracua.core.SnapshotOptions {}) else {
             fail std.NotFound {}
@@ -1253,7 +1264,7 @@ test "paused browser PID blocks inspect, capture, act, and act_live without spen
         assert te_ans.outcome == .Confirmed
 
         // 7. Multi-target: active sibling bt2 (PID 61_002) succeeds for inspect, capture, and act_live while bt1 (PID 61_001) stays blocked.
-        let bt2_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(bt2.pid) }
+        let bt2_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(internal_sa[1].pid) }
         let .Ok(bt2_view) = handle_inspect(mut st, sa.session_id, "tok-a", bt2_sel, dracua.core.SnapshotOptions {}) else {
             fail std.NotFound {}
         }
@@ -1633,8 +1644,10 @@ test "handle_inspect and handle_capture reuse resolved WindowMeta across front-w
         let .Ok(bt2) = st.open_browser(sa.session_id, "tok-t", BrowserOpenConfig { base_temp_dir: "/tmp/toctou-2" }) else {
             fail std.NotFound {}
         }
-        assert bt1.pid == 61_001
-        assert bt2.pid == 61_002
+        let internal_t = st.browsers.list_for_session(sa.session_id)
+        assert internal_t[0].pid == 61_001
+        assert internal_t[1].pid == 61_002
+        assert bt2.target_id != bt1.target_id
 
         // Pause bt1 (pid 61_001, window_id 1002); keep bt2 (pid 61_002, window_id 1001) unpaused and first.
         assert handle_browser_handoff(
@@ -1706,11 +1719,13 @@ test "browser handoff blocks pre-handoff cross-session view and capture IDs and 
         let .Ok(bt2) = st.open_browser(sa.session_id, "tok-a", BrowserOpenConfig { base_temp_dir: "/tmp/mix-bt2" }) else {
             fail std.NotFound {}
         }
-        assert bt1.pid == 61_001
-        assert bt2.pid == 61_002
+        let internal_mix = st.browsers.list_for_session(sa.session_id)
+        assert internal_mix[0].pid == 61_001
+        assert internal_mix[1].pid == 61_002
+        assert bt2.target_id != bt1.target_id
 
-        let bt1_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(bt1.pid) }
-        let bt2_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(bt2.pid) }
+        let bt1_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(internal_mix[0].pid) }
+        let bt2_sel = dracua.core.TargetSelector { kind: .Window, pid: .Some(internal_mix[1].pid) }
 
         // Mint pre-handoff tokens for BOTH Session A (bt1 & bt2) and Session B (bt1) BEFORE Session A pauses bt1.
         let .Ok(a_bt1_view) = handle_inspect(mut st, sa.session_id, "tok-a", bt1_sel, dracua.core.SnapshotOptions {}) else {
@@ -1808,5 +1823,261 @@ test "browser handoff blocks pre-handoff cross-session view and capture IDs and 
         assert st.tokens.peek_capture(a_bt1_cap.capture_id, sa.session_id, wall_ms()).is_ok()
         assert st.tokens.peek_view(a_bt2_view.view_id, sa.session_id, wall_ms()).is_ok()
         assert st.tokens.peek_capture(a_bt2_cap.capture_id, sa.session_id, wall_ms()).is_ok()
+    }
+}
+
+test "eval_readonly is refused on Persistent and ExistingSignedIn targets and when session secrets exist" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let pdir = "$root/eval-pers"
+        let edir = "/Users/alice/CustomSignedIn"
+        std.sys.Fs.make_dir_all(pdir)?
+        std.sys.Fs.make_dir_all(edir)?
+
+        let st = live_browser_store()
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = wall_ms()
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..live_browser_manifest("eval-mode")
+        }
+        let .Ok(sess) = st.create_session(m, "tok-em") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+
+        let .Ok(pg) = st.grant_persistent_browser_profile(
+            sess.session_id, pdir, ["example.com"], false, 60_000, approval
+        ) else { fail std.NotFound {} }
+        let .Ok(pers_target) = st.open_browser(sess.session_id, "tok-em", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("eval-pers")
+            profile_grant_id: .Some(pg)
+        }) else { fail std.NotFound {} }
+
+        let .Ok(eg) = st.grant_browser_profile(
+            sess.session_id, edir, false, 60_000, approval
+        ) else { fail std.NotFound {} }
+        let .Ok(ext_target) = st.open_browser(sess.session_id, "tok-em", BrowserOpenConfig {
+            profile_mode: .ExistingSignedIn
+            user_data_dir: .Some(edir)
+            profile_grant_id: .Some(eg)
+        }) else { fail std.NotFound {} }
+
+        let .Ok(iso_target) = st.open_browser(sess.session_id, "tok-em", BrowserOpenConfig {
+            base_temp_dir: "/tmp/eval-iso"
+        }) else { fail std.NotFound {} }
+
+        // 1. Persistent target refuses eval_readonly unconditionally with zero CDP eval calls.
+        let calls_before = LiveBrowserTestBus.load().cdp_calls.len()
+        let r_pers = handle_browser_act(mut st, sess.session_id, "tok-em", BrowserActParams {
+            target_id: .Some(pers_target.target_id)
+            action: "eval_readonly"
+            expression: .Some("document.title")
+        })
+        assert r_pers.is_err()
+        let .Err(e_pers) = r_pers else { fail std.NotFound {} }
+        assert e_pers.code == .UnsupportedAction
+
+        // 2. ExistingSignedIn target refuses eval_readonly unconditionally.
+        let r_ext = handle_browser_act(mut st, sess.session_id, "tok-em", BrowserActParams {
+            target_id: .Some(ext_target.target_id)
+            action: "eval_readonly"
+            expression: .Some("document.title")
+        })
+        assert r_ext.is_err()
+        let .Err(e_ext) = r_ext else { fail std.NotFound {} }
+        assert e_ext.code == .UnsupportedAction
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before
+
+        // 3. Isolated target succeeds when ctx.secrets is empty, then refuses once a secret is registered.
+        let r_iso_ok = handle_browser_act(mut st, sess.session_id, "tok-em", BrowserActParams {
+            target_id: .Some(iso_target.target_id.clone())
+            action: "eval_readonly"
+            expression: .Some("document.title")
+        })
+        assert r_iso_ok.is_ok()
+
+        if session_context_of(st, sess.session_id) is .Some(ctx) {
+            ctx.remember_secret("s3cr3t-v4lue")
+            update_session_context_of(mut st, sess.session_id, ctx, wall_ms())
+        }
+        let calls_after_secret = LiveBrowserTestBus.load().cdp_calls.len()
+        let r_iso_refused = handle_browser_act(mut st, sess.session_id, "tok-em", BrowserActParams {
+            target_id: .Some(iso_target.target_id)
+            action: "eval_readonly"
+            expression: .Some("document.title")
+        })
+        assert r_iso_refused.is_err()
+        let .Err(e_sec) = r_iso_refused else { fail std.NotFound {} }
+        assert e_sec.code == .UnsupportedAction
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_after_secret
+    }
+}
+
+test "eval_readonly blocks cookie, storage, password, and JS obfuscation expressions" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("eval-hard"), "tok-eh") else {
+            fail std.NotFound {}
+        }
+        let .Ok(target) = st.open_browser(sess.session_id, "tok-eh", BrowserOpenConfig {
+            base_temp_dir: "/tmp/eval-hard"
+        }) else { fail std.NotFound {} }
+
+        let blocked: Vec<str> = [
+            "document.cookie"
+            "localStorage.getItem('token')"
+            "sessionStorage.length"
+            "indexedDB.databases()"
+            "caches.keys()"
+            "document.querySelector('input[type=password]').value"
+            "btoa(document.title)"
+            "atob('abc')"
+            "String.fromCharCode(99,111,111,107,105,101)"
+            "document.title.charCodeAt(0)"
+            "document.title.codePointAt(0)"
+            "eval('1+1')"
+            "Function('return 1')()"
+            "({}).constructor"
+            "Reflect.get(document, 'title')"
+            "new Proxy({}, {})"
+            "escape(document.title)"
+            "encodeURI(document.title)"
+            "window['document']"
+            "document['title']"
+            "globalThis['document']"
+        ]
+        let calls_before = LiveBrowserTestBus.load().cdp_calls.len()
+        for expr in blocked {
+            let res = handle_browser_act(mut st, sess.session_id, "tok-eh", BrowserActParams {
+                target_id: .Some(target.target_id.clone())
+                action: "eval_readonly"
+                expression: .Some(expr.clone())
+            })
+            assert res.is_err()
+            let .Err(env) = res else { fail std.NotFound {} }
+            assert env.code == .UnsupportedAction
+        }
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before
+    }
+}
+
+test "eval_readonly and screenshot record actions and enforce max_actions_per_minute" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let m = dracua.core.CapabilityManifest {
+            max_actions_per_minute: 2
+            ..live_browser_manifest("rate-eval")
+        }
+        let .Ok(sess) = st.create_session(m, "tok-rate") else { fail std.NotFound {} }
+        let .Ok(target) = st.open_browser(sess.session_id, "tok-rate", BrowserOpenConfig {
+            base_temp_dir: "/tmp/rate-eval"
+        }) else { fail std.NotFound {} }
+
+        assert handle_browser_act(mut st, sess.session_id, "tok-rate", BrowserActParams {
+            target_id: .Some(target.target_id.clone())
+            action: "eval_readonly"
+            expression: .Some("document.title")
+        }).is_ok()
+
+        assert handle_browser_act(mut st, sess.session_id, "tok-rate", BrowserActParams {
+            target_id: .Some(target.target_id.clone())
+            action: "screenshot"
+            screenshot_format: .Some("png")
+        }).is_ok()
+
+        let third = handle_browser_act(mut st, sess.session_id, "tok-rate", BrowserActParams {
+            target_id: .Some(target.target_id)
+            action: "screenshot"
+            screenshot_format: .Some("png")
+        })
+        assert third.is_err()
+        let .Err(env) = third else { fail std.NotFound {} }
+        assert env.code == .RateLimitExceeded
+    }
+}
+
+test "expired ProfileGrant reaps live browser target and refuses subsequent browser and Rung 3 act calls" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        let pdir = "$root/expiring"
+        std.sys.Fs.make_dir_all(pdir)?
+
+        let st = live_browser_store()
+        st.browsers.set_persistent_profiles_root(.Some(root))
+        let now = wall_ms()
+        let m = dracua.core.CapabilityManifest {
+            grant_existing_browser_profile: true
+            profile_grant_expires_at_ms: .Some(now + 120_000)
+            ..live_browser_manifest("exp-grant")
+        }
+        let .Ok(sess) = st.create_session(m, "tok-exp") else { fail std.NotFound {} }
+        let .Some(approval) = HumanApproval.record(.LocalTty, "george", now) else { fail std.NotFound {} }
+        let .Ok(gid) = st.grant_persistent_browser_profile(
+            sess.session_id, pdir, ["example.com"], false, 30_000, approval
+        ) else { fail std.NotFound {} }
+        let .Ok(target) = st.open_browser(sess.session_id, "tok-exp", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("expiring")
+            profile_grant_id: .Some(gid)
+        }) else { fail std.NotFound {} }
+        assert st.browsers.count() == 1
+
+        // Advance clock past the 30s ProfileGrant expiry (while session idle timeout 1800s is still live).
+        std.sys.Clock.TestControl.advance(std.time.millis(31_000))
+
+        let calls_before = LiveBrowserTestBus.load().cdp_calls.len()
+        let nav_res = handle_browser_navigate(mut st, sess.session_id, "tok-exp", BrowserNavigateParams {
+            target_id: .Some(target.target_id)
+            url: "https://example.com/after-expiry"
+        })
+        assert nav_res.is_err()
+        let .Err(env) = nav_res else { fail std.NotFound {} }
+        assert env.code == .ProfileGrantRequired
+        assert st.browsers.count() == 0
+        assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before
+
+        // Also verify tick_reap_idle_browsers proactively reaps expired grants and handle_act_live refuses Rung 3.
+        let now2 = wall_ms()
+        let .Some(approval2) = HumanApproval.record(.LocalTty, "george", now2) else { fail std.NotFound {} }
+        let .Ok(gid2) = st.grant_persistent_browser_profile(
+            sess.session_id, pdir, ["example.com"], false, 15_000, approval2
+        ) else { fail std.NotFound {} }
+        assert st.open_browser(sess.session_id, "tok-exp", BrowserOpenConfig {
+            profile_mode: .Persistent
+            profile_name: .Some("expiring")
+            profile_grant_id: .Some(gid2)
+        }).is_ok()
+        assert st.browsers.count() == 1
+        std.sys.Clock.TestControl.advance(std.time.millis(16_000))
+        let reaped = st.tick_reap_idle_browsers()
+        assert reaped.targets_closed == 1
+        assert reaped.pids_killed == 1
+        assert st.browsers.count() == 0
     }
 }

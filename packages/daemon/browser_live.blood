@@ -416,6 +416,29 @@ priv fn handoff_pause_refusal(
     })
 }
 
+/// Returns `.ProfileGrantRequired` when a missing browser target was reaped due to an expired
+/// `ProfileGrant`, otherwise `.BrowserCdpUnavailable`.
+priv fn missing_browser_target_refusal(
+    st: SessionStore,
+    session_id: str,
+    session_label: str,
+    target_id: Option<str>
+) -> dracua.core.ErrorEnvelope {
+    if st.browsers.has_expired_grant_target(session_id, target_id) {
+        let base_env = refused(.ProfileGrantRequired, .Policy, session_label, session_id)
+        let hint = dracua.core.EscalationHint {
+            reason: "The browser profile grant has expired; request a new human-approved profile grant before continuing."
+            ..base_env.hint
+        }
+        return dracua.core.ErrorEnvelope {
+            message: "Browser profile grant has expired."
+            hint: hint
+            ..base_env
+        }
+    }
+    refused(.BrowserCdpUnavailable, .Dispatch, session_label, session_id)
+}
+
 /// Resolves an explicit session-owned `target_id`, or the session's sole live target when omitted.
 priv fn resolve_handoff_target(
     st: SessionStore,
@@ -425,11 +448,21 @@ priv fn resolve_handoff_target(
     if target_id is .Some(tid) {
         return match st.browsers.find_for_session(session_id, .Some(tid.clone()), .None) {
             .Some(t) => .Ok(t),
-            .None => .Err(.BrowserCdpUnavailable),
+            .None => if st.browsers.has_expired_grant_target(session_id, .Some(tid.clone())) {
+                .Err(.ProfileGrantRequired)
+            } else {
+                .Err(.BrowserCdpUnavailable)
+            },
         }
     }
     let targets = st.browsers.list_for_session(session_id)
-    if targets.is_empty() { return .Err(.BrowserCdpUnavailable) }
+    if targets.is_empty() {
+        return if st.browsers.has_expired_grant_target(session_id, .None) {
+            .Err(.ProfileGrantRequired)
+        } else {
+            .Err(.BrowserCdpUnavailable)
+        }
+    }
     if targets.len() == 1 { return .Ok(targets[0].clone()) }
     .Err(.UnsupportedAction)
 }
@@ -604,7 +637,7 @@ pub fn handle_browser_handoff_resume(
     let active: dracua.core.BrowserHandoff = match params.target_id {
         .Some(tid) => {
             let .Some(target) = st.browsers.find_for_session(session_id, .Some(tid.clone()), .None) else {
-                return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+                return .Err(missing_browser_target_refusal(st, session_id, ctx.session_label, .Some(tid.clone())))
             }
             let .Some(h) = active_browser_handoff_for_target(st, session_id, target.target_id) else {
                 return .Err(refused(.UserInterference, .Policy, ctx.session_label, session_id))
@@ -727,7 +760,7 @@ pub fn handle_browser_tabs(
     }
     let targets = st.browsers.list_for_session(session_id)
     if targets.is_empty() {
-        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+        return .Err(missing_browser_target_refusal(st, session_id, ctx.session_label, params.target_id))
     }
     let tabs: Vec<BrowserTabInfo> = []
     let matched_any = false
@@ -750,7 +783,7 @@ pub fn handle_browser_tabs(
         }
     }
     if !matched_any {
-        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+        return .Err(missing_browser_target_refusal(st, session_id, ctx.session_label, params.target_id))
     }
     .Ok(tabs)
 }
@@ -789,7 +822,7 @@ pub fn handle_browser_navigate(
         return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
     }
     let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
-        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+        return .Err(missing_browser_target_refusal(st, session_id, ctx.session_label, params.target_id))
     }
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
@@ -848,7 +881,7 @@ pub fn handle_browser_snapshot(
         return .Err(refused_anonymous(.UnknownSession, .Policy))
     }
     let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
-        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+        return .Err(missing_browser_target_refusal(st, session_id, ctx.session_label, params.target_id))
     }
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
@@ -954,7 +987,7 @@ pub fn handle_browser_act(
     }
 
     let .Some(target) = st.browsers.find_for_session(session_id, params.target_id, .None) else {
-        return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+        return .Err(missing_browser_target_refusal(st, session_id, ctx.session_label, params.target_id))
     }
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
@@ -962,16 +995,42 @@ pub fn handle_browser_act(
     ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
 
     if params.action == "eval_readonly" {
+        if target.profile_mode != .Isolated || !ctx.secrets.is_empty() {
+            let base_env = refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)
+            let hint = dracua.core.EscalationHint {
+                reason: "eval_readonly is restricted to isolated browser targets with no registered session secrets; use dom_snapshot instead."
+                ..base_env.hint
+            }
+            return .Err(dracua.core.ErrorEnvelope {
+                message: "eval_readonly is disabled for persistent, signed-in, or secret-bearing browser sessions."
+                hint: hint
+                ..base_env
+            })
+        }
         let .Some(expr) = params.expression else {
             return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
         }
-        if expr.trim().is_empty() || expr.len() > 4_096 {
-            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        let safe_expr = match dracua.core.validate_eval_readonly_expression(expr) {
+            .Ok(valid) => valid,
+            .Err(code) => {
+                let base_env = refused(code, .Policy, ctx.session_label, session_id)
+                let hint = dracua.core.EscalationHint {
+                    reason: "eval_readonly refused an expression accessing cookies, web storage, password/input values, or JS encoding/obfuscation primitives; use dom_snapshot instead."
+                    ..base_env.hint
+                }
+                return .Err(dracua.core.ErrorEnvelope {
+                    message: "eval_readonly expression was refused by read-only safety rules."
+                    hint: hint
+                    ..base_env
+                })
+            }
         }
+        ctx.record_action(mono_ms())
+        update_session_context_of(mut st, session_id, ctx, wall_ms())
         let raw_secrets: Vec<str> = []
         for s in ctx.secrets { raw_secrets.push(s.expose().to_owned()) }
         let eval_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
-            dracua.core.cdp_eval_readonly(target.target_id, expr, raw_secrets)
+            dracua.core.cdp_eval_readonly(target.target_id, safe_expr, raw_secrets)
         }
         return match eval_res {
             .Ok(outcome) => .Ok(std.json.encode(BrowserEvalResult {
@@ -1013,6 +1072,8 @@ pub fn handle_browser_act(
         } else {
             .Some(std.num.clamp(params.screenshot_quality ?? 80, 1, 95))
         }
+        ctx.record_action(mono_ms())
+        update_session_context_of(mut st, session_id, ctx, wall_ms())
         let cap_params = std.json.encode(CaptureScreenshotParams { format: fmt.clone(), quality: quality })
         let cap_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
             dracua.core.CdpTransport.send_cdp(target.target_id, "Page.captureScreenshot", cap_params)

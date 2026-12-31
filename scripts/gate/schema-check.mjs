@@ -65,6 +65,7 @@ const REQUIRED_DEFS = [
   'HandoffReason',
   'HandoffStatus',
   'BrowserHandoff',
+  'BrowserTargetSummary',
   'ApprovalSource',
   'HumanIpcMethod',
   'HumanConfirmHandoffParams',

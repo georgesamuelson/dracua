@@ -291,8 +291,9 @@ test "IPC browser_open, browser_list, browser_close, stop, and stop --panic reap
             params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/a" })
         }))
         assert open1.ok
-        let t1: BrowserTarget = std.json.decode(open1.result)?
-        let .Some(jr1) = t1.job_root.clone() else { fail std.NotFound {} }
+        let t1: BrowserTargetSummary = std.json.decode(open1.result)?
+        let internal_t1 = st.browsers.list_for_session(s1.session.session_id)[0].clone()
+        let .Some(jr1) = internal_t1.job_root.clone() else { fail std.NotFound {} }
 
         let open2 = dispatch_ipc(mut st, std.json.encode(IpcRequest {
             id: 4, method: "browser_open", session_label: .Some("web-b")
@@ -300,8 +301,9 @@ test "IPC browser_open, browser_list, browser_close, stop, and stop --panic reap
             params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/b" })
         }))
         assert open2.ok
-        let t2: BrowserTarget = std.json.decode(open2.result)?
-        let .Some(jr2) = t2.job_root.clone() else { fail std.NotFound {} }
+        let t2: BrowserTargetSummary = std.json.decode(open2.result)?
+        let internal_t2 = st.browsers.list_for_session(s2.session.session_id)[0].clone()
+        let .Some(jr2) = internal_t2.job_root.clone() else { fail std.NotFound {} }
 
         // Anonymous and wrong-credential browser_list calls are refused.
         let anon_list = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 5, method: "browser_list" }))
@@ -318,20 +320,20 @@ test "IPC browser_open, browser_list, browser_close, stop, and stop --panic reap
             caller_token: .Some(s1.caller_token.clone())
         }))
         assert listed_a_resp.ok
-        let listed_a: Vec<BrowserTarget> = std.json.decode(listed_a_resp.result)?
+        let listed_a: Vec<BrowserTargetSummary> = std.json.decode(listed_a_resp.result)?
         assert listed_a.len() == 1
         assert listed_a[0].session_id == s1.session.session_id
-        assert listed_a[0].pid == t1.pid
+        assert listed_a[0].target_id == t1.target_id
 
         let listed_b_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
             id: 52, method: "browser_list", session_label: .Some("web-b")
             caller_token: .Some(s2.caller_token.clone())
         }))
         assert listed_b_resp.ok
-        let listed_b: Vec<BrowserTarget> = std.json.decode(listed_b_resp.result)?
+        let listed_b: Vec<BrowserTargetSummary> = std.json.decode(listed_b_resp.result)?
         assert listed_b.len() == 1
         assert listed_b[0].session_id == s2.session.session_id
-        assert listed_b[0].pid == t2.pid
+        assert listed_b[0].target_id == t2.target_id
 
         // Normal session stop on web-a kills web-a's Chrome PID and removes jr1 while keeping web-b alive.
         let stop_a = dispatch_ipc(mut st, std.json.encode(IpcRequest {
@@ -341,7 +343,7 @@ test "IPC browser_open, browser_list, browser_close, stop, and stop --panic reap
         assert stop_a.ok
         let stop_a_res: StopResult = std.json.decode(stop_a.result)?
         assert stop_a_res.browsers == 1
-        assert FakeLauncherBus.load().killed_pids.contains(t1.pid)
+        assert FakeLauncherBus.load().killed_pids.contains(internal_t1.pid)
         assert !(try std.sys.Fs.exists(jr1)).unwrap_or(true)
         assert (try std.sys.Fs.exists(jr2)).unwrap_or(false)
         assert st.browsers.count() == 1
@@ -354,7 +356,7 @@ test "IPC browser_open, browser_list, browser_close, stop, and stop --panic reap
         let panic_res: StopResult = std.json.decode(panic_resp.result)?
         assert panic_res.sessions == 1
         assert panic_res.browsers == 1
-        assert FakeLauncherBus.load().killed_pids.contains(t2.pid)
+        assert FakeLauncherBus.load().killed_pids.contains(internal_t2.pid)
         assert !(try std.sys.Fs.exists(jr2)).unwrap_or(true)
         assert st.browsers.count() == 0
     }
@@ -467,7 +469,8 @@ test "IPC browser_list requires caller authorization and never leaks another ses
             params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/sec-a" })
         }))
         assert open1.ok
-        let t1: BrowserTarget = std.json.decode(open1.result)?
+        let t1: BrowserTargetSummary = std.json.decode(open1.result)?
+        let internal_t1 = st.browsers.list_for_session(s1.session.session_id)[0].clone()
 
         bus = FakeLauncherBus.load()
         bus.next_ws_url = "ws://127.0.0.1:52222/devtools/browser/only-b"
@@ -478,7 +481,8 @@ test "IPC browser_list requires caller authorization and never leaks another ses
             params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/sec-b" })
         }))
         assert open2.ok
-        let t2: BrowserTarget = std.json.decode(open2.result)?
+        let t2: BrowserTargetSummary = std.json.decode(open2.result)?
+        let internal_t2 = st.browsers.list_for_session(s2.session.session_id)[0].clone()
 
         // (a) Anonymous browser_list (no session or no caller credential) must be refused.
         let anon_no_session = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 10, method: "browser_list" }))
@@ -516,22 +520,24 @@ test "IPC browser_list requires caller authorization and never leaks another ses
         assert env_cross.session_id.is_none()
         assert !std.json.encode(cross_cred).contains(s1.session.session_id)
 
-        // (c) Authorized browser_list for session A returns ONLY session A's browser target.
+        // (c) Authorized browser_list for session A returns ONLY session A's browser target summary
+        //     and NEVER exposes internal ws_url, profile_dir, job_root, or pid.
         let list_a = dispatch_ipc(mut st, std.json.encode(IpcRequest {
             id: 14, method: "browser_list", session_label: .Some("sec-a")
             caller_token: .Some(s1.caller_token.clone())
         }))
         assert list_a.ok
         assert !list_a.result.contains(t2.session_id)
-        assert !list_a.result.contains("${t2.pid}")
-        assert !list_a.result.contains(t2.ws_url)
-        assert !list_a.result.contains(t2.profile_dir)
-        let targets_a: Vec<BrowserTarget> = std.json.decode(list_a.result)?
+        assert !list_a.result.contains("${internal_t2.pid}")
+        assert !list_a.result.contains(internal_t2.ws_url)
+        assert !list_a.result.contains(internal_t2.profile_dir)
+        assert !list_a.result.contains(internal_t1.ws_url)
+        assert !list_a.result.contains(internal_t1.profile_dir)
+        assert !list_a.result.contains("\"pid\"")
+        let targets_a: Vec<BrowserTargetSummary> = std.json.decode(list_a.result)?
         assert targets_a.len() == 1
         assert targets_a[0].session_id == s1.session.session_id
-        assert targets_a[0].pid == t1.pid
-        assert targets_a[0].ws_url == t1.ws_url
-        assert targets_a[0].profile_dir == t1.profile_dir
+        assert targets_a[0].target_id == t1.target_id
     }
 }
 
@@ -669,9 +675,10 @@ test "SessionStore.grant_browser_profile mints daemon-side ProfileGrant bound to
             params: std.json.encode(good_cfg.clone())
         }))
         assert ok_open.ok
-        let target: BrowserTarget = std.json.decode(ok_open.result)?
+        let target: BrowserTargetSummary = std.json.decode(ok_open.result)?
         assert target.profile_mode == .ExistingSignedIn
-        assert target.profile_dir == "/Users/me/ChromeSignedIn"
+        assert !ok_open.result.contains("/Users/me/ChromeSignedIn")
+        assert st.browsers.list_for_session(sid_a)[0].profile_dir == "/Users/me/ChromeSignedIn"
         let launch = FakeLauncherBus.load().launches[0].clone()
         assert !launch.args.contains("--use-mock-keychain")
         assert !launch.args.contains("--password-store=basic")
@@ -876,8 +883,10 @@ test "idle-expired sessions proactively reap browsers on ticks and reap_all_brow
             params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/idle1" })
         }))
         assert open1.ok
-        let t1: BrowserTarget = std.json.decode(open1.result)?
-        let .Some(jr1) = t1.job_root.clone() else { fail std.NotFound {} }
+        let t1: BrowserTargetSummary = std.json.decode(open1.result)?
+        assert t1.session_id == s1.session.session_id
+        let internal_t1 = st.browsers.list_for_session(s1.session.session_id)[0].clone()
+        let .Some(jr1) = internal_t1.job_root.clone() else { fail std.NotFound {} }
         assert st.browsers.count() == 1
 
         // Advance past idle limit; a plain ping tick proactively reaps the expired session's browser!
@@ -885,7 +894,7 @@ test "idle-expired sessions proactively reap browsers on ticks and reap_all_brow
         let ping = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 3, method: "ping" }))
         assert ping.ok
         assert st.browsers.count() == 0
-        assert FakeLauncherBus.load().killed_pids.contains(t1.pid)
+        assert FakeLauncherBus.load().killed_pids.contains(internal_t1.pid)
         assert !(try std.sys.Fs.exists(jr1)).unwrap_or(true)
 
         // Daemon teardown reap_all_browsers kills and cleans every remaining live browser target.
@@ -900,15 +909,17 @@ test "idle-expired sessions proactively reap browsers on ticks and reap_all_brow
             params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/td" })
         }))
         assert open2.ok
-        let t2: BrowserTarget = std.json.decode(open2.result)?
-        let .Some(jr2) = t2.job_root.clone() else { fail std.NotFound {} }
+        let t2: BrowserTargetSummary = std.json.decode(open2.result)?
+        assert t2.session_id == s2.session.session_id
+        let internal_t2 = st.browsers.list_for_session(s2.session.session_id)[0].clone()
+        let .Some(jr2) = internal_t2.job_root.clone() else { fail std.NotFound {} }
 
         let report = st.reap_all_browsers()
         assert report.targets_closed == 1
         assert report.pids_killed == 1
         assert report.job_roots_cleaned == 1
         assert st.browsers.count() == 0
-        assert FakeLauncherBus.load().killed_pids.contains(t2.pid)
+        assert FakeLauncherBus.load().killed_pids.contains(internal_t2.pid)
         assert !(try std.sys.Fs.exists(jr2)).unwrap_or(true)
     }
 }
@@ -1068,7 +1079,8 @@ test "SessionStore mixes Isolated and Persistent sessions side by side, enforces
         let .Ok(t_iso) = st.open_browser(s_iso.session_id, "tok-iso", BrowserOpenConfig {
             base_temp_dir: "/tmp/mix-iso"
         }) else { fail std.NotFound {} }
-        let .Some(iso_jr) = t_iso.job_root.clone() else { fail std.NotFound {} }
+        let internal_iso = st.browsers.list_for_session(s_iso.session_id)[0].clone()
+        let .Some(iso_jr) = internal_iso.job_root.clone() else { fail std.NotFound {} }
 
         let .Ok(t_pers) = st.open_browser(s_pers.session_id, "tok-pers", BrowserOpenConfig {
             profile_mode: .Persistent
@@ -1078,16 +1090,17 @@ test "SessionStore mixes Isolated and Persistent sessions side by side, enforces
             allowed_domains: ["app.example.com"]
             url: .Some("https://app.example.com/dashboard")
         }) else { fail std.NotFound {} }
+        let internal_pers = st.browsers.list_for_session(s_pers.session_id)[0].clone()
 
         // Plant a persistent session file inside the persistent profile dir to prove preservation.
         std.sys.write_text("$persistent_dir/Preferences", "{\"signed_in\":true}")?
 
         assert t_iso.target_id != t_pers.target_id
-        assert t_iso.profile_dir != t_pers.profile_dir
+        assert internal_iso.profile_dir != internal_pers.profile_dir
         assert t_iso.profile_mode == .Isolated && t_iso.headless
         assert t_pers.profile_mode == .Persistent && !t_pers.headless
-        assert t_pers.profile_dir == persistent_dir
-        assert t_pers.job_root.is_none()
+        assert internal_pers.profile_dir == persistent_dir
+        assert internal_pers.job_root.is_none()
         assert t_pers.allowed_domains == ["app.example.com"]
 
         // Launch args for persistent visible target omitted --headless=new and mock keychain flags.
@@ -1417,5 +1430,48 @@ test "SessionStore.grant_browser_profile enforces allow_visible for ExistingSign
         let launches = FakeLauncherBus.load().launches
         assert launches.len() == 1
         assert !launches[0].args.contains("--headless=new")
+    }
+}
+
+test "IPC browser_open and browser_list never expose ws_url, profile_dir, job_root, or pid" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        FakeLauncherBus.Memory(FakeLauncherState {})
+        FakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = launcher_store()
+        let .Ok(sess) = st.create_session(launcher_manifest("no-leak"), "tok-noleak") else {
+            fail std.NotFound {}
+        }
+
+        let open_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 1
+            method: "browser_open"
+            session_id: .Some(sess.session_id.clone())
+            caller_token: .Some("tok-noleak")
+            params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/noleak" })
+        }))
+        assert open_resp.ok
+        assert !open_resp.result.contains("ws_url")
+        assert !open_resp.result.contains("ws://")
+        assert !open_resp.result.contains("profile_dir")
+        assert !open_resp.result.contains("job_root")
+        assert !open_resp.result.contains("\"pid\"")
+
+        let list_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+            id: 2
+            method: "browser_list"
+            session_id: .Some(sess.session_id)
+            caller_token: .Some("tok-noleak")
+        }))
+        assert list_resp.ok
+        assert !list_resp.result.contains("ws_url")
+        assert !list_resp.result.contains("ws://")
+        assert !list_resp.result.contains("profile_dir")
+        assert !list_resp.result.contains("job_root")
+        assert !list_resp.result.contains("\"pid\"")
     }
 }

@@ -581,6 +581,12 @@ pub layer LinuxAccessibility: dracua.core.Accessibility needs { Native, std.sys.
         }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        if dracua.core.ax_action_requires_foreground(action) {
+            return not_sent(.AxAction, .BackgroundOnlyViolation)
+        }
+        perform_on(.AxAction, window_id, element_id, action, "")
+    }
+    fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         perform_on(.AxAction, window_id, element_id, action, "")
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {

@@ -1300,3 +1300,43 @@ test "validate_browser_launch enforces allowed_domains on Isolated and ExistingS
     assert validate_browser_launch(granted_m, "s1", upgrade_spec, .Some(existing_grant), now)
         == .Err(.ProfileGrantRequired)
 }
+
+test "validate_eval_readonly_expression blocks cookies, storage, passwords, and obfuscation while allowing benign reads" {
+    assert validate_eval_readonly_expression("document.title") == .Ok("document.title")
+    assert validate_eval_readonly_expression("document.readyState") == .Ok("document.readyState")
+    assert validate_eval_readonly_expression("1 + 1") == .Ok("1 + 1")
+    assert validate_eval_readonly_expression("document.querySelector('h1').textContent").is_ok()
+
+    let blocked: Vec<str> = [
+        ""
+        "   "
+        "document.cookie"
+        "localStorage.getItem('k')"
+        "sessionStorage.length"
+        "indexedDB.databases()"
+        "caches.keys()"
+        "document.querySelector('input[type=password]')"
+        "document.querySelector('#p').value"
+        "btoa(document.title)"
+        "atob('YQ==')"
+        "String.fromCharCode(65)"
+        "document.title.charCodeAt(0)"
+        "document.title.codePointAt(0)"
+        "eval('1')"
+        "Function('return 1')()"
+        "({}).constructor"
+        "Reflect.ownKeys(window)"
+        "new Proxy({}, {})"
+        "escape(document.title)"
+        "encodeURI(document.title)"
+        "window['document']"
+        "window ['document']"
+        "document['cookie']"
+        "globalThis['document']"
+        "doc/*x*/ument.title"
+        "\\u0063ookie"
+    ]
+    for expr in blocked {
+        assert validate_eval_readonly_expression(expr) == .Err(.UnsupportedAction)
+    }
+}
