@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_MACOS_ABI_VERSION 6
+#define DRACUA_MACOS_ABI_VERSION 7
 
 /* Status codes. */
 #define DRACUA_MACOS_OK 0
@@ -281,6 +281,19 @@ int32_t dracua_macos_human_events(uint64_t window_id, uint64_t *out_count);
 int32_t dracua_macos_capture_window_jpeg(uint64_t window_id, uint32_t max_edge, uint32_t quality,
                                          uint32_t timeout_ms, dracua_macos_capture_meta_t *meta,
                                          uint8_t *jpeg_buf, size_t jpeg_cap);
+
+/*
+ * Captures one window without bringing it forward and runs on-device optical character
+ * recognition on the captured image. Writes a JSON array of text boxes in logical_screen
+ * points (top-left origin); each object has keys text, x, y, width, height, and confidence.
+ * Checks Screen Recording permission first without raising a prompt and returns
+ * DRACUA_MACOS_ERR_PERMISSION_MISSING if absent. max_edge 0 means 1280. max_boxes 0 means
+ * 200 (clamped to 2000). timeout_ms is 1 to 60000 and covers capture plus recognition.
+ * Obeys standard DRACUA_MACOS_ERR_BUFFER_TOO_SMALL size-query semantics on json_buf/json_cap.
+ */
+int32_t dracua_macos_ocr_window(uint64_t window_id, uint32_t max_edge, uint32_t max_boxes,
+                                uint32_t timeout_ms, uint8_t *json_buf, size_t json_cap,
+                                uint64_t *bytes_written);
 
 #ifdef __cplusplus
 }

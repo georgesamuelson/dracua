@@ -95,3 +95,16 @@ test "substrate manifest fixtures survive a round trip" {
     let xvfb2: CapabilityManifest = std.json.decode(std.json.encode(xvfb))?
     assert xvfb == xvfb2
 }
+
+priv const VALID_UI_ELEMENT_OCR_PROVENANCE: str = r#"{"element_token":"v1.fqa001.1.4821:101","element_id":101,"role":"AXStaticText","title":"Render Frame","interactive":false,"bounds_known":true,"bounds":{"x":140,"y":96,"width":112,"height":22,"coord_space":"logical_screen","display_id":"1"},"echo_risk":true,"source":"ocr","actions":[]}"#
+
+priv const INVALID_UI_ELEMENT_SOURCE: str = r#"{"element_token":"v1.fqa001.1.4821:102","element_id":102,"role":"AXStaticText","title":"Render Frame","interactive":false,"bounds_known":true,"echo_risk":true,"source":"vision_guess","actions":[]}"#
+
+test "fixture UIElement.ocr_provenance survives a round trip and invalid source is refused" {
+    let elem: UIElement = std.json.decode(VALID_UI_ELEMENT_OCR_PROVENANCE)?
+    assert elem.source == .Some(.Ocr)
+    assert elem.echo_risk
+    let elem2: UIElement = std.json.decode(std.json.encode(elem))?
+    assert elem == elem2
+    assert (try std.json.decode<UIElement>(INVALID_UI_ELEMENT_SOURCE)).is_err()
+}

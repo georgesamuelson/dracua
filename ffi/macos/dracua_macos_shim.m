@@ -15,6 +15,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <Vision/Vision.h>
 
 #include <Block.h>
 #include <dlfcn.h>
@@ -46,6 +47,9 @@
 #define MANUAL_AX_PIDS_CAP 32   // cached PIDs that already received AXManualAccessibility
 #define CAPTURE_FILTER_CACHE_CAP 16
 #define CAPTURE_FILTER_TTL_MS 30000
+#define OCR_DEFAULT_MAX_BOXES 200u
+#define OCR_MAX_BOXES_CAP 2000u
+#define OCR_MAX_JSON_BYTES 262144u
 
 // ---------------------------------------------------------------- shared state
 
@@ -2391,21 +2395,25 @@ typedef struct {
     CGWindowID window_id;
     uint32_t max_edge;
     uint32_t quality;
+    bool want_image;
     bool used_cached_filter;
     bool tried_on_screen_only;
     bool has_live_bounds;
     int32_t live_pid;
     CGRect live_bounds;
+    CGRect frame_bounds;
     // Written once by whoever settles, before `done` is signaled.
     int32_t status;
     dracua_macos_capture_meta_t meta;
     CFDataRef jpeg;
+    CGImageRef image;
 } capture_request;
 
 static void release_request(void *context) {
     capture_request *request = context;
     if (atomic_fetch_sub(&request->refs, 1) != 1) return;
     if (request->jpeg) CFRelease(request->jpeg);
+    if (request->image) CGImageRelease(request->image);
     request->done = nil; // ARC does not clean up inside malloc memory
     free(request);
 }
@@ -2415,6 +2423,13 @@ static void settle(capture_request *request, int32_t status, const dracua_macos_
     request->status = status;
     if (meta) request->meta = *meta;
     if (jpeg) request->jpeg = CFRetain(jpeg);
+    dispatch_semaphore_signal(request->done);
+}
+
+static void settle_image(capture_request *request, CGImageRef image) {
+    if (atomic_exchange(&request->settled, 1)) return;
+    request->status = DRACUA_MACOS_OK;
+    request->image = CGImageRetain(image);
     dispatch_semaphore_signal(request->done);
 }
 
@@ -2521,9 +2536,14 @@ static void image_ready(completion_block *block, CGImageRef image, NSError *erro
             settle(request, capture_error(error), NULL, NULL);
             return;
         }
+        size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+        if (request->want_image) {
+            if (!width || !height) settle(request, DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE, NULL, NULL);
+            else settle_image(request, image);
+            return;
+        }
         // Written before SCScreenshotManager was invoked for this capture attempt.
         dracua_macos_capture_meta_t meta = request->meta;
-        size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
         CFDataRef jpeg = width && height ? encode_jpeg(image, request->quality) : NULL;
         if (!jpeg) {
             settle(request, DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE, NULL, NULL);
@@ -2568,6 +2588,7 @@ static void capture_with_filter(capture_request *request, SCContentFilter *filte
     if (@available(macOS 14.2, *)) config.includeChildWindows = NO;
     if (@available(macOS 15.0, *)) config.captureDynamicRange = SCCaptureDynamicRangeSDR;
 
+    request->frame_bounds = request->has_live_bounds ? request->live_bounds : filter.contentRect;
     request->meta.original_width = (uint32_t)full_width;
     request->meta.original_height = (uint32_t)full_height;
     request->meta.pixel_to_logical_x = points.width;
@@ -2657,6 +2678,42 @@ static void capture_deadline(void *context) {
     release_request(context);
 }
 
+static int32_t capture_window_internal(uint64_t window_id, uint32_t max_edge, uint32_t quality, uint32_t timeout_ms,
+                                       bool want_image, dracua_macos_capture_meta_t *out_meta, CFDataRef *out_jpeg,
+                                       CGImageRef *out_image, CGRect *out_frame) {
+    shim_init();
+    // Without this permission the content request below would raise a prompt.
+    if (!CGPreflightScreenCaptureAccess()) return DRACUA_MACOS_ERR_PERMISSION_MISSING;
+    // Connects a plain command-line process to the window server, which filters need.
+    (void)CGMainDisplayID();
+
+    capture_request *request = calloc(1, sizeof *request);
+    if (!request) return DRACUA_MACOS_ERR_INTERNAL;
+    atomic_init(&request->refs, 3); // this thread, start_capture, and capture_deadline
+    atomic_init(&request->settled, 0);
+    request->done = dispatch_semaphore_create(0);
+    request->window_id = (CGWindowID)window_id;
+    request->max_edge = max_edge ? max_edge : 1280;
+    request->quality = quality ? quality : 80;
+    request->want_image = want_image;
+
+    // The timer has its own queue, so a stuck start_capture cannot hold it back.
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * (int64_t)NSEC_PER_MSEC),
+                     g_shim.deadline_queue, request, capture_deadline);
+    dispatch_async_f(g_shim.capture_queue, request, start_capture);
+    dispatch_semaphore_wait(request->done, DISPATCH_TIME_FOREVER);
+
+    int32_t status = request->status;
+    if (status == DRACUA_MACOS_OK) {
+        if (out_meta) *out_meta = request->meta;
+        if (out_jpeg && request->jpeg) *out_jpeg = CFRetain(request->jpeg);
+        if (out_image && request->image) *out_image = CGImageRetain(request->image);
+        if (out_frame) *out_frame = request->frame_bounds;
+    }
+    release_request(request);
+    return status;
+}
+
 int32_t dracua_macos_capture_window_jpeg(uint64_t window_id, uint32_t max_edge, uint32_t quality, uint32_t timeout_ms,
                                          dracua_macos_capture_meta_t *meta, uint8_t *jpeg_buf, size_t jpeg_cap) {
     if (!meta) return DRACUA_MACOS_ERR_INVALID_ARG;
@@ -2666,33 +2723,194 @@ int32_t dracua_macos_capture_window_jpeg(uint64_t window_id, uint32_t max_edge, 
         return DRACUA_MACOS_ERR_INVALID_ARG;
     }
     @autoreleasepool {
-        shim_init();
-        // Without this permission the content request below would raise a prompt.
-        if (!CGPreflightScreenCaptureAccess()) return DRACUA_MACOS_ERR_PERMISSION_MISSING;
-        // Connects a plain command-line process to the window server, which filters need.
-        (void)CGMainDisplayID();
-
-        capture_request *request = calloc(1, sizeof *request);
-        if (!request) return DRACUA_MACOS_ERR_INTERNAL;
-        atomic_init(&request->refs, 3); // this thread, start_capture, and capture_deadline
-        atomic_init(&request->settled, 0);
-        request->done = dispatch_semaphore_create(0);
-        request->window_id = (CGWindowID)window_id;
-        request->max_edge = max_edge ? max_edge : 1280;
-        request->quality = quality ? quality : 80;
-
-        // The timer has its own queue, so a stuck start_capture cannot hold it back.
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * (int64_t)NSEC_PER_MSEC),
-                         g_shim.deadline_queue, request, capture_deadline);
-        dispatch_async_f(g_shim.capture_queue, request, start_capture);
-        dispatch_semaphore_wait(request->done, DISPATCH_TIME_FOREVER);
-
-        int32_t status = request->status;
+        CFDataRef jpeg = NULL;
+        int32_t status =
+            capture_window_internal(window_id, max_edge, quality, timeout_ms, false, meta, &jpeg, NULL, NULL);
         if (status == DRACUA_MACOS_OK) {
-            *meta = request->meta;
-            status = copy_out((__bridge NSData *)request->jpeg, jpeg_buf, jpeg_cap);
+            status = copy_out((__bridge NSData *)jpeg, jpeg_buf, jpeg_cap);
         }
-        release_request(request);
+        if (jpeg) CFRelease(jpeg);
+        return status;
+    }
+}
+
+// ---------------------------------------------------------------- vision OCR
+
+static bool ocr_vision_box_to_logical(CGRect norm_box, CGRect win_frame, CGRect *out_rect) {
+    if (!out_rect) return false;
+    if (!isfinite(norm_box.origin.x) || !isfinite(norm_box.origin.y) || !isfinite(norm_box.size.width) ||
+        !isfinite(norm_box.size.height)) {
+        return false;
+    }
+    if (!isfinite(win_frame.origin.x) || !isfinite(win_frame.origin.y) || !isfinite(win_frame.size.width) ||
+        !isfinite(win_frame.size.height)) {
+        return false;
+    }
+    if (win_frame.size.width <= 0.0 || win_frame.size.height <= 0.0) return false;
+    if (norm_box.size.width <= 0.0 || norm_box.size.height <= 0.0) return false;
+    double nx = fmin(fmax(norm_box.origin.x, 0.0), 1.0);
+    double ny = fmin(fmax(norm_box.origin.y, 0.0), 1.0);
+    double nw = fmin(fmax(norm_box.size.width, 0.0), 1.0 - nx);
+    double nh = fmin(fmax(norm_box.size.height, 0.0), 1.0 - ny);
+    if (nw <= 0.0 || nh <= 0.0) return false;
+    out_rect->origin.x = win_frame.origin.x + nx * win_frame.size.width;
+    out_rect->origin.y = win_frame.origin.y + (1.0 - (ny + nh)) * win_frame.size.height;
+    out_rect->size.width = nw * win_frame.size.width;
+    out_rect->size.height = nh * win_frame.size.height;
+    return true;
+}
+
+static bool ocr_append_box_json(NSMutableData *out, bool *first, NSString *text, CGRect rect, double confidence,
+                                size_t max_bytes) {
+    if (!out || !first || !text || text.length == 0 || max_bytes < 2) return false;
+    NSMutableData *entry = [NSMutableData dataWithCapacity:160];
+    if (!*first) put(entry, ",");
+    put(entry, "{\"text\":");
+    put_string(entry, text, TEXT_CAP_BYTES);
+    put(entry, ",");
+    put_rect(entry, rect);
+    put(entry, ",");
+    put_double(entry, "confidence", isfinite(confidence) ? fmin(fmax(confidence, 0.0), 1.0) : 0.0);
+    put(entry, "}");
+    if (out.length + entry.length + 1 > max_bytes) return false;
+    [out appendData:entry];
+    *first = false;
+    return true;
+}
+
+static uint32_t ocr_clamp_boxes(uint32_t max_boxes) {
+    if (max_boxes == 0) return OCR_DEFAULT_MAX_BOXES;
+    return max_boxes > OCR_MAX_BOXES_CAP ? OCR_MAX_BOXES_CAP : max_boxes;
+}
+
+static VNRecognizeTextRequest *ocr_make_request(void) {
+    VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
+    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    req.usesLanguageCorrection = NO;
+    return req;
+}
+
+static int32_t ocr_recognize_image_json(CGImageRef image, CGRect win_frame, uint32_t max_boxes, uint64_t deadline_ms,
+                                        NSMutableData **out_json) {
+    if (!image || !out_json || win_frame.size.width <= 0.0 || win_frame.size.height <= 0.0) {
+        return DRACUA_MACOS_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        VNRecognizeTextRequest *req = ocr_make_request();
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+        NSError *err = nil;
+        if (![handler performRequests:@[ req ] error:&err]) {
+            return DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE;
+        }
+        uint32_t cap_boxes = ocr_clamp_boxes(max_boxes);
+        NSMutableData *out = [NSMutableData dataWithCapacity:4096];
+        put(out, "[");
+        bool first = true;
+        uint32_t emitted = 0;
+        for (VNRecognizedTextObservation *obs in req.results) {
+            if (emitted >= cap_boxes) break;
+            if (deadline_ms > 0 && now_ms() >= deadline_ms) break;
+            VNRecognizedText *top = [obs topCandidates:1].firstObject;
+            if (!top) continue;
+            NSString *trimmed = [top.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length == 0) continue;
+            CGRect logical = CGRectZero;
+            if (!ocr_vision_box_to_logical(obs.boundingBox, win_frame, &logical)) continue;
+            if (!ocr_append_box_json(out, &first, trimmed, logical, (double)top.confidence, OCR_MAX_JSON_BYTES)) break;
+            emitted++;
+        }
+        put(out, "]");
+        *out_json = out;
+        return DRACUA_MACOS_OK;
+    }
+}
+
+typedef struct {
+    _Atomic int refs;
+    _Atomic int settled;
+    dispatch_semaphore_t done;
+    CGImageRef image;
+    CGRect win_frame;
+    uint32_t max_boxes;
+    uint64_t deadline_ms;
+    int32_t status;
+    CFDataRef json;
+} ocr_job;
+
+static void release_ocr_job(ocr_job *job) {
+    if (atomic_fetch_sub(&job->refs, 1) != 1) return;
+    if (job->image) CGImageRelease(job->image);
+    if (job->json) CFRelease(job->json);
+    job->done = nil;
+    free(job);
+}
+
+static void run_ocr_job(void *context) {
+    ocr_job *job = context;
+    @autoreleasepool {
+        NSMutableData *out = nil;
+        int32_t status = ocr_recognize_image_json(job->image, job->win_frame, job->max_boxes, job->deadline_ms, &out);
+        if (!atomic_exchange(&job->settled, 1)) {
+            job->status = status;
+            if (status == DRACUA_MACOS_OK && out) job->json = (CFDataRef)CFBridgingRetain(out);
+            dispatch_semaphore_signal(job->done);
+        }
+    }
+    release_ocr_job(job);
+}
+
+int32_t dracua_macos_ocr_window(uint64_t window_id, uint32_t max_edge, uint32_t max_boxes, uint32_t timeout_ms,
+                                uint8_t *json_buf, size_t json_cap, uint64_t *bytes_written) {
+    if (!bytes_written) return DRACUA_MACOS_ERR_INVALID_ARG;
+    *bytes_written = 0;
+    if ((!json_buf && json_cap > 0) || window_id == 0 || window_id > UINT32_MAX || timeout_ms == 0 ||
+        timeout_ms > 60000) {
+        return DRACUA_MACOS_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        uint64_t deadline = now_ms() + timeout_ms;
+        CGImageRef image = NULL;
+        CGRect win_frame = CGRectZero;
+        int32_t status =
+            capture_window_internal(window_id, max_edge, 80, timeout_ms, true, NULL, NULL, &image, &win_frame);
+        if (status != DRACUA_MACOS_OK) {
+            if (image) CGImageRelease(image);
+            return status;
+        }
+        uint64_t cur = now_ms();
+        if (cur >= deadline) {
+            CGImageRelease(image);
+            return DRACUA_MACOS_ERR_CAPTURE_TIMEOUT;
+        }
+        ocr_job *job = calloc(1, sizeof *job);
+        if (!job) {
+            CGImageRelease(image);
+            return DRACUA_MACOS_ERR_INTERNAL;
+        }
+        atomic_init(&job->refs, 2); // this thread and run_ocr_job
+        atomic_init(&job->settled, 0);
+        job->done = dispatch_semaphore_create(0);
+        job->image = image; // takes ownership
+        job->win_frame = win_frame;
+        job->max_boxes = max_boxes;
+        job->deadline_ms = deadline;
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), job, run_ocr_job);
+        uint64_t rem_ms = deadline - cur;
+        if (dispatch_semaphore_wait(job->done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)rem_ms * (int64_t)NSEC_PER_MSEC)) !=
+            0) {
+            if (!atomic_exchange(&job->settled, 1)) {
+                release_ocr_job(job);
+                return DRACUA_MACOS_ERR_CAPTURE_TIMEOUT;
+            }
+            dispatch_semaphore_wait(job->done, DISPATCH_TIME_FOREVER);
+        }
+        status = job->status;
+        if (status == DRACUA_MACOS_OK && job->json) {
+            NSData *data = (__bridge NSData *)job->json;
+            *bytes_written = (uint64_t)data.length;
+            status = copy_out(data, json_buf, json_cap);
+        }
+        release_ocr_job(job);
         return status;
     }
 }

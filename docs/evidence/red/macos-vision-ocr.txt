@@ -1,0 +1,19 @@
+=== Red-first evidence for #316 (U65): macOS Apple Vision OCR fallback (ABI v7) ===
+Base commit: a36710ceb93783e0b9fc73aac14ba1ff08641912
+
+--- 1. Contract schema check fails before adding UIElement.source provenance ---
+contract/fixtures/valid/UIElement.ocr_provenance.json: valid fixture failed (/source [additionalProperties] unexpected property "source")
+contract/fixtures/invalid/UIElement.invalid_source.json: failed for unexpected reason (expected /source [enum], got /source [additionalProperties])
+2 problem(s)
+EXIT_CODE: 1
+
+--- 2. Core types & snapshot lack ElementSource and ocr_window fallback ---
+EXIT_CODE: 1 (no matches)
+
+--- 3. macOS FFI header is ABI v6 and lacks dracua_macos_ocr_window ---
+30:#define DRACUA_MACOS_ABI_VERSION 6
+126:/* Returns DRACUA_MACOS_ABI_VERSION. Reads no OS state and raises no prompt. */
+EXIT_CODE: 1 (no matches)
+
+--- 4. Baseline G3-MCP-SCHEMA byte count ---
+3 MCP tool schemas match contract/schema.json; tools/list 16553 / 18000 bytes (<= 18 KB)

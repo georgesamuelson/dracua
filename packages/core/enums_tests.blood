@@ -448,3 +448,15 @@ test "TargetKind names match the wire" {
         assert std.json.encode(v) == "\"${target_kind_name(v)}\""
     }
 }
+
+test "ElementSource names match the wire" {
+    let all: Vec<ElementSource> = [
+        .Ax
+        .Ocr
+        .Dom
+    ]
+    assert all.len() == 3
+    for v in all {
+        assert std.json.encode(v) == "\"${element_source_name(v)}\""
+    }
+}

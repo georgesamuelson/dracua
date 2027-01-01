@@ -52,6 +52,17 @@ priv struct ShimElement {
     actions: Vec<str> = []
 }
 
+/// One OCR text box emitted by `dracua_macos_ocr_window`.
+@derive(std.Json)
+priv struct ShimOcrBox {
+    text: str
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    confidence: f64 = 0.0
+}
+
 /// The largest whole number every JSON reader keeps exactly.
 priv const JSON_SAFE_MASK: u64 = 9_007_199_254_740_991
 
@@ -154,6 +165,9 @@ priv service MacShim {
     fn find_window_json(window_id: u64) -> Result<str, i32>;
     fn frontmost_pid() -> Result<i32, i32>;
     fn snapshot_ax_json(req: AxRequest) -> Result<AxSnapshot, i32>;
+    fn ocr_window_json(_window_id: u64, _max_edge: u32, _max_boxes: u32, _timeout_ms: u32) -> Result<str, i32> {
+        .Err(ERR_UNSUPPORTED)
+    }
     fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome;
     fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32;
     fn bg_event_caps() -> MacEventCaps;
@@ -178,6 +192,9 @@ priv layer LiveMacShim: MacShim needs { Native } {
     }
     fn snapshot_ax_json(req: AxRequest) -> Result<AxSnapshot, i32> {
         try { .Ok(snapshot_ax_json(req)?) } catch { NativeError { status } => .Err(status) }
+    }
+    fn ocr_window_json(window_id: u64, max_edge: u32, max_boxes: u32, timeout_ms: u32) -> Result<str, i32> {
+        try { .Ok(ocr_window_json(window_id, max_edge, max_boxes, timeout_ms)?) } catch { NativeError { status } => .Err(status) }
     }
     fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome {
         perform_ax(pid, window_id, action, value, element_id)
@@ -540,6 +557,35 @@ priv fn read_ax(
     }
 }
 
+priv fn decode_ocr_boxes(json: str, display_id: str) -> Result<Vec<dracua.core.UIElement>, dracua.core.RefusalCode> {
+    let .Ok(rows) = try std.json.decode<Vec<ShimOcrBox>>(json) else { return .Err(.CaptureUnavailable) }
+    let out: Vec<dracua.core.UIElement> = []
+    let idx: u64 = 1
+    for b in rows {
+        let trimmed = b.text.trim()
+        if trimmed.is_empty() || !b.x.is_finite() || !b.y.is_finite() || !b.width.is_finite() || !b.height.is_finite()
+            || b.width <= 0.0 || b.height <= 0.0 { continue }
+        out.push(dracua.core.UIElement {
+            element_token: "", element_id: idx, role: "AXStaticText", title: .Some(trimmed.clone())
+            interactive: .Some(false), bounds_known: true, echo_risk: true, source: .Some(.Ocr), actions: []
+            bounds: .Some(screen_rect(b.x, b.y, b.width, b.height, display_id))
+        })
+        idx += 1
+    }
+    .Ok(out)
+}
+
+priv fn read_ocr(window_id: u64, max_edge: u64, budget: dracua.core.SnapshotBudget) -> Result<Vec<dracua.core.UIElement>, dracua.core.RefusalCode> needs { MacShim } {
+    let .Some(w) = find_window_shim(window_id) else { return .Err(.WindowChanged) }
+    let edge = std.num.clamp(max_edge, 256, 2576).to_u32()
+    let max_boxes = std.num.clamp(budget.node_budget, 1, 2_000).to_u32()
+    let timeout_ms = std.num.clamp(budget.time_budget_ms, 50, 60_000).to_u32()
+    match MacShim.ocr_window_json(window_id, edge, max_boxes, timeout_ms) {
+        .Ok(json) => decode_ocr_boxes(json, w.display_id),
+        .Err(status) => .Err(capture_refusal(status)),
+    }
+}
+
 priv fn perform_on(
     route: dracua.core.Route,
     window_id: u64,
@@ -644,6 +690,13 @@ priv layer MacAccessibilityOnShim: dracua.core.Accessibility needs { MacShim, dr
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
         read_ax(window_id, budget)
     }
+    fn ocr_window(
+        window_id: u64,
+        max_edge: u64,
+        budget: dracua.core.SnapshotBudget
+    ) -> Result<Vec<dracua.core.UIElement>, dracua.core.RefusalCode> {
+        read_ocr(window_id, max_edge, budget)
+    }
     fn wait_settled(window_id: u64, timeout_ms: u64) {
         wait_settled_on_shim(
             window_id,
@@ -676,6 +729,13 @@ pub layer MacAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
         budget: dracua.core.SnapshotBudget
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
         provide { LiveMacShim } { read_ax(window_id, budget) }
+    }
+    fn ocr_window(
+        window_id: u64,
+        max_edge: u64,
+        budget: dracua.core.SnapshotBudget
+    ) -> Result<Vec<dracua.core.UIElement>, dracua.core.RefusalCode> {
+        provide { LiveMacShim } { read_ocr(window_id, max_edge, budget) }
     }
     fn wait_settled(window_id: u64, timeout_ms: u64) {
         provide { LiveMacShim } {

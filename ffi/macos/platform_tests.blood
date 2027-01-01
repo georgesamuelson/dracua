@@ -1124,7 +1124,7 @@ test "#249 MacWindowsOnShim caches bg_event_caps across traits_of calls while ke
 }
 
 test "#240 macOS shim upgrades to ABI v5 with Hover, Scroll, Drag, punctuation symbols, and F-keys" {
-    assert EXPECTED_ABI_VERSION == 6
+    assert EXPECTED_ABI_VERSION == 7
     let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
     let at: Option<(f64, f64)> = .Some((-1270.0, 60.5))
     let to: Option<(f64, f64)> = .Some((-1200.0, 90.5))
@@ -1323,4 +1323,41 @@ test "#285 MacWindows.find uses O(1) find_window_json without full list_windows_
             }
         }
     }
+}
+
+priv layer OcrCannedMacShim(result: Result<str, i32>): MacShim {
+    fn list_windows_json(_flags: u32) -> Result<str, i32> { .Ok(WINDOWS_JSON) }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        if window_id != 912 { return .Err(ERR_WINDOW_NOT_FOUND) }
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":-1280,\"y\":40,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Canvas\"}]")
+    }
+    fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
+    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> { .Err(ERR_UNSUPPORTED) }
+    fn ocr_window_json(_window_id: u64, _max_edge: u32, _max_boxes: u32, _timeout_ms: u32) -> Result<str, i32> { result.clone() }
+    fn perform_ax(_pid: i32, _window_id: u64, _action: str, _value: str, _element_id: u64) -> AxOutcome { AxOutcome { status: ERR_UNSUPPORTED, ax_error: 0 } }
+    fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 { ERR_UNSUPPORTED }
+    fn bg_event_caps() -> MacEventCaps { MacEventCaps {} }
+}
+
+test "#316 MacAccessibility decodes OCR boxes and maps permission and timeout errors" {
+    let raw = r#"[{"text":"  Play  ","x":-1100,"y":120,"width":80,"height":24,"confidence":0.97},{"text":"   ","x":0,"y":0,"width":10,"height":10,"confidence":0.5},{"text":"Zero","x":0,"y":0,"width":0,"height":10,"confidence":0.5}]"#
+    let budget = dracua.core.SnapshotOptions {}.budget()
+    provide { OcrCannedMacShim(.Ok(raw)), dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        provide { dracua.core.Ticker.Fake, MacAccessibilityOnShim } {
+            let .Ok(elems) = dracua.core.Accessibility.ocr_window(912, 1280, budget) else { fail std.NotFound {} }
+            assert elems.len() == 1 && elems[0].title == .Some("Play") && elems[0].source == .Some(.Ocr)
+            assert elems[0].echo_risk && elems[0].interactive == .Some(false) && elems[0].bounds_known && elems[0].actions.is_empty()
+            let .Some(b) = elems[0].bounds else { fail std.NotFound {} }
+            assert b.x == -1100.0 && b.y == 120.0 && b.width == 80.0 && b.height == 24.0 && b.display_id == "3"
+            assert dracua.core.Accessibility.ocr_window(999, 1280, budget) == .Err(.WindowChanged)
+        }
+    }
+    for pair in [(ERR_PERMISSION_MISSING, dracua.core.RefusalCode.ScreenRecordingMissing), (ERR_CAPTURE_TIMEOUT, dracua.core.RefusalCode.CaptureTimeout)] {
+        provide { OcrCannedMacShim(.Err(pair.0)), dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+            provide { dracua.core.Ticker.Fake, MacAccessibilityOnShim } {
+                assert dracua.core.Accessibility.ocr_window(912, 1280, budget) == .Err(pair.1)
+            }
+        }
+    }
+    assert decode_ocr_boxes("not-json", "1") == .Err(.CaptureUnavailable)
 }

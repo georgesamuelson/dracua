@@ -85,6 +85,10 @@ pub shareable service Ticker {
 pub service Accessibility {
     fn permissions() -> PermissionReport;
     fn read_tree(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode>;
+    /// Extracts visible text boxes via on-device OCR when accessibility coverage is sparse or canvas-rendered.
+    fn ocr_window(_window_id: u64, _max_edge: u64, _budget: SnapshotBudget) -> Result<Vec<UIElement>, RefusalCode> {
+        .Err(.UnsupportedAction)
+    }
     /// Waits until the tree stops changing or the deadline passes. It is a state wait, never a fixed one.
     fn wait_settled(window_id: u64, timeout_ms: u64);
     fn perform(window_id: u64, element_id: u64, action: str) -> Dispatch;

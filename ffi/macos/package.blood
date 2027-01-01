@@ -17,6 +17,7 @@ Package {
             "dracua_macos_set_window_frame"
             "dracua_macos_human_events"
             "dracua_macos_capture_window_jpeg"
+            "dracua_macos_ocr_window"
         ]
         macos: Link {
             c_sources: ["dracua_macos_shim.m"]
@@ -32,6 +33,7 @@ Package {
                 "ImageIO"
                 "UniformTypeIdentifiers"
                 "Security"
+                "Vision"
             ]
         }
         linux: Link {

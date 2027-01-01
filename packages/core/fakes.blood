@@ -60,6 +60,9 @@ pub struct FakeWorld {
     pub tree_error: Option<RefusalCode> = .None
     pub page_error: Option<RefusalCode> = .None
     pub window_list_error: Option<RefusalCode> = .None
+    pub ocr_elements: Vec<UIElement> = []
+    pub ocr_error: Option<RefusalCode> = .None
+    pub ocr_reads: u64 = 0
     pub reads: u64 = 0
     pub page_reads: u64 = 0
     pub read_elapsed_step_ms: u64 = 0
@@ -192,6 +195,15 @@ pub layer Accessibility.Fake: Accessibility needs { FakeDesktop } {
             }
             ..w.tree.clone()
         })
+    }
+    fn ocr_window(window_id: u64, _max_edge: u64, _budget: SnapshotBudget) -> Result<Vec<UIElement>, RefusalCode> {
+        let w = FakeDesktop.load()
+        w.ocr_reads += 1
+        FakeDesktop.store(w)
+        if w.ocr_error is .Some(code) { return .Err(code) }
+        let .Some(live) = w.window else { return .Err(.WindowChanged) }
+        if live.window_id != window_id { return .Err(.WindowChanged) }
+        .Ok(w.ocr_elements.clone())
     }
     fn wait_settled(_window_id: u64, timeout_ms: u64) {
         let w = FakeDesktop.load()

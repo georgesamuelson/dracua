@@ -28,6 +28,9 @@ pub const MAX_MAX_CHARS: u64 = 32_000
 /// Maximum length of a snapshot `query` filter string.
 pub const MAX_QUERY_LEN: u64 = 256
 
+/// Accessibility coverage below this threshold triggers OCR fallback on supported platforms.
+pub const OCR_COVERAGE_THRESHOLD: f64 = 0.15
+
 /// Strictly validates optional snapshot budget and query parameters against `contract/schema.json`
 /// without silently clamping out-of-range inputs.
 pub fn validate_snapshot_params(
@@ -227,6 +230,7 @@ priv fn filter_projected_by_query(move projected: Vec<UIElement>, query: Option<
 /// line of its own.
 pub fn element_line(e: UIElement) -> str {
     let line = "[${e.element_id}] ${short_role(e.role)}"
+    if e.source == .Some(.Ocr) { line.push(" [ocr]") }
     let name = e.title ?? e.description ?? e.placeholder ?? ""
     if !name.is_empty() { line.push(" ${std.json.encode(name)}") }
     if e.value is .Some(v) { if !v.is_empty() { line.push(" value=${std.json.encode(v.clone())}") } }
@@ -432,6 +436,44 @@ pub fn take_snapshot_for_window(
     // The window must still be where it was, or the elements and the bounds would not belong together.
     watch_window(w, generation, Windows.find(w.window_id), Displays.generation())?
     let known = Windows.traits_of(w.window_id)
+    let used_ocr = false
+    let need_ocr = known.surface_kind == .CanvasGpu
+        || known.surface_kind == .Sparse
+        || tree.ax_coverage < OCR_COVERAGE_THRESHOLD
+    if need_ocr {
+        if Accessibility.ocr_window(w.window_id, ctx.manifest.max_image_edge, options.budget()) is .Ok(ocr_elems) {
+            if !ocr_elems.is_empty() {
+                watch_window(w, generation, Windows.find(w.window_id), Displays.generation())?
+                let used_ids: Set<u64> = Set.new()
+                let next_id: u64 = 1
+                for existing in tree.elements {
+                    used_ids.insert(existing.element_id)
+                    if existing.element_id >= next_id { next_id = existing.element_id + 1 }
+                }
+                for raw in ocr_elems {
+                    while used_ids.contains(next_id) { next_id += 1 }
+                    let assigned = next_id
+                    used_ids.insert(assigned)
+                    next_id += 1
+                    let role = if raw.role.is_empty() { "AXStaticText" } else { raw.role.clone() }
+                    let normalized = UIElement {
+                        element_token: ""
+                        element_id: assigned
+                        parent_id: .None
+                        role: role
+                        interactive: .Some(false)
+                        bounds_known: true
+                        echo_risk: true
+                        source: .Some(.Ocr)
+                        actions: []
+                        ..raw.clone()
+                    }
+                    tree.elements.push(redact_element(ctx, normalized))
+                }
+                used_ocr = true
+            }
+        }
+    }
     let now = Ticker.now()
     let bound = r.issue_view(ctx.session_id, w, tree, generation, now.wall_ms)
     let limit = std.num.min(
@@ -478,14 +520,14 @@ pub fn take_snapshot_for_window(
         substrate: .Some(ctx.manifest.execution_substrate)
         surface_kind: known.surface_kind
         ax_coverage: .Some(tree.ax_coverage)
-        echo_risk: .Some(surface_may_echo(known))
+        echo_risk: .Some(surface_may_echo(known) || used_ocr)
         focus_element_id: tree.focus_element_id
         tree_format: .Some(options.tree_format)
         tree_text: .Some(text)
         tree_chars: .Some(used)
         truncated: tree.truncated || cut
         truncation_reason: tree.truncation_reason
-        degraded_reason: if cut { .Some("max_chars") } else { .None }
+        degraded_reason: if cut { .Some("max_chars") } else if used_ocr { .Some("ocr_fallback") } else { .None }
         budget: tree.budget
         screenshot_policy_applied: .Some(.Never)
         elements: shown

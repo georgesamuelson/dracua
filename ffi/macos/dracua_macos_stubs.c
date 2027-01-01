@@ -1,5 +1,5 @@
 /*
- * Non-Apple fail-closed C11 stubs for the 13 dracua_macos_* ABI symbols.
+ * Non-Apple fail-closed C11 stubs for the 14 dracua_macos_* ABI symbols.
  *
  * Linked on Linux and Windows so every workspace package builds and links cleanly
  * across operating systems. dracua_macos_abi_version reports DRACUA_MACOS_ABI_VERSION
@@ -142,6 +142,19 @@ int32_t dracua_macos_capture_window_jpeg(uint64_t window_id, uint32_t max_edge, 
     (void)jpeg_buf;
     (void)jpeg_cap;
     if (meta) memset(meta, 0, sizeof(*meta));
+    return DRACUA_MACOS_ERR_UNSUPPORTED;
+}
+
+int32_t dracua_macos_ocr_window(uint64_t window_id, uint32_t max_edge, uint32_t max_boxes,
+                                uint32_t timeout_ms, uint8_t *json_buf, size_t json_cap,
+                                uint64_t *bytes_written) {
+    (void)window_id;
+    (void)max_edge;
+    (void)max_boxes;
+    (void)timeout_ms;
+    (void)json_buf;
+    (void)json_cap;
+    if (bytes_written) *bytes_written = 0;
     return DRACUA_MACOS_ERR_UNSUPPORTED;
 }
 

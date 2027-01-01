@@ -751,3 +751,21 @@ pub fn verify_status_name(v: VerifyStatus) -> str {
         .Unknown => "unknown",
     }
 }
+
+/// Where a projected UI element originated.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ElementSource {
+    Ax
+    Ocr
+    Dom
+}
+
+/// The contract name for this value.
+pub fn element_source_name(v: ElementSource) -> str {
+    match v {
+        .Ax => "ax",
+        .Ocr => "ocr",
+        .Dom => "dom",
+    }
+}

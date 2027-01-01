@@ -1,0 +1,26 @@
+{
+  "expect_fail": {
+    "keyword": "enum",
+    "path": "/source",
+    "reason": "UIElement.source only accepts canonical provenance values (ax, ocr, or dom)."
+  },
+  "data": {
+    "element_token": "v1.fqa001.1.4821:102",
+    "element_id": 102,
+    "role": "AXStaticText",
+    "title": "Render Frame",
+    "interactive": false,
+    "bounds_known": true,
+    "bounds": {
+      "x": 140,
+      "y": 96,
+      "width": 112,
+      "height": 22,
+      "coord_space": "logical_screen",
+      "display_id": "1"
+    },
+    "echo_risk": true,
+    "source": "vision_guess",
+    "actions": []
+  }
+}
