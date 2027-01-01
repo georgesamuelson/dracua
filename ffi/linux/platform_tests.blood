@@ -82,11 +82,13 @@ test "AT-SPI2 tree decoder redacts password fields and sensitive descendants" {
     assert tree.elements[1].checked == .Some(.Checked)
     assert tree.elements[1].expanded == .Some(false)
 
-    // Password node and its child node must BOTH be redacted even if raw text arrived in JSON.
+    // Password node and its child node must BOTH redact value and title even if raw text arrived in JSON.
     assert tree.elements[2].value == .Some(dracua.core.REDACTED)
     assert tree.elements[2].value_redacted == .Some(true)
+    assert tree.elements[2].title == .Some(dracua.core.REDACTED)
     assert tree.elements[3].value == .Some(dracua.core.REDACTED)
     assert tree.elements[3].value_redacted == .Some(true)
+    assert tree.elements[3].title == .Some(dracua.core.REDACTED)
     assert tree.elements[3].parent_id == .Some(102)
 
     // Sibling button outside the sensitive subtree remains intact.
@@ -537,4 +539,37 @@ test "decode_tree maps offered actions and applies caller echo_risk flag" {
     }
     assert web_tree.elements[4].echo_risk
     assert web_tree.elements[4].actions == ["AXPress"]
+}
+
+test "#309 sensitive descendant titles are redacted and password set_value refusal maps cleanly" {
+    let budget = dracua.core.SnapshotOptions {}.budget()
+    let leaky = r#"[{"index":0,"parent":null,"element_id":10,"depth":0,"role":"frame","title":"Login"},{"index":1,"parent":0,"element_id":11,"depth":1,"role":"password_text","title":"Master Secret","value":"s3cr3t"},{"index":2,"parent":1,"element_id":12,"depth":2,"role":"text","title":"s3cr3t-in-child-name","value":"s3cr3t"}]"#
+    let .Ok(tree) = decode_tree(leaky, walk_stats(3, 0, 0), budget, "1") else {
+        fail std.NotFound {}
+    }
+    assert tree.elements[0].title == .Some("Login")
+    assert tree.elements[1].title == .Some(dracua.core.REDACTED)
+    assert tree.elements[2].title == .Some(dracua.core.REDACTED)
+    assert tree.elements[2].value == .Some(dracua.core.REDACTED)
+
+    let refused = ax_dispatch(.AxValue, ERR_UNSUPPORTED, false)
+    assert refused.delivered == .NotDelivered
+    assert refused.events_sent == 0
+    assert refused.refusal == .Some(.UnsupportedAction)
+}
+
+test "#324 apply_display_route rejects invalid Xvfb display :0 and traversal paths" {
+    provide { Native } {
+        let bad_host = apply_display_route(.Some(DisplayRoute { display: ":0", xauthority: "", is_xvfb: true }))
+        assert bad_host.is_err()
+        let bad_auth = apply_display_route(.Some(DisplayRoute { display: ":101", xauthority: "/tmp/../bad", is_xvfb: true }))
+        assert bad_auth.is_err()
+        let ok_or_stub = apply_display_route(.Some(DisplayRoute { display: ":101", xauthority: "/tmp/dracua-xauth", is_xvfb: true }))
+        if std.os.target() != .Linux {
+            assert ok_or_stub == .Err(.UnsupportedAction)
+        } else {
+            assert ok_or_stub == .Ok(())
+            assert apply_display_route(.None) == .Ok(())
+        }
+    }
 }

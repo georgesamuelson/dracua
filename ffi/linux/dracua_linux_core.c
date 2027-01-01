@@ -673,6 +673,87 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_check_human_monitor(int32_t monitor_a
     return (monitor_active != 0) ? DRACUA_LINUX_OK : DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
 }
 
+static int32_t dracua_x11_is_valid_display_syntax(const char *display) {
+    if (!dracua_non_empty(display)) {
+        return 0;
+    }
+    const char *colon = strrchr(display, ':');
+    if (colon == NULL || colon[1] == '\0') {
+        return 0;
+    }
+    const char *p = colon + 1;
+    if (*p < '0' || *p > '9') {
+        return 0;
+    }
+    uint32_t num = 0u;
+    while (*p >= '0' && *p <= '9') {
+        if (num > 65535u) {
+            return 0;
+        }
+        num = num * 10u + (uint32_t)(*p - '0');
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        while (*p >= '0' && *p <= '9') {
+            p++;
+        }
+    }
+    return (*p == '\0' && num <= 65535u) ? 1 : 0;
+}
+
+DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_display_context(
+    const uint8_t *display_utf8, size_t display_len, const uint8_t *xauthority_utf8,
+    size_t xauthority_len, int32_t is_xvfb) {
+    if (display_len == 0u) {
+        if (xauthority_len != 0u || is_xvfb != 0) {
+            return DRACUA_LINUX_ERR_INVALID_ARG;
+        }
+        return DRACUA_LINUX_OK;
+    }
+    if (display_utf8 == NULL || display_len >= 64u) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    char disp[64];
+    for (size_t i = 0u; i < display_len; i++) {
+        uint8_t c = display_utf8[i];
+        if (c < 0x21u || c >= 0x7Fu) {
+            return DRACUA_LINUX_ERR_INVALID_ARG;
+        }
+        disp[i] = (char)c;
+    }
+    disp[display_len] = '\0';
+    if (!dracua_x11_is_valid_display_syntax(disp)) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    if (is_xvfb != 0 && !dracua_x11_is_isolated_display(disp)) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    if (xauthority_len > 0u) {
+        if (xauthority_utf8 == NULL || xauthority_len >= 512u || xauthority_utf8[0] != '/') {
+            return DRACUA_LINUX_ERR_INVALID_ARG;
+        }
+        char xauth[512];
+        for (size_t i = 0u; i < xauthority_len; i++) {
+            uint8_t c = xauthority_utf8[i];
+            if (c < 0x20u || c == 0x7Fu) {
+                return DRACUA_LINUX_ERR_INVALID_ARG;
+            }
+            xauth[i] = (char)c;
+        }
+        xauth[xauthority_len] = '\0';
+        if (strcmp(xauth, "..") == 0 || strncmp(xauth, "../", 3u) == 0 ||
+            strstr(xauth, "/../") != NULL ||
+            (xauthority_len >= 3u && strcmp(xauth + xauthority_len - 3u, "/..") == 0)) {
+            return DRACUA_LINUX_ERR_INVALID_ARG;
+        }
+    }
+    return DRACUA_LINUX_OK;
+}
+
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_ax_req(const dracua_linux_ax_req_t *req) {
     if (req == NULL) {
         return DRACUA_LINUX_ERR_INVALID_ARG;
@@ -1070,6 +1151,19 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32
     if (want_flags == 0u || (want_flags & ~allowed) != 0u || persist_mode > 2u ||
         timeout_ms == 0u || timeout_ms > 120000u) {
         return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    return DRACUA_LINUX_ERR_UNSUPPORTED;
+}
+
+DRACUA_LINUX_EXPORT int32_t dracua_linux_set_display_context(const uint8_t *display_utf8,
+                                                             size_t display_len,
+                                                             const uint8_t *xauthority_utf8,
+                                                             size_t xauthority_len,
+                                                             int32_t is_xvfb) {
+    int32_t vrc = dracua_linux_validate_display_context(display_utf8, display_len, xauthority_utf8,
+                                                        xauthority_len, is_xvfb);
+    if (vrc != DRACUA_LINUX_OK) {
+        return vrc;
     }
     return DRACUA_LINUX_ERR_UNSUPPORTED;
 }

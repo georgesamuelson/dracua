@@ -73,6 +73,7 @@ typedef struct dracua_atspi_meta {
     uint64_t window_id;
     int32_t pid;
     uint32_t role_id;
+    int32_t sensitive;
     char bus_name[DRACUA_ATSPI_BUS_LEN];
     char object_path[DRACUA_ATSPI_PATH_LEN];
     char parent_path[DRACUA_ATSPI_PATH_LEN];
@@ -1098,7 +1099,7 @@ static void dracua_atspi_retire_meta_locked(uint64_t element_id) {
 
 static uint64_t dracua_atspi_intern_node(const char *bus, const char *path, int32_t pid,
                                          uint64_t window_id, uint32_t role_id, uint64_t parent_id,
-                                         const char *parent_path) {
+                                         const char *parent_path, int sensitive) {
     pthread_mutex_lock(&g_state_mu);
     dracua_atspi_ensure_meta_locked();
     uint64_t evicted_id = 0u;
@@ -1131,6 +1132,7 @@ static uint64_t dracua_atspi_intern_node(const char *bus, const char *path, int3
         m->window_id = window_id;
         m->pid = pid;
         m->role_id = role_id;
+        m->sensitive = (sensitive != 0) ? 1 : 0;
         dracua_copy_cstr(m->bus_name, sizeof(m->bus_name), bus);
         dracua_copy_cstr(m->object_path, sizeof(m->object_path), path);
         dracua_copy_cstr(m->parent_path, sizeof(m->parent_path), parent_path);
@@ -1405,7 +1407,11 @@ static void dracua_emit_node_json(dracua_strbuf_t *sb, int *first, uint64_t inde
 
     if (name != NULL && name[0] != '\0') {
         dracua_sb_append(sb, ",\"title\":");
-        dracua_sb_append_json_str(sb, name, strlen(name));
+        if (sensitive) {
+            dracua_sb_append(sb, "\"[redacted]\"");
+        } else {
+            dracua_sb_append_json_str(sb, name, strlen(name));
+        }
     }
     if (!sensitive && description != NULL && description[0] != '\0') {
         dracua_sb_append(sb, ",\"description\":");
@@ -1860,7 +1866,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
 
         uint64_t eid = dracua_atspi_intern_node(
             cur.ref.bus_name, cur.ref.object_path, req->pid, req->window_id, role_id,
-            cur.has_parent ? cur.parent_eid : 0u, cur.has_parent ? cur.parent_path : "");
+            cur.has_parent ? cur.parent_eid : 0u, cur.has_parent ? cur.parent_path : "", sensitive);
         if (eid == 0u) {
             dracua_secure_zero(val_buf, sizeof(val_buf));
             budget.nodes_pending += (uint32_t)(qtail - qhead + 1u);
@@ -2001,6 +2007,24 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_perform(int32_t pid, uint64_t window
 
     int32_t rc = DRACUA_LINUX_ERR_UNSUPPORTED;
     if (dracua_atspi_eq_ci(action, "set_value")) {
+        /* Refuse set_value on password and sensitive nodes (and their descendants) fail-closed. */
+        int target_sensitive = (meta.sensitive != 0);
+        if (!target_sensitive) {
+            char live_name[192];
+            live_name[0] = '\0';
+            (void)dracua_atspi_get_str_prop(a11y, meta.bus_name, meta.object_path,
+                                            DRACUA_ATSPI_IFACE_ACCESSIBLE, "Name", live_name,
+                                            sizeof(live_name), DRACUA_ATSPI_DEFAULT_TIMEOUT_MS);
+            if (dracua_linux_should_redact_node(live_role, 0u, live_name, 0) != 0 ||
+                dracua_atspi_has_sensitive_attr(a11y, meta.bus_name, meta.object_path,
+                                                DRACUA_ATSPI_DEFAULT_TIMEOUT_MS) != 0) {
+                target_sensitive = 1;
+            }
+        }
+        if (target_sensitive) {
+            dracua_atspi_close_bus(a11y);
+            return DRACUA_LINUX_ERR_UNSUPPORTED;
+        }
         char *val_cstr = (char *)malloc(value_len + 1u);
         if (val_cstr == NULL) {
             dracua_atspi_close_bus(a11y);

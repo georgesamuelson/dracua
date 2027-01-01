@@ -1,0 +1,59 @@
+# Red-first and green evidence: Linux Xvfb routing (#324), AT-SPI2 redaction (#309), portal cleanup (#323), and live Xvfb (#305)
+
+## Pre-fix Linux gate failure (`./scripts/gate/ffi-linux.sh`)
+
+```
+ffi/linux/dracua_linux_posix.c:1176:13: error: unused function 'dracua_stop_human_monitor' [-Werror,-Wunused-function]
+ 1176 | static void dracua_stop_human_monitor(void) {
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~
+1 error generated.
+```
+
+## Pre-fix POSIX mock failures (#309 and #323, GCC ASan + UBSan)
+
+```
+FAIL ffi/linux/posix_mock_test.c:5076 test_309_atspi_password_set_value_and_title_redaction: strstr((const char *)jbuf, "\"title\":\"User Input\"") == NULL
+FAIL ffi/linux/posix_mock_test.c:5077 test_309_atspi_password_set_value_and_title_redaction: strstr((const char *)jbuf, "\"title\":\"Child\"") == NULL
+FAIL ffi/linux/posix_mock_test.c:5078 test_309_atspi_password_set_value_and_title_redaction: strstr((const char *)jbuf, "\"role\":\"password_text\",\"title\":\"[redacted]\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:5079 test_309_atspi_password_set_value_and_title_redaction: strstr((const char *)jbuf, "\"role\":\"text\",\"title\":\"[redacted]\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:5091 test_309_atspi_password_set_value_and_title_redaction: dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u, (const uint8_t *)"hunter2", 7u, pw_id, &ax_err) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:5094 test_309_atspi_password_set_value_and_title_redaction: g_mock.atspi_set_text_calls == 0
+FAIL ffi/linux/posix_mock_test.c:5096 test_309_atspi_password_set_value_and_title_redaction: dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u, (const uint8_t *)"hunter2", 7u, pw_child_id, &ax_err) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:5099 test_309_atspi_password_set_value_and_title_redaction: g_mock.atspi_set_text_calls == 0
+FAIL ffi/linux/posix_mock_test.c:5105 test_309_atspi_password_set_value_and_title_redaction: g_mock.atspi_set_text_calls == 1
+FAIL ffi/linux/posix_mock_test.c:5158 test_323_portal_second_denial_and_start_timeout: st_tmo.portal_grant_state != DRACUA_LINUX_PORTAL_DENIED
+FAIL ffi/linux/posix_mock_test.c:5159 test_323_portal_second_denial_and_start_timeout: stat(vfile, &fst) == 0
+FAIL ffi/linux/posix_mock_test.c:5172 test_323_portal_second_denial_and_start_timeout: st_den.remote_desktop_active == 0
+FAIL ffi/linux/posix_mock_test.c:5173 test_323_portal_second_denial_and_start_timeout: st_den.screencast_active == 0
+FAIL ffi/linux/posix_mock_test.c:5174 test_323_portal_second_denial_and_start_timeout: st_den.eis_connected == 0
+FAIL ffi/linux/posix_mock_test.c:5175 test_323_portal_second_denial_and_start_timeout: st_den.has_restore_token == 0
+FAIL ffi/linux/posix_mock_test.c:5176 test_323_portal_second_denial_and_start_timeout: st_den.persist_mode == 0u
+FAIL ffi/linux/posix_mock_test.c:5182 test_323_portal_second_denial_and_start_timeout: qst.remote_desktop_active == 0 && qst.screencast_active == 0 && qst.eis_connected == 0
+FAIL ffi/linux/posix_mock_test.c:5183 test_323_portal_second_denial_and_start_timeout: dracua_linux_portal_close(ph1) == DRACUA_LINUX_ERR_INVALID_ARG
+5236 posix mock checks, 18 failed
+```
+
+## Pre-fix #324 status
+
+Linux ABI v2 exported 15 symbols and opened every X11 connection with `XOpenDisplay(NULL)`. It relied on process-global `DISPLAY` and `XAUTHORITY` with no per-session display routing API.
+
+## Post-fix green verification (Linux Cloud VM, Ubuntu 24.04 x86_64)
+
+### `./scripts/gate/ffi-linux.sh` (ASan + UBSan)
+
+```
+pure C11 header, core compiles, 16 ABI symbol(s) agree, ABI version 3, 4878 shim checks, 0 failed, 5265 posix mock checks, 0 failed
+```
+
+### `./scripts/test-linux-xvfb.sh` (live Xvfb, D-Bus AT-SPI2 wire, and dual-Xvfb routing)
+
+```
+32 live xvfb checks, 0 failed
+19 live atspi-wire checks, 0 failed
+19 live atspi-wire checks, 0 failed
+15 live atspi-wire checks, 0 failed
+SKIP live GI GTK 3/4 AT-SPI2 bridge test: at-spi-bus-launcher or gir1.2-gtk-* not installed
+32 live xvfb checks, 0 failed
+17 live xvfb-routing checks, 0 failed
+live :101 + :102 xvfb spawn/auth/routing/reap checks passed, 0 orphans
+```
