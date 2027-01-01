@@ -72,6 +72,42 @@ pub struct HumanGrantPersistentProfileParams {
     pub approved_by: str
 }
 
+@derive(Eq, Show, std.Json)
+pub struct HumanStopSessionParams {
+    @std.Json(omit_empty) pub session_id: Option<str> = .None
+    @std.Json(omit_empty) pub session_label: Option<str> = .None
+}
+
+/// Rejects unknown fields so `background_only` and `deny_apps` can never be supplied or loosened.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HumanUpdateLimitsParams {
+    @std.Json(omit_empty) pub session_id: Option<str> = .None, @std.Json(omit_empty) pub session_label: Option<str> = .None
+    @std.Json(omit_empty) pub allow_apps: Option<Vec<str>> = .None, @std.Json(omit_empty) pub max_actions_per_minute: Option<u64> = .None
+    @std.Json(omit_empty) pub max_steps_per_batch: Option<u64> = .None, @std.Json(omit_empty) pub idle_timeout_seconds: Option<u64> = .None
+    @std.Json(omit_empty) pub allow_destructive: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HumanDecideApprovalParams {
+    pub approval_request_id: str, pub approved: bool, pub source: str = "menu_bar", pub approved_by: str
+    @std.Json(omit_empty) pub allowed_domains: Option<Vec<str>> = .None
+    @std.Json(omit_empty) pub ttl_ms: Option<u64> = .None, @std.Json(omit_empty) pub allow_visible: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HumanTakeoverParams {
+    @std.Json(omit_empty) pub session_id: Option<str> = .None, @std.Json(omit_empty) pub session_label: Option<str> = .None
+    @std.Json(omit_empty) pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HumanRevealParams {
+    @std.Json(omit_empty) pub session_id: Option<str> = .None, @std.Json(omit_empty) pub session_label: Option<str> = .None
+    @std.Json(omit_empty) pub window_id: Option<u64> = .None, @std.Json(omit_empty) pub target_id: Option<str> = .None
+    pub source: str = "menu_bar", pub approved_by: str = "human"
+}
+
 /// Configuration for `serve_unix_socket_with_config`.
 @derive(Copy, Eq, Show)
 pub struct IpcServerConfig {
@@ -731,7 +767,16 @@ pub fn dispatch_ipc_with_policy_and_xvfb(
             .Err(env) => { return env_err(id, env) }
         }
         return match handle_browser_act(mut st, sid, req.caller_token ?? "", act_params) {
-            .Ok(body) => ok_resp(id, body),
+            .Ok(body) => {
+                if (try std.json.decode<dracua.core.ActionResponse>(body)) is .Ok(ans) {
+                    if ans.outcome == .Refused && ans.refusal_code == .Some(.DestructiveConfirmationRequired) {
+                        if enqueue_pending_approval(mut st, sid, .Destructive, "Confirm destructive browser action (${act_params.action})", .Some("browser_${act_params.action}"), .None, [], false) is .Some(rid) {
+                            return env_err(id, dracua.core.ErrorEnvelope { details: approval_details_json(rid), ..refused(.DestructiveConfirmationRequired, ans.failure_stage ?? .Policy, ans.session_label, sid) })
+                        }
+                    }
+                }
+                ok_resp(id, body)
+            }
             .Err(env) => env_err(id, env),
         }
     }
@@ -907,7 +952,21 @@ pub fn dispatch_ipc_with_policy_and_xvfb(
             steps: params.steps, view_id: params.view_id, capture_id: params.capture_id
         }
         return match handle_act_live(mut st, sid, req.caller_token ?? "", call) {
-            .Ok(ans) => ok_resp(id, std.json.encode(ans)),
+            .Ok(ans) => {
+                if take_last_enqueued_approval_id(mut st) is .Some(rid) {
+                    if ans.outcome == .Refused {
+                        if ans.refusal_code is .Some(code) {
+                            let base_env = refused(code, ans.failure_stage ?? .Policy, ans.session_label, sid)
+                            return env_err(id, dracua.core.ErrorEnvelope {
+                                hint: ans.escalation ?? base_env.hint
+                                details: approval_details_json(rid)
+                                ..base_env
+                            })
+                        }
+                    }
+                }
+                ok_resp(id, std.json.encode(ans))
+            }
             .Err(env) => env_err(id, env),
         }
     }
@@ -1113,7 +1172,10 @@ pub fn dispatch_human_ipc(
     mut st: SessionStore,
     expected_token_hash: [u8; 32],
     line: str
-) -> IpcResponse needs { std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher } {
+) -> IpcResponse needs {
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility
+} {
     provide { NoopXvfbRunner } {
         dispatch_human_ipc_with_xvfb(mut st, expected_token_hash, line)
     }
@@ -1124,7 +1186,10 @@ pub fn dispatch_human_ipc_with_xvfb(
     mut st: SessionStore,
     expected_token_hash: [u8; 32],
     line: str
-) -> IpcResponse needs { std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner } {
+) -> IpcResponse needs {
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner
+    dracua.core.Windows, dracua.core.Accessibility
+} {
     if line.len() > MAX_IPC_FRAME_BYTES {
         return msg_err(0, "IPC frame exceeds maximum size")
     }
@@ -1164,9 +1229,63 @@ pub fn dispatch_human_ipc_with_xvfb(
     }
 
     if m == "human_ps" {
-        let lines = handle_ps(mut st)
+        let details = st.list_human_sessions()
         let _ = st.reap_pending_browsers()
-        return ok_resp(id, std.json.encode(lines))
+        return ok_resp(id, std.json.encode(details))
+    }
+    if m == "human_stop_session" {
+        let .Ok(p) = try std.json.decode<HumanStopSessionParams>(req.params) else { return msg_err(id, "invalid human_stop_session parameters") }
+        let (sid, lbl) = match resolve_human_session(mut st, p.session_id, p.session_label) { .Ok(pair) => pair, .Err(env) => { return env_err(id, env) } }
+        return match st.human_stop_session(sid) {
+            .Ok(res) => ok_resp(id, std.json.encode(res)),
+            .Err(code) => env_err(id, dracua.core.refusal_envelope(code, .Policy, lbl)),
+        }
+    }
+    if m == "human_update_limits" {
+        let .Ok(p) = try std.json.decode<HumanUpdateLimitsParams>(req.params) else { return msg_err(id, "invalid human_update_limits parameters") }
+        let (sid, lbl) = match resolve_human_session(mut st, p.session_id, p.session_label) { .Ok(pair) => pair, .Err(env) => { return env_err(id, env) } }
+        let patch = SessionLimitsPatch {
+            allow_apps: p.allow_apps, max_actions_per_minute: p.max_actions_per_minute
+            max_steps_per_batch: p.max_steps_per_batch, idle_timeout_seconds: p.idle_timeout_seconds, allow_destructive: p.allow_destructive
+        }
+        return match st.human_update_limits(sid, patch) {
+            .Ok(detail) => ok_resp(id, std.json.encode(detail)),
+            .Err(code) => env_err(id, dracua.core.refusal_envelope(code, .Policy, lbl)),
+        }
+    }
+    if m == "human_list_approvals" {
+        return ok_resp(id, std.json.encode(st.list_pending_approvals()))
+    }
+    if m == "human_decide_approval" {
+        let .Ok(p) = try std.json.decode<HumanDecideApprovalParams>(req.params) else { return msg_err(id, "invalid human_decide_approval parameters") }
+        let .Some(src) = parse_approval_source(p.source) else { return msg_err(id, "invalid approval source") }
+        let .Some(approval) = HumanApproval.record(src, p.approved_by, wall_ms()) else {
+            return env_err(id, dracua.core.refusal_envelope(.UnauthorizedCaller, .Policy, ""))
+        }
+        return match st.decide_pending_approval(p.approval_request_id, p.approved, p.allowed_domains, p.ttl_ms, p.allow_visible, approval) {
+            .Ok(dec) => ok_resp(id, std.json.encode(dec)),
+            .Err(code) => env_err(id, dracua.core.refusal_envelope(code, .Policy, "")),
+        }
+    }
+    if m == "human_takeover" {
+        let .Ok(p) = try std.json.decode<HumanTakeoverParams>(req.params) else { return msg_err(id, "invalid human_takeover parameters") }
+        let (sid, lbl) = match resolve_human_session(mut st, p.session_id, p.session_label) { .Ok(pair) => pair, .Err(env) => { return env_err(id, env) } }
+        return match st.human_takeover(sid) {
+            .Ok(res) => ok_resp(id, std.json.encode(res)),
+            .Err(code) => env_err(id, dracua.core.refusal_envelope(code, .Policy, lbl)),
+        }
+    }
+    if m == "human_reveal" {
+        let .Ok(p) = try std.json.decode<HumanRevealParams>(req.params) else { return msg_err(id, "invalid human_reveal parameters") }
+        let .Some(src) = parse_approval_source(p.source) else { return msg_err(id, "invalid approval source") }
+        let (sid, lbl) = match resolve_human_session(mut st, p.session_id, p.session_label) { .Ok(pair) => pair, .Err(env) => { return env_err(id, env) } }
+        let .Some(approval) = HumanApproval.record(src, p.approved_by, wall_ms()) else {
+            return env_err(id, dracua.core.refusal_envelope(.UnauthorizedCaller, .Policy, lbl))
+        }
+        return match st.human_reveal(sid, p.window_id, p.target_id, approval) {
+            .Ok(res) => ok_resp(id, std.json.encode(res)),
+            .Err(code) => env_err(id, dracua.core.refusal_envelope(code, .Policy, lbl)),
+        }
     }
 
     if m == "human_list_handoffs" {

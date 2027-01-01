@@ -1424,3 +1424,167 @@ test "default human-control mode refuses privileged start manifests on dracua.so
         assert st.list_sessions().len() == 2
     }
 }
+
+priv fn hreq(id: u64, cap: str, method: str, params: str) -> str {
+    std.json.encode(HumanIpcRequest { id: id, human_token: cap.clone(), method: method.clone(), params: params.clone() })
+}
+
+test "#326 P0 bug 1: grant_persistent_browser_profile succeeds on normal active session with default grant_existing_browser_profile false" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, HumanTestBrowserLauncher, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?; std.sys.Fs.make_dir_all("$TEST_PERSISTENT_ROOT/default-sess")?
+        let st = hc_store(); let cap = test_human_cap_value(); let h = std.crypto.sha256(cap); let now = wall_ms()
+        let normal = dracua.core.CapabilityManifest { label: "normal-bg", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(normal, "caller-norm") else { fail std.NotFound {} }
+        let resp = dispatch_human_ipc(mut st, h, hreq(3261, cap, "human_grant_persistent_profile", std.json.encode(HumanGrantPersistentProfileParams {
+            session_label: .Some("normal-bg"), profile_name: "default-sess", allowed_domains: ["example.com"]
+            allow_visible: true, ttl_ms: .Some(100_000_000), source: "menu_bar", approved_by: "george"
+        })))
+        assert resp.ok
+        let receipt: ProfileGrantReceipt = std.json.decode(resp.result)?
+        assert receipt.session_id == sess.session_id && receipt.expires_at_ms == now + 86_400_000
+        assert st.open_browser(sess.session_id, "caller-norm", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("default-sess"), headless: false, url: .Some("https://example.com/") }).is_ok()
+    }
+}
+
+priv struct RevealTestState { terminated_pids: Vec<u64> = [], launched_args: Vec<Vec<str>> = [], cdp_sends: Vec<str> = [], next_pid: u64 = 71_000 }
+priv shareable service RevealTestBus { fn load() -> RevealTestState; fn store(s: RevealTestState); }
+priv layer RevealTestBus.Memory(move init: RevealTestState): RevealTestBus {
+    let cell: std.sync.Mutex<RevealTestState> = std.sync.Mutex.new(move init)
+    fn load() -> RevealTestState { cell.with { mut s => s.clone() } }
+    fn store(v: RevealTestState) { cell.with { mut s => s = v.clone() } }
+}
+priv layer RevealTestLauncher: BrowserLauncher needs { RevealTestBus } {
+    fn launch(_b: str, args: Vec<str>, _dir: str, _h: str, _t: u64) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        let s = RevealTestBus.load(); s.next_pid += 1; let pid = s.next_pid; s.launched_args.push(args.clone()); RevealTestBus.store(s)
+        .Ok(SpawnedBrowser { pid: pid, ws_url: "ws://127.0.0.1:9222/devtools/browser/rev-$pid" })
+    }
+    fn terminate(pid: u64, _g: u64) -> bool { let s = RevealTestBus.load(); s.terminated_pids.push(pid); RevealTestBus.store(s); true }
+    fn cdp_list_targets(_ws: str, _t: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        .Ok([
+            CdpPageTarget { id: "t1", title: "App", url: "https://example.com/app", ws_url: .Some("ws://127.0.0.1:9222/devtools/page/t1") }
+            CdpPageTarget { id: "t2", title: "Docs", url: "http://example.com/docs", ws_url: .Some("ws://127.0.0.1:9222/devtools/page/t2") }
+            CdpPageTarget { id: "t3", title: "Settings", url: "chrome://settings", ws_url: .Some("ws://127.0.0.1:9222/devtools/page/t3") }
+            CdpPageTarget { id: "t4", title: "File", url: "file:///etc/passwd", ws_url: .Some("ws://127.0.0.1:9222/devtools/page/t4") }
+            CdpPageTarget { id: "t5", title: "Off", url: "https://evil.com/phish", ws_url: .Some("ws://127.0.0.1:9222/devtools/page/t5") }
+        ])
+    }
+    fn cdp_send(_ws: str, _tid: Option<str>, m: str, p: str, _t: u64) -> Result<str, dracua.core.RefusalCode> {
+        let s = RevealTestBus.load(); s.cdp_sends.push("$m $p"); RevealTestBus.store(s); .Ok("{}")
+    }
+    fn cdp_resolve_selector(_ws: str, _tid: Option<str>, _sel: str, _t: u64) -> Result<u64, dracua.core.RefusalCode> { .Ok(11) }
+    fn cdp_fetch_boxes(_ws: str, _tid: Option<str>, _ids: Vec<u64>, _t: u64) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> { .Ok([]) }
+}
+
+test "#326 human_ps details, human_stop_session, human_update_limits, and dracua.sock isolation" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, HumanTestBrowserLauncher, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = hc_store(); let cap = test_human_cap_value(); let h = std.crypto.sha256(cap)
+        let m1 = dracua.core.CapabilityManifest { label: "s-one", mode: .Background, allow_apps: ["com.apple.TextEdit"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(s1) = st.create_session(m1, "tok-1") else { fail std.NotFound {} }
+        let .Ok(_) = st.create_session(dracua.core.CapabilityManifest { label: "s-two", ..m1.clone() }, "tok-2") else { fail std.NotFound {} }
+        assert st.open_browser(s1.session_id, "tok-1", BrowserOpenConfig { base_temp_dir: "/tmp/hc-ps" }).is_ok()
+
+        let ps = dispatch_human_ipc(mut st, h, hreq(1, cap, "human_ps", ""))
+        assert ps.ok && !ps.result.contains("ws_url") && !ps.result.contains("profile_dir")
+        let compat: Vec<SessionSummary> = std.json.decode(ps.result)?; let details: Vec<HumanSessionDetail> = std.json.decode(ps.result)?
+        assert compat.len() == 2 && details.len() == 2 && details[0].allow_apps == ["com.apple.TextEdit"] && details[0].browsers.len() == 1
+
+        let upd = dispatch_human_ipc(mut st, h, hreq(2, cap, "human_update_limits", std.json.encode(HumanUpdateLimitsParams {
+            session_label: .Some("s-one"), allow_apps: .Some(["com.apple.TextEdit", "com.apple.Notes"])
+            max_actions_per_minute: .Some(60), max_steps_per_batch: .Some(8), idle_timeout_seconds: .Some(600), allow_destructive: .Some(true)
+        })))
+        assert upd.ok
+        let det: HumanSessionDetail = std.json.decode(upd.result)?
+        assert det.background_only && det.allow_destructive && det.max_actions_per_minute == 60 && det.allow_apps.len() == 2
+        assert !dispatch_human_ipc(mut st, h, hreq(3, cap, "human_update_limits", std.json.encode(HumanUpdateLimitsParams { session_label: .Some("s-one"), allow_apps: .Some(["com.dracua.app"]) }))).ok
+        assert !dispatch_human_ipc(mut st, h, hreq(4, cap, "human_update_limits", "{\"session_label\":\"s-one\",\"background_only\":false}")).ok
+
+        let stop = dispatch_human_ipc(mut st, h, hreq(5, cap, "human_stop_session", std.json.encode(HumanStopSessionParams { session_label: .Some("s-one") })))
+        assert stop.ok
+        let sr: StopResult = std.json.decode(stop.result)?
+        assert sr.stopped && sr.sessions == 1 && sr.browsers == 1 && st.browsers.count() == 0 && st.find_by_label("s-two").is_some()
+        for meth in ["human_stop_session", "human_update_limits", "human_list_approvals", "human_decide_approval", "human_takeover", "human_reveal"] {
+            let r = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 9, method: meth.clone(), session_label: .Some("s-two") }))
+            assert !r.ok && r.error.is_some()
+        }
+    }
+}
+
+test "#326 pending 30s approval queue (foreground, destructive, persistent profile, expiry) and #307 fail-closed ambiguity" {
+    let w = dracua.core.FakeWorld { script: [dracua.core.FakeStep { effect: .SetTitle { element_id: 4, title: "Deleted" } }], ..dracua.core.fake_textedit() }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, HumanTestBrowserLauncher, dracua.core.FakeDesktop.Memory(w), dracua.core.FakePlatform } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?; std.sys.Fs.make_dir_all("$TEST_PERSISTENT_ROOT/acct")?
+        let st = hc_store(); let cap = test_human_cap_value(); let h = std.crypto.sha256(cap); let now = wall_ms()
+        let m = dracua.core.CapabilityManifest {
+            label: "apr-sess", mode: .LiveDesktop, allow_apps: ["com.apple.TextEdit", "com.google.Chrome"]
+            background_only: false, rung_ceiling: .ForegroundHid, allow_destructive: true
+            foreground_grant: .Some(dracua.core.ForegroundGrantPolicy { enabled: true, max_actions: 1, expires_at_ms: .Some(now + 120_000), require_human_approval: true })
+        }
+        let .Ok(sess) = st.create_session(m, "tok-apr") else { fail std.NotFound {} }
+        let sid = sess.session_id.clone()
+        let sel = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+
+        let .Ok(v1) = handle_inspect(mut st, sid, "tok-apr", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let fg_ref = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 10, method: "act", session_id: .Some(sid.clone()), caller_token: .Some("tok-apr"), params: std.json.encode(ActParams { steps: [dracua.core.ActionStep { op: .FocusWindow }], view_id: .Some(v1.view_id) }) }))
+        assert !fg_ref.ok && fg_ref.error.is_some() && (fg_ref.error ?? dracua.core.refusal_envelope(.UnknownSession, .Policy, "")).details.contains("approval_request_id")
+
+        let .Ok(v2) = handle_inspect(mut st, sid, "tok-apr", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let d_ref = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 11, method: "act", session_id: .Some(sid.clone()), caller_token: .Some("tok-apr"), params: std.json.encode(ActParams { steps: [dracua.core.ActionStep { op: .AxPress, element_token: .Some(dracua.core.element_token_for(v2.view_id, 4)) }], view_id: .Some(v2.view_id) }) }))
+        assert !d_ref.ok && (d_ref.error ?? dracua.core.refusal_envelope(.UnknownSession, .Policy, "")).details.contains("approval_request_id")
+
+        let p_ref = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 12, method: "browser_open", session_id: .Some(sid.clone()), caller_token: .Some("tok-apr"), params: std.json.encode(BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("acct"), url: .Some("https://example.com/") }) }))
+        assert !p_ref.ok && (p_ref.error ?? dracua.core.refusal_envelope(.UnknownSession, .Policy, "")).details.contains("approval_request_id")
+
+        let tickets: Vec<PendingApproval> = std.json.decode(dispatch_human_ipc(mut st, h, hreq(13, cap, "human_list_approvals", "")).result)?
+        assert tickets.len() == 3
+
+        let fg_dec: HumanApprovalDecision = std.json.decode(dispatch_human_ipc(mut st, h, hreq(14, cap, "human_decide_approval", std.json.encode(HumanDecideApprovalParams { approval_request_id: tickets[0].approval_request_id.clone(), approved: true, approved_by: "george" }))).result)?
+        assert fg_dec.approved && fg_dec.foreground_grant_id.is_some()
+
+        let d_dec: HumanApprovalDecision = std.json.decode(dispatch_human_ipc(mut st, h, hreq(15, cap, "human_decide_approval", std.json.encode(HumanDecideApprovalParams { approval_request_id: tickets[1].approval_request_id.clone(), approved: true, approved_by: "george" }))).result)?
+        assert d_dec.approved && d_dec.confirm_token.is_some()
+        let .Ok(v3) = handle_inspect(mut st, sid, "tok-apr", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        assert dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 16, method: "act", session_id: .Some(sid.clone()), caller_token: .Some("tok-apr"), params: std.json.encode(ActParams { steps: [dracua.core.ActionStep { op: .AxPress, element_token: .Some(dracua.core.element_token_for(v3.view_id, 4)), confirm_token: d_dec.confirm_token }], view_id: .Some(v3.view_id) }) })).ok
+
+        assert dispatch_human_ipc(mut st, h, hreq(17, cap, "human_decide_approval", std.json.encode(HumanDecideApprovalParams { approval_request_id: tickets[2].approval_request_id.clone(), approved: true, approved_by: "george", allowed_domains: .Some(["example.com"]) }))).ok
+        assert st.open_browser(sid, "tok-apr", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("acct"), url: .Some("https://example.com/") }).is_ok()
+        assert st.close_browser(sid, "tok-apr").is_ok()
+
+        // Ambiguous grants (2 distinct unexpired grants for same profile) fail closed; 30s TTL auto-prunes tickets.
+        let .Some(ap2) = HumanApproval.record(.MenuBar, "george", wall_ms()) else { fail std.NotFound {} }
+        assert st.grant_persistent_browser_profile(sid, "$TEST_PERSISTENT_ROOT/acct", ["example.com"], false, 60_000, ap2).is_ok()
+        assert st.open_browser(sid, "tok-apr", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("acct") }).is_err()
+        std.sys.Clock.TestControl.advance(std.time.seconds(31))
+        assert st.list_pending_approvals().is_empty()
+    }
+}
+
+test "#326 human_takeover pauses session and human_reveal raises window and relaunches headless Chrome visibly" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, RevealTestBus.Memory(RevealTestState {}), RevealTestLauncher, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?; std.sys.Fs.make_dir_all("$TEST_PERSISTENT_ROOT/rev-acct")?
+        let st = hc_store(); let cap = test_human_cap_value(); let h = std.crypto.sha256(cap); let now = wall_ms()
+        let m = dracua.core.CapabilityManifest { label: "rev-sess", mode: .Background, allow_apps: ["com.apple.TextEdit", "com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(m, "tok-rev") else { fail std.NotFound {} }
+        let sid = sess.session_id.clone()
+
+        let wres: HumanRevealResult = std.json.decode(dispatch_human_ipc(mut st, h, hreq(30, cap, "human_reveal", std.json.encode(HumanRevealParams { session_label: .Some("rev-sess"), window_id: .Some(dracua.core.FAKE_WINDOW), approved_by: "george" }))).result)?
+        assert wres.kind == "window" && wres.revealed && dracua.core.FakeDesktop.load().sent.contains("ax-fg ${dracua.core.FAKE_WINDOW}:0 AXRaise")
+
+        let .Some(ap) = HumanApproval.record(.MenuBar, "george", now) else { fail std.NotFound {} }
+        assert st.grant_persistent_browser_profile(sid, "$TEST_PERSISTENT_ROOT/rev-acct", ["example.com"], false, 60_000, ap).is_ok()
+        let .Ok(hl) = st.open_browser(sid, "tok-rev", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("rev-acct"), headless: true }) else { fail std.NotFound {} }
+        let old_pid = st.browsers.list_for_session(sid)[0].pid
+        let bres: HumanRevealResult = std.json.decode(dispatch_human_ipc(mut st, h, hreq(31, cap, "human_reveal", std.json.encode(HumanRevealParams { session_label: .Some("rev-sess"), target_id: .Some(hl.target_id), approved_by: "george" }))).result)?
+        assert bres.kind == "browser" && bres.revealed && bres.urls == ["https://example.com/app", "http://example.com/docs"]
+        let .Some(vis_b) = bres.browser else { fail std.NotFound {} }
+        let bus = RevealTestBus.load()
+        assert !vis_b.headless && bus.terminated_pids.contains(old_pid) && bus.launched_args.len() == 2 && !bus.launched_args[1].contains("--headless=new")
+        assert bus.cdp_sends.len() == 2 && bus.cdp_sends[0].starts_with("Page.navigate ") && bus.cdp_sends[1].starts_with("Target.createTarget ")
+
+        let .Ok(v) = handle_inspect(mut st, sid, "tok-rev", dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let tres: HumanTakeoverResult = std.json.decode(dispatch_human_ipc(mut st, h, hreq(32, cap, "human_takeover", std.json.encode(HumanTakeoverParams { session_label: .Some("rev-sess") }))).result)?
+        assert tres.paused && tres.revoked_views == 1
+        assert handle_act(mut st, sid, "tok-rev", dracua.core.ActionCall { steps: [dracua.core.ActionStep { op: .AxPress }], view_id: .Some(v.view_id) }).is_err()
+        assert handle_browser_navigate(mut st, sid, "tok-rev", BrowserNavigateParams { url: "https://example.com/" }).is_err()
+    }
+}

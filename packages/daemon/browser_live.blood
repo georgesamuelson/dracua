@@ -400,6 +400,9 @@ priv fn handoff_pause_refusal(
     session_label: str,
     target_id: str
 ) -> Option<dracua.core.ErrorEnvelope> {
+    if is_takeover_paused(st, session_id) {
+        return .Some(refused(.UserInterference, .Policy, session_label, session_id))
+    }
     let .Some(raw_h) = active_browser_handoff_for_target(st, session_id, target_id) else { return .None }
     if !dracua.core.is_handoff_blocking(raw_h) { return .None }
     let h = match session_context_of(st, session_id) {

@@ -2108,3 +2108,55 @@ test "#289 MCP browser.set_input_files is exposed in catalog and dispatches DOM.
         assert r_paused.contains("user_interference")
     }
 }
+
+test "#326 P0 bug 2: MCP apps.focus dispatches FocusWindow with one-shot foreground grant and burns grant after 1 action" {
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store(); let now = dracua.daemon.wall_ms()
+        let m = dracua.core.CapabilityManifest {
+            label: "fg-focus", mode: .LiveDesktop, allow_apps: [TEST_APP], background_only: false, rung_ceiling: .ForegroundHid
+            foreground_grant: .Some(dracua.core.ForegroundGrantPolicy { enabled: true, max_actions: 1, expires_at_ms: .Some(now + 60_000), require_human_approval: true })
+        }
+        let .Ok(sess) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("fg-focus"))
+        // Without a grant, apps.focus refuses with foreground_grant_required + approval_request_id.
+        let r0 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3261,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"fg-focus\",\"action\":\"focus\",\"bundle_id\":\"$TEST_APP\",\"activate\":true}}}") ?? ""
+        assert r0.contains("\"isError\":true") && r0.contains("foreground_grant_required") && r0.contains("approval_request_id")
+
+        let .Some(approval) = dracua.daemon.HumanApproval.record(.MenuBar, "george", now) else { fail std.NotFound {} }
+        let .Ok(fg_id) = st.grant_foreground_once(sess.session_id, 30_000, approval) else { fail std.NotFound {} }
+        let r1 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3262,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"fg-focus\",\"action\":\"focus\",\"bundle_id\":\"$TEST_APP\",\"activate\":true,\"foreground_grant_id\":\"$fg_id\"}}}") ?? ""
+        assert r1.contains("\"isError\":false")
+        let ans1: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r1)?)?
+        assert ans1.outcome == .Confirmed && ans1.rung_used == .ForegroundHid
+
+        // Reusing the one-shot foreground grant fails with foreground_grant_consumed.
+        let r2 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3263,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"fg-focus\",\"action\":\"focus\",\"bundle_id\":\"$TEST_APP\",\"activate\":true,\"foreground_grant_id\":\"$fg_id\"}}}") ?? ""
+        assert r2.contains("\"isError\":true") && r2.contains("foreground_grant_consumed")
+
+        // A background_only: true session still refuses apps.focus with background_only_violation.
+        open_test_session(mut st, "bg-focus")
+        let r3 = handle_line(local_cfg(.Some("bg-focus")), mut st, "{\"jsonrpc\":\"2.0\",\"id\":3264,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"bg-focus\",\"action\":\"focus\",\"bundle_id\":\"$TEST_APP\",\"activate\":true}}}") ?? ""
+        assert r3.contains("\"isError\":true") && r3.contains("background_only_violation")
+    }
+}
+
+test "#307 zero-copy-paste persistent profile auto-resolves unique unexpired human grant when profile_grant_id is omitted" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState {}), McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        let root = "/Users/alice/Library/Application Support/dracua/profiles"
+        st.browsers.set_persistent_profiles_root(.Some(root.clone()))
+        let now = dracua.daemon.wall_ms()
+        let .Ok(sess) = st.create_session(browser_mcp_manifest("zcp-mcp"), TEST_CALLER) else { fail std.NotFound {} }
+        let .Some(approval) = dracua.daemon.HumanApproval.record(.MenuBar, "george", now) else { fail std.NotFound {} }
+        let .Ok(_) = st.grant_persistent_browser_profile(sess.session_id, "$root/zero-paste", ["example.com"], false, 60_000, approval) else { fail std.NotFound {} }
+        let r_open = handle_line(local_cfg(.Some("zcp-mcp")), mut st, "{\"jsonrpc\":\"2.0\",\"id\":3071,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"zcp-mcp\",\"action\":\"open\",\"profile_strategy\":\"persistent\",\"profile_name\":\"zero-paste\",\"url\":\"https://example.com/\"}}}") ?? ""
+        assert r_open.contains("\"isError\":false")
+        let opened: dracua.daemon.BrowserTargetSummary = std.json.decode(extract_tool_text(r_open)?)?
+        assert opened.profile_mode == .Persistent && opened.allowed_domains == ["example.com"]
+    }
+}

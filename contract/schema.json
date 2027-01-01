@@ -2275,8 +2275,7 @@
           },
           "then": {
             "required": [
-              "profile_name",
-              "profile_grant_id"
+              "profile_name"
             ]
           }
         },

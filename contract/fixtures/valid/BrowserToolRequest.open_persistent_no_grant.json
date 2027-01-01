@@ -1,0 +1,7 @@
+{
+  "session_label": "work-web",
+  "action": "open",
+  "profile_strategy": "persistent",
+  "profile_name": "work-account",
+  "allowed_domains": ["example.com"]
+}

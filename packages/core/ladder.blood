@@ -1221,6 +1221,8 @@ priv fn run_step_inner(
                 } else {
                     Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.UnsupportedAction) }
                 }
+            } else if step.op == .FocusWindow {
+                Accessibility.perform_foreground(window_id, target ?? 0, "AXRaise")
             } else {
                 Input.post_foreground(window.pid, window_id, input)
             }
@@ -1264,6 +1266,26 @@ priv fn run_step_inner(
 
     if step.op == .SetWindowFrame {
         return judge_frame(ctx, run, step, window, nothing_sent, sent, bound.budget, scope.deadline_mono_ms, label)
+    }
+
+    if step.op == .FocusWindow {
+        if nothing_sent && !to_target { return refuse(sent.refusal ?? .UnsupportedAction, .Dispatch, run.rung, surface, label) }
+        run.after = (Accessibility.read_tree(window_id, bound.budget)).ok()
+        let focused = Windows.frontmost_pid() == .Some(window.pid)
+        let changed = to_target || (front != .Some(window.pid) && focused)
+        run.evidence = Evidence {
+            kind: .WindowGeometry, trustworthy: focused && sent.delivered != .Unknown, changed: changed
+            checked_at_ms: .Some(Ticker.now().wall_ms), stable_samples: .Some(if changed { 1 } else { 2 })
+            surface_kind: .Some(surface)
+        }
+        if focused && changed && sent.delivered != .Unknown {
+            run.outcome = .Confirmed
+        } else if !changed && focused && sent.delivered == .Delivered {
+            run.outcome = .SuspectedNoop; run.hint = .Some(noop_hint("The window was already in front.", label))
+        } else {
+            run.evidence.trustworthy = false; run.hint = .Some(unverified_hint("The window did not come to the front.", label))
+        }
+        return run
     }
 
     let kind: EvidenceKind = if rung == .BrowserCdp {

@@ -336,6 +336,18 @@ pub fn TokenRegistry.revoke_session(mut r: TokenRegistry, session_id: str) -> u6
     before - (r.views.len() + r.captures.len() + r.grants.len())
 }
 
+/// Revokes all active view tokens, capture tokens, and pending foreground grants for `session_id`
+/// during a human takeover. Returns `(views, captures, foreground_grants)` revoked.
+pub fn TokenRegistry.revoke_session_takeover(mut r: TokenRegistry, session_id: str) -> (u64, u64, u64) {
+    let v0 = r.views.len()
+    let c0 = r.captures.len()
+    let g0 = r.grants.len()
+    r.views.retain { _, v => v.session_id != session_id }
+    r.captures.retain { _, c => c.session_id != session_id }
+    r.grants.retain { _, g => !(g.session_id == session_id && g.kind == .Foreground) }
+    (v0 - r.views.len(), c0 - r.captures.len(), g0 - r.grants.len())
+}
+
 /// Revokes everything at once, for a panic stop.
 pub fn TokenRegistry.revoke_all(mut r: TokenRegistry) -> u64 {
     let count = r.views.len() + r.captures.len() + r.grants.len()
