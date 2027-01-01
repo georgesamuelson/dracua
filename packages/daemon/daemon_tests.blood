@@ -619,6 +619,20 @@ priv layer MultiAppDaemonWindows: dracua.core.Windows needs { dracua.core.FakeDe
             }
         ]
     }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return .Ok([]) }
+        .Ok([
+            dracua.core.WindowMeta { window_title: "Notes s3cr3t-doc-key.txt", ..win.clone() }
+            dracua.core.WindowMeta {
+                pid: 7001, window_id: 701, app_bundle_id: "com.apple.Notes", window_title: "Private Note"
+                ..win.clone()
+            }
+            dracua.core.WindowMeta {
+                pid: 7002, window_id: 702, app_bundle_id: "com.1password.1password", window_title: "Vault"
+                ..win.clone()
+            }
+        ])
+    }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
         let .Some(win) = dracua.core.FakeDesktop.load().window else { return .None }
         if win.window_id == window_id { .Some(win.clone()) } else { .None }
@@ -738,5 +752,36 @@ test "#241 daemon handle_run_script enforces script_sha256, caps, and secret red
         }
         assert !(snap.tree_text ?? "").contains("script-secret-99")
         assert (snap.tree_text ?? "").contains("[redacted]")
+    }
+}
+
+test "#241 R1 B4 handle_run_script with result_max_bytes 256 preserves Confirmed and new_view_id instead of failing after acting" {
+    let checked = dracua.core.FakeEffect.SetChecked { element_id: 3, state: .Checked }
+    provide {
+        std.sys.Clock.Test
+        dracua.core.FakeDesktop.Memory(desk([checked]))
+        dracua.core.FakePlatform
+    } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        let view = look(mut st, id, MINE)
+        let code = "[{\"kind\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_id\":3}}]"
+        let .Ok(ans) = handle_run_script(
+            mut st, id, MINE,
+            RunScriptRequest {
+                spec: dracua.core.ScriptSpec {
+                    language: "dracua-script"
+                    code: code
+                    result_max_bytes: 256
+                }
+                view_id: view
+            }
+        ) else { fail std.NotFound {} }
+        assert ans.outcome == .Confirmed
+        assert ans.new_view_id.is_some()
+        assert ans.evidence.trustworthy
+        assert ans.evidence.changed
+        assert ans.step_results.is_empty()
+        assert (try { dracua.core.check_response(ans)?; true } catch { dracua.core.OutcomeRule { .. } => false })
     }
 }

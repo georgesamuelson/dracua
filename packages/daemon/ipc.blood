@@ -176,6 +176,7 @@ pub struct ListWindowsParams {
 pub struct WaitParams {
     @std.Json(omit_empty) pub target: Option<dracua.core.TargetSelector> = .None
     @std.Json(omit_empty) pub view_id: Option<str> = .None
+    @std.Json(omit_empty) pub capture_id: Option<str> = .None
     @std.Json(omit_empty) pub step: Option<dracua.core.ActionStep> = .None
     @std.Json(omit_empty) pub predicates: Vec<dracua.core.VerifyPredicate> = []
     @std.Json(omit_empty) pub timeout_ms: Option<u64> = .None
@@ -760,7 +761,9 @@ pub fn dispatch_ipc_with_policy(
                 if params.predicates.is_empty() {
                     return msg_err(id, "wait requires step or non-empty predicates")
                 }
-                let op: dracua.core.ActionOp = if params.view_id.is_none() && params.target.is_some() {
+                let op: dracua.core.ActionOp = if params.view_id.is_none()
+                    && params.capture_id.is_none()
+                    && params.target.is_some() {
                     .WaitForWindow
                 } else {
                     .WaitForElement
@@ -781,7 +784,12 @@ pub fn dispatch_ipc_with_policy(
             .Ok(found) => found,
             .Err(env) => { return env_err(id, env) }
         }
-        let wreq = WaitRequest { step: step, target: params.target, view_id: params.view_id }
+        let wreq = WaitRequest {
+            step: step
+            target: params.target
+            view_id: params.view_id
+            capture_id: params.capture_id
+        }
         return match handle_wait_live(mut st, sid, req.caller_token ?? "", wreq) {
             .Ok(ans) => ok_resp(id, std.json.encode(ans)),
             .Err(env) => env_err(id, env),

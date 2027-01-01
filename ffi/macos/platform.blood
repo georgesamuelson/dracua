@@ -187,11 +187,23 @@ priv layer LiveMacShim: MacShim needs { Native } {
     }
 }
 
-/// The windows on screen now. The service has no way to report an error, so a failed read is an empty list,
-/// and the core then refuses instead of acting.
-priv fn read_windows_shim(flags: u32) -> Vec<dracua.core.WindowMeta> needs { MacShim } {
+priv fn read_windows_shim_checked(flags: u32) -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> needs { MacShim } {
     match MacShim.list_windows_json(flags) {
-        .Ok(json) => decode_windows(json),
+        .Ok(json) => {
+            let .Ok(_) = try std.json.decode<Vec<ShimWindow>>(json) else {
+                return .Err(.SubstrateUnavailable)
+            }
+            .Ok(decode_windows(json))
+        }
+        .Err(status) => .Err(refusal_for(status, .SubstrateUnavailable)),
+    }
+}
+
+/// The windows on screen now. Callers that need to distinguish a failed query from an empty list
+/// use `list_windows_checked` instead.
+priv fn read_windows_shim(flags: u32) -> Vec<dracua.core.WindowMeta> needs { MacShim } {
+    match read_windows_shim_checked(flags) {
+        .Ok(wins) => wins,
         .Err(_) => [],
     }
 }
@@ -313,6 +325,9 @@ priv layer MacWindowsOnShim: dracua.core.Windows needs { MacShim } {
     let cached_caps: std.sync.Mutex<Option<MacEventCaps>> = std.sync.Mutex.new(.None)
     fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows_shim(WINDOWS_OFFSCREEN)) }
     fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows_shim(0) }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        read_windows_shim_checked(0)
+    }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window_shim(window_id) }
     fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
         let .Some(w) = find_window_shim(window_id) else { return untested_traits() }
@@ -333,6 +348,9 @@ pub layer MacWindows: dracua.core.Windows needs { Native } {
     let cached_caps: std.sync.Mutex<Option<MacEventCaps>> = std.sync.Mutex.new(.None)
     fn list_apps() -> Vec<dracua.core.AppInfo> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.list_apps() } }
     fn list_windows() -> Vec<dracua.core.WindowMeta> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.list_windows() } }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.list_windows_checked() }
+    }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { provide { LiveMacShim, MacWindowsOnShim } { dracua.core.Windows.find(window_id) } }
     fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
         provide { LiveMacShim } {
@@ -527,11 +545,46 @@ priv fn perform_on(
     ax_dispatch(route, done.status, came_forward(before, front_pid_shim(), w.pid))
 }
 
-/// Settled means two reads in a row are equal. Each read has its own time limit, so nothing here sleeps.
+/// Settled means two reads in a row are equal (for a specific `window_id > 0`), or the window-list
+/// fingerprint changed / deadline elapsed (for `window_id == 0`).
 /// Both accessibility layers call this one loop, so the tested path and the live path cannot drift apart.
 /// `now_ns` is the caller's monotonic clock: this package has no `Clock` cap, so its tests cannot provide one.
-priv fn wait_settled_on_shim(window_id: u64, timeout_ms: u64, now_ns: () -> u64) needs { MacShim } {
-    let deadline = now_ns().saturating_add(timeout_ms.saturating_mul(1_000_000))
+priv fn wait_settled_on_shim(
+    window_id: u64,
+    timeout_ms: u64,
+    now_ns: () -> u64,
+    pause_ms: (u64) -> ()
+) needs { MacShim } {
+    let start_ns = now_ns()
+    let deadline = start_ns.saturating_add(timeout_ms.saturating_mul(1_000_000))
+    if window_id == 0 {
+        if timeout_ms == 0 { return }
+        let initial_fp: Option<u64> = match MacShim.list_windows_json(0) {
+            .Ok(json) => .Some(fingerprint(json)),
+            .Err(_) => .None,
+        }
+        let prev_ns = start_ns
+        let zero_progress: u64 = 0
+        loop {
+            let now = now_ns()
+            if now >= deadline { return }
+            if now <= prev_ns {
+                zero_progress += 1
+                if zero_progress >= 16 { return }
+            } else {
+                zero_progress = 0
+                prev_ns = now
+            }
+            let rem_ms = deadline.saturating_sub(now) / 1_000_000
+            let step_ms = if rem_ms == 0 { 1 } else { std.num.min(rem_ms, 25) }
+            pause_ms(step_ms)
+            let cur_fp: Option<u64> = match MacShim.list_windows_json(0) {
+                .Ok(json) => .Some(fingerprint(json)),
+                .Err(_) => .None,
+            }
+            if cur_fp != initial_fp { return }
+        }
+    }
     let last: Option<u64> = .None
     loop {
         let now = now_ns()
@@ -580,7 +633,12 @@ priv layer MacAccessibilityOnShim: dracua.core.Accessibility needs { MacShim, dr
         read_ax(window_id, budget)
     }
     fn wait_settled(window_id: u64, timeout_ms: u64) {
-        wait_settled_on_shim(window_id, timeout_ms) { => dracua.core.Ticker.now().mono_ms.saturating_mul(1_000_000) }
+        wait_settled_on_shim(
+            window_id,
+            timeout_ms,
+            { => dracua.core.Ticker.now().mono_ms.saturating_mul(1_000_000) },
+            { _ => () }
+        )
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         perform_on(.AxAction, window_id, element_id, action, "", false)
@@ -608,7 +666,14 @@ pub layer MacAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
         provide { LiveMacShim } { read_ax(window_id, budget) }
     }
     fn wait_settled(window_id: u64, timeout_ms: u64) {
-        provide { LiveMacShim } { wait_settled_on_shim(window_id, timeout_ms) { => std.sys.Clock.now() } }
+        provide { LiveMacShim } {
+            wait_settled_on_shim(
+                window_id,
+                timeout_ms,
+                { => std.sys.Clock.now() },
+                { ms => std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+            )
+        }
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         provide { LiveMacShim } { perform_on(.AxAction, window_id, element_id, action, "", false) }

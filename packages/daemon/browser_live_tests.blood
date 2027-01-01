@@ -936,6 +936,13 @@ priv layer MultiDeskWindows: dracua.core.Windows needs { MultiWindowDeskBus } {
         MultiWindowDeskBus.store(s)
         out
     }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        let s = MultiWindowDeskBus.load()
+        s.list_windows_calls += 1
+        let out = s.windows.clone()
+        MultiWindowDeskBus.store(s)
+        .Ok(out)
+    }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
         for w in MultiWindowDeskBus.load().windows {
             if w.window_id == window_id { return .Some(w.clone()) }

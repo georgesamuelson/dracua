@@ -1,0 +1,61 @@
+query-v2 test scope=workspace
+dracua.core.#241 R1 B3 WaitForWindow gone=true with title predicate never confirms on blank title or ungranted screen_recording (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#241 R1 B3 WaitForWindow gone=true with title predicate never confirms on blank title or ungranted screen_recording (packages/core/script_waits_tests.blood:1290)
+
+  rerun: blood test 'dracua.core.#241 R1 B3 WaitForWindow gone=true with title predicate never confirms on blank title or ungranted screen_recording' --engine native
+dracua.core.#241 R1 F1 WaitForWindow step bound to window A never attaches window B tree (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#241 R1 F1 WaitForWindow step bound to window A never attaches window B tree (packages/core/script_waits_tests.blood:1326)
+
+  rerun: blood test 'dracua.core.#241 R1 F1 WaitForWindow step bound to window A never attaches window B tree' --engine native
+dracua.core.#241 R1 F2 multi-predicate WaitForWindow never confirms on split windows and find_first_matching_window returns None (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#241 R1 F2 multi-predicate WaitForWindow never confirms on split windows and find_first_matching_window returns None (packages/core/script_waits_tests.blood:1347)
+
+  rerun: blood test 'dracua.core.#241 R1 F2 multi-predicate WaitForWindow never confirms on split windows and find_first_matching_window returns None' --engine native
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.#241 R1 B1+F3 capture_id wait refuses paused browser handoff and list_windows masks paused title (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#241 R1 B1+F3 capture_id wait refuses paused browser handoff and list_windows masks paused title (packages/daemon/ipc_tests.blood:1324)
+"Sign In - Secret Bank 2FA" != "[handoff_paused]"
+
+  rerun: blood test 'dracua.daemon.#241 R1 B1+F3 capture_id wait refuses paused browser handoff and list_windows masks paused title' --engine native
+dracua.daemon.#241 R1 B4 handle_run_script with result_max_bytes 256 preserves Confirmed and new_view_id instead of failing after acting (depth 0, Direct) native
+  fail cases=1: blood failure: test dracua.daemon.#241 R1 B4 handle_run_script with result_max_bytes 256 preserves Confirmed and new_view_id instead of failing after acting returned error std.NotFound (tag 1), propagated by '?' or 'fail'
+
+  rerun: blood test 'dracua.daemon.#241 R1 B4 handle_run_script with result_max_bytes 256 preserves Confirmed and new_view_id instead of failing after acting' --engine native
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.macos.#241 R1 B2 execute_wait_for_window waits until 8000ms on MacWindowsOnShim+MacAccessibilityOnShim with 0.3ms, 1ms, and 2ms list costs (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.#241 R1 B2 execute_wait_for_window waits until 8000ms on MacWindowsOnShim+MacAccessibilityOnShim with 0.3ms, 1ms, and 2ms list costs (ffi/macos/platform_tests.blood:1216)
+
+  rerun: blood test 'dracua.macos.#241 R1 B2 execute_wait_for_window waits until 8000ms on MacWindowsOnShim+MacAccessibilityOnShim with 0.3ms, 1ms, and 2ms list costs' --engine native
+dracua.macos.#241 R1 B3 execute_wait_for_window gone=true returns Unverifiable when MacShim list_windows_json fails (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.#241 R1 B3 execute_wait_for_window gone=true returns Unverifiable when MacShim list_windows_json fails (ffi/macos/platform_tests.blood:1245)
+
+  rerun: blood test 'dracua.macos.#241 R1 B3 execute_wait_for_window gone=true returns Unverifiable when MacShim list_windows_json fails' --engine native
+dracua.mcp.#241 R1 B1 MCP computer.wait with capture_id refuses paused browser handoff (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.#241 R1 B1 MCP computer.wait with capture_id refuses paused browser handoff (packages/mcp/server_tests.blood:2007)
+
+  rerun: blood test 'dracua.mcp.#241 R1 B1 MCP computer.wait with capture_id refuses paused browser handoff' --engine native
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=570 executed=333 passed=562 failed=8 skipped=0 refused=0 cached=237

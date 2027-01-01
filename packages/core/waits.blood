@@ -159,13 +159,27 @@ priv fn window_matches_predicate(w: WindowMeta, p: VerifyPredicate) -> bool {
     true
 }
 
+/// Trustworthiness context for evaluating window-level predicates.
+@derive(Copy, Eq, Show)
+pub struct WindowPredicateContext {
+    pub screen_recording: PermissionState = .Granted
+    pub list_reliable: bool = true
+}
+
 /// Evaluates window-level predicates (`window_bounds`, `label_contains`, `text_contains`, `gone`,
 /// `exists`) against allowlist-filtered, title-redacted windows.
+///
+/// Multi-predicate positive waits require one single window satisfying all positive predicates.
+/// Absence predicates (`gone: true` or `exists: false`) return `.Unknown` whenever the window list
+/// query failed or when a title-based absence check runs without granted Screen Recording or while
+/// any allowlisted window exposes a blank title.
 pub fn evaluate_window_predicates(
     preds: [VerifyPredicate],
-    windows: [WindowMeta]
+    windows: [WindowMeta],
+    eval_ctx: WindowPredicateContext
 ) -> PredicateVerdict {
     if preds.is_empty() { return .Unsatisfied }
+    let has_positive = false
     for pred in preds {
         if !has_any_constraint(pred) || window_has_element_only_criteria(pred) {
             return .Unsatisfied
@@ -173,17 +187,37 @@ pub fn evaluate_window_predicates(
         if pred.exists == .Some(true) && pred.gone == .Some(true) { return .Unsatisfied }
         if pred.exists == .Some(false) && pred.gone == .Some(false) { return .Unsatisfied }
         let want_absent = pred.gone == .Some(true) || pred.exists == .Some(false)
+        if !want_absent { has_positive = true }
+    }
+    if has_positive {
+        if find_first_matching_window(preds, windows).is_none() { return .Unsatisfied }
+    }
+    let any_blank_title = for w in windows {
+        if w.window_title.trim().is_empty() { break true }
+    } else {
+        false
+    }
+    let any_unknown = false
+    for pred in preds {
+        let want_absent = pred.gone == .Some(true) || pred.exists == .Some(false)
+        if !want_absent { continue }
         let matched = for w in windows {
             if window_matches_predicate(w, pred) { break true }
         } else {
             false
         }
-        if want_absent {
-            if matched { return .Unsatisfied }
-        } else if !matched {
-            return .Unsatisfied
+        if matched { return .Unsatisfied }
+        if !eval_ctx.list_reliable {
+            any_unknown = true
+            continue
+        }
+        if pred.label_contains.is_some() || pred.text_contains.is_some() {
+            if eval_ctx.screen_recording != .Granted || any_blank_title {
+                any_unknown = true
+            }
         }
     }
+    if any_unknown { return .Unknown }
     .Satisfied
 }
 
@@ -197,7 +231,7 @@ priv fn find_first_matching_window(preds: [VerifyPredicate], windows: [WindowMet
         }
         if all_ok { return .Some(w.clone()) }
     }
-    if windows.is_empty() { .None } else { .Some(windows[0].clone()) }
+    .None
 }
 
 /// Read-only `.Verify` `ActionStep`: evaluates `step.expect` predicates against a fresh tree/window
@@ -379,7 +413,9 @@ priv fn run_wait_for_window_step(
     let polls: u64 = 0
     let stable_count: u64 = 0
     let stable_since: u64 = start.mono_ms
+    let stalled_waits: u64 = 0
     let last_matched: Option<WindowMeta> = .None
+    let last_verdict: PredicateVerdict = .Unsatisfied
 
     while polls < MAX_WAIT_POLLS {
         if scope.deadline_mono_ms is .Some(cap) {
@@ -390,7 +426,14 @@ priv fn run_wait_for_window_step(
         if Input.human_events(bound_wid) != touched {
             return refuse(.UserInterference, .WindowWatch, .Accessibility, surface, label)
         }
-        let filtered = filter_allowed_windows(ctx.manifest, Windows.list_windows(), .None, ctx)
+        let empty_wins: Vec<WindowMeta> = []
+        let (raw_windows, list_reliable) = match Windows.list_windows_checked() {
+            .Ok(ws) => (ws, true),
+            .Err(_) => (empty_wins, false),
+        }
+        let filtered = filter_allowed_windows(ctx.manifest, raw_windows, .None, ctx)
+        let sr_state: PermissionState = if checks_absence { Accessibility.permissions().screen_recording } else { .Granted }
+        let eval_ctx = WindowPredicateContext { screen_recording: sr_state, list_reliable: list_reliable }
         let now = Ticker.now()
         polls += 1
         if scope.deadline_mono_ms is .Some(cap) {
@@ -398,7 +441,8 @@ priv fn run_wait_for_window_step(
                 return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
             }
         }
-        let verdict = evaluate_window_predicates(predicates, filtered)
+        let verdict = evaluate_window_predicates(predicates, filtered, eval_ctx)
+        last_verdict = verdict
         if verdict == .Satisfied {
             if stable_count == 0 {
                 stable_count = 1
@@ -418,8 +462,15 @@ priv fn run_wait_for_window_step(
         if verdict == .Satisfied && stable_count >= required_samples
             && now.mono_ms.saturating_sub(stable_since) >= required_stable_ms {
             let after_tree: Option<TreeRead> = if !checks_absence {
-                let read_wid = if last_matched is .Some(mw) { mw.window_id } else { bound_wid }
-                (Accessibility.read_tree(read_wid, bound.budget)).ok()
+                if last_matched is .Some(mw) {
+                    if mw.window_id == bound_wid {
+                        (Accessibility.read_tree(bound_wid, bound.budget)).ok()
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
             } else {
                 .None
             }
@@ -442,18 +493,18 @@ priv fn run_wait_for_window_step(
         if now.mono_ms >= deadline { break }
         let remaining = deadline.saturating_sub(now.mono_ms)
         let before_wait = now.mono_ms
-        let settle_wid: u64 = if filtered.is_empty() {
-            if bound_wid > 0 { bound_wid } else { 1 }
-        } else {
-            filtered[0].window_id
-        }
-        Accessibility.wait_settled(settle_wid, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+        Accessibility.wait_settled(0, std.num.min(remaining, SETTLE_TIMEOUT_MS))
         if scope.deadline_mono_ms is .Some(cap) {
             if Ticker.now().mono_ms >= cap {
                 return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
             }
         }
-        if Ticker.now().mono_ms <= before_wait && remaining > 0 { break }
+        if Ticker.now().mono_ms <= before_wait && remaining > 0 {
+            stalled_waits += 1
+            if stalled_waits >= 2 { break }
+        } else {
+            stalled_waits = 0
+        }
     }
 
     let end = Ticker.now()
@@ -461,6 +512,11 @@ priv fn run_wait_for_window_step(
         if end.mono_ms >= cap {
             return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
         }
+    }
+    let reason = if last_verdict == .Unknown {
+        "The window list did not expose enough trustworthy information to verify the window predicate."
+    } else {
+        "The expected window state did not appear before the wait deadline."
     }
     StepRun {
         outcome: .Unverifiable
@@ -474,7 +530,7 @@ priv fn run_wait_for_window_step(
             surface_kind: .Some(surface)
         }
         stage: .Some(.Readback)
-        hint: .Some(unverified_hint("The expected window state did not appear before the wait deadline.", label))
+        hint: .Some(unverified_hint(reason, label))
     }
 }
 
@@ -956,7 +1012,9 @@ priv fn execute_wait_for_window_inner(
     let polls: u64 = 0
     let stable_count: u64 = 0
     let stable_since: u64 = start.mono_ms
+    let stalled_waits: u64 = 0
     let last_matched: Option<WindowMeta> = .None
+    let last_verdict: PredicateVerdict = .Unsatisfied
 
     while polls < MAX_WAIT_POLLS {
         if watch_wid > 0 && Input.human_events(watch_wid) != touched {
@@ -966,10 +1024,18 @@ priv fn execute_wait_for_window_inner(
             }
             return make_refused(b, .UserInterference, .WindowWatch, refusal_hint(.UserInterference, label))
         }
-        let filtered = filter_allowed_windows(ctx.manifest, Windows.list_windows(), .Some(target.clone()), ctx)
+        let empty_wins: Vec<WindowMeta> = []
+        let (raw_windows, list_reliable) = match Windows.list_windows_checked() {
+            .Ok(ws) => (ws, true),
+            .Err(_) => (empty_wins, false),
+        }
+        let filtered = filter_allowed_windows(ctx.manifest, raw_windows, .Some(target.clone()), ctx)
+        let sr_state: PermissionState = if checks_absence { Accessibility.permissions().screen_recording } else { .Granted }
+        let eval_ctx = WindowPredicateContext { screen_recording: sr_state, list_reliable: list_reliable }
         let now = Ticker.now()
         polls += 1
-        let verdict = evaluate_window_predicates(predicates, filtered)
+        let verdict = evaluate_window_predicates(predicates, filtered, eval_ctx)
+        last_verdict = verdict
         if verdict == .Satisfied {
             if stable_count == 0 {
                 stable_count = 1
@@ -1035,20 +1101,23 @@ priv fn execute_wait_for_window_inner(
         if now.mono_ms >= deadline { break }
         let remaining = deadline.saturating_sub(now.mono_ms)
         let before_wait = now.mono_ms
-        let settle_wid: u64 = if !filtered.is_empty() {
-            filtered[0].window_id
-        } else if watch_wid > 0 {
-            watch_wid
+        Accessibility.wait_settled(0, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+        if Ticker.now().mono_ms <= before_wait && remaining > 0 {
+            stalled_waits += 1
+            if stalled_waits >= 2 { break }
         } else {
-            1
+            stalled_waits = 0
         }
-        Accessibility.wait_settled(settle_wid, std.num.min(remaining, SETTLE_TIMEOUT_MS))
-        if Ticker.now().mono_ms <= before_wait && remaining > 0 { break }
     }
 
     let end = Ticker.now()
     let b = ResponseBase {
         duration_ms: end.mono_ms.saturating_sub(start.mono_ms), ..base_refuse.clone()
+    }
+    let reason = if last_verdict == .Unknown {
+        "The window list did not expose enough trustworthy information to verify the window predicate."
+    } else {
+        "The expected window state did not appear before the wait deadline."
     }
     make_unverifiable(
         b,
@@ -1060,6 +1129,6 @@ priv fn execute_wait_for_window_inner(
             stable_samples: .Some(stable_count)
         },
         .None,
-        unverified_hint("The expected window state did not appear before the wait deadline.", label)
+        unverified_hint(reason, label)
     )
 }

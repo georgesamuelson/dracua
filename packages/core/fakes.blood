@@ -59,6 +59,7 @@ pub struct FakeWorld {
     pub page_timeline: Vec<FakeTiming> = []
     pub tree_error: Option<RefusalCode> = .None
     pub page_error: Option<RefusalCode> = .None
+    pub window_list_error: Option<RefusalCode> = .None
     pub reads: u64 = 0
     pub page_reads: u64 = 0
     pub read_elapsed_step_ms: u64 = 0
@@ -192,9 +193,9 @@ pub layer Accessibility.Fake: Accessibility needs { FakeDesktop } {
             ..w.tree.clone()
         })
     }
-    fn wait_settled(window_id: u64, timeout_ms: u64) {
+    fn wait_settled(_window_id: u64, timeout_ms: u64) {
         let w = FakeDesktop.load()
-        if window_id > 0 && timeout_ms > 0 { w.now = Now { wall_ms: w.now.wall_ms + 1, mono_ms: w.now.mono_ms + 1 } }
+        if timeout_ms > 0 { w.now = Now { wall_ms: w.now.wall_ms + 1, mono_ms: w.now.mono_ms + 1 } }
         FakeDesktop.store(w)
     }
     fn perform(window_id: u64, element_id: u64, action: str) -> Dispatch {
@@ -224,8 +225,16 @@ pub layer Windows.Fake: Windows needs { FakeDesktop } {
         [AppInfo { pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind }]
     }
     fn list_windows() -> Vec<WindowMeta> {
-        let .Some(w) = FakeDesktop.load().window else { return [] }
-        [w.clone()]
+        let w = FakeDesktop.load()
+        if w.window_list_error.is_some() { return [] }
+        let .Some(win) = w.window else { return [] }
+        [win.clone()]
+    }
+    fn list_windows_checked() -> Result<Vec<WindowMeta>, RefusalCode> {
+        let w = FakeDesktop.load()
+        if w.window_list_error is .Some(code) { return .Err(code) }
+        let .Some(win) = w.window else { return .Ok([]) }
+        .Ok([win.clone()])
     }
     fn find(window_id: u64) -> Option<WindowMeta> {
         let .Some(w) = FakeDesktop.load().window else { return .None }

@@ -1046,6 +1046,20 @@ priv layer CliMultiAppWindows: dracua.core.Windows needs { dracua.core.FakeDeskt
             }
         ]
     }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return .Ok([]) }
+        .Ok([
+            dracua.core.WindowMeta { window_title: "Budget cli-secret-val.txt", ..win.clone() }
+            dracua.core.WindowMeta {
+                pid: 8101, window_id: 811, app_bundle_id: "com.apple.Notes", window_title: "Secret Note"
+                ..win.clone()
+            }
+            dracua.core.WindowMeta {
+                pid: 8102, window_id: 812, app_bundle_id: "com.1password.1password", window_title: "Vault"
+                ..win.clone()
+            }
+        ])
+    }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
         let .Some(win) = dracua.core.FakeDesktop.load().window else { return .None }
         if win.window_id == window_id { .Some(win.clone()) } else { .None }

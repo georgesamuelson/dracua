@@ -1706,6 +1706,7 @@ priv layer Windows.WithSpawns: Windows needs { FakeDesktop, ExtraWindows } {
         out
     }
     fn list_windows() -> Vec<WindowMeta> { collect_windows_with_spawns() }
+    fn list_windows_checked() -> Result<Vec<WindowMeta>, RefusalCode> { .Ok(collect_windows_with_spawns()) }
     fn find(window_id: u64) -> Option<WindowMeta> {
         for w in collect_windows_with_spawns() {
             if w.window_id == window_id { return .Some(w.clone()) }
@@ -1940,6 +1941,10 @@ priv layer Windows.TransientEmptyList: Windows needs { FakeDesktop, ExtraWindows
         // window list afterward containing a pre-existing sibling window.
         if FakeDesktop.load().sent.is_empty() { return [] }
         collect_windows_with_spawns()
+    }
+    fn list_windows_checked() -> Result<Vec<WindowMeta>, RefusalCode> {
+        if FakeDesktop.load().sent.is_empty() { return .Ok([]) }
+        .Ok(collect_windows_with_spawns())
     }
     fn find(window_id: u64) -> Option<WindowMeta> {
         for w in collect_windows_with_spawns() {

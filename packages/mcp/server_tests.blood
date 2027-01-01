@@ -1489,6 +1489,10 @@ priv layer DualDeskWindows: dracua.core.Windows needs { DualDeskBus } {
         let s = DualDeskBus.load()
         [s.chrome_window.clone(), s.textedit_window.clone()]
     }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        let s = DualDeskBus.load()
+        .Ok([s.chrome_window.clone(), s.textedit_window.clone()])
+    }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
         let s = DualDeskBus.load()
         if s.chrome_window.window_id == window_id { return .Some(s.chrome_window.clone()) }
@@ -1949,5 +1953,65 @@ test "#241 MCP computer.verify, computer.wait, and computer.run_script refuse pa
         let .Some(r_snap) = handle_line(cfg, mut st, snap_req) else { fail std.NotFound {} }
         assert !r_snap.contains("mcp-secret-token-77")
         assert r_snap.contains("[redacted]")
+    }
+}
+
+test "#241 R1 B1 MCP computer.wait with capture_id refuses paused browser handoff" {
+    let base = dracua.core.fake_textedit()
+    let .Some(win) = base.window else { fail std.NotFound {} }
+    let chrome_world = dracua.core.FakeWorld {
+        window: .Some(dracua.core.WindowMeta {
+            pid: 52_001, window_id: 950, app_bundle_id: "com.google.Chrome"
+            window_title: "Login 2FA", surface_kind: .Chromium, ..win
+        })
+        traits_known: dracua.core.SurfaceTraits { surface_kind: .Chromium, browser_channel: false }
+        ..base
+    }
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true })
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(chrome_world), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+
+        let st = mcp_test_store()
+        let m = dracua.core.CapabilityManifest {
+            label: "mcp-r1-b1"
+            mode: .Background
+            allow_apps: ["com.google.Chrome"]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let .Ok(sess) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("mcp-r1-b1"))
+
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":601,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-r1-b1\",\"action\":\"open\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+
+        let target = dracua.core.TargetSelector { kind: .Window, pid: .Some(52_001) }
+        let .Ok(cap) = dracua.daemon.handle_capture(mut st, sess.session_id, TEST_CALLER, target, 1280) else {
+            fail std.NotFound {}
+        }
+
+        let ho_req = "{\"jsonrpc\":\"2.0\",\"id\":602,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-r1-b1\",\"action\":\"handoff\",\"handoff_reason\":\"login\"}}}"
+        let .Some(r_ho) = handle_line(cfg, mut st, ho_req) else { fail std.NotFound {} }
+        assert r_ho.contains("\"isError\":false")
+
+        // step.capture_id only
+        let w1 = "{\"jsonrpc\":\"2.0\",\"id\":603,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"mcp-r1-b1\",\"action\":\"wait\",\"step\":{\"op\":\"wait_for_element\",\"capture_id\":\"${cap.capture_id}\",\"expect\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}],\"timeout_ms\":50}}}}"
+        let .Some(r_w1) = handle_line(cfg, mut st, w1) else { fail std.NotFound {} }
+        assert r_w1.contains("\"isError\":true")
+        assert r_w1.contains("user_interference")
+
+        // top-level capture_id only
+        let w2 = "{\"jsonrpc\":\"2.0\",\"id\":604,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"mcp-r1-b1\",\"action\":\"wait\",\"capture_id\":\"${cap.capture_id}\",\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}],\"timeout_ms\":50}}}"
+        let .Some(r_w2) = handle_line(cfg, mut st, w2) else { fail std.NotFound {} }
+        assert r_w2.contains("\"isError\":true")
+        assert r_w2.contains("user_interference")
+        assert st.tokens.peek_capture(cap.capture_id, sess.session_id, dracua.daemon.wall_ms()).is_ok()
     }
 }

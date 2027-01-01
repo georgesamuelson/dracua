@@ -1030,6 +1030,18 @@ priv layer MultiWindowsLayer: Windows needs { MultiWinBus, FakeDesktop } {
         }
         out
     }
+    fn list_windows_checked() -> Result<Vec<WindowMeta>, RefusalCode> {
+        let st = MultiWinBus.load()
+        st.polls += 1
+        let polls = st.polls
+        MultiWinBus.store(st)
+        let out: Vec<WindowMeta> = []
+        for w in st.windows {
+            if w.window_id == 999 && polls < st.appear_at { continue }
+            out.push(w.clone())
+        }
+        .Ok(out)
+    }
     fn find(window_id: u64) -> Option<WindowMeta> {
         for w in MultiWinBus.load().windows {
             if w.window_id == window_id { return .Some(w.clone()) }
@@ -1206,4 +1218,184 @@ test "#241 parse_dracua_script parses instructions, verifies script_sha256, and 
     assert parse_dracua_script(ScriptSpec {
         language: "dracua-script", code: code, max_iterations: 1
     }) == .Err(.ScriptLimitExceeded)
+}
+
+priv layer DeniedSrAccessibility: Accessibility needs { FakeDesktop } {
+    fn permissions() -> PermissionReport {
+        PermissionReport { accessibility_scope: .AllApps, screen_recording: .Denied, direct_capture: .NotDetermined }
+    }
+    fn read_tree(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode> {
+        let w = FakeDesktop.load()
+        let .Some(live) = w.window else { return .Err(.WindowChanged) }
+        if live.window_id != window_id { return .Err(.WindowChanged) }
+        .Ok(TreeRead { budget: budget, ..w.tree.clone() })
+    }
+    fn wait_settled(_window_id: u64, timeout_ms: u64) {
+        let w = FakeDesktop.load()
+        if timeout_ms > 0 { w.now = Now { wall_ms: w.now.wall_ms + 5, mono_ms: w.now.mono_ms + 5 } }
+        FakeDesktop.store(w)
+    }
+    fn perform(_window_id: u64, _element_id: u64, _action: str) -> Dispatch {
+        Dispatch { route: .AxAction, delivered: .NotDelivered }
+    }
+    fn perform_foreground(_window_id: u64, _element_id: u64, _action: str) -> Dispatch {
+        Dispatch { route: .AxAction, delivered: .NotDelivered }
+    }
+    fn set_value(_window_id: u64, _element_id: u64, _value: str) -> Dispatch {
+        Dispatch { route: .AxValue, delivered: .NotDelivered }
+    }
+}
+
+priv layer DualTreeAccessibility: Accessibility needs { FakeDesktop } {
+    fn permissions() -> PermissionReport {
+        PermissionReport { accessibility_scope: .AllApps, screen_recording: .Granted, direct_capture: .NotDetermined }
+    }
+    fn read_tree(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode> {
+        let w = FakeDesktop.load()
+        if window_id == FAKE_WINDOW {
+            return .Ok(TreeRead { budget: budget, ..w.tree.clone() })
+        }
+        if window_id == 999 {
+            return .Ok(TreeRead {
+                revision: 99
+                elements: [fake_element(88, "AXButton", "Window B Only", ["AXPress"])]
+                budget: budget
+            })
+        }
+        .Err(.WindowChanged)
+    }
+    fn wait_settled(_window_id: u64, timeout_ms: u64) {
+        let w = FakeDesktop.load()
+        if timeout_ms > 0 { w.now = Now { wall_ms: w.now.wall_ms + 1, mono_ms: w.now.mono_ms + 1 } }
+        FakeDesktop.store(w)
+    }
+    fn perform(_window_id: u64, _element_id: u64, _action: str) -> Dispatch {
+        Dispatch { route: .AxAction, delivered: .NotDelivered }
+    }
+    fn perform_foreground(_window_id: u64, _element_id: u64, _action: str) -> Dispatch {
+        Dispatch { route: .AxAction, delivered: .NotDelivered }
+    }
+    fn set_value(_window_id: u64, _element_id: u64, _value: str) -> Dispatch {
+        Dispatch { route: .AxValue, delivered: .NotDelivered }
+    }
+}
+
+test "#241 R1 B3 WaitForWindow gone=true with title predicate never confirms on blank title or ungranted screen_recording" {
+    let base = fake_textedit()
+    let .Some(te) = base.window else { fail std.NotFound {} }
+    let blank_world = FakeWorld {
+        window: .Some(WindowMeta { window_title: "", ..te.clone() })
+        ..base.clone()
+    }
+    let target = TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+    let step = ActionStep {
+        op: .WaitForWindow
+        expect: [VerifyPredicate { label_contains: .Some("Export Dialog"), gone: .Some(true) }]
+        timeout_ms: .Some(20)
+    }
+
+    // Blank title on an open allowlisted window must return Unverifiable (trustworthy: false), never Confirmed.
+    provide { FakeDesktop.Memory(blank_world), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let ans = execute_wait_for_window(mut r, mut ctx, target, step)
+        assert ans.outcome == .Unverifiable
+        assert !ans.evidence.trustworthy
+    }
+
+    // screen_recording != .Granted must return Unverifiable (trustworthy: false), never Confirmed.
+    provide { FakeDesktop.Memory(base.clone()), FakePlatform } {
+        provide { DeniedSrAccessibility } {
+            let r = sw_registry()
+            let ctx = sw_ctx()
+            let ans = execute_wait_for_window(mut r, mut ctx, target, step)
+            assert ans.outcome == .Unverifiable
+            assert !ans.evidence.trustworthy
+        }
+    }
+
+    // Direct evaluate_window_predicates checks for blank title, ungranted screen_recording, and unreliable list.
+    let gone_title: Vec<VerifyPredicate> = [VerifyPredicate { label_contains: .Some("Export Dialog"), gone: .Some(true) }]
+    let gone_any: Vec<VerifyPredicate> = [VerifyPredicate { gone: .Some(true) }]
+    assert evaluate_window_predicates(
+        gone_title, [WindowMeta { window_title: "", ..te.clone() }], WindowPredicateContext {}
+    ) == .Unknown
+    assert evaluate_window_predicates(
+        gone_title, [te.clone()], WindowPredicateContext { screen_recording: .Denied, list_reliable: true }
+    ) == .Unknown
+    assert evaluate_window_predicates(
+        gone_any, [], WindowPredicateContext { screen_recording: .Granted, list_reliable: false }
+    ) == .Unknown
+
+    // Windows.list_windows_checked() error via FakeWorld.window_list_error must return Unverifiable.
+    let err_world = FakeWorld { window_list_error: .Some(.SubstrateUnavailable), ..base }
+    provide { FakeDesktop.Memory(err_world), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let ans = execute_wait_for_window(
+            mut r, mut ctx, target,
+            ActionStep { op: .WaitForWindow, expect: gone_any, timeout_ms: .Some(20) }
+        )
+        assert ans.outcome == .Unverifiable
+        assert !ans.evidence.trustworthy
+    }
+}
+
+test "#241 R1 F1 WaitForWindow step bound to window A never attaches window B tree" {
+    let base = fake_textedit()
+    let .Some(win_a_ref) = base.window else { fail std.NotFound {} }
+    let win_a = win_a_ref.clone()
+    let win_b = WindowMeta { window_id: 999, window_title: "Export Dialog", ..win_a.clone() }
+    let mstate = MultiWinState { appear_at: 1, windows: [win_a, win_b] }
+    provide { FakeDesktop.Memory(base), FakePlatform, MultiWinBus.Memory(mstate) } {
+        provide { MultiWindowsLayer, DualTreeAccessibility } {
+            let r = sw_registry()
+            let ctx = sw_ctx()
+            let view_a = sw_look(mut r, ctx)
+            let step = ActionStep {
+                op: .WaitForWindow
+                expect: [VerifyPredicate { label_contains: .Some("Export Dialog") }]
+                timeout_ms: .Some(20)
+            }
+            let ans = execute_step(mut r, mut ctx, view_a, step)
+            sw_assert_honest(ans)
+            assert ans.outcome == .Confirmed
+            // Matching window B while bound to window A must never attach window B's tree as a new view of window A.
+            assert ans.new_view_id.is_none()
+            assert ans.new_tree_revision.is_none()
+        }
+    }
+}
+
+test "#241 R1 F2 multi-predicate WaitForWindow never confirms on split windows and find_first_matching_window returns None" {
+    let base = fake_textedit()
+    let .Some(win_a_ref) = base.window else { fail std.NotFound {} }
+    let win_a = win_a_ref.clone()
+    let rect_b = NormalizedRect {
+        x: -400.0, y: 120.0, width: 320.0, height: 240.0
+        coord_space: .LogicalScreen, display_id: "left"
+    }
+    let w1 = WindowMeta { window_id: 912, window_title: "Alpha", ..win_a.clone() }
+    let w2 = WindowMeta { window_id: 999, window_title: "Beta", window_bounds: rect_b.clone(), ..win_a.clone() }
+    let split_preds: Vec<VerifyPredicate> = [
+        VerifyPredicate { label_contains: .Some("Alpha") }
+        VerifyPredicate { window_bounds: .Some(rect_b) }
+    ]
+
+    assert find_first_matching_window(split_preds, [w1.clone(), w2.clone()]).is_none()
+
+    let mstate = MultiWinState { appear_at: 1, windows: [w1, w2] }
+    provide { FakeDesktop.Memory(base), FakePlatform, MultiWinBus.Memory(mstate) } {
+        provide { MultiWindowsLayer } {
+            let r = sw_registry()
+            let ctx = sw_ctx()
+            let ans = execute_wait_for_window(
+                mut r, mut ctx,
+                TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") },
+                ActionStep { op: .WaitForWindow, expect: split_preds, timeout_ms: .Some(20) }
+            )
+            assert ans.outcome == .Unverifiable
+            assert !ans.evidence.trustworthy
+        }
+    }
 }
