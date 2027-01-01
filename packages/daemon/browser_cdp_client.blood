@@ -1286,6 +1286,21 @@ pub struct PreparedChromeLaunch {
     pub job_root: Option<str> = .None
 }
 
+priv fn split_abs_path_parts(path: str) -> Option<(str, str, Vec<str>)> {
+    if is_normalized_posix_abs_path(path) {
+        let tail = path[1..path.len()].clone()
+        return .Some(("", "/", tail.split("/")))
+    }
+    if is_normalized_windows_abs_path(path) {
+        let drive = path[0..2].clone()
+        let sep = if path.byte(2) == '\\' { "\\" } else { "/" }
+        let rest = path[3..path.len()].clone().replace("\\", "/")
+        let segs = rest.split("/")
+        return .Some((drive, sep, segs))
+    }
+    .None
+}
+
 /// Verifies on the filesystem that `profile_dir` is a valid dracua-owned persistent profile path
 /// (never a default personal browser profile), refuses symlinks along every prefix (allowing only
 /// standard macOS `/tmp` -> `/private/tmp` and `/var` -> `/private/var`), creates missing
@@ -1294,15 +1309,17 @@ pub fn verify_persistent_profile_dir(
     profile_dir: str
 ) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Fs } {
     let dir = profile_dir.trim()
-    if !dracua.core.is_valid_persistent_profile_path(dir)
+    if !is_normalized_abs_path(dir)
+        || !dracua.core.is_valid_persistent_profile_path(dir)
         || dracua.core.is_forbidden_default_chrome_profile_dir(dir) {
         return .Err(.BrowserEndpointMismatch)
     }
-    let tail = dir[1..dir.len()].clone()
-    let segs = tail.split("/")
-    let cur = ""
+    let .Some((root_prefix, sep, segs)) = split_abs_path_parts(dir) else {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    let cur = root_prefix
     for i in 0..segs.len() {
-        cur = "$cur/${segs[i]}"
+        cur = "$cur$sep${segs[i]}"
         let is_last = i + 1 == segs.len()
         match try std.sys.Fs.lstat(cur) {
             .Ok(st) => {
@@ -1336,15 +1353,15 @@ pub fn verify_persistent_profile_dir(
     .Ok(())
 }
 
-/// Extracts the `/.../dracua-cdp-job-<id>` job root directory containing `profile_dir`, if any.
+/// Extracts the `/.../dracua-cdp-job-<id>` (or `C:\...\dracua-cdp-job-<id>`) job root directory
+/// containing `profile_dir`, if any.
 pub fn derive_isolated_job_root(profile_dir: str) -> Option<str> {
     if !is_normalized_abs_path(profile_dir) { return .None }
-    let tail = profile_dir[1..profile_dir.len()].clone()
-    let segs = tail.split("/")
-    let cur = ""
+    let .Some((root_prefix, sep, segs)) = split_abs_path_parts(profile_dir) else { return .None }
+    let cur = root_prefix
     let found: Option<str> = .None
     for i in 0..segs.len() {
-        cur = "$cur/${segs[i]}"
+        cur = "$cur$sep${segs[i]}"
         if i + 1 < segs.len() && segs[i].starts_with(ISOLATED_JOB_PREFIX) {
             let suffix = segs[i][ISOLATED_JOB_PREFIX.len()..segs[i].len()].clone()
             if is_valid_job_id(suffix) { found = .Some(cur.clone()) }
@@ -1409,14 +1426,7 @@ priv fn is_valid_job_id(id: str) -> bool {
 }
 
 priv fn is_normalized_abs_path(path: str) -> bool {
-    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") { return false }
-    let tail = path[1..path.len()].clone()
-    let segs = tail.split("/")
-    if segs.is_empty() { return false }
-    for seg in segs {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("\0") { return false }
-    }
-    true
+    is_normalized_abs_path_for(std.os.target(), path)
 }
 
 priv fn is_forbidden_shared_root(path: str) -> bool {
@@ -1426,8 +1436,7 @@ priv fn is_forbidden_shared_root(path: str) -> bool {
 
 priv fn is_valid_job_root_path(job_root: str) -> bool {
     if !is_normalized_abs_path(job_root) || is_forbidden_shared_root(job_root) { return false }
-    let tail = job_root[1..job_root.len()].clone()
-    let segs = tail.split("/")
+    let .Some((_, _, segs)) = split_abs_path_parts(job_root) else { return false }
     let last = segs[segs.len() - 1]
     if !last.starts_with(ISOLATED_JOB_PREFIX) { return false }
     let suffix = last[ISOLATED_JOB_PREFIX.len()..last.len()].clone()
@@ -1445,11 +1454,12 @@ priv fn verify_job_root_fs(job_root: str) -> Result<str, std.sys.IoError> needs 
         return .Err(std.sys.IoError { kind: .Invalid, path: job_root.clone() })
     }
     // Check every parent prefix of job_root for symlinks (allowing only standard macOS /tmp and /var aliases).
-    let root_tail = job_root[1..job_root.len()].clone()
-    let segs = root_tail.split("/")
-    let cur = ""
+    let .Some((root_prefix, sep, segs)) = split_abs_path_parts(job_root) else {
+        return .Err(std.sys.IoError { kind: .Invalid, path: job_root.clone() })
+    }
+    let cur = root_prefix
     for i in 0..segs.len() {
-        cur = "$cur/${segs[i]}"
+        cur = "$cur$sep${segs[i]}"
         let .Ok(st) = try std.sys.Fs.lstat(cur) else {
             return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
         }
@@ -1490,15 +1500,17 @@ priv fn verify_profile_inside_job_root(
     if !is_normalized_abs_path(profile_dir) {
         return .Err(std.sys.IoError { kind: .Invalid, path: profile_dir.clone() })
     }
-    let prefix = "$job_root/"
+    let sep = if std.os.target() == .Windows && job_root.contains("\\") { "\\" } else { "/" }
+    let prefix = "$job_root$sep"
     if !profile_dir.starts_with(prefix) {
         return .Err(std.sys.IoError { kind: .Invalid, path: profile_dir.clone() })
     }
-    let rel = profile_dir[prefix.len()..profile_dir.len()].clone()
+    let rel = profile_dir[prefix.len()..profile_dir.len()].clone().replace("\\", "/")
     let rel_segs = rel.split("/")
     let cur = job_root.clone()
+    let resolved_sep = if std.os.target() == .Windows && resolved_root.contains("\\") { "\\" } else { "/" }
     for seg in rel_segs {
-        cur = "$cur/$seg"
+        cur = "$cur$sep$seg"
         if (try std.sys.Fs.lstat(cur)) is .Ok(st) {
             if st.kind == .Symlink || st.kind != .Dir {
                 return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
@@ -1506,7 +1518,7 @@ priv fn verify_profile_inside_job_root(
             let .Ok(res) = try std.sys.Fs.resolve(cur) else {
                 return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
             }
-            if !res.starts_with("$resolved_root/") {
+            if !res.starts_with("$resolved_root$resolved_sep") {
                 return .Err(std.sys.IoError { kind: .Invalid, path: cur.clone() })
             }
         }

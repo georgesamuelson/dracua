@@ -137,7 +137,12 @@ pub fn validate_browser_navigation_url(url: str) -> Result<str, RefusalCode> {
 pub const ISOLATED_JOB_PREFIX: str = "dracua-cdp-job-"
 
 priv fn has_parent_traversal(path: str) -> bool {
-    path == ".." || path.starts_with("../") || path.ends_with("/..") || path.contains("/../")
+    let norm = path.replace("\\", "/")
+    norm == ".." || norm.starts_with("../") || norm.ends_with("/..") || norm.contains("/../")
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 priv fn is_ascii_job_id_char(b: u8) -> bool {
@@ -152,12 +157,43 @@ priv fn is_valid_job_id_suffix(id: str) -> bool {
     true
 }
 
-/// Returns `true` only when `path` is a normalized absolute path (no `..`, `.`, `//`, or trailing `/`)
-/// strictly inside a `dracua-cdp-job-<id>` directory (with at least one child segment after the job root).
+/// Returns `true` only when `path` is a normalized Windows drive-letter absolute path
+/// (`C:\...` or `C:/...`), rejecting UNC (`\\...` / `//...`), device/verbatim paths,
+/// relative paths, trailing separators, `..`/`.` segments, alternate data streams (`:`),
+/// and NUL/control bytes.
+priv fn is_normalized_win_abs_core_path(path: str) -> bool {
+    if path.len() < 4 { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    if !is_ascii_letter(path.byte(0)) || path.byte(1) != ':' { return false }
+    let sep = path.byte(2)
+    if sep != '\\' && sep != '/' { return false }
+    let last = path.byte(path.len() - 1)
+    if last == '\\' || last == '/' { return false }
+    let rest = path[3..path.len()].clone().replace("\\", "/")
+    let segs = rest.split("/")
+    if segs.is_empty() { return false }
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(":") { return false }
+    }
+    true
+}
+
+/// Returns `true` only when `path` is a normalized absolute path (no `..`, `.`, `//`, or trailing
+/// separator) strictly inside a `dracua-cdp-job-<id>` directory (with at least one child segment
+/// after the job root).
 pub fn is_valid_isolated_profile_path(path: str) -> bool {
-    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") { return false }
-    let tail = path[1..path.len()].clone()
-    let segs = tail.split("/")
+    let segs: Vec<str> = if is_normalized_abs_core_path(path) {
+        let tail = path[1..path.len()].clone()
+        tail.split("/")
+    } else if is_normalized_win_abs_core_path(path) {
+        let rest = path[3..path.len()].clone().replace("\\", "/")
+        rest.split("/")
+    } else {
+        return false
+    }
     if segs.len() < 2 { return false }
     let job_idx: Option<u64> = .None
     for i in 0..segs.len() {
@@ -174,8 +210,14 @@ pub fn is_valid_isolated_profile_path(path: str) -> bool {
 }
 
 priv fn is_normalized_abs_core_path(path: str) -> bool {
-    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") { return false }
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") || path.starts_with("//") {
+        return false
+    }
     if path.contains("\0") || path.contains("\\") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
     let tail = path[1..path.len()].clone()
     let segs = tail.split("/")
     if segs.is_empty() { return false }
@@ -268,7 +310,8 @@ pub fn validate_upload_file_path_syntax(path: str) -> Result<str, RefusalCode> {
         let b = trimmed.byte(i)
         if b < 32u8 || b == 127u8 { return .Err(.UnsupportedAction) }
     }
-    if !is_normalized_abs_core_path(trimmed) || is_sensitive_upload_path(trimmed) {
+    if (!is_normalized_abs_core_path(trimmed) && !is_normalized_win_abs_core_path(trimmed))
+        || is_sensitive_upload_path(trimmed) {
         return .Err(.UnsupportedAction)
     }
     .Ok(trimmed)
@@ -293,7 +336,8 @@ priv fn normalized_path_segments_lower(path: str) -> Vec<str> {
 }
 
 /// Returns `true` when `path` points to (or inside) a default personal browser profile directory
-/// on macOS, Linux, or Windows (Chrome, Chromium, Brave, or Edge), checked case-insensitively.
+/// on macOS, Linux, or Windows (Chrome, Chromium, Brave, or Edge), normalizing `/` and `\` and
+/// comparing case-insensitively.
 pub fn is_forbidden_default_chrome_profile_dir(path: str) -> bool {
     let segs = normalized_path_segments_lower(path)
     let n = segs.len()
@@ -311,16 +355,21 @@ pub fn is_forbidden_default_chrome_profile_dir(path: str) -> bool {
                 if s3 == "chrome" || s3.starts_with("chrome ") { return true }
             }
         }
-        // Linux default browser data directories.
+        // Linux default browser data directories (~/.config/* and snap/chromium).
         if s0 == ".config" && i + 1 < n {
             let s1 = segs[i + 1]
             if s1 == "google-chrome" || s1.starts_with("google-chrome-")
-                || s1 == "chromium" || s1 == "bravesoftware"
+                || s1 == "chromium" || s1.starts_with("chromium-")
+                || s1 == "bravesoftware" || s1 == "brave-browser" || s1.starts_with("brave-browser-")
                 || s1 == "microsoft-edge" || s1.starts_with("microsoft-edge-") {
                 return true
             }
         }
-        // Windows default browser data directories.
+        if s0 == "snap" && i + 3 < n && segs[i + 1] == "chromium"
+            && segs[i + 2] == "common" && segs[i + 3] == "chromium" {
+            return true
+        }
+        // Windows default browser data directories under AppData\Local.
         if s0 == "appdata" && i + 2 < n && segs[i + 1] == "local" {
             let s2 = segs[i + 2]
             if s2 == "chromium" || s2 == "bravesoftware" { return true }
@@ -332,6 +381,26 @@ pub fn is_forbidden_default_chrome_profile_dir(path: str) -> bool {
                 let s3 = segs[i + 3]
                 if s3 == "edge" || s3.starts_with("edge ") { return true }
             }
+        }
+        // Windows default User Data paths even when %LOCALAPPDATA% is relocated outside AppData\Local.
+        if s0 == "google" && i + 2 < n
+            && (segs[i + 1] == "chrome" || segs[i + 1].starts_with("chrome "))
+            && segs[i + 2] == "user data" {
+            return true
+        }
+        if s0 == "microsoft" && i + 2 < n
+            && (segs[i + 1] == "edge" || segs[i + 1].starts_with("edge "))
+            && segs[i + 2] == "user data" {
+            return true
+        }
+        if s0 == "bravesoftware" && i + 2 < n
+            && (segs[i + 1] == "brave-browser" || segs[i + 1].starts_with("brave-browser-")
+                || segs[i + 1].starts_with("brave-browser "))
+            && segs[i + 2] == "user data" {
+            return true
+        }
+        if s0 == "chromium" && i + 1 < n && segs[i + 1] == "user data" {
+            return true
         }
     }
     false
@@ -355,17 +424,28 @@ pub fn persistent_profile_dir(home_dir: str, profile_name: str) -> Result<str, R
     .Ok("$root/$profile_name")
 }
 
-/// Returns `true` only when `path` is a normalized absolute path, is not a default personal
-/// browser profile directory, and ends with `/dracua/profiles/<valid_name>`.
+/// Returns `true` only when `path` is a normalized absolute POSIX or Windows drive-letter path,
+/// is not a default personal browser profile directory, and ends with `dracua/profiles/<valid_name>`.
 pub fn is_valid_persistent_profile_path(path: str) -> bool {
-    if !is_normalized_abs_core_path(path) || is_forbidden_default_chrome_profile_dir(path) {
-        return false
+    if is_forbidden_default_chrome_profile_dir(path) { return false }
+    if is_normalized_abs_core_path(path) {
+        let tail = path[1..path.len()].clone()
+        let segs = tail.split("/")
+        let n = segs.len()
+        if n < 3 { return false }
+        return segs[n - 3] == "dracua" && segs[n - 2] == "profiles"
+            && is_valid_persistent_profile_name(segs[n - 1])
     }
-    let tail = path[1..path.len()].clone()
-    let segs = tail.split("/")
-    let n = segs.len()
-    if n < 3 { return false }
-    segs[n - 3] == "dracua" && segs[n - 2] == "profiles" && is_valid_persistent_profile_name(segs[n - 1])
+    if is_normalized_win_abs_core_path(path) {
+        let rest = path[3..path.len()].clone().replace("\\", "/")
+        let segs = rest.split("/")
+        let n = segs.len()
+        if n < 3 { return false }
+        return std.text.eq_ignore_ascii_case(segs[n - 3], "dracua")
+            && std.text.eq_ignore_ascii_case(segs[n - 2], "profiles")
+            && is_valid_persistent_profile_name(segs[n - 1])
+    }
+    false
 }
 
 priv fn is_valid_ascii_hostname_label(label: str) -> bool {

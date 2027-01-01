@@ -200,37 +200,210 @@ pub struct RunScriptParams {
     @std.Json(omit_empty) pub target: Option<dracua.core.TargetSelector> = .None
 }
 
-/// Resolves the default local Unix socket path from `DRACUA_SOCKET`, `TMPDIR`, or `HOME`.
+priv fn is_ascii_drive_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn has_control_bytes(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn has_network_scheme(s: str) -> bool {
+    let lower = std.text.ascii_lower_str(s)
+    lower.starts_with("tcp://") || lower.starts_with("http://") || lower.starts_with("https://")
+        || lower.starts_with("ws://") || lower.starts_with("wss://")
+}
+
+/// Returns `true` only when `path` is a normalized absolute POSIX path (`/foo/bar`) with no
+/// leading `//`, trailing `/`, backslashes, `.` / `..` segments, or control characters.
+pub fn is_normalized_posix_abs_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || path.ends_with("/") || path.starts_with("//") {
+        return false
+    }
+    if path.contains("\\") || has_control_bytes(path) { return false }
+    let tail = path[1..path.len()].clone()
+    let segs = tail.split("/")
+    if segs.is_empty() { return false }
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+/// Returns `true` only when `path` is a normalized Windows drive-letter absolute path (`C:\...`
+/// or `C:/...`), rejecting UNC (`\\...` / `//...`), verbatim/device paths (`\\?\...`, `\\.\...`),
+/// relative paths, drive-relative paths (`C:foo`), bare drive roots (`C:\`), trailing separators,
+/// `.` / `..` segments, alternate data streams (`:`), and control characters.
+pub fn is_normalized_windows_abs_path(path: str) -> bool {
+    if path.len() < 4 || has_control_bytes(path) { return false }
+    if !is_ascii_drive_letter(path.byte(0)) || path.byte(1) != ':' { return false }
+    let sep = path.byte(2)
+    if sep != '\\' && sep != '/' { return false }
+    let last = path.byte(path.len() - 1)
+    if last == '\\' || last == '/' { return false }
+    let rest = path[3..path.len()].clone().replace("\\", "/")
+    let segs = rest.split("/")
+    if segs.is_empty() { return false }
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(":") { return false }
+    }
+    true
+}
+
+/// Returns `true` only when `path` is a valid normalized absolute path for `os`.
+pub fn is_normalized_abs_path_for(os: std.os.Os, path: str) -> bool {
+    match os {
+        .MacOs | .Linux => is_normalized_posix_abs_path(path),
+        .Windows => is_normalized_windows_abs_path(path),
+        .Wasm => false,
+    }
+}
+
+priv fn normalize_posix_dir(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "/" { return .None }
+    let clean = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed }
+    if is_normalized_posix_abs_path(clean) { .Some(clean) } else { .None }
+}
+
+priv fn normalize_windows_dir(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() < 4 || has_network_scheme(trimmed) { return .None }
+    let clean = if trimmed.ends_with("\\") || trimmed.ends_with("/") {
+        trimmed[0..trimmed.len() - 1].clone()
+    } else {
+        trimmed
+    }
+    if !is_normalized_windows_abs_path(clean) { return .None }
+    .Some(clean.replace("/", "\\"))
+}
+
+/// Validates a local-only Unix / `AF_UNIX` daemon socket path for `os`.
+/// Rejects TCP/URI schemes, UNC/device paths, traversal (`..`), relative paths, and control bytes.
+pub fn validate_socket_path_for(os: std.os.Os, path: str) -> Result<str, str> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return .Err("socket path must not be empty") }
+    if has_control_bytes(trimmed) { return .Err("socket path contains control characters") }
+    if has_network_scheme(trimmed) {
+        return .Err("TCP and network URLs are forbidden; dracua binds local Unix sockets only")
+    }
+    match os {
+        .MacOs | .Linux => {
+            if !is_normalized_posix_abs_path(trimmed) {
+                return .Err("POSIX socket path must be a normalized absolute path without traversal")
+            }
+            .Ok(trimmed)
+        }
+        .Windows => {
+            if !is_normalized_windows_abs_path(trimmed) {
+                return .Err("Windows socket path must be a normalized drive-letter path without UNC or traversal")
+            }
+            .Ok(trimmed)
+        }
+        .Wasm => .Err("local Unix sockets are not supported on wasm"),
+    }
+}
+
+/// Pure OS-parameterized resolution of the default local Unix / `AF_UNIX` daemon socket path:
+/// - macOS: `DRACUA_SOCKET` -> `$TMPDIR/dracua.sock` -> `$HOME/Library/Caches/dracua/dracua.sock` -> `/tmp/dracua.sock`
+/// - Linux: `DRACUA_SOCKET` -> `$XDG_RUNTIME_DIR/dracua/dracua.sock` -> `$HOME/.cache/dracua/dracua.sock` -> `$TMPDIR/dracua.sock` -> `/tmp/dracua.sock`
+/// - Windows: `DRACUA_SOCKET` -> `%LOCALAPPDATA%\dracua\run\dracua.sock` (refuses missing/empty/UNC/relative/traversal)
+pub fn default_socket_path_for(
+    os: std.os.Os,
+    dracua_socket: Option<str>,
+    tmpdir: Option<str>,
+    home: Option<str>,
+    xdg_runtime_dir: Option<str>,
+    local_app_data: Option<str>
+) -> Result<str, str> {
+    if dracua_socket is .Some(explicit) {
+        if !explicit.trim().is_empty() {
+            return validate_socket_path_for(os, explicit)
+        }
+    }
+    match os {
+        .MacOs => {
+            if tmpdir is .Some(tmp) {
+                if normalize_posix_dir(tmp) is .Some(clean_tmp) {
+                    return .Ok("$clean_tmp/dracua.sock")
+                }
+            }
+            if home is .Some(h) {
+                if normalize_posix_dir(h) is .Some(clean_home) {
+                    return .Ok("$clean_home/Library/Caches/dracua/dracua.sock")
+                }
+            }
+            .Ok("/tmp/dracua.sock")
+        }
+        .Linux => {
+            if xdg_runtime_dir is .Some(xdg) {
+                if normalize_posix_dir(xdg) is .Some(clean_xdg) {
+                    return .Ok("$clean_xdg/dracua/dracua.sock")
+                }
+            }
+            if home is .Some(h) {
+                if normalize_posix_dir(h) is .Some(clean_home) {
+                    return .Ok("$clean_home/.cache/dracua/dracua.sock")
+                }
+            }
+            if tmpdir is .Some(tmp) {
+                if normalize_posix_dir(tmp) is .Some(clean_tmp) {
+                    return .Ok("$clean_tmp/dracua.sock")
+                }
+            }
+            .Ok("/tmp/dracua.sock")
+        }
+        .Windows => {
+            let .Some(raw_local) = local_app_data else {
+                return .Err("LOCALAPPDATA is unset; cannot resolve Windows local socket path")
+            }
+            let .Some(clean_local) = normalize_windows_dir(raw_local) else {
+                return .Err("LOCALAPPDATA must be a normalized local Windows drive path")
+            }
+            .Ok("$clean_local\\dracua\\run\\dracua.sock")
+        }
+        .Wasm => .Err("local Unix sockets are not supported on wasm"),
+    }
+}
+
+/// Resolves and validates the default local Unix socket path from the current host environment.
+pub fn default_socket_path_from_env() -> Result<str, str> needs { std.sys.Env } {
+    default_socket_path_for(
+        std.os.target()
+        std.sys.Env.var("DRACUA_SOCKET")
+        std.sys.Env.var("TMPDIR")
+        std.sys.Env.var("HOME")
+        std.sys.Env.var("XDG_RUNTIME_DIR")
+        std.sys.Env.var("LOCALAPPDATA")
+    )
+}
+
+/// Resolves the default local Unix socket path from the host environment, returning `""` on
+/// invalid or unconfigured Windows environments so callers fail closed without falling back to TCP.
 pub fn default_socket_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("DRACUA_SOCKET") is .Some(explicit) {
-        if !explicit.is_empty() { return explicit }
+    match default_socket_path_from_env() {
+        .Ok(path) => path,
+        .Err(_) => "",
     }
-    if std.sys.Env.var("TMPDIR") is .Some(tmp) {
-        if !tmp.is_empty() {
-            let trimmed = if tmp.ends_with("/") { tmp[0..tmp.len() - 1].clone() } else { tmp.clone() }
-            return "$trimmed/dracua.sock"
-        }
-    }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() {
-            let trimmed = if home.ends_with("/") { home[0..home.len() - 1].clone() } else { home.clone() }
-            return "$trimmed/Library/Caches/dracua/dracua.sock"
-        }
-    }
-    "/tmp/dracua.sock"
 }
 
 /// Derives the sibling human-control Unix socket path from the main daemon socket filename
 /// (synced with `DaemonClient.defaultHumanSocketPath(for:)` in `Dracua.app`) so two daemons
 /// sharing a directory never collide on one fixed `dracua-human.sock` name.
+/// Handles both POSIX `/` and Windows `\` path separators cleanly.
 pub fn human_socket_path_for(socket_path: str) -> str {
     let trimmed = socket_path.trim()
     if trimmed.is_empty() { return "dracua-human.sock" }
-    let last_slash: Option<u64> = .None
+    let last_sep: Option<u64> = .None
     for i in 0..trimmed.len() {
-        if trimmed.byte(i) == '/' { last_slash = .Some(i) }
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' { last_sep = .Some(i) }
     }
-    let base: str = match last_slash {
+    let base: str = match last_sep {
         .Some(pos) => trimmed[pos + 1..trimmed.len()].clone(),
         .None => trimmed.clone(),
     }
@@ -241,13 +414,14 @@ pub fn human_socket_path_for(socket_path: str) -> str {
     } else {
         "$base-human.sock"
     }
-    match last_slash {
+    match last_sep {
         .None => human_base,
         .Some(pos) => {
+            let sep = if trimmed.byte(pos) == '\\' { "\\" } else { "/" }
             if pos == 0 {
-                "/$human_base"
+                "$sep$human_base"
             } else {
-                "${trimmed[0..pos]}/$human_base"
+                "${trimmed[0..pos]}$sep$human_base"
             }
         }
     }
@@ -1025,7 +1199,7 @@ pub fn dispatch_human_ipc_with_xvfb(
         let .Some(root) = st.browsers.persistent_profiles_root() else {
             return env_err(id, dracua.core.refusal_envelope(.BrowserEndpointMismatch, .Policy, lbl))
         }
-        let profile_dir = "$root/$name"
+        let profile_dir = join_profile_dir(root, name)
         let .Some(approval) = HumanApproval.record(parsed_source, params.approved_by, wall_ms()) else {
             return env_err(id, dracua.core.refusal_envelope(.ProfileGrantRequired, .Policy, lbl))
         }
@@ -1180,10 +1354,14 @@ pub fn serve_connection(
 
 priv fn parent_dir(path: str) -> Option<str> {
     let idx: Option<u64> = .None
-    for i in 0..path.len() { if path.byte(i) == '/' { idx = .Some(i) } }
-    let .Some(slash) = idx else { return .None }
-    if slash == 0 { return .None }
-    .Some(path[0..slash].clone())
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { idx = .Some(i) }
+    }
+    let .Some(sep) = idx else { return .None }
+    if sep == 0 { return .None }
+    if sep == 2 && path.byte(1) == ':' { return .None }
+    .Some(path[0..sep].clone())
 }
 
 /// POSIX file-type bitmask (`S_IFMT`) and Unix domain socket type (`S_IFSOCK`).
@@ -1309,6 +1487,9 @@ priv fn is_socket_lock_held(socket_path: str) -> bool needs { std.sys.Fs } {
 /// Refuses without removing anything if a live daemon holds `<path>.lock`, or if `path` is a
 /// regular file, directory, symlink, non-socket, or live listening Unix socket.
 pub fn prepare_socket_path(path: str) needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    if validate_socket_path_for(std.os.target(), path).is_err() {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
     ensure_parent_dir(path)?
     if is_socket_lock_held(path) {
         fail std.sys.IoError { kind: .Exists, path: path.clone() }
@@ -1346,6 +1527,9 @@ pub fn bind_unix_socket(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix
 pub fn bind_locked_unix_socket(
     path: str
 ) -> BoundUnixSocket needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    if validate_socket_path_for(std.os.target(), path).is_err() {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
     let lock = acquire_socket_lock(path)?
     match try std.sys.Fs.lstat(path) {
         .Err(e) => match e.kind {
@@ -1982,9 +2166,10 @@ pub fn ipc_call(
     socket_path: str,
     req: IpcRequest
 ) -> Result<IpcResponse, str> needs { std.sys.Unix, std.sys.Fs } {
-    let conn = match try std.sys.Unix.connect(socket_path) {
+    let valid_path = validate_socket_path_for(std.os.target(), socket_path)?
+    let conn = match try std.sys.Unix.connect(valid_path) {
         .Ok(c) => move c,
-        .Err(_) => { return .Err("daemon is not running at $socket_path") }
+        .Err(_) => { return .Err("daemon is not running at $valid_path") }
     }
     if (try write_frame(conn, std.json.encode(req))).is_err() {
         let _ = close_quiet(move conn)
@@ -2011,8 +2196,9 @@ pub fn human_ipc_call(
     socket_path: str,
     req: HumanIpcRequest
 ) -> Result<IpcResponse, str> needs { std.sys.Unix, std.sys.Fs } {
-    let .Ok(st) = try std.sys.Fs.lstat(socket_path) else {
-        return .Err("human control socket is not available at $socket_path")
+    let valid_path = validate_socket_path_for(std.os.target(), socket_path)?
+    let .Ok(st) = try std.sys.Fs.lstat(valid_path) else {
+        return .Err("human control socket is not available at $valid_path")
     }
     if !is_unix_socket(st) || (st.mode & 63u16) != 0u16 {
         return .Err("human control socket at $socket_path is not an owner-only Unix socket")

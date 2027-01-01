@@ -1,0 +1,37 @@
+# Red-First Evidence: Windows PR 3 (Refs #192, Closes #224, U64)
+# Date: 2027-01-01
+# Base commit: a36710ceb93783e0b9fc73aac14ba1ff08641912
+
+## 1. Issue #224: shim_unit_test.c fails to link with -D_WIN32
+
+Command:
+clang -std=c11 -Wall -Wextra -Werror -D_WIN32 -Iffi/windows ffi/windows/shim_unit_test.c ffi/windows/dracua_windows_core.c -lm -o /tmp/dracua-red-224
+
+Output:
+Undefined symbols for architecture arm64:
+  "_dracua_windows_abi_version", referenced from:
+      _test_buffer_protocol_and_host_stubs in shim_unit_test-343428.o
+ld: symbol(s) not found for architecture arm64
+clang: error: linker command failed with exit code 1 (use -v to see invocation)
+EXIT=1
+
+## 2. Issue #192: Cross-OS daemon IPC paths, persistent_profiles_root, browser candidates, and profile denylists
+
+Command:
+blood test "#192"
+
+Output:
+query-v2 test scope=workspace
+refused request: [load] rejected unbound_name: persistent_profiles_root_for (packages/daemon/browser_live_tests.blood) at packages/daemon/browser_live_tests.blood:2266:12
+    --> packages/daemon/browser_live_tests.blood:2266:12
+     |
+2266 |     assert persistent_profiles_root_for(.MacOs, .Some("/Users/alice"), .None, .None)
+[load] rejected unbound_name: default_socket_path_for (packages/daemon/ipc_tests.blood) at packages/daemon/ipc_tests.blood:1595:12
+    --> packages/daemon/ipc_tests.blood:1595:12
+     |
+1595 |     assert default_socket_path_for(
+1596 |         .MacOs, .None, .Some("/var/tmp/dracua-mac/"), .Some("/Users/alice"), .None, .None
+1597 |     ) == .Ok("/var/tmp/dracua-mac/dracua.sock")
+
+listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=1
+EXIT=2

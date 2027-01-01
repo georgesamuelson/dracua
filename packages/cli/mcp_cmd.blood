@@ -18,6 +18,7 @@ priv fn mcp_cmd(
     if store.browsers.persistent_profiles_root().is_none() {
         store.browsers.set_persistent_profiles_root(dracua.daemon.persistent_profiles_root_from_env())
     }
+    store.browsers.set_chrome_candidates(dracua.daemon.chrome_candidate_paths_from_env())
     let transport: dracua.mcp.McpTransport = if !prefer_local || target.explicit {
         .Remote { socket_path: target.path }
     } else {
