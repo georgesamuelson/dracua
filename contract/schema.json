@@ -2344,6 +2344,8 @@
         "stop",
         "list_apps",
         "list_windows",
+        "app_capabilities",
+        "launch_app",
         "inspect",
         "capture",
         "act",

@@ -441,8 +441,39 @@ priv fn dispatch_apps(
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, act_req), true))
     }
-    if action == "launch" || action == "capabilities" || action == "trust" ||
-        action == "menu" || action == "close_window" {
+    if action == "capabilities" {
+        let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must be a string" }) }
+        let .Ok(window_id) = opt_u64_field(args, "window_id") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "window_id must be a whole number" }) }
+        let .Ok(pid) = opt_u64_field(args, "pid") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "pid must be a whole number" }) }
+        if bundle_id is .Some(b) { if b.trim().is_empty() { return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must not be empty" }) } }
+        if bundle_id.is_none() && window_id.is_none() && pid.is_none() {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "capabilities requires bundle_id, window_id, or pid" })
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1, method: "app_capabilities", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.AppCapabilitiesFilter { bundle_id: bundle_id, pid: pid, window_id: window_id })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "launch" {
+        let .Ok(maybe_bundle) = opt_str_field(args, "bundle_id") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must be a string" }) }
+        let .Some(bundle_id) = maybe_bundle else { return .Err(RpcFault { code: INVALID_PARAMS, message: "launch requires bundle_id" }) }
+        if bundle_id.trim().is_empty() { return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must not be empty" }) }
+        let .Ok(new_instance) = opt_bool_field(args, "new_instance") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "new_instance must be a boolean" }) }
+        let .Ok(activate) = opt_bool_field(args, "activate") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "activate must be a boolean" }) }
+        let .Ok(urls) = opt_str_vec_field(args, "urls") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "urls must be an array of strings" }) }
+        let .Ok(fg) = opt_str_field(args, "foreground_grant_id") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "foreground_grant_id must be a string" }) }
+        if fg is .Some(g) { if g.trim().is_empty() { return .Err(RpcFault { code: INVALID_PARAMS, message: "foreground_grant_id must not be empty" }) } }
+        let req = dracua.daemon.IpcRequest {
+            id: 1, method: "launch_app", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.LaunchAppRequest {
+                bundle_id: bundle_id, new_instance: new_instance ?? false, activate: activate ?? false
+                urls: urls, foreground_grant_id: fg
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "trust" || action == "menu" || action == "close_window" {
         return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
     }
     .Err(RpcFault { code: INVALID_PARAMS, message: "unknown apps action" })
@@ -1322,3 +1353,42 @@ pub fn serve_stdio(
         }
     }
 }
+
+test "MCP apps.capabilities and apps.launch wire end-to-end and enforce allowlist, hard-deny, and background_only" {
+    let base_win = dracua.core.fake_textedit().window
+    let cold_world = dracua.core.FakeWorld { window: .None, ..dracua.core.fake_textedit() }
+    let lstate = dracua.daemon.FakeAppLauncherState { spawn_window: base_win.clone() }
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.SystemFs
+        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform
+        dracua.core.FakeDesktop.Memory(cold_world), dracua.daemon.FakeAppLauncherStore.Memory(move lstate)
+    } {
+        provide { dracua.daemon.LaunchRecordingWindows } {
+            let fixed: [u8; 16] = b"mcp-app-launch!!"
+            let st = dracua.daemon.SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+            assert st.create_session(dracua.core.fake_manifest("qa"), "mcp-app-tok").is_ok()
+            let cfg = McpServerConfig { session_label: .Some("qa"), caller_token: "mcp-app-tok", transport: .Local }
+
+            let .Some(r_bad) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"capabilities\"}}}") else { fail std.NotFound {} }
+            assert r_bad.contains("-32602")
+
+            let .Some(r_deny) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"capabilities\",\"bundle_id\":\"com.1password.1password\"}}}") else { fail std.NotFound {} }
+            assert r_deny.contains("\"isError\":true") && r_deny.contains("app_denylisted")
+
+            let .Some(r_other) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"launch\",\"bundle_id\":\"com.apple.Notes\"}}}") else { fail std.NotFound {} }
+            assert r_other.contains("\"isError\":true") && r_other.contains("app_not_allowlisted")
+
+            let .Some(r_fg) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"launch\",\"bundle_id\":\"com.apple.TextEdit\",\"activate\":true}}}") else { fail std.NotFound {} }
+            assert r_fg.contains("\"isError\":true") && r_fg.contains("background_only_violation")
+            assert dracua.daemon.FakeAppLauncherStore.load().calls.is_empty()
+
+            let .Some(r_launch) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"launch\",\"bundle_id\":\"com.apple.TextEdit\"}}}") else { fail std.NotFound {} }
+            assert r_launch.contains("\"isError\":false") && r_launch.contains("confirmed")
+            assert dracua.daemon.FakeAppLauncherStore.load().calls.len() == 1
+
+            let .Some(r_caps) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"capabilities\",\"bundle_id\":\"com.apple.TextEdit\"}}}") else { fail std.NotFound {} }
+            assert r_caps.contains("\"isError\":false") && r_caps.contains("native_appkit") && r_caps.contains("rung1_accessibility") && r_caps.contains("ocr_fallback_available")
+        }
+    }
+}
+

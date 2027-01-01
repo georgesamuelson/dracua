@@ -433,3 +433,34 @@ pub struct DoctorReport {
     pub permissions: PermissionReport
     pub displays: Vec<DisplayInfo> = []
 }
+
+/// Upfront capability summary for one allowlisted app returned by `apps.capabilities`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AppCapabilitiesReport {
+    pub session_label: str, pub session_id: str, pub app_bundle_id: str, pub running: bool
+    @std.Json(omit_empty) pub pid: Option<u64> = .None
+    @std.Json(omit_empty) pub window_id: Option<u64> = .None
+    pub surface_kind: SurfaceKind, pub supported_rungs: Vec<Rung>, pub echo_risk: bool
+    pub accepts_background_events: bool, pub pointer_reading: bool, pub browser_channel: bool
+    @std.Json(omit_empty) pub ax_coverage: Option<f64> = .None
+    pub ocr_fallback_available: bool, pub background_only: bool
+    @std.Json(omit_empty) pub platform_notes: Vec<str> = []
+}
+
+/// Honest outcome envelope returned by `apps.launch`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AppLaunchResult {
+    pub session_label: str, pub session_id: str, pub app_bundle_id: str
+    pub outcome: OutcomeStatus, pub background_only: bool, pub activation_detected: bool
+    pub duration_ms: u64
+    @std.Json(omit_empty) pub pid: Option<u64> = .None
+    @std.Json(omit_empty) pub window_id: Option<u64> = .None
+    @std.Json(omit_empty) pub route: Option<str> = .None
+    pub evidence: Evidence
+    @std.Json(omit_empty) pub escalation: Option<EscalationHint> = .None
+    pub safe_to_retry: bool = false
+    @std.Json(omit_empty) pub warnings: Vec<str> = []
+}
+
