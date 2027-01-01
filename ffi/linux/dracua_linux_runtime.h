@@ -12,8 +12,10 @@
 #include "dracua_linux_internal.h"
 
 #include <pthread.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #ifdef DRACUA_LINUX_TEST_POSIX_MOCK
 #define DRACUA_LINUX_RUNTIME_INTERNAL static
@@ -336,18 +338,56 @@ typedef struct dracua_x11_api {
 #define DRACUA_PW_FMT_BGRA 3u
 #define DRACUA_PW_FMT_RGBA 4u
 
+/* PipeWire 0.3 & SPA 0.2 ABI definitions (zero libpipewire header link). */
+typedef struct pw_thread_loop pw_thread_loop_t; typedef struct pw_loop pw_loop_t;
+typedef struct pw_context pw_context_t; typedef struct pw_core pw_core_t;
+typedef struct pw_properties pw_properties_t; typedef struct pw_stream pw_stream_t;
+typedef struct dracua_spa_pod { uint32_t size; uint32_t type; } dracua_spa_pod_t;
+typedef struct dracua_spa_pod_object_body { uint32_t type; uint32_t id; } dracua_spa_pod_object_body_t;
+typedef struct dracua_spa_pod_prop { uint32_t key; uint32_t flags; dracua_spa_pod_t value; } dracua_spa_pod_prop_t;
+typedef struct dracua_spa_rectangle { uint32_t width; uint32_t height; } dracua_spa_rectangle_t;
+typedef struct dracua_spa_list { struct dracua_spa_list *next; struct dracua_spa_list *prev; } dracua_spa_list_t;
+typedef struct dracua_spa_callbacks { const void *funcs; void *data; } dracua_spa_callbacks_t;
+typedef struct dracua_spa_hook {
+    dracua_spa_list_t link; dracua_spa_callbacks_t cb; void (*removed)(struct dracua_spa_hook *); void *priv;
+} dracua_spa_hook_t;
+typedef struct dracua_spa_chunk { uint32_t offset; uint32_t size; int32_t stride; int32_t flags; } dracua_spa_chunk_t;
+typedef struct dracua_spa_data {
+    uint32_t type; uint32_t flags; int64_t fd; uint32_t mapoffset; uint32_t maxsize;
+    void *data; dracua_spa_chunk_t *chunk;
+} dracua_spa_data_t;
+typedef struct dracua_spa_buffer { uint32_t n_metas; uint32_t n_datas; void *metas; dracua_spa_data_t *datas; } dracua_spa_buffer_t;
+typedef struct dracua_pw_buffer { dracua_spa_buffer_t *buffer; void *user_data; uint64_t size; uint64_t requested; uint64_t time; } dracua_pw_buffer_t;
+typedef struct dracua_pw_stream_events {
+    uint32_t version; void (*destroy)(void *); void (*state_changed)(void *, int, int, const char *);
+    void (*control_info)(void *, uint32_t, const void *); void (*io_changed)(void *, uint32_t, void *, uint32_t);
+    void (*param_changed)(void *, uint32_t, const dracua_spa_pod_t *);
+    void (*add_buffer)(void *, dracua_pw_buffer_t *); void (*remove_buffer)(void *, dracua_pw_buffer_t *);
+    void (*process)(void *); void (*drained)(void *); void (*command)(void *, const void *); void (*trigger_done)(void *);
+} dracua_pw_stream_events_t;
+
+enum {
+    DRACUA_PW_VERSION_STREAM_EVENTS = 2, DRACUA_PW_DIRECTION_INPUT = 0, DRACUA_PW_STREAM_FLAG_AUTOCONNECT = 1 << 0,
+    DRACUA_PW_STREAM_STATE_ERROR = -1, DRACUA_SPA_CHUNK_FLAG_CORRUPTED = 1 << 0, DRACUA_SPA_CHUNK_FLAG_EMPTY = 1 << 1,
+    DRACUA_SPA_TYPE_Id = 3, DRACUA_SPA_TYPE_Int = 4, DRACUA_SPA_TYPE_Rectangle = 10, DRACUA_SPA_TYPE_Object = 15,
+    DRACUA_SPA_TYPE_Choice = 19, DRACUA_SPA_CHOICE_Range = 1, DRACUA_SPA_CHOICE_Enum = 3,
+    DRACUA_SPA_TYPE_OBJECT_Format = 0x40003, DRACUA_SPA_TYPE_OBJECT_ParamBuffers = 0x40004,
+    DRACUA_SPA_PARAM_EnumFormat = 3, DRACUA_SPA_PARAM_Format = 4, DRACUA_SPA_PARAM_Buffers = 5,
+    DRACUA_SPA_FORMAT_mediaType = 1, DRACUA_SPA_FORMAT_mediaSubtype = 2, DRACUA_SPA_FORMAT_VIDEO_format = 0x20001,
+    DRACUA_SPA_FORMAT_VIDEO_size = 0x20003, DRACUA_SPA_MEDIA_TYPE_video = 2, DRACUA_SPA_MEDIA_SUBTYPE_raw = 1,
+    DRACUA_SPA_VIDEO_FORMAT_RGBx = 7, DRACUA_SPA_VIDEO_FORMAT_BGRx = 8, DRACUA_SPA_VIDEO_FORMAT_RGBA = 11,
+    DRACUA_SPA_VIDEO_FORMAT_BGRA = 12, DRACUA_SPA_PARAM_BUFFERS_dataType = 6
+};
+
 typedef struct dracua_pw_frame_info {
-    uint32_t data_type; /* DRACUA_PW_DATA_* */
-    uint32_t pixel_fmt; /* DRACUA_PW_FMT_* */
-    int fd;
-    uint32_t offset;
-    uint32_t stride;
-    uint32_t width;
-    uint32_t height;
-    size_t map_size;
+    uint32_t data_type; uint32_t pixel_fmt; int fd;
+    uint32_t offset; uint32_t stride; uint32_t width; uint32_t height; size_t map_size;
 } dracua_pw_frame_info_t;
 
-/* EIS event kinds matching upstream libei.h enum ei_event_type (zero libei header link). */
+/* libei.so.1 opaque handles, event kinds, and capability bitmask (zero libei header link). */
+typedef struct ei dracua_ei_t; typedef struct ei_event dracua_ei_event_t;
+typedef struct ei_seat dracua_ei_seat_t; typedef struct ei_device dracua_ei_device_t;
+
 #define DRACUA_EI_EVENT_NONE 0
 #define DRACUA_EI_EVENT_CONNECT 1
 #define DRACUA_EI_EVENT_DISCONNECT 2
@@ -357,17 +397,53 @@ typedef struct dracua_pw_frame_info {
 #define DRACUA_EI_EVENT_DEVICE_REMOVED 6
 #define DRACUA_EI_EVENT_DEVICE_PAUSED 7
 #define DRACUA_EI_EVENT_DEVICE_RESUMED 8
+enum {
+    DRACUA_EI_CAP_POINTER = 1 << 0, DRACUA_EI_CAP_POINTER_ABSOLUTE = 1 << 1, DRACUA_EI_CAP_KEYBOARD = 1 << 2,
+    DRACUA_EI_CAP_TOUCH = 1 << 3, DRACUA_EI_CAP_SCROLL = 1 << 4, DRACUA_EI_CAP_BUTTON = 1 << 5
+};
 
 typedef struct dracua_pw_api {
-    void *handle_pw;
-    void *handle_ei;
-    int32_t loaded_pw;
-    int32_t loaded_ei;
-    void (*pw_init)(int *, char ***);
-    const char *(*pw_get_library_version)(void);
-    /* Mock-only single-frame grab hook (production PipeWire MemFd capture is Not implemented and fails closed). */
+    void *handle_pw; void *handle_ei;
+    int32_t loaded_pw; int32_t loaded_pw_stream; int32_t loaded_ei; int32_t loaded_ei_client;
+
+    void (*pw_init)(int *, char ***); const char *(*pw_get_library_version)(void);
+    pw_thread_loop_t *(*pw_thread_loop_new)(const char *, const void *);
+    void (*pw_thread_loop_destroy)(pw_thread_loop_t *); void (*pw_thread_loop_stop)(pw_thread_loop_t *);
+    pw_loop_t *(*pw_thread_loop_get_loop)(pw_thread_loop_t *); int (*pw_thread_loop_start)(pw_thread_loop_t *);
+    void (*pw_thread_loop_lock)(pw_thread_loop_t *); void (*pw_thread_loop_unlock)(pw_thread_loop_t *);
+    void (*pw_thread_loop_signal)(pw_thread_loop_t *, bool);
+    int (*pw_thread_loop_get_time)(pw_thread_loop_t *, struct timespec *, int64_t);
+    int (*pw_thread_loop_timed_wait_full)(pw_thread_loop_t *, const struct timespec *);
+    pw_context_t *(*pw_context_new)(pw_loop_t *, pw_properties_t *, size_t);
+    void (*pw_context_destroy)(pw_context_t *); int (*pw_core_disconnect)(pw_core_t *);
+    pw_core_t *(*pw_context_connect_fd)(pw_context_t *, int, pw_properties_t *, size_t);
+    pw_properties_t *(*pw_properties_new)(const char *, ...);
+    pw_stream_t *(*pw_stream_new)(pw_core_t *, const char *, pw_properties_t *);
+    void (*pw_stream_destroy)(pw_stream_t *); int (*pw_stream_disconnect)(pw_stream_t *);
+    void (*pw_stream_add_listener)(pw_stream_t *, dracua_spa_hook_t *, const dracua_pw_stream_events_t *, void *);
+    int (*pw_stream_connect)(pw_stream_t *, int, uint32_t, uint32_t, const dracua_spa_pod_t **, uint32_t);
+    int (*pw_stream_update_params)(pw_stream_t *, const dracua_spa_pod_t **, uint32_t);
+    dracua_pw_buffer_t *(*pw_stream_dequeue_buffer)(pw_stream_t *);
+    int (*pw_stream_queue_buffer)(pw_stream_t *, dracua_pw_buffer_t *);
+    dracua_ei_t *(*ei_new_sender)(void *); dracua_ei_t *(*ei_unref)(dracua_ei_t *);
+    void (*ei_configure_name)(dracua_ei_t *, const char *); int (*ei_setup_backend_fd)(dracua_ei_t *, int);
+    int (*ei_get_fd)(dracua_ei_t *); void (*ei_dispatch)(dracua_ei_t *);
+    dracua_ei_event_t *(*ei_get_event)(dracua_ei_t *); dracua_ei_event_t *(*ei_event_unref)(dracua_ei_event_t *);
+    int (*ei_event_get_type)(dracua_ei_event_t *); dracua_ei_seat_t *(*ei_event_get_seat)(dracua_ei_event_t *);
+    dracua_ei_device_t *(*ei_event_get_device)(dracua_ei_event_t *);
+    bool (*ei_seat_has_capability)(dracua_ei_seat_t *, int); void (*ei_seat_bind_capabilities)(dracua_ei_seat_t *, ...);
+    dracua_ei_device_t *(*ei_device_ref)(dracua_ei_device_t *); dracua_ei_device_t *(*ei_device_unref)(dracua_ei_device_t *);
+    bool (*ei_device_has_capability)(dracua_ei_device_t *, int);
+    void (*ei_device_start_emulating)(dracua_ei_device_t *, uint32_t); void (*ei_device_stop_emulating)(dracua_ei_device_t *);
+    void (*ei_device_pointer_motion_absolute)(dracua_ei_device_t *, double, double);
+    void (*ei_device_button_button)(dracua_ei_device_t *, uint32_t, bool);
+    void (*ei_device_scroll_discrete)(dracua_ei_device_t *, int32_t, int32_t);
+    void (*ei_device_keyboard_key)(dracua_ei_device_t *, uint32_t, bool);
+    void (*ei_device_frame)(dracua_ei_device_t *, uint64_t); uint64_t (*ei_now)(dracua_ei_t *);
+    void (*ei_disconnect)(dracua_ei_t *);
+
+    /* Optional mock override hooks (NULL in production; used by legacy POSIX mock tests). */
     int32_t (*grab_memfd_frame)(uint32_t timeout_ms, dracua_pw_frame_info_t *out_frame);
-    /* Mock-only EIS hooks; production libei EIS input sending is Not implemented (dlopen checks library presence only and fails closed). */
     int32_t (*ei_attach_fd)(int fd);
     int32_t (*ei_poll_event)(void);
     int32_t (*ei_send_event)(const dracua_linux_event_t *event, const uint8_t *text_utf8,
@@ -417,6 +493,8 @@ DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_atspi_list_wayland_windows_json(
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_atspi_reset_cache(void);
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_portal_reset_state(void);
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_portal_close_conn(void);
+DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_portal_dup_pw_stream(int *out_fd,
+                                                                  uint32_t *out_node_id);
 DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_portal_dispatch_eis(const dracua_linux_event_t *event,
                                                                  const uint8_t *text_utf8,
                                                                  size_t text_len);

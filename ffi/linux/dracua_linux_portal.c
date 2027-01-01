@@ -9,9 +9,11 @@
  * - Stores opaque restore tokens atomically under $XDG_STATE_HOME/dracua/portal_restore.token
  *   (0700 dir, 0600 file, O_CREAT|O_EXCL|O_NOFOLLOW, rejects "..", unlinks rejected tokens,
  *   wipes memory via dracua_secure_zero, and never exposes raw bytes across the ABI).
- * - Production libei EIS input sending is Not implemented (dlopen("libei.so.1") checks presence
- *   only and fails closed); mock EIS hooks exercise EI_EVENT_DEVICE_PAUSED (7, -16) and
- *   EI_EVENT_DISCONNECT (2, close + portal_grant_required -40).
+ * - Runtime-dlopen'ed libei.so.1 sender backend connects over RemoteDesktop.ConnectToEIS,
+ *   binds pointer, button, scroll, and keyboard capabilities, dispatches synthetic input
+ *   without stealing focus, surfaces EI_EVENT_DEVICE_PAUSED (7, -16) and EI_EVENT_DISCONNECT
+ *   (2, close + portal_grant_required -40), and fails closed when libei, EIS fd, or a device
+ *   capability is absent (verified via ASan+UBSan mocks; Untested on a live Wayland compositor).
  */
 #if defined(__linux__) && !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -22,6 +24,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +48,10 @@ static uint64_t g_eis_human_events = 0u;
 static int32_t g_eis_paused = 0;
 static int32_t g_eis_active = 0;
 static DBusConnection *g_portal_conn = NULL;
+static int g_portal_pw_fd = -1;
+static uint32_t g_portal_pw_node_id = 0u;
+
+static void dracua_ei_live_close(void);
 
 static void dracua_dbus_release_conn(DBusConnection *conn) {
     if (conn != NULL && g_dbus.connection_close != NULL && g_dbus.connection_unref != NULL) {
@@ -53,26 +60,34 @@ static void dracua_dbus_release_conn(DBusConnection *conn) {
     }
 }
 
+DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_portal_dup_pw_stream(int *out_fd, uint32_t *out_node_id) {
+    if (!out_fd || !out_node_id) return DRACUA_LINUX_ERR_INVALID_ARG;
+    *out_fd = -1; *out_node_id = 0u;
+    pthread_mutex_lock(&g_state_mu);
+    uint32_t nid = g_portal_pw_node_id;
+    int dup_fd = (g_portal_pw_fd >= 0 && nid != 0u) ? dup(g_portal_pw_fd) : -1;
+    pthread_mutex_unlock(&g_state_mu);
+    if (dup_fd < 0) return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
+    *out_fd = dup_fd; *out_node_id = nid;
+    return DRACUA_LINUX_OK;
+}
+
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_portal_close_conn(void) {
     pthread_mutex_lock(&g_state_mu);
-    DBusConnection *old_conn = g_portal_conn;
-    g_portal_conn = NULL;
-    g_eis_active = 0;
-    g_eis_paused = 0;
+    DBusConnection *old_conn = g_portal_conn; int old_pw_fd = g_portal_pw_fd;
+    g_portal_conn = NULL; g_portal_pw_fd = -1; g_portal_pw_node_id = 0u;
+    g_eis_active = 0; g_eis_paused = 0;
     pthread_mutex_unlock(&g_state_mu);
+    dracua_ei_live_close();
+    if (old_pw_fd >= 0) close(old_pw_fd);
     dracua_dbus_release_conn(old_conn);
 }
 
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_portal_reset_state(void) {
     pthread_mutex_lock(&g_state_mu);
-    DBusConnection *old_conn = g_portal_conn;
-    g_portal_conn = NULL;
-    g_portal_req_seq = 0u;
-    g_eis_human_events = 0u;
-    g_eis_paused = 0;
-    g_eis_active = 0;
+    g_portal_req_seq = 0u; g_eis_human_events = 0u;
     pthread_mutex_unlock(&g_state_mu);
-    dracua_dbus_release_conn(old_conn);
+    dracua_portal_close_conn();
 }
 
 static int dracua_has_dotdot(const char *path) {
@@ -304,13 +319,16 @@ static int dracua_portal_wait_response(DBusConnection *conn, const char *req_pat
                                        int64_t deadline_ms, uint32_t *out_status,
                                        char *out_session, size_t sess_cap,
                                        uint8_t *out_token, size_t token_cap,
-                                       size_t *out_token_len) {
+                                       size_t *out_token_len, uint32_t *out_pw_node_id) {
     *out_status = 2u;
     if (out_session != NULL && sess_cap > 0u) {
         out_session[0] = '\0';
     }
     if (out_token_len != NULL) {
         *out_token_len = 0u;
+    }
+    if (out_pw_node_id != NULL) {
+        *out_pw_node_id = 0u;
     }
     if (g_dbus.connection_read_write == NULL || g_dbus.connection_pop_message == NULL ||
         g_dbus.message_is_signal == NULL || g_dbus.message_get_path == NULL) {
@@ -362,8 +380,8 @@ static int dracua_portal_wait_response(DBusConnection *conn, const char *req_pat
                                         DRACUA_DBUS_TYPE_VARIANT) {
                                     DBusMessageIter vv;
                                     g_dbus.message_iter_recurse(&kv, &vv);
-                                    if (g_dbus.message_iter_get_arg_type(&vv) ==
-                                        DRACUA_DBUS_TYPE_STRING) {
+                                    int vtype = g_dbus.message_iter_get_arg_type(&vv);
+                                    if (vtype == DRACUA_DBUS_TYPE_STRING) {
                                         const char *val = NULL;
                                         g_dbus.message_iter_get_basic(&vv, &val);
                                         if (val != NULL && strcmp(key, "session_handle") == 0 &&
@@ -376,6 +394,17 @@ static int dracua_portal_wait_response(DBusConnection *conn, const char *req_pat
                                             if (vlen > 0u && vlen <= token_cap) {
                                                 memcpy(out_token, val, vlen);
                                                 *out_token_len = vlen;
+                                            }
+                                        }
+                                    } else if (vtype == DRACUA_DBUS_TYPE_ARRAY && strcmp(key, "streams") == 0 &&
+                                               out_pw_node_id && !*out_pw_node_id) {
+                                        DBusMessageIter sa, st; uint32_t nid = 0u;
+                                        g_dbus.message_iter_recurse(&vv, &sa);
+                                        if (g_dbus.message_iter_get_arg_type(&sa) == DRACUA_DBUS_TYPE_STRUCT) {
+                                            g_dbus.message_iter_recurse(&sa, &st);
+                                            if (g_dbus.message_iter_get_arg_type(&st) == DRACUA_DBUS_TYPE_UINT32) {
+                                                g_dbus.message_iter_get_basic(&st, &nid);
+                                                if (nid) *out_pw_node_id = nid;
                                             }
                                         }
                                     }
@@ -400,7 +429,8 @@ static int dracua_portal_send_step(DBusConnection *conn, const char *iface, cons
                                    const uint8_t *restore_token, size_t restore_len,
                                    uint32_t persist_mode, int64_t deadline_ms,
                                    uint32_t *out_status, char *out_session, size_t sess_cap,
-                                   uint8_t *out_token, size_t token_cap, size_t *out_token_len) {
+                                   uint8_t *out_token, size_t token_cap, size_t *out_token_len,
+                                   uint32_t *out_pw_node_id) {
     DBusMessage *msg = g_dbus.message_new_method_call(DRACUA_PORTAL_BUS, DRACUA_PORTAL_PATH,
                                                       iface, method);
     if (msg == NULL) {
@@ -520,61 +550,247 @@ static int dracua_portal_send_step(DBusConnection *conn, const char *iface, cons
     g_dbus.message_unref(reply);
 
     return dracua_portal_wait_response(conn, req_path, deadline_ms, out_status, out_session,
-                                       sess_cap, out_token, token_cap, out_token_len);
+                                       sess_cap, out_token, token_cap, out_token_len,
+                                       out_pw_node_id);
+}
+
+/* Shared helper for portal methods taking (o session_handle, a{sv} options) -> h fd. */
+static int dracua_portal_call_fd(DBusConnection *conn, const char *iface, const char *method,
+                                 const char *session_handle) {
+    if (!conn || !session_handle || !session_handle[0]) return -1;
+    DBusMessage *msg = g_dbus.message_new_method_call(DRACUA_PORTAL_BUS, DRACUA_PORTAL_PATH, iface, method);
+    if (!msg) return -1;
+    g_dbus.message_set_auto_start(msg, 0);
+    if (g_dbus.message_iter_init_append && g_dbus.message_iter_open_container &&
+        g_dbus.message_iter_close_container && g_dbus.message_iter_append_basic) {
+        DBusMessageIter iter, dict;
+        g_dbus.message_iter_init_append(msg, &iter);
+        (void)g_dbus.message_iter_append_basic(&iter, DRACUA_DBUS_TYPE_OBJECT_PATH, &session_handle);
+        if (g_dbus.message_iter_open_container(&iter, DRACUA_DBUS_TYPE_ARRAY, "{sv}", &dict))
+            (void)g_dbus.message_iter_close_container(&iter, &dict);
+    }
+    DBusError err; g_dbus.error_init(&err);
+    DBusMessage *reply = g_dbus.connection_send_with_reply_and_block(conn, msg, 1500, &err);
+    g_dbus.message_unref(msg);
+    if (!reply || g_dbus.error_is_set(&err)) {
+        g_dbus.error_free(&err); if (reply) g_dbus.message_unref(reply); return -1;
+    }
+    int fd = -1; DBusMessageIter it;
+    if (g_dbus.message_iter_init(reply, &it) && g_dbus.message_iter_get_arg_type(&it) == DRACUA_DBUS_TYPE_UNIX_FD)
+        g_dbus.message_iter_get_basic(&it, &fd);
+    g_dbus.message_unref(reply);
+    return fd;
+}
+
+/* ---------------------------------------------------------------- runtime libei.so.1 sender */
+enum { EI_PTR = 0, EI_BTN = 1, EI_SCR = 2, EI_KBD = 3 };
+typedef struct {
+    dracua_ei_t *ei; dracua_ei_device_t *dev[4]; int emul[4], ptr_is_abs, seat_bound; uint32_t seq;
+} dracua_ei_client_t;
+static pthread_mutex_t g_ei_mu = PTHREAD_MUTEX_INITIALIZER;
+static dracua_ei_client_t g_ei_cli;
+
+static void dracua_ei_clear_locked(void) {
+    if (g_ei_cli.ei) {
+        for (int i = 0; i < 4; i++) {
+            dracua_ei_device_t *d = g_ei_cli.dev[i];
+            if (d && g_ei_cli.emul[i] && g_pw.ei_device_stop_emulating) {
+                g_pw.ei_device_stop_emulating(d);
+                for (int j = i; j < 4; j++) if (g_ei_cli.dev[j] == d) g_ei_cli.emul[j] = 0;
+            }
+        }
+        if (g_pw.ei_device_unref) for (int i = 0; i < 4; i++) if (g_ei_cli.dev[i]) (void)g_pw.ei_device_unref(g_ei_cli.dev[i]);
+        if (g_pw.ei_get_event && g_pw.ei_event_unref)
+            for (dracua_ei_event_t *ev; (ev = g_pw.ei_get_event(g_ei_cli.ei)) != NULL; ) (void)g_pw.ei_event_unref(ev);
+        if (g_pw.ei_disconnect) g_pw.ei_disconnect(g_ei_cli.ei);
+        if (g_pw.ei_unref) (void)g_pw.ei_unref(g_ei_cli.ei);
+    }
+    memset(&g_ei_cli, 0, sizeof(g_ei_cli));
+}
+static void dracua_ei_live_close(void) { pthread_mutex_lock(&g_ei_mu); dracua_ei_clear_locked(); pthread_mutex_unlock(&g_ei_mu); }
+static void dracua_ei_set_slot_locked(int s, dracua_ei_device_t *d) {
+    if (g_ei_cli.dev[s]) (void)g_pw.ei_device_unref(g_ei_cli.dev[s]);
+    g_ei_cli.dev[s] = d ? g_pw.ei_device_ref(d) : NULL; g_ei_cli.emul[s] = 0;
+}
+
+static int32_t dracua_ei_drain_locked(int *out_saw) {
+    static const int SEATS[5] = {DRACUA_EI_CAP_POINTER_ABSOLUTE, DRACUA_EI_CAP_POINTER, DRACUA_EI_CAP_BUTTON, DRACUA_EI_CAP_SCROLL, DRACUA_EI_CAP_KEYBOARD};
+    static const int DEVS[3] = {DRACUA_EI_CAP_BUTTON, DRACUA_EI_CAP_SCROLL, DRACUA_EI_CAP_KEYBOARD};
+    int32_t surfaced = DRACUA_EI_EVENT_NONE;
+    for (dracua_ei_event_t *ev; (ev = g_pw.ei_get_event(g_ei_cli.ei)) != NULL; ) {
+        if (out_saw) *out_saw = 1;
+        int t = g_pw.ei_event_get_type(ev);
+        if (t == DRACUA_EI_EVENT_SEAT_ADDED) {
+            dracua_ei_seat_t *seat = g_pw.ei_event_get_seat(ev);
+            for (int i = 0; seat && i < 5; i++)
+                if (g_pw.ei_seat_has_capability(seat, SEATS[i])) g_pw.ei_seat_bind_capabilities(seat, SEATS[i], 0);
+            if (seat) g_ei_cli.seat_bound = 1;
+        } else if (t == DRACUA_EI_EVENT_DEVICE_ADDED) {
+            dracua_ei_device_t *d = g_pw.ei_event_get_device(ev);
+            if (d) {
+                if (g_pw.ei_device_has_capability(d, DRACUA_EI_CAP_POINTER_ABSOLUTE) && (!g_ei_cli.dev[EI_PTR] || !g_ei_cli.ptr_is_abs)) {
+                    dracua_ei_set_slot_locked(EI_PTR, d); g_ei_cli.ptr_is_abs = 1;
+                } else if (g_pw.ei_device_has_capability(d, DRACUA_EI_CAP_POINTER) && !g_ei_cli.dev[EI_PTR]) {
+                    dracua_ei_set_slot_locked(EI_PTR, d); g_ei_cli.ptr_is_abs = 0;
+                }
+                for (int i = 0; i < 3; i++)
+                    if (!g_ei_cli.dev[i + 1] && g_pw.ei_device_has_capability(d, DEVS[i])) dracua_ei_set_slot_locked(i + 1, d);
+            }
+        } else if (t == DRACUA_EI_EVENT_DEVICE_REMOVED) {
+            dracua_ei_device_t *d = g_pw.ei_event_get_device(ev);
+            for (int i = 0; d && i < 4; i++) if (g_ei_cli.dev[i] == d) { dracua_ei_set_slot_locked(i, NULL); if (i == EI_PTR) g_ei_cli.ptr_is_abs = 0; }
+        } else if (t == DRACUA_EI_EVENT_DEVICE_PAUSED) memset(g_ei_cli.emul, 0, sizeof(g_ei_cli.emul));
+        (void)g_pw.ei_event_unref(ev);
+        if (t == DRACUA_EI_EVENT_DISCONNECT ||
+            (t == DRACUA_EI_EVENT_DEVICE_PAUSED && surfaced != DRACUA_EI_EVENT_DISCONNECT) ||
+            (t == DRACUA_EI_EVENT_DEVICE_RESUMED && surfaced == DRACUA_EI_EVENT_NONE)) surfaced = t;
+    }
+    return surfaced;
+}
+
+static int32_t dracua_ei_live_attach_fd(int fd) {
+    dracua_ei_live_close();
+    if (!g_pw.loaded_ei_client || fd < 0) { if (fd >= 0) close(fd); return DRACUA_LINUX_ERR_UNSUPPORTED; }
+    pthread_mutex_lock(&g_ei_mu);
+    dracua_ei_t *ei = g_pw.ei_new_sender(NULL);
+    if (!ei) { pthread_mutex_unlock(&g_ei_mu); close(fd); return DRACUA_LINUX_ERR_INTERNAL; }
+    g_pw.ei_configure_name(ei, "dracua");
+    if (g_pw.ei_setup_backend_fd(ei, fd) != 0) {
+        (void)g_pw.ei_unref(ei); pthread_mutex_unlock(&g_ei_mu); close(fd); return DRACUA_LINUX_ERR_PERMISSION_MISSING;
+    }
+    g_ei_cli.ei = ei;
+    int64_t start_ms = dracua_mono_ms(), deadline_ms = (start_ms >= 0) ? (start_ms + 500) : 0;
+    for (int iter = 0; iter < 32; iter++) {
+        int ei_fd = g_pw.ei_get_fd(ei);
+        if (ei_fd >= 0) {
+            struct pollfd pfd = {ei_fd, POLLIN, 0};
+            int tmo = (g_ei_cli.seat_bound && (g_ei_cli.dev[EI_PTR] || g_ei_cli.dev[EI_KBD])) ? 0 : 25;
+            if (poll(&pfd, 1, tmo) <= 0) {
+                if (g_ei_cli.seat_bound || (deadline_ms > 0 && dracua_mono_ms() >= deadline_ms)) break;
+                continue;
+            }
+        }
+        g_pw.ei_dispatch(ei);
+        int saw = 0;
+        if (dracua_ei_drain_locked(&saw) == DRACUA_EI_EVENT_DISCONNECT) {
+            dracua_ei_clear_locked(); pthread_mutex_unlock(&g_ei_mu); return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED;
+        }
+        if ((!saw && ei_fd < 0) || (deadline_ms > 0 && dracua_mono_ms() >= deadline_ms)) break;
+    }
+    pthread_mutex_unlock(&g_ei_mu);
+    return DRACUA_LINUX_OK;
+}
+
+static int32_t dracua_ei_live_poll_event(void) {
+    pthread_mutex_lock(&g_ei_mu);
+    if (!g_pw.loaded_ei_client || !g_ei_cli.ei) { pthread_mutex_unlock(&g_ei_mu); return DRACUA_EI_EVENT_NONE; }
+    int ei_fd = g_pw.ei_get_fd(g_ei_cli.ei); struct pollfd pfd = {ei_fd, POLLIN, 0};
+    if (ei_fd < 0 || (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)))) g_pw.ei_dispatch(g_ei_cli.ei);
+    int32_t ev = dracua_ei_drain_locked(NULL);
+    pthread_mutex_unlock(&g_ei_mu);
+    return ev;
+}
+
+static void dracua_ei_emul_locked(int slot) {
+    dracua_ei_device_t *d = g_ei_cli.dev[slot];
+    if (!d || g_ei_cli.emul[slot]) return;
+    int already = 0;
+    for (int i = 0; i < 4; i++) if (g_ei_cli.dev[i] == d && g_ei_cli.emul[i]) already = 1;
+    if (!already) g_pw.ei_device_start_emulating(d, ++g_ei_cli.seq);
+    g_ei_cli.emul[slot] = 1;
+}
+static void dracua_ei_frame_locked(int s) { g_pw.ei_device_frame(g_ei_cli.dev[s], g_pw.ei_now(g_ei_cli.ei)); }
+static void dracua_ei_move_locked(double x, double y) { dracua_ei_emul_locked(EI_PTR); g_pw.ei_device_pointer_motion_absolute(g_ei_cli.dev[EI_PTR], x, y); dracua_ei_frame_locked(EI_PTR); }
+static void dracua_ei_btn_locked(uint32_t b, bool p) { dracua_ei_emul_locked(EI_BTN); g_pw.ei_device_button_button(g_ei_cli.dev[EI_BTN], b, p); dracua_ei_frame_locked(EI_BTN); }
+
+static int dracua_ascii_to_evdev(unsigned char ch, uint32_t *out_code, int *out_shift) {
+    static const char *UN = "1234567890-=\tqwertyuiop[]\nasdfghjkl;'`\\zxcvbnm,./ ";
+    static const char *SH = "!@#$%^&*()_+\tQWERTYUIOP{}\nASDFGHJKL:\"~|ZXCVBNM<>? ";
+    static const uint32_t CODE[50] = {2,3,4,5,6,7,8,9,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,28,30,31,32,33,34,35,36,37,38,39,40,41,43,44,45,46,47,48,49,50,51,52,53,57};
+    for (size_t i = 0u; i < 50u; i++) {
+        if ((unsigned char)UN[i] == ch) { *out_code = CODE[i]; *out_shift = 0; return 1; }
+        if ((unsigned char)SH[i] == ch && ch != '\t' && ch != '\n' && ch != ' ') { *out_code = CODE[i]; *out_shift = 1; return 1; }
+    }
+    return 0;
+}
+
+static void dracua_ei_mods_locked(uint32_t mods, bool press) {
+    if (!mods || !g_ei_cli.dev[EI_KBD]) return;
+    dracua_ei_emul_locked(EI_KBD);
+    static const uint32_t B[4] = {DRACUA_LINUX_MODIFIER_CONTROL, DRACUA_LINUX_MODIFIER_SHIFT, DRACUA_LINUX_MODIFIER_ALT, DRACUA_LINUX_MODIFIER_SUPER}, C[4] = {29u, 42u, 56u, 125u};
+    for (int i = 0; i < 4; i++) { int k = press ? i : (3 - i); if (mods & B[k]) g_pw.ei_device_keyboard_key(g_ei_cli.dev[EI_KBD], C[k], press); }
+    dracua_ei_frame_locked(EI_KBD);
+}
+
+static int32_t dracua_ei_live_send_event(const dracua_linux_event_t *ev, const uint8_t *txt, size_t len) {
+    pthread_mutex_lock(&g_ei_mu);
+    if (!g_pw.loaded_ei_client || !g_ei_cli.ei) { pthread_mutex_unlock(&g_ei_mu); return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED; }
+    if (ev->modifiers && !g_ei_cli.dev[EI_KBD]) { pthread_mutex_unlock(&g_ei_mu); return DRACUA_LINUX_ERR_PERMISSION_MISSING; }
+    int32_t rc = DRACUA_LINUX_OK;
+    if (ev->kind == DRACUA_LINUX_EVENT_MOUSE_MOVE) {
+        if (!g_ei_cli.dev[EI_PTR] || !g_ei_cli.ptr_is_abs) rc = DRACUA_LINUX_ERR_PERMISSION_MISSING;
+        else dracua_ei_move_locked(ev->local_x, ev->local_y);
+    } else if (ev->kind == DRACUA_LINUX_EVENT_MOUSE_CLICK || ev->kind == DRACUA_LINUX_EVENT_MOUSE_DRAG) {
+        uint32_t btn = (ev->button == 0u) ? 0x110u : (ev->button == 1u ? 0x111u : 0x112u); double tx = 0.0, ty = 0.0;
+        if (ev->button > 2u || (ev->kind == DRACUA_LINUX_EVENT_MOUSE_DRAG && dracua_linux_parse_drag_target(txt, len, &tx, &ty) != DRACUA_LINUX_OK)) rc = DRACUA_LINUX_ERR_INVALID_ARG;
+        else if (!g_ei_cli.dev[EI_PTR] || !g_ei_cli.ptr_is_abs || !g_ei_cli.dev[EI_BTN]) rc = DRACUA_LINUX_ERR_PERMISSION_MISSING;
+        else {
+            dracua_ei_mods_locked(ev->modifiers, true); dracua_ei_move_locked(ev->local_x, ev->local_y);
+            if (ev->kind == DRACUA_LINUX_EVENT_MOUSE_DRAG) { dracua_ei_btn_locked(btn, true); dracua_ei_move_locked(tx, ty); dracua_ei_btn_locked(btn, false); }
+            else for (uint32_t i = 0u, n = ev->click_count ? ev->click_count : 1u; i < n; i++) { dracua_ei_btn_locked(btn, true); dracua_ei_btn_locked(btn, false); }
+            dracua_ei_mods_locked(ev->modifiers, false);
+        }
+    } else if (ev->kind == DRACUA_LINUX_EVENT_MOUSE_SCROLL) {
+        if (!g_ei_cli.dev[EI_SCR]) rc = DRACUA_LINUX_ERR_PERMISSION_MISSING;
+        else {
+            if (g_ei_cli.dev[EI_PTR] && g_ei_cli.ptr_is_abs) dracua_ei_move_locked(ev->local_x, ev->local_y);
+            int32_t s = (int32_t)(ev->click_count ? ev->click_count : 1u) * 120;
+            dracua_ei_emul_locked(EI_SCR);
+            g_pw.ei_device_scroll_discrete(g_ei_cli.dev[EI_SCR], ev->button == 2u ? -s : (ev->button == 3u ? s : 0), ev->button == 0u ? -s : (ev->button == 1u ? s : 0));
+            dracua_ei_frame_locked(EI_SCR);
+        }
+    } else if (ev->kind == DRACUA_LINUX_EVENT_KEY_CODE || ev->kind == DRACUA_LINUX_EVENT_KEY_NAME) {
+        uint32_t code = ev->button; int sh = 0;
+        if (!g_ei_cli.dev[EI_KBD]) rc = DRACUA_LINUX_ERR_PERMISSION_MISSING;
+        else if (ev->kind == DRACUA_LINUX_EVENT_KEY_NAME && (!txt || len != 1u || !dracua_ascii_to_evdev(txt[0], &code, &sh))) rc = DRACUA_LINUX_ERR_UNSUPPORTED;
+        else {
+            uint32_t mods = ev->modifiers | (sh ? DRACUA_LINUX_MODIFIER_SHIFT : 0u);
+            dracua_ei_emul_locked(EI_KBD); dracua_ei_mods_locked(mods, true);
+            for (uint32_t i = 0u, n = ev->click_count ? ev->click_count : 1u; i < n; i++) {
+                g_pw.ei_device_keyboard_key(g_ei_cli.dev[EI_KBD], code, true); dracua_ei_frame_locked(EI_KBD);
+                g_pw.ei_device_keyboard_key(g_ei_cli.dev[EI_KBD], code, false); dracua_ei_frame_locked(EI_KBD);
+            }
+            dracua_ei_mods_locked(mods, false);
+        }
+    } else if (ev->kind == DRACUA_LINUX_EVENT_TEXT_UNICODE) {
+        if (!g_ei_cli.dev[EI_KBD]) rc = DRACUA_LINUX_ERR_PERMISSION_MISSING;
+        else {
+            for (size_t i = 0u; i < len; i++) { uint32_t c = 0u; int sh = 0; if (!txt || !dracua_ascii_to_evdev(txt[i], &c, &sh)) { rc = DRACUA_LINUX_ERR_UNSUPPORTED; break; } }
+            if (rc == DRACUA_LINUX_OK) {
+                dracua_ei_emul_locked(EI_KBD);
+                for (size_t i = 0u; i < len; i++) {
+                    uint32_t c = 0u; int sh = 0; (void)dracua_ascii_to_evdev(txt[i], &c, &sh);
+                    if (sh) g_pw.ei_device_keyboard_key(g_ei_cli.dev[EI_KBD], 42u, true);
+                    g_pw.ei_device_keyboard_key(g_ei_cli.dev[EI_KBD], c, true); dracua_ei_frame_locked(EI_KBD);
+                    g_pw.ei_device_keyboard_key(g_ei_cli.dev[EI_KBD], c, false);
+                    if (sh) g_pw.ei_device_keyboard_key(g_ei_cli.dev[EI_KBD], 42u, false);
+                    dracua_ei_frame_locked(EI_KBD);
+                }
+            }
+        }
+    } else rc = DRACUA_LINUX_ERR_UNSUPPORTED;
+    pthread_mutex_unlock(&g_ei_mu);
+    return rc;
 }
 
 static int dracua_portal_connect_eis(DBusConnection *conn, const char *session_handle) {
-    if (!g_pw.loaded_ei || session_handle == NULL || session_handle[0] == '\0') {
-        return 0;
-    }
-    DBusMessage *msg = g_dbus.message_new_method_call(
-        DRACUA_PORTAL_BUS, DRACUA_PORTAL_PATH, DRACUA_PORTAL_IFACE_RD, "ConnectToEIS");
-    if (msg == NULL) {
-        return 0;
-    }
-    g_dbus.message_set_auto_start(msg, 0);
-    if (g_dbus.message_iter_init_append != NULL && g_dbus.message_iter_open_container != NULL &&
-        g_dbus.message_iter_close_container != NULL && g_dbus.message_iter_append_basic != NULL) {
-        DBusMessageIter iter, dict;
-        g_dbus.message_iter_init_append(msg, &iter);
-        (void)g_dbus.message_iter_append_basic(&iter, DRACUA_DBUS_TYPE_OBJECT_PATH,
-                                               &session_handle);
-        if (g_dbus.message_iter_open_container(&iter, DRACUA_DBUS_TYPE_ARRAY, "{sv}", &dict)) {
-            (void)g_dbus.message_iter_close_container(&iter, &dict);
-        }
-    }
-    DBusError err;
-    g_dbus.error_init(&err);
-    DBusMessage *reply = g_dbus.connection_send_with_reply_and_block(conn, msg, 1500, &err);
-    g_dbus.message_unref(msg);
-    if (reply == NULL || g_dbus.error_is_set(&err)) {
-        g_dbus.error_free(&err);
-        if (reply != NULL) {
-            g_dbus.message_unref(reply);
-        }
-        return 0;
-    }
-    int fd = -1;
-    DBusMessageIter it;
-    if (g_dbus.message_iter_init(reply, &it) &&
-        g_dbus.message_iter_get_arg_type(&it) == DRACUA_DBUS_TYPE_UNIX_FD) {
-        g_dbus.message_iter_get_basic(&it, &fd);
-    }
-    g_dbus.message_unref(reply);
-    if (fd >= 0 && g_pw.ei_attach_fd != NULL) {
-        int32_t arc = g_pw.ei_attach_fd(fd);
-        if (arc == DRACUA_LINUX_OK) {
-            pthread_mutex_lock(&g_state_mu);
-            g_eis_active = 1;
-            g_eis_paused = 0;
-            pthread_mutex_unlock(&g_state_mu);
-            return 1;
-        }
-    }
-    if (fd >= 0) {
-        close(fd);
-    }
-    return 0;
+    if (!g_pw.loaded_ei || !session_handle || !session_handle[0]) return 0;
+    int fd = dracua_portal_call_fd(conn, DRACUA_PORTAL_IFACE_RD, "ConnectToEIS", session_handle);
+    if (fd < 0) return 0;
+    int32_t arc = g_pw.ei_attach_fd ? g_pw.ei_attach_fd(fd) : (g_pw.loaded_ei_client ? dracua_ei_live_attach_fd(fd) : (close(fd), DRACUA_LINUX_ERR_UNSUPPORTED));
+    if (arc != DRACUA_LINUX_OK) return 0;
+    pthread_mutex_lock(&g_state_mu); g_eis_active = 1; g_eis_paused = 0; pthread_mutex_unlock(&g_state_mu);
+    return 1;
 }
 
 /* ---------------------------------------------------------------- ABI entrypoint & EIS */
@@ -583,7 +799,10 @@ static void dracua_portal_record_denial(dracua_linux_portal_state_t *out_state) 
     void (*ei_close_fn)(void) = NULL;
     pthread_mutex_lock(&g_state_mu);
     DBusConnection *old_conn = g_portal_conn;
+    int old_pw_fd = g_portal_pw_fd;
     g_portal_conn = NULL;
+    g_portal_pw_fd = -1;
+    g_portal_pw_node_id = 0u;
     if (g_eis_active != 0 || g_portal_lc.state.eis_connected != 0) {
         ei_close_fn = g_pw.ei_close;
     }
@@ -601,6 +820,8 @@ static void dracua_portal_record_denial(dracua_linux_portal_state_t *out_state) 
         *out_state = g_portal_lc.state;
     }
     pthread_mutex_unlock(&g_state_mu);
+    dracua_ei_live_close();
+    if (old_pw_fd >= 0) close(old_pw_fd);
     dracua_dbus_release_conn(old_conn);
     if (ei_close_fn != NULL) {
         ei_close_fn();
@@ -699,10 +920,11 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32
     char session_handle[256];
     session_handle[0] = '\0';
     uint32_t resp = 2u;
+    uint32_t pw_node_id = 0u;
 
     int step_rc = dracua_portal_send_step(conn, primary_iface, "CreateSession", NULL, "dracua_create",
                                           NULL, 0u, 0u, deadline_ms, &resp, session_handle,
-                                          sizeof(session_handle), NULL, 0u, NULL);
+                                          sizeof(session_handle), NULL, 0u, NULL, NULL);
     if (step_rc != 1 || resp != 0u || session_handle[0] == '\0') {
         dracua_secure_zero(saved_token, sizeof(saved_token));
         dracua_secure_zero(new_token, sizeof(new_token));
@@ -721,7 +943,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32
         step_rc = dracua_portal_send_step(conn, DRACUA_PORTAL_IFACE_RD, "SelectDevices",
                                           session_handle, "dracua_devices",
                                           saved_len ? saved_token : NULL, saved_len, persist_mode,
-                                          deadline_ms, &resp, NULL, 0u, NULL, 0u, NULL);
+                                          deadline_ms, &resp, NULL, 0u, NULL, 0u, NULL, NULL);
         if (step_rc != 1 || resp != 0u) {
             dracua_secure_zero(saved_token, sizeof(saved_token));
             dracua_secure_zero(new_token, sizeof(new_token));
@@ -743,7 +965,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32
                                           (!want_rd && saved_len) ? saved_token : NULL,
                                           (!want_rd) ? saved_len : 0u,
                                           (!want_rd) ? persist_mode : 0u, deadline_ms, &resp, NULL,
-                                          0u, NULL, 0u, NULL);
+                                          0u, NULL, 0u, NULL, NULL);
         if (step_rc != 1 || resp != 0u) {
             dracua_secure_zero(saved_token, sizeof(saved_token));
             dracua_secure_zero(new_token, sizeof(new_token));
@@ -761,7 +983,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32
 
     step_rc = dracua_portal_send_step(conn, primary_iface, "Start", session_handle, "dracua_start",
                                       NULL, 0u, 0u, deadline_ms, &resp, NULL, 0u, new_token,
-                                      sizeof(new_token), &new_token_len);
+                                      sizeof(new_token), &new_token_len, &pw_node_id);
     dracua_secure_zero(saved_token, sizeof(saved_token));
     if (step_rc != 1 || resp != 0u) {
         dracua_secure_zero(new_token, sizeof(new_token));
@@ -785,6 +1007,11 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32
     if (want_rd) {
         eis_ok = dracua_portal_connect_eis(conn, session_handle);
     }
+    int pw_fd = -1;
+    if (want_sc && pw_node_id != 0u) {
+        pw_fd = dracua_portal_call_fd(conn, DRACUA_PORTAL_IFACE_SC, "OpenPipeWireRemote",
+                                      session_handle);
+    }
 
     dracua_linux_restore_meta_t rmeta;
     memset(&rmeta, 0, sizeof(rmeta));
@@ -797,29 +1024,32 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32
     dracua_secure_zero(new_token, sizeof(new_token));
 
     DBusConnection *old_conn = NULL;
+    int old_pw_fd = -1;
     pthread_mutex_lock(&g_state_mu);
     int32_t arc = dracua_linux_portal_lifecycle_activate(&g_portal_lc, want_rd, want_sc, eis_ok,
                                                          rmeta.valid ? &rmeta : NULL,
                                                          out_session_handle);
     if (arc == DRACUA_LINUX_OK) {
         old_conn = g_portal_conn;
+        old_pw_fd = g_portal_pw_fd;
         g_portal_conn = conn;
+        g_portal_pw_fd = pw_fd;
+        g_portal_pw_node_id = (pw_fd >= 0) ? pw_node_id : 0u;
         *out_state = g_portal_lc.state;
     }
     pthread_mutex_unlock(&g_state_mu);
     if (arc == DRACUA_LINUX_OK) {
+        if (old_pw_fd >= 0) close(old_pw_fd);
         dracua_dbus_release_conn(old_conn);
     } else {
+        if (pw_fd >= 0) close(pw_fd);
         dracua_dbus_release_conn(conn);
     }
     return arc;
 }
 
 static int32_t dracua_portal_poll_eis_once(void) {
-    if (g_pw.ei_poll_event == NULL) {
-        return DRACUA_EI_EVENT_NONE;
-    }
-    int32_t ev = g_pw.ei_poll_event();
+    int32_t ev = (g_pw.ei_poll_event != NULL) ? g_pw.ei_poll_event() : dracua_ei_live_poll_event();
     if (ev == DRACUA_EI_EVENT_DEVICE_PAUSED) {
         pthread_mutex_lock(&g_state_mu);
         g_eis_paused = 1;
@@ -836,7 +1066,10 @@ static int32_t dracua_portal_poll_eis_once(void) {
     if (ev == DRACUA_EI_EVENT_DISCONNECT) {
         pthread_mutex_lock(&g_state_mu);
         DBusConnection *old_conn = g_portal_conn;
+        int old_pw_fd = g_portal_pw_fd;
         g_portal_conn = NULL;
+        g_portal_pw_fd = -1;
+        g_portal_pw_node_id = 0u;
         g_eis_active = 0;
         g_eis_paused = 0;
         if (g_portal_lc.active_handle != 0u) {
@@ -847,6 +1080,8 @@ static int32_t dracua_portal_poll_eis_once(void) {
             g_portal_lc.state.portal_grant_state = DRACUA_LINUX_PORTAL_REQUIRED;
         }
         pthread_mutex_unlock(&g_state_mu);
+        dracua_ei_live_close();
+        if (old_pw_fd >= 0) close(old_pw_fd);
         dracua_dbus_release_conn(old_conn);
         if (g_pw.ei_close != NULL) {
             g_pw.ei_close();
@@ -895,10 +1130,13 @@ DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_portal_dispatch_eis(const dracua_li
     if (!active) {
         return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED;
     }
-    if (g_pw.ei_send_event == NULL) {
-        return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED;
+    if (g_pw.ei_send_event != NULL) {
+        return g_pw.ei_send_event(event, text_utf8, text_len);
     }
-    return g_pw.ei_send_event(event, text_utf8, text_len);
+    if (g_pw.loaded_ei_client) {
+        return dracua_ei_live_send_event(event, text_utf8, text_len);
+    }
+    return DRACUA_LINUX_ERR_UNSUPPORTED;
 }
 
 #else

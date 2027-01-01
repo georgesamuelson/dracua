@@ -1,0 +1,17 @@
+# Red-first failing evidence: Wayland PipeWire MemFd capture and libei EIS input (2027-01-01)
+# Captured before any production edits atop commit fb90354.
+
+## Command: `./scripts/gate/ffi-linux.sh` (ASan + UBSan)
+
+```
+FAIL ffi/linux/posix_mock_test.c:5325 test_wayland_pipewire_and_libei_dlopen: pstate.eis_connected == 1
+FAIL ffi/linux/posix_mock_test.c:5330 test_wayland_pipewire_and_libei_dlopen: dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:5339 test_wayland_pipewire_and_libei_dlopen: dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_OK
+5270 posix mock checks, 3 failed
+posix mock tests failed
+```
+
+## Root cause
+
+1. `dracua_linux_capture.c` had no runtime-`dlopen`ed `libpipewire-0.3.so.0` stream client, SPA POD negotiation, or `ScreenCast.OpenPipeWireRemote` handling; without the mock-only `grab_memfd_frame` hook, Wayland capture always returned `DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE` (-8).
+2. `dracua_linux_portal.c` had no runtime-`dlopen`ed `libei.so.1` sender client; without the mock-only `ei_attach_fd` and `ei_send_event` hooks, `ConnectToEIS` immediately closed the file descriptor, left `eis_connected == 0`, and refused foreground input.

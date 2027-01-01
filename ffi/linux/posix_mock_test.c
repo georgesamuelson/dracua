@@ -137,10 +137,17 @@ typedef struct mock_posix_state {
     int portal_last_resp_status;
     char portal_last_req_path[128];
     const char *portal_reply_token;
-    int ei_attach_calls;
-    int ei_send_calls;
-    int ei_close_calls;
+    int ei_attach_calls, ei_send_calls, ei_close_calls;
     int32_t ei_next_event;
+    uint32_t portal_pw_node_id;
+    int portal_fail_eis_fd, portal_open_pw_remote_calls;
+    int pw_dl_mode, pw_dl_live_allocs, pw_dl_memfd_only_negotiated, pw_dl_enum_no_modifier;
+    int ei_dl_enabled, ei_dl_seat_caps, ei_dl_dev_caps, ei_dl_bound_caps, ei_dl_live_refs;
+    int ei_dl_motion_calls, ei_dl_btn_calls, ei_dl_scroll_calls, ei_dl_key_calls, ei_dl_frame_calls;
+    int ei_dl_start_emul, ei_dl_stop_emul, ei_dl_ev_head, ei_dl_ev_tail, ei_dl_ev_q[16];
+    double ei_dl_last_x, ei_dl_last_y;
+    uint32_t ei_dl_last_btn, ei_dl_last_key;
+    int32_t ei_dl_last_dx, ei_dl_last_dy;
 
     /* AT-SPI2 mock configuration. */
     int atspi_mode; /* 0=off, 1=cache a(so), 2=BFS fallback, 3=cache ii */
@@ -1811,23 +1818,28 @@ static DBusMessage *mock_dbus_connection_send_with_reply_and_block(DBusConnectio
                               g_mock.portal_last_req_path, 0u, 0, 0u);
             return r;
         }
-        if (strcmp(msg->method, "ConnectToEIS") == 0) {
-            if (msg->has_append_root && msg->append_root >= 0 &&
-                msg->append_root < msg->node_count) {
-                int arg0 = msg->nodes[msg->append_root].first_child;
-                int arg1 = (arg0 >= 0) ? msg->nodes[arg0].next_sibling : -1;
-                if (arg0 >= 0 && msg->nodes[arg0].type == DRACUA_DBUS_TYPE_OBJECT_PATH &&
-                    msg->nodes[arg0].sval[0] != '\0' &&
-                    arg1 >= 0 && msg->nodes[arg1].type == DRACUA_DBUS_TYPE_ARRAY) {
-                    g_mock.portal_eis_has_session_and_opts = 1;
+        if (strcmp(msg->method, "ConnectToEIS") == 0 ||
+            strcmp(msg->method, "OpenPipeWireRemote") == 0) {
+            if (strcmp(msg->method, "ConnectToEIS") == 0) {
+                if (msg->has_append_root && msg->append_root >= 0 &&
+                    msg->append_root < msg->node_count) {
+                    int arg0 = msg->nodes[msg->append_root].first_child;
+                    int arg1 = (arg0 >= 0) ? msg->nodes[arg0].next_sibling : -1;
+                    if (arg0 >= 0 && msg->nodes[arg0].type == DRACUA_DBUS_TYPE_OBJECT_PATH &&
+                        msg->nodes[arg0].sval[0] != '\0' && arg1 >= 0 &&
+                        msg->nodes[arg1].type == DRACUA_DBUS_TYPE_ARRAY) {
+                        g_mock.portal_eis_has_session_and_opts = 1;
+                    }
                 }
+                if (g_mock.portal_fail_eis_fd) {
+                    if (err != NULL) { err->name = "org.freedesktop.DBus.Error.AccessDenied"; err->message = "no eis"; }
+                    return NULL;
+                }
+            } else {
+                g_mock.portal_open_pw_remote_calls++;
             }
-            int pfd[2];
-            int fd = -1;
-            if (pipe(pfd) == 0) {
-                close(pfd[1]);
-                fd = pfd[0];
-            }
+            int pfd[2], fd = -1;
+            if (pipe(pfd) == 0) { close(pfd[1]); fd = pfd[0]; }
             DBusMessage *r = mock_new_tree_reply();
             mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UNIX_FD, NULL, 0u, fd, 0u);
             return r;
@@ -2850,11 +2862,21 @@ static DBusMessage *mock_dbus_connection_pop_message(DBusConnection *conn) {
         int var = mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
         mock_msg_add_node(sig, var, DRACUA_DBUS_TYPE_STRING,
                           "/org/freedesktop/portal/desktop/session/1/dracua", 0u, 0, 0u);
-    } else if (status == 0u && step == 3 && g_mock.portal_reply_token != NULL) {
-        int ent = mock_msg_add_node(sig, arr, DRACUA_DBUS_TYPE_DICT_ENTRY, NULL, 0u, 0, 0u);
-        mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_STRING, "restore_token", 0u, 0, 0u);
-        int var = mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
-        mock_msg_add_node(sig, var, DRACUA_DBUS_TYPE_STRING, g_mock.portal_reply_token, 0u, 0, 0u);
+    } else if (status == 0u && step == 3) {
+        if (g_mock.portal_reply_token != NULL) {
+            int ent = mock_msg_add_node(sig, arr, DRACUA_DBUS_TYPE_DICT_ENTRY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_STRING, "restore_token", 0u, 0, 0u);
+            int var = mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(sig, var, DRACUA_DBUS_TYPE_STRING, g_mock.portal_reply_token, 0u, 0, 0u);
+        }
+        if (g_mock.portal_pw_node_id != 0u) {
+            int ent = mock_msg_add_node(sig, arr, DRACUA_DBUS_TYPE_DICT_ENTRY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_STRING, "streams", 0u, 0, 0u);
+            int var = mock_msg_add_node(sig, ent, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+            int sa = mock_msg_add_node(sig, var, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            int st = mock_msg_add_node(sig, sa, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(sig, st, DRACUA_DBUS_TYPE_UINT32, NULL, g_mock.portal_pw_node_id, 0, 0u);
+        }
     }
     return sig;
 }
@@ -2951,6 +2973,113 @@ static int32_t mock_ei_send_event(const dracua_linux_event_t *event, const uint8
 static void mock_ei_close(void) {
     g_mock.ei_close_calls++;
 }
+
+/* ---------------------------------------------------------------- mock libpipewire & libei */
+struct pw_thread_loop { int s; }; struct pw_context { int d; }; struct pw_core { int fd; }; struct pw_properties { int d; };
+struct pw_stream {
+    const dracua_pw_stream_events_t *evs; void *ud; int memfd;
+    dracua_spa_chunk_t chunk; dracua_spa_data_t data; dracua_spa_buffer_t sbuf; dracua_pw_buffer_t pbuf;
+};
+static pw_thread_loop_t *mpw_loop_new(const char *n, const void *p) { (void)n; (void)p; g_mock.pw_dl_live_allocs++; return (pw_thread_loop_t *)calloc(1u, sizeof(pw_thread_loop_t)); }
+static void mpw_loop_destroy(pw_thread_loop_t *l) { if (l) { g_mock.pw_dl_live_allocs--; free(l); } }
+static pw_loop_t *mpw_loop_get(pw_thread_loop_t *l) { return (pw_loop_t *)l; }
+static int mpw_loop_start(pw_thread_loop_t *l) { if (l) l->s = 1; return 0; }
+static void mpw_loop_noop(pw_thread_loop_t *l) { (void)l; }
+static void mpw_loop_signal(pw_thread_loop_t *l, bool w) { (void)l; (void)w; }
+static int mpw_loop_get_time(pw_thread_loop_t *l, struct timespec *t, int64_t ns) { (void)l; (void)ns; if (t) { t->tv_sec = 0; t->tv_nsec = 0; } return 0; }
+static int mpw_loop_timed_wait(pw_thread_loop_t *l, const struct timespec *t) { (void)l; (void)t; return -ETIMEDOUT; }
+static pw_context_t *mpw_ctx_new(pw_loop_t *l, pw_properties_t *p, size_t u) { (void)l; (void)p; (void)u; g_mock.pw_dl_live_allocs++; return (pw_context_t *)calloc(1u, sizeof(pw_context_t)); }
+static void mpw_ctx_destroy(pw_context_t *c) { if (c) { g_mock.pw_dl_live_allocs--; free(c); } }
+static pw_core_t *mpw_ctx_connect_fd(pw_context_t *c, int fd, pw_properties_t *p, size_t u) { (void)c; (void)p; (void)u; pw_core_t *co = (pw_core_t *)calloc(1u, sizeof(pw_core_t)); if (co) { co->fd = fd; g_mock.pw_dl_live_allocs++; } return co; }
+static int mpw_core_disconnect(pw_core_t *co) { if (co) { if (co->fd >= 0) close(co->fd); g_mock.pw_dl_live_allocs--; free(co); } return 0; }
+static pw_properties_t *mpw_props_new(const char *k, ...) { (void)k; return NULL; }
+static pw_stream_t *mpw_stream_new(pw_core_t *co, const char *n, pw_properties_t *p) { (void)co; (void)n; (void)p; pw_stream_t *s = (pw_stream_t *)calloc(1u, sizeof(pw_stream_t)); if (s) { s->memfd = -1; g_mock.pw_dl_live_allocs++; } return s; }
+static void mpw_stream_destroy(pw_stream_t *s) { if (s) { if (s->memfd >= 0) close(s->memfd); g_mock.pw_dl_live_allocs--; free(s); } }
+static void mpw_stream_add_listener(pw_stream_t *s, dracua_spa_hook_t *h, const dracua_pw_stream_events_t *e, void *u) { (void)h; if (s) { s->evs = e; s->ud = u; } }
+static int mpw_stream_disconnect(pw_stream_t *s) { (void)s; return 0; }
+static dracua_pw_buffer_t *mpw_stream_dequeue(pw_stream_t *s) { return s ? &s->pbuf : NULL; }
+static int mpw_stream_queue(pw_stream_t *s, dracua_pw_buffer_t *b) { (void)s; (void)b; return 0; }
+static int mpw_stream_update_params(pw_stream_t *s, const dracua_spa_pod_t **params, uint32_t n) {
+    (void)s;
+    if (n == 1u && params && params[0] && params[0]->type == DRACUA_SPA_TYPE_Object) {
+        const uint8_t *b = (const uint8_t *)params[0] + sizeof(dracua_spa_pod_t);
+        dracua_spa_pod_object_body_t body; memcpy(&body, b, sizeof(body));
+        if (body.id == DRACUA_SPA_PARAM_Buffers && params[0]->size >= sizeof(body) + sizeof(dracua_spa_pod_prop_t) + 4u) {
+            uint32_t m = 0u; memcpy(&m, b + sizeof(body) + sizeof(dracua_spa_pod_prop_t), 4u);
+            if (m == (1u << DRACUA_PW_DATA_MEMFD)) g_mock.pw_dl_memfd_only_negotiated = 1;
+        }
+    }
+    return 0;
+}
+static int mpw_stream_connect(pw_stream_t *s, int dir, uint32_t target, uint32_t flags, const dracua_spa_pod_t **params, uint32_t n) {
+    (void)dir; (void)target; (void)flags; if (!s || !s->evs) return -1;
+    if (n == 1u && params && params[0] && params[0]->type == DRACUA_SPA_TYPE_Object) {
+        int saw_mod = 0; const uint8_t *b = (const uint8_t *)params[0] + sizeof(dracua_spa_pod_t);
+        for (size_t off = sizeof(dracua_spa_pod_object_body_t); off + sizeof(dracua_spa_pod_prop_t) <= (size_t)params[0]->size; ) {
+            dracua_spa_pod_prop_t pr; memcpy(&pr, b + off, sizeof(pr));
+            if (pr.key == 0x20002u) saw_mod = 1;
+            off += sizeof(pr) + ((pr.value.size + 7u) & ~(size_t)7u);
+        }
+        g_mock.pw_dl_enum_no_modifier = !saw_mod;
+    }
+    if (g_mock.pw_dl_mode == 6) return 0; /* timeout */
+    static const uint32_t FMTS[5] = {0, DRACUA_SPA_VIDEO_FORMAT_BGRx, DRACUA_SPA_VIDEO_FORMAT_RGBx, DRACUA_SPA_VIDEO_FORMAT_BGRA, DRACUA_SPA_VIDEO_FORMAT_RGBA};
+    uint32_t fmt = (g_mock.pw_dl_mode >= 1 && g_mock.pw_dl_mode <= 4) ? FMTS[g_mock.pw_dl_mode] : DRACUA_SPA_VIDEO_FORMAT_BGRx;
+    uint64_t fpod[16] = {0}; uint8_t *fb = (uint8_t *)fpod; size_t fo = sizeof(dracua_spa_pod_t);
+    dracua_spa_pod_object_body_t ob = {DRACUA_SPA_TYPE_OBJECT_Format, DRACUA_SPA_PARAM_Format};
+    dracua_spa_pod_prop_t p1 = {DRACUA_SPA_FORMAT_VIDEO_format, 0u, {4u, DRACUA_SPA_TYPE_Id}}, p2 = {DRACUA_SPA_FORMAT_VIDEO_size, 0u, {8u, DRACUA_SPA_TYPE_Rectangle}};
+    dracua_spa_rectangle_t r = {16u, 16u};
+    memcpy(fb + fo, &ob, sizeof(ob)); fo += sizeof(ob);
+    memcpy(fb + fo, &p1, sizeof(p1)); memcpy(fb + fo + sizeof(p1), &fmt, 4u); fo += sizeof(p1) + 8u;
+    memcpy(fb + fo, &p2, sizeof(p2)); memcpy(fb + fo + sizeof(p2), &r, 8u); fo += sizeof(p2) + 8u;
+    dracua_spa_pod_t hdr = {(uint32_t)(fo - sizeof(dracua_spa_pod_t)), DRACUA_SPA_TYPE_Object};
+    memcpy(fb, &hdr, sizeof(hdr));
+    s->evs->param_changed(s->ud, DRACUA_SPA_PARAM_Format, (const dracua_spa_pod_t *)fpod);
+    size_t sz = 16u * 64u;
+    if (g_mock.pw_dl_mode != 5) {
+        char tmpl[] = "/tmp/dracua-pw-dl-XXXXXX"; s->memfd = mkstemp(tmpl);
+        if (s->memfd >= 0) { unlink(tmpl); uint8_t pix[16u * 64u]; mock_fill_bgra(pix, 16, 16, 64); (void)write(s->memfd, pix, g_mock.pw_dl_mode == 10 ? 16u : sz); }
+    }
+    s->data = (dracua_spa_data_t){.type = g_mock.pw_dl_mode == 5 ? DRACUA_PW_DATA_DMABUF : DRACUA_PW_DATA_MEMFD, .fd = s->memfd, .maxsize = (uint32_t)sz, .chunk = &s->chunk};
+    s->sbuf = (dracua_spa_buffer_t){.n_datas = 1u, .datas = &s->data}; s->pbuf.buffer = &s->sbuf;
+    if (g_mock.pw_dl_mode == 9) { s->chunk = (dracua_spa_chunk_t){0u, 0u, 64, DRACUA_SPA_CHUNK_FLAG_EMPTY}; s->evs->process(s->ud); }
+    s->chunk = (dracua_spa_chunk_t){0u, (uint32_t)sz, g_mock.pw_dl_mode == 7 ? 8 : 64, g_mock.pw_dl_mode == 8 ? DRACUA_SPA_CHUNK_FLAG_CORRUPTED : 0};
+    s->evs->process(s->ud);
+    return 0;
+}
+
+struct ei { int fd; }; struct ei_event { int type; }; struct ei_seat { int d; }; struct ei_device { int d; };
+static struct ei_seat g_mei_seat; static struct ei_device g_mei_dev;
+static void mock_ei_push_ev(int t) { if (g_mock.ei_dl_ev_tail < 16) g_mock.ei_dl_ev_q[g_mock.ei_dl_ev_tail++] = t; }
+static dracua_ei_t *mei_new_sender(void *u) { (void)u; g_mock.ei_dl_live_refs++; dracua_ei_t *e = (dracua_ei_t *)calloc(1u, sizeof(dracua_ei_t)); if (e) e->fd = -1; return e; }
+static dracua_ei_t *mei_unref(dracua_ei_t *e) { if (e) { if (e->fd >= 0) close(e->fd); g_mock.ei_dl_live_refs--; free(e); } return NULL; }
+static void mei_cfg_name(dracua_ei_t *e, const char *n) { (void)e; (void)n; }
+static int mei_setup_fd(dracua_ei_t *e, int fd) {
+    if (!e || fd < 0) return -1;
+    e->fd = fd; g_mock.ei_dl_ev_head = g_mock.ei_dl_ev_tail = 0;
+    mock_ei_push_ev(DRACUA_EI_EVENT_SEAT_ADDED); mock_ei_push_ev(DRACUA_EI_EVENT_DEVICE_ADDED); mock_ei_push_ev(DRACUA_EI_EVENT_DEVICE_RESUMED);
+    return 0;
+}
+static int mei_get_fd(dracua_ei_t *e) { (void)e; return -1; }
+static void mei_noop(dracua_ei_t *e) { (void)e; }
+static dracua_ei_event_t *mei_get_ev(dracua_ei_t *e) { (void)e; if (g_mock.ei_dl_ev_head >= g_mock.ei_dl_ev_tail) return NULL; dracua_ei_event_t *ev = (dracua_ei_event_t *)calloc(1u, sizeof(dracua_ei_event_t)); if (ev) { ev->type = g_mock.ei_dl_ev_q[g_mock.ei_dl_ev_head++]; g_mock.ei_dl_live_refs++; } return ev; }
+static dracua_ei_event_t *mei_ev_unref(dracua_ei_event_t *ev) { if (ev) { g_mock.ei_dl_live_refs--; free(ev); } return NULL; }
+static int mei_ev_type(dracua_ei_event_t *ev) { return ev ? ev->type : 0; }
+static dracua_ei_seat_t *mei_ev_seat(dracua_ei_event_t *ev) { (void)ev; return &g_mei_seat; }
+static dracua_ei_device_t *mei_ev_dev(dracua_ei_event_t *ev) { (void)ev; return &g_mei_dev; }
+static bool mei_seat_cap(dracua_ei_seat_t *s, int c) { (void)s; return (g_mock.ei_dl_seat_caps & c) != 0; }
+static void mei_seat_bind(dracua_ei_seat_t *s, ...) { (void)s; va_list ap; va_start(ap, s); int c; while ((c = va_arg(ap, int)) != 0) g_mock.ei_dl_bound_caps |= c; va_end(ap); }
+static dracua_ei_device_t *mei_dev_ref(dracua_ei_device_t *d) { if (d) g_mock.ei_dl_live_refs++; return d; }
+static dracua_ei_device_t *mei_dev_unref(dracua_ei_device_t *d) { if (d) g_mock.ei_dl_live_refs--; return NULL; }
+static bool mei_dev_cap(dracua_ei_device_t *d, int c) { (void)d; return (g_mock.ei_dl_dev_caps & c) != 0; }
+static void mei_dev_start(dracua_ei_device_t *d, uint32_t s) { (void)d; (void)s; g_mock.ei_dl_start_emul++; }
+static void mei_dev_stop(dracua_ei_device_t *d) { (void)d; g_mock.ei_dl_stop_emul++; }
+static void mei_motion(dracua_ei_device_t *d, double x, double y) { (void)d; g_mock.ei_dl_motion_calls++; g_mock.ei_dl_last_x = x; g_mock.ei_dl_last_y = y; }
+static void mei_btn(dracua_ei_device_t *d, uint32_t b, bool p) { (void)d; (void)p; g_mock.ei_dl_btn_calls++; g_mock.ei_dl_last_btn = b; }
+static void mei_scroll(dracua_ei_device_t *d, int32_t dx, int32_t dy) { (void)d; g_mock.ei_dl_scroll_calls++; g_mock.ei_dl_last_dx = dx; g_mock.ei_dl_last_dy = dy; }
+static void mei_key(dracua_ei_device_t *d, uint32_t k, bool p) { (void)d; (void)p; g_mock.ei_dl_key_calls++; g_mock.ei_dl_last_key = k; }
+static void mei_frame(dracua_ei_device_t *d, uint64_t t) { (void)d; (void)t; g_mock.ei_dl_frame_calls++; }
+static uint64_t mei_now(dracua_ei_t *e) { (void)e; return 1000u; }
 
 /* ---------------------------------------------------------------- mock dlopen / dlsym / getenv */
 
@@ -3102,6 +3231,37 @@ static void *dracua_mock_dlsym(void *handle, const char *symbol) {
     } else if (handle == &g_handle_pw_tag) {
         if (strcmp(symbol, "pw_init") == 0) return (void *)mock_pw_init;
         if (strcmp(symbol, "pw_get_library_version") == 0) return (void *)mock_pw_version;
+        if (g_mock.pw_dl_mode == 0) return NULL;
+        static const struct { const char *n; void *fn; } PW[] = {
+            {"pw_thread_loop_new", (void *)mpw_loop_new}, {"pw_thread_loop_destroy", (void *)mpw_loop_destroy},
+            {"pw_thread_loop_get_loop", (void *)mpw_loop_get}, {"pw_thread_loop_start", (void *)mpw_loop_start},
+            {"pw_thread_loop_stop", (void *)mpw_loop_noop}, {"pw_thread_loop_lock", (void *)mpw_loop_noop},
+            {"pw_thread_loop_unlock", (void *)mpw_loop_noop}, {"pw_thread_loop_signal", (void *)mpw_loop_signal},
+            {"pw_thread_loop_get_time", (void *)mpw_loop_get_time},
+            {"pw_thread_loop_timed_wait_full", (void *)mpw_loop_timed_wait},
+            {"pw_context_new", (void *)mpw_ctx_new}, {"pw_context_destroy", (void *)mpw_ctx_destroy},
+            {"pw_context_connect_fd", (void *)mpw_ctx_connect_fd}, {"pw_core_disconnect", (void *)mpw_core_disconnect},
+            {"pw_properties_new", (void *)mpw_props_new}, {"pw_stream_new", (void *)mpw_stream_new},
+            {"pw_stream_destroy", (void *)mpw_stream_destroy}, {"pw_stream_add_listener", (void *)mpw_stream_add_listener},
+            {"pw_stream_connect", (void *)mpw_stream_connect}, {"pw_stream_disconnect", (void *)mpw_stream_disconnect},
+            {"pw_stream_update_params", (void *)mpw_stream_update_params},
+            {"pw_stream_dequeue_buffer", (void *)mpw_stream_dequeue}, {"pw_stream_queue_buffer", (void *)mpw_stream_queue}};
+        for (size_t i = 0u; i < sizeof(PW) / sizeof(PW[0]); i++) if (strcmp(symbol, PW[i].n) == 0) return PW[i].fn;
+    } else if (handle == &g_handle_ei_tag && g_mock.ei_dl_enabled) {
+        static const struct { const char *n; void *fn; } EI[] = {
+            {"ei_new_sender", (void *)mei_new_sender}, {"ei_unref", (void *)mei_unref},
+            {"ei_configure_name", (void *)mei_cfg_name}, {"ei_setup_backend_fd", (void *)mei_setup_fd},
+            {"ei_get_fd", (void *)mei_get_fd}, {"ei_dispatch", (void *)mei_noop},
+            {"ei_get_event", (void *)mei_get_ev}, {"ei_event_unref", (void *)mei_ev_unref},
+            {"ei_event_get_type", (void *)mei_ev_type}, {"ei_event_get_seat", (void *)mei_ev_seat},
+            {"ei_event_get_device", (void *)mei_ev_dev}, {"ei_seat_has_capability", (void *)mei_seat_cap},
+            {"ei_seat_bind_capabilities", (void *)mei_seat_bind}, {"ei_device_ref", (void *)mei_dev_ref},
+            {"ei_device_unref", (void *)mei_dev_unref}, {"ei_device_has_capability", (void *)mei_dev_cap},
+            {"ei_device_start_emulating", (void *)mei_dev_start}, {"ei_device_stop_emulating", (void *)mei_dev_stop},
+            {"ei_device_pointer_motion_absolute", (void *)mei_motion}, {"ei_device_button_button", (void *)mei_btn},
+            {"ei_device_scroll_discrete", (void *)mei_scroll}, {"ei_device_keyboard_key", (void *)mei_key},
+            {"ei_device_frame", (void *)mei_frame}, {"ei_now", (void *)mei_now}, {"ei_disconnect", (void *)mei_noop}};
+        for (size_t i = 0u; i < sizeof(EI) / sizeof(EI[0]); i++) if (strcmp(symbol, EI[i].n) == 0) return EI[i].fn;
     }
     return NULL;
 }
@@ -5304,6 +5464,82 @@ static void test_324_per_session_xvfb_display_and_xauthority_routing(void) {
     CHECK(strcmp(g_mock.last_opened_xauthority, "/home/user/.Xauthority") == 0);
 }
 
+static void test_wayland_pipewire_and_libei_dlopen(void) {
+    /* 1. Production dlopen'ed PipeWire MemFd capture + libei EIS over portal fds. */
+    mock_reset();
+    g_mock.have_dbus = g_mock.have_pw = g_mock.have_ei = g_mock.pw_dl_mode = g_mock.ei_dl_enabled = 1;
+    g_mock.ei_dl_seat_caps = g_mock.ei_dl_dev_caps =
+        DRACUA_EI_CAP_POINTER_ABSOLUTE | DRACUA_EI_CAP_BUTTON | DRACUA_EI_CAP_SCROLL | DRACUA_EI_CAP_KEYBOARD;
+    g_mock.dbus_own_portal_desktop = g_mock.portal_mode = 1;
+    g_mock.dbus_ver_remote_desktop = 2u; g_mock.dbus_ver_screencast = 5u; g_mock.portal_pw_node_id = 42u;
+    g_mock.env_wayland = "wayland-0"; g_mock.env_xdg_session = "wayland";
+    uint64_t ph = 0u; dracua_linux_portal_state_t pstate;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP | DRACUA_LINUX_PORTAL_WANT_SCREENCAST, 0u, 5000u, &ph, &pstate) == DRACUA_LINUX_OK &&
+          pstate.eis_connected == 1 && g_mock.portal_open_pw_remote_calls == 1 && g_mock.ei_dl_bound_caps == g_mock.ei_dl_seat_caps);
+
+    dracua_linux_capture_t meta; uint8_t jbuf[65536];
+    static const int OK_MODES[5] = {1, 2, 3, 4, 9}; /* BGRx, RGBx, BGRA, RGBA, empty-then-valid */
+    for (int i = 0; i < 5; i++) {
+        g_mock.pw_dl_mode = OK_MODES[i]; g_mock.pw_dl_memfd_only_negotiated = g_mock.pw_dl_enum_no_modifier = 0;
+        CHECK(dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) == DRACUA_LINUX_OK &&
+              g_mock.pw_dl_enum_no_modifier == 1 && g_mock.pw_dl_memfd_only_negotiated == 1 && meta.width == 16u &&
+              meta.height == 16u && meta.bytes_written > 4u && jbuf[0] == 0xFFu && jbuf[1] == 0xD8u &&
+              jbuf[meta.bytes_written - 2u] == 0xFFu && jbuf[meta.bytes_written - 1u] == 0xD9u && g_mock.pw_dl_live_allocs == 0);
+    }
+    /* Refusals: DMA-BUF (5), timeout (6), bad stride (7), corrupted (8), truncated fd (10). */
+    static const struct { int m; int32_t rc; } BAD_PW[5] = {
+        {5, DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE}, {6, DRACUA_LINUX_ERR_CAPTURE_TIMEOUT}, {7, DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE},
+        {8, DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE}, {10, DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE}};
+    for (int i = 0; i < 5; i++) { g_mock.pw_dl_mode = BAD_PW[i].m; CHECK(dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 200u, &meta, jbuf, sizeof(jbuf)) == BAD_PW[i].rc); }
+    CHECK(g_mock.pw_dl_live_allocs == 0);
+
+    /* Production libei input: move, click+mods, drag, scroll, key_code, key_name, ASCII & non-ASCII. */
+    dracua_linux_event_t ev = {.pid = 4242, .kind = DRACUA_LINUX_EVENT_MOUSE_MOVE, .window_id = 1u, .local_x = 15.0, .local_y = 25.0, .click_count = 1u};
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_OK && g_mock.ei_dl_motion_calls == 1 && g_mock.ei_dl_last_x == 15.0 && g_mock.ei_dl_last_y == 25.0);
+    ev.kind = DRACUA_LINUX_EVENT_MOUSE_CLICK; ev.modifiers = DRACUA_LINUX_MODIFIER_SHIFT;
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_OK && g_mock.ei_dl_btn_calls == 2 && g_mock.ei_dl_last_btn == 0x110u);
+    ev.kind = DRACUA_LINUX_EVENT_MOUSE_DRAG; ev.modifiers = 0u;
+    CHECK(dracua_linux_foreground_event(&ev, (const uint8_t *)"90,110", 6u) == DRACUA_LINUX_OK && g_mock.ei_dl_last_x == 90.0 && g_mock.ei_dl_last_y == 110.0);
+    ev.kind = DRACUA_LINUX_EVENT_MOUSE_SCROLL; ev.button = 1u; ev.click_count = 2u;
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_OK && g_mock.ei_dl_scroll_calls == 1 && g_mock.ei_dl_last_dy == 240);
+    ev.kind = DRACUA_LINUX_EVENT_KEY_CODE; ev.button = 28u; ev.click_count = 1u;
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_OK && g_mock.ei_dl_last_key == 28u);
+    ev.kind = DRACUA_LINUX_EVENT_KEY_NAME; ev.button = 0u;
+    const uint8_t bad_key[1] = {0xFFu}, non_ascii[2] = {0xC3u, 0xA9u};
+    CHECK(dracua_linux_foreground_event(&ev, (const uint8_t *)"c", 1u) == DRACUA_LINUX_OK && g_mock.ei_dl_last_key == 46u &&
+          dracua_linux_foreground_event(&ev, bad_key, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    ev.kind = DRACUA_LINUX_EVENT_TEXT_UNICODE;
+    CHECK(dracua_linux_foreground_event(&ev, (const uint8_t *)"Hi!", 3u) == DRACUA_LINUX_OK);
+    int k_before = g_mock.ei_dl_key_calls;
+    CHECK(dracua_linux_foreground_event(&ev, non_ascii, 2u) == DRACUA_LINUX_ERR_UNSUPPORTED && g_mock.ei_dl_key_calls == k_before &&
+          g_mock.ei_dl_start_emul >= 1 && g_mock.ei_dl_frame_calls > 0);
+
+    /* Lifecycle: PAUSED -> -16 + human count, RESUMED -> OK, DISCONNECT -> -40 + cleanup. */
+    mock_ei_push_ev(DRACUA_EI_EVENT_DEVICE_PAUSED); ev.kind = DRACUA_LINUX_EVENT_MOUSE_MOVE; uint64_t hc = 0u;
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_USER_INTERFERENCE && dracua_linux_human_events(0u, &hc) == DRACUA_LINUX_OK && hc == 1u);
+    mock_ei_push_ev(DRACUA_EI_EVENT_DEVICE_RESUMED); CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_OK);
+    mock_ei_push_ev(DRACUA_EI_EVENT_DISCONNECT);
+    CHECK(dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED && g_mock.ei_dl_live_refs == 0 && g_mock.ei_dl_stop_emul >= 1);
+
+    /* 2. Missing capability (pointer-only) & missing EIS fd -> PERMISSION_MISSING. */
+    g_mock.ei_dl_seat_caps = g_mock.ei_dl_dev_caps = DRACUA_EI_CAP_POINTER_ABSOLUTE | DRACUA_EI_CAP_BUTTON; ev.kind = DRACUA_LINUX_EVENT_KEY_NAME; ev.button = 0u;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP, 0u, 5000u, &ph, &pstate) == DRACUA_LINUX_OK &&
+          dracua_linux_foreground_event(&ev, (const uint8_t *)"a", 1u) == DRACUA_LINUX_ERR_PERMISSION_MISSING &&
+          dracua_linux_portal_close(ph) == DRACUA_LINUX_OK && g_mock.ei_dl_live_refs == 0);
+    g_mock.portal_fail_eis_fd = 1; ev.kind = DRACUA_LINUX_EVENT_MOUSE_MOVE;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP, 0u, 5000u, &ph, &pstate) == DRACUA_LINUX_OK &&
+          pstate.eis_connected == 0 && dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_PERMISSION_MISSING && dracua_linux_portal_close(ph) == DRACUA_LINUX_OK);
+
+    /* 3. Missing libpipewire-0.3.so.0 / libei.so.1 -> DLOPEN_MISSING. */
+    mock_reset();
+    g_mock.have_dbus = g_mock.dbus_own_portal_desktop = g_mock.portal_mode = 1;
+    g_mock.dbus_ver_remote_desktop = 2u; g_mock.dbus_ver_screencast = 5u; g_mock.env_wayland = "wayland-0"; g_mock.env_xdg_session = "wayland";
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP | DRACUA_LINUX_PORTAL_WANT_SCREENCAST, 0u, 5000u, &ph, &pstate) == DRACUA_LINUX_OK &&
+          pstate.eis_connected == 0 && dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_DLOPEN_MISSING &&
+          dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) == DRACUA_LINUX_ERR_DLOPEN_MISSING &&
+          dracua_linux_portal_close(ph) == DRACUA_LINUX_OK);
+}
+
 int main(void) {
     test_b1_password_role_constant();
     test_dbus_non_activating_probes_and_doctor();
@@ -5331,6 +5567,7 @@ int main(void) {
     test_309_atspi_password_set_value_and_title_redaction();
     test_323_portal_second_denial_and_start_timeout();
     test_324_per_session_xvfb_display_and_xauthority_routing();
+    test_wayland_pipewire_and_libei_dlopen();
     mock_reset();
 
     printf("%d posix mock checks, %d failed\n", g_checks, g_failures);

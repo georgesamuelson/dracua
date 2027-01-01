@@ -620,22 +620,59 @@ static void dracua_load_libs_once(void) {
         }
     }
 
+    typedef struct { size_t off; const char *sym; } dracua_sym_entry_t;
+#define DRACUA_S(f) { offsetof(dracua_pw_api_t, f), #f }
+
     /* libpipewire-0.3.so.0 */
     g_pw.handle_pw = dlopen("libpipewire-0.3.so.0", RTLD_NOW | RTLD_LOCAL);
     if (g_pw.handle_pw != NULL) {
-        *(void **)&g_pw.pw_init = dracua_sym(g_pw.handle_pw, "pw_init");
-        *(void **)&g_pw.pw_get_library_version =
-            dracua_sym(g_pw.handle_pw, "pw_get_library_version");
-        if (g_pw.pw_init && g_pw.pw_get_library_version) {
-            g_pw.loaded_pw = 1;
+        static const dracua_sym_entry_t PW_SYMS[] = {
+            DRACUA_S(pw_init), DRACUA_S(pw_get_library_version), DRACUA_S(pw_thread_loop_new),
+            DRACUA_S(pw_thread_loop_destroy), DRACUA_S(pw_thread_loop_get_loop),
+            DRACUA_S(pw_thread_loop_start), DRACUA_S(pw_thread_loop_stop),
+            DRACUA_S(pw_thread_loop_lock), DRACUA_S(pw_thread_loop_unlock),
+            DRACUA_S(pw_thread_loop_signal), DRACUA_S(pw_thread_loop_get_time),
+            DRACUA_S(pw_thread_loop_timed_wait_full), DRACUA_S(pw_context_new),
+            DRACUA_S(pw_context_destroy), DRACUA_S(pw_context_connect_fd),
+            DRACUA_S(pw_core_disconnect), DRACUA_S(pw_properties_new), DRACUA_S(pw_stream_new),
+            DRACUA_S(pw_stream_destroy), DRACUA_S(pw_stream_add_listener),
+            DRACUA_S(pw_stream_connect), DRACUA_S(pw_stream_disconnect),
+            DRACUA_S(pw_stream_update_params), DRACUA_S(pw_stream_dequeue_buffer),
+            DRACUA_S(pw_stream_queue_buffer)};
+        int all_pw = 1;
+        for (size_t i = 0u; i < sizeof(PW_SYMS) / sizeof(PW_SYMS[0]); i++) {
+            void *p = dracua_sym(g_pw.handle_pw, PW_SYMS[i].sym);
+            memcpy((char *)&g_pw + PW_SYMS[i].off, &p, sizeof(p));
+            if (p == NULL) all_pw = 0;
         }
+        if (g_pw.pw_init && g_pw.pw_get_library_version) g_pw.loaded_pw = 1;
+        if (all_pw) g_pw.loaded_pw_stream = 1;
     }
 
     /* libei.so.1 */
     g_pw.handle_ei = dlopen("libei.so.1", RTLD_NOW | RTLD_LOCAL);
     if (g_pw.handle_ei != NULL) {
         g_pw.loaded_ei = 1;
+        static const dracua_sym_entry_t EI_SYMS[] = {
+            DRACUA_S(ei_new_sender), DRACUA_S(ei_unref), DRACUA_S(ei_configure_name),
+            DRACUA_S(ei_setup_backend_fd), DRACUA_S(ei_get_fd), DRACUA_S(ei_dispatch),
+            DRACUA_S(ei_get_event), DRACUA_S(ei_event_unref), DRACUA_S(ei_event_get_type),
+            DRACUA_S(ei_event_get_seat), DRACUA_S(ei_event_get_device),
+            DRACUA_S(ei_seat_has_capability), DRACUA_S(ei_seat_bind_capabilities),
+            DRACUA_S(ei_device_ref), DRACUA_S(ei_device_unref), DRACUA_S(ei_device_has_capability),
+            DRACUA_S(ei_device_start_emulating), DRACUA_S(ei_device_stop_emulating),
+            DRACUA_S(ei_device_pointer_motion_absolute), DRACUA_S(ei_device_button_button),
+            DRACUA_S(ei_device_scroll_discrete), DRACUA_S(ei_device_keyboard_key),
+            DRACUA_S(ei_device_frame), DRACUA_S(ei_now), DRACUA_S(ei_disconnect)};
+        int all_ei = 1;
+        for (size_t i = 0u; i < sizeof(EI_SYMS) / sizeof(EI_SYMS[0]); i++) {
+            void *p = dracua_sym(g_pw.handle_ei, EI_SYMS[i].sym);
+            memcpy((char *)&g_pw + EI_SYMS[i].off, &p, sizeof(p));
+            if (p == NULL) all_ei = 0;
+        }
+        if (all_ei) g_pw.loaded_ei_client = 1;
     }
+#undef DRACUA_S
 }
 
 static int32_t dracua_detect_session_kind_locked(void) {
@@ -2240,6 +2277,18 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_foreground_event(const dracua_linux_eve
 
     int32_t rrc = dracua_linux_select_input_route(session_kind, 0, 0, 1, &pstate, &route);
     if (rrc != DRACUA_LINUX_OK) {
+        if ((session_kind == DRACUA_LINUX_SESSION_WAYLAND ||
+             session_kind == DRACUA_LINUX_SESSION_HEADLESS_WAYLAND) &&
+            pstate.portal_grant_state == DRACUA_LINUX_PORTAL_GRANTED &&
+            pstate.remote_desktop_active != 0 && pstate.eis_connected == 0) {
+            if (!g_pw.loaded_ei) {
+                return DRACUA_LINUX_ERR_DLOPEN_MISSING;
+            }
+            if (!g_pw.loaded_ei_client && g_pw.ei_send_event == NULL) {
+                return DRACUA_LINUX_ERR_UNSUPPORTED;
+            }
+            return DRACUA_LINUX_ERR_PERMISSION_MISSING;
+        }
         return rrc;
     }
     if (route == DRACUA_LINUX_ROUTE_PORTAL_EIS) {

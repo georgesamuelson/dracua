@@ -4,10 +4,11 @@
  * - X11 / Xvfb: XComposite + XShm offscreen pixmap capture, with clean fallback to XGetImage
  *   on bare Xvfb (implemented and mock-verified; Untested on live macOS host). Always destroys
  *   XImage via img->f.destroy_image(img).
- * - Wayland: live PipeWire MemFd capture is Not implemented in production (only portal grant
- *   enforcement, DMA-BUF-only refusal without GBM/EGL, and mock MemFd decoder/encoder tests
- *   exist today; production Wayland capture fails closed with
- *   DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE (-8)).
+ * - Wayland: runtime-dlopen'ed libpipewire-0.3.so.0 MemFd stream capture negotiates
+ *   SPA_DATA_MemFd BGRx/RGBx/BGRA/RGBA buffers, strictly refuses DMA-BUF-only buffers with
+ *   DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE (-8), enforces capture deadlines and bounds checks,
+ *   and feeds directly into the pure-C11 JPEG encoder (verified via ASan+UBSan mocks;
+ *   Untested on a live Wayland compositor).
  * - Pure-C11 baseline JPEG encoder avoids libjpeg struct-ABI mismatches and keeps zero extra links.
  * - Reports meta->pixel_to_logical_x/y as logical_size / out_size (points per pixel, matching macOS).
  */
@@ -23,9 +24,11 @@
 #include <string.h>
 
 #if defined(__linux__) || defined(DRACUA_LINUX_TEST_POSIX_MOCK)
+#include <errno.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -560,37 +563,27 @@ static uint8_t *dracua_ximage_to_rgb24(X11Image *img) {
     return rgb;
 }
 
+#define DRACUA_PW_MAX_DIM 16384u
+
 static uint8_t *dracua_pw_frame_to_rgb24(const dracua_pw_frame_info_t *f, const uint8_t *mapped) {
-    if (f == NULL || mapped == NULL || f->width == 0u || f->height == 0u) {
+    if (!f || !mapped || !f->width || !f->height ||
+        f->width > DRACUA_PW_MAX_DIM || f->height > DRACUA_PW_MAX_DIM) return NULL;
+    uint64_t rows = (uint64_t)f->stride * (uint64_t)f->height;
+    uint64_t rgb_bytes = (uint64_t)f->width * (uint64_t)f->height * 3u;
+    if ((uint64_t)f->stride < (uint64_t)f->width * 4u || rows > (uint64_t)f->map_size ||
+        (uint64_t)f->offset > (uint64_t)f->map_size - rows || !rgb_bytes || rgb_bytes > (uint64_t)SIZE_MAX)
         return NULL;
-    }
-    size_t min_stride = (size_t)f->width * 4u;
-    if (f->stride < min_stride) {
-        return NULL;
-    }
-    size_t need = (size_t)f->offset + (size_t)f->stride * (size_t)f->height;
-    if (need > f->map_size) {
-        return NULL;
-    }
-    uint8_t *rgb = (uint8_t *)malloc((size_t)f->width * (size_t)f->height * 3u);
-    if (rgb == NULL) {
-        return NULL;
-    }
+    uint8_t *rgb = (uint8_t *)malloc((size_t)rgb_bytes);
+    if (!rgb) return NULL;
     int is_bgr = (f->pixel_fmt == DRACUA_PW_FMT_BGRX || f->pixel_fmt == DRACUA_PW_FMT_BGRA);
     for (uint32_t y = 0u; y < f->height; y++) {
-        const uint8_t *row = mapped + f->offset + (size_t)y * f->stride;
-        uint8_t *dst = rgb + (size_t)y * f->width * 3u;
+        const uint8_t *row = mapped + (size_t)f->offset + (size_t)y * (size_t)f->stride;
+        uint8_t *dst = rgb + (size_t)y * (size_t)f->width * 3u;
         for (uint32_t x = 0u; x < f->width; x++) {
             const uint8_t *px = row + (size_t)x * 4u;
-            if (is_bgr) {
-                dst[x * 3u + 0u] = px[2];
-                dst[x * 3u + 1u] = px[1];
-                dst[x * 3u + 2u] = px[0];
-            } else {
-                dst[x * 3u + 0u] = px[0];
-                dst[x * 3u + 1u] = px[1];
-                dst[x * 3u + 2u] = px[2];
-            }
+            dst[(size_t)x * 3u + 0u] = px[is_bgr ? 2 : 0];
+            dst[(size_t)x * 3u + 1u] = px[1];
+            dst[(size_t)x * 3u + 2u] = px[is_bgr ? 0 : 2];
         }
     }
     return rgb;
@@ -766,6 +759,154 @@ static int32_t dracua_capture_x11(uint64_t window_id, uint32_t max_edge, uint32_
 }
 
 /* ---------------------------------------------------------------- Wayland PipeWire capture */
+static size_t dracua_spa_align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
+static size_t dracua_spa_put_prop(uint8_t *b, size_t off, uint32_t key, uint32_t vtype, const void *val, uint32_t vlen) {
+    dracua_spa_pod_prop_t p = {key, 0u, {vlen, vtype}};
+    memcpy(b + off, &p, sizeof(p)); memcpy(b + off + sizeof(p), val, vlen);
+    return off + sizeof(p) + dracua_spa_align8(vlen);
+}
+/* Builds SPA_PARAM_EnumFormat (SHM BGRx/RGBx/BGRA/RGBA, no DMA-BUF modifiers) or Buffers (MemFd). */
+static const dracua_spa_pod_t *dracua_pw_build_pod(uint64_t storage[32], int is_buffers) {
+    memset(storage, 0, sizeof(uint64_t) * 32u);
+    uint8_t *b = (uint8_t *)storage; size_t off = sizeof(dracua_spa_pod_t);
+    dracua_spa_pod_object_body_t body = {is_buffers ? DRACUA_SPA_TYPE_OBJECT_ParamBuffers : DRACUA_SPA_TYPE_OBJECT_Format,
+                                         is_buffers ? DRACUA_SPA_PARAM_Buffers : DRACUA_SPA_PARAM_EnumFormat};
+    memcpy(b + off, &body, sizeof(body)); off += sizeof(body);
+    if (is_buffers) {
+        uint32_t mask = (1u << DRACUA_PW_DATA_MEMFD);
+        off = dracua_spa_put_prop(b, off, DRACUA_SPA_PARAM_BUFFERS_dataType, DRACUA_SPA_TYPE_Int, &mask, 4u);
+    } else {
+        uint32_t mt = DRACUA_SPA_MEDIA_TYPE_video, ms = DRACUA_SPA_MEDIA_SUBTYPE_raw;
+        uint32_t fch[9] = {DRACUA_SPA_CHOICE_Enum, 0u, 4u, DRACUA_SPA_TYPE_Id, DRACUA_SPA_VIDEO_FORMAT_BGRx,
+                           DRACUA_SPA_VIDEO_FORMAT_BGRx, DRACUA_SPA_VIDEO_FORMAT_RGBx, DRACUA_SPA_VIDEO_FORMAT_BGRA, DRACUA_SPA_VIDEO_FORMAT_RGBA};
+        uint32_t sch[10] = {DRACUA_SPA_CHOICE_Range, 0u, 8u, DRACUA_SPA_TYPE_Rectangle, 1280u, 720u, 1u, 1u, DRACUA_PW_MAX_DIM, DRACUA_PW_MAX_DIM};
+        off = dracua_spa_put_prop(b, off, DRACUA_SPA_FORMAT_mediaType, DRACUA_SPA_TYPE_Id, &mt, 4u);
+        off = dracua_spa_put_prop(b, off, DRACUA_SPA_FORMAT_mediaSubtype, DRACUA_SPA_TYPE_Id, &ms, 4u);
+        off = dracua_spa_put_prop(b, off, DRACUA_SPA_FORMAT_VIDEO_format, DRACUA_SPA_TYPE_Choice, fch, sizeof(fch));
+        off = dracua_spa_put_prop(b, off, DRACUA_SPA_FORMAT_VIDEO_size, DRACUA_SPA_TYPE_Choice, sch, sizeof(sch));
+    }
+    dracua_spa_pod_t hdr = {(uint32_t)(off - sizeof(dracua_spa_pod_t)), DRACUA_SPA_TYPE_Object};
+    memcpy(b, &hdr, sizeof(hdr));
+    return (const dracua_spa_pod_t *)storage;
+}
+
+static int dracua_pw_parse_format_pod(const dracua_spa_pod_t *param, uint32_t *out_fmt, uint32_t *out_w, uint32_t *out_h) {
+    if (!param || param->type != DRACUA_SPA_TYPE_Object || param->size < sizeof(dracua_spa_pod_object_body_t)) return 0;
+    const uint8_t *bytes = (const uint8_t *)param + sizeof(dracua_spa_pod_t);
+    dracua_spa_pod_object_body_t body; memcpy(&body, bytes, sizeof(body));
+    if (body.type != DRACUA_SPA_TYPE_OBJECT_Format) return 0;
+    uint32_t fmt = 0u, w = 0u, h = 0u;
+    for (size_t off = sizeof(dracua_spa_pod_object_body_t); off + sizeof(dracua_spa_pod_prop_t) <= (size_t)param->size; ) {
+        dracua_spa_pod_prop_t prop; memcpy(&prop, bytes + off, sizeof(prop));
+        size_t pay = off + sizeof(dracua_spa_pod_prop_t), rem = (size_t)param->size - pay;
+        if ((size_t)prop.value.size > rem) break;
+        if (prop.key == DRACUA_SPA_FORMAT_VIDEO_format && prop.value.type == DRACUA_SPA_TYPE_Id && prop.value.size >= 4u) {
+            uint32_t raw = 0u; memcpy(&raw, bytes + pay, 4u);
+            fmt = (raw == DRACUA_SPA_VIDEO_FORMAT_BGRx) ? DRACUA_PW_FMT_BGRX : (raw == DRACUA_SPA_VIDEO_FORMAT_RGBx) ? DRACUA_PW_FMT_RGBX
+                  : (raw == DRACUA_SPA_VIDEO_FORMAT_BGRA) ? DRACUA_PW_FMT_BGRA : (raw == DRACUA_SPA_VIDEO_FORMAT_RGBA) ? DRACUA_PW_FMT_RGBA : 0u;
+        } else if (prop.key == DRACUA_SPA_FORMAT_VIDEO_size && prop.value.type == DRACUA_SPA_TYPE_Rectangle && prop.value.size >= sizeof(dracua_spa_rectangle_t)) {
+            dracua_spa_rectangle_t rect; memcpy(&rect, bytes + pay, sizeof(rect)); w = rect.width; h = rect.height;
+        }
+        size_t adv = dracua_spa_align8((size_t)prop.value.size);
+        if (adv < (size_t)prop.value.size || adv > rem) break;
+        off = pay + adv;
+    }
+    if (!fmt || !w || !h || w > DRACUA_PW_MAX_DIM || h > DRACUA_PW_MAX_DIM) return 0;
+    *out_fmt = fmt; *out_w = w; *out_h = h; return 1;
+}
+
+typedef struct dracua_pw_cap_ctx {
+    pw_thread_loop_t *loop; pw_stream_t *stream; uint32_t pixel_fmt, width, height; int32_t status; int done; dracua_pw_frame_info_t frame;
+} dracua_pw_cap_ctx_t;
+static void dracua_pw_finish(dracua_pw_cap_ctx_t *ctx, int32_t st) { ctx->status = st; ctx->done = 1; g_pw.pw_thread_loop_signal(ctx->loop, false); }
+static void dracua_pw_on_state_changed(void *ud, int old_s, int s, const char *err) {
+    (void)old_s; (void)err; dracua_pw_cap_ctx_t *ctx = (dracua_pw_cap_ctx_t *)ud;
+    if (ctx && !ctx->done && s == DRACUA_PW_STREAM_STATE_ERROR) dracua_pw_finish(ctx, DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE);
+}
+static void dracua_pw_on_param_changed(void *ud, uint32_t id, const dracua_spa_pod_t *param) {
+    dracua_pw_cap_ctx_t *ctx = (dracua_pw_cap_ctx_t *)ud;
+    if (!ctx || ctx->done || !param || id != DRACUA_SPA_PARAM_Format) return;
+    if (!dracua_pw_parse_format_pod(param, &ctx->pixel_fmt, &ctx->width, &ctx->height)) { dracua_pw_finish(ctx, DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE); return; }
+    uint64_t bpod_storage[32]; const dracua_spa_pod_t *bpod = dracua_pw_build_pod(bpod_storage, 1);
+    (void)g_pw.pw_stream_update_params(ctx->stream, &bpod, 1u);
+}
+static void dracua_pw_on_process(void *ud) {
+    dracua_pw_cap_ctx_t *ctx = (dracua_pw_cap_ctx_t *)ud;
+    if (!ctx || !ctx->stream) return;
+    dracua_pw_buffer_t *b = g_pw.pw_stream_dequeue_buffer(ctx->stream);
+    if (!b) return;
+    if (ctx->done) { (void)g_pw.pw_stream_queue_buffer(ctx->stream, b); return; }
+    int32_t st = DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
+    if (b->buffer && b->buffer->n_datas > 0u && b->buffer->datas) {
+        const dracua_spa_data_t *d = &b->buffer->datas[0];
+        /* Strictly refuse DMA-BUF-only or corrupted buffers (zero GBM/EGL dependency). */
+        if (d->type == DRACUA_PW_DATA_MEMFD && d->chunk && !(d->chunk->flags & DRACUA_SPA_CHUNK_FLAG_CORRUPTED)) {
+            if ((d->chunk->flags & DRACUA_SPA_CHUNK_FLAG_EMPTY) || d->chunk->size == 0u) { (void)g_pw.pw_stream_queue_buffer(ctx->stream, b); return; }
+            if (ctx->pixel_fmt && ctx->width && ctx->height && ctx->width <= DRACUA_PW_MAX_DIM && ctx->height <= DRACUA_PW_MAX_DIM &&
+                d->chunk->stride >= 0 && d->fd >= 0 && d->maxsize > 0u) {
+                uint32_t stride = (d->chunk->stride > 0) ? (uint32_t)d->chunk->stride : (ctx->width * 4u);
+                uint64_t row_bytes = (uint64_t)stride * (uint64_t)ctx->height;
+                uint64_t start_off = (uint64_t)d->mapoffset + (uint64_t)d->chunk->offset, total_map = (uint64_t)d->mapoffset + (uint64_t)d->maxsize;
+                if ((uint64_t)stride >= (uint64_t)ctx->width * 4u && d->chunk->offset <= d->maxsize &&
+                    row_bytes <= (uint64_t)(d->maxsize - d->chunk->offset) && (uint64_t)d->chunk->size >= row_bytes &&
+                    start_off <= (uint64_t)UINT32_MAX && total_map >= (uint64_t)d->maxsize && total_map <= (uint64_t)SIZE_MAX) {
+                    int dup_fd = dup((int)d->fd);
+                    if (dup_fd >= 0) {
+                        ctx->frame = (dracua_pw_frame_info_t){DRACUA_PW_DATA_MEMFD, ctx->pixel_fmt, dup_fd, (uint32_t)start_off, stride, ctx->width, ctx->height, (size_t)total_map};
+                        st = DRACUA_LINUX_OK;
+                    }
+                }
+            }
+        }
+    }
+    (void)g_pw.pw_stream_queue_buffer(ctx->stream, b);
+    dracua_pw_finish(ctx, st);
+}
+
+static int32_t dracua_pw_capture_live_memfd_frame(uint32_t timeout_ms, dracua_pw_frame_info_t *out_frame) {
+    int pw_fd = -1; uint32_t node_id = 0u;
+    if (!g_pw.loaded_pw_stream || dracua_portal_dup_pw_stream(&pw_fd, &node_id) != DRACUA_LINUX_OK || pw_fd < 0 || !node_id) {
+        if (pw_fd >= 0) close(pw_fd);
+        return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
+    }
+    g_pw.pw_init(NULL, NULL);
+    pw_thread_loop_t *loop = g_pw.pw_thread_loop_new("dracua-capture", NULL);
+    if (!loop || g_pw.pw_thread_loop_start(loop) != 0) {
+        close(pw_fd); if (loop) g_pw.pw_thread_loop_destroy(loop); return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
+    }
+    dracua_pw_cap_ctx_t cap = {.loop = loop, .status = DRACUA_LINUX_ERR_CAPTURE_TIMEOUT, .frame = {.fd = -1}};
+    g_pw.pw_thread_loop_lock(loop);
+    pw_context_t *ctx = g_pw.pw_context_new(g_pw.pw_thread_loop_get_loop(loop), NULL, 0u);
+    pw_core_t *core = ctx ? g_pw.pw_context_connect_fd(ctx, pw_fd, NULL, 0u) : NULL;
+    pw_stream_t *stream = NULL; dracua_spa_hook_t hook; memset(&hook, 0, sizeof(hook));
+    if (!core) { close(pw_fd); cap.status = DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE; goto cleanup; }
+    stream = g_pw.pw_stream_new(core, "dracua-capture", g_pw.pw_properties_new("media.type", "Video", "media.category", "Capture", "media.role", "Screen", (const char *)NULL));
+    if (!stream) { cap.status = DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE; goto cleanup; }
+    cap.stream = stream;
+    dracua_pw_stream_events_t evs = {.version = DRACUA_PW_VERSION_STREAM_EVENTS, .state_changed = dracua_pw_on_state_changed,
+                                     .param_changed = dracua_pw_on_param_changed, .process = dracua_pw_on_process};
+    g_pw.pw_stream_add_listener(stream, &hook, &evs, &cap);
+    uint64_t epod_storage[32]; const dracua_spa_pod_t *epod = dracua_pw_build_pod(epod_storage, 0);
+    if (g_pw.pw_stream_connect(stream, DRACUA_PW_DIRECTION_INPUT, node_id, DRACUA_PW_STREAM_FLAG_AUTOCONNECT, &epod, 1u) != 0) {
+        cap.status = DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE; goto cleanup;
+    }
+    int64_t start_ms = dracua_mono_ms(), deadline_ms = (start_ms >= 0) ? (start_ms + (int64_t)timeout_ms) : 0;
+    while (!cap.done) {
+        int64_t rem_ms = (deadline_ms > 0) ? (deadline_ms - dracua_mono_ms()) : (int64_t)timeout_ms;
+        struct timespec abstime = {0, 0};
+        if (rem_ms <= 0 || g_pw.pw_thread_loop_get_time(loop, &abstime, rem_ms * 1000000LL) != 0) { cap.status = DRACUA_LINUX_ERR_CAPTURE_TIMEOUT; break; }
+        int wrc = g_pw.pw_thread_loop_timed_wait_full(loop, &abstime);
+        if (wrc != 0 && !cap.done) { cap.status = (wrc == -ETIMEDOUT || wrc == ETIMEDOUT) ? DRACUA_LINUX_ERR_CAPTURE_TIMEOUT : DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE; break; }
+    }
+cleanup:
+    if (stream) { (void)g_pw.pw_stream_disconnect(stream); g_pw.pw_stream_destroy(stream); }
+    if (core) (void)g_pw.pw_core_disconnect(core);
+    if (ctx) g_pw.pw_context_destroy(ctx);
+    g_pw.pw_thread_loop_unlock(loop); g_pw.pw_thread_loop_stop(loop); g_pw.pw_thread_loop_destroy(loop);
+    if (cap.status != DRACUA_LINUX_OK) { if (cap.frame.fd >= 0) close(cap.frame.fd); return cap.status; }
+    *out_frame = cap.frame;
+    return DRACUA_LINUX_OK;
+}
 
 static int32_t dracua_capture_wayland(uint32_t max_edge, uint32_t quality, uint32_t timeout_ms,
                                       dracua_linux_capture_t *meta, uint8_t *jpeg_buf,
@@ -781,15 +922,14 @@ static int32_t dracua_capture_wayland(uint32_t max_edge, uint32_t quality, uint3
     if (!g_pw.loaded_pw) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
-    if (g_pw.grab_memfd_frame == NULL) {
-        return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
-    }
 
     int64_t start_ms = dracua_mono_ms();
     dracua_pw_frame_info_t frame;
     memset(&frame, 0, sizeof(frame));
     frame.fd = -1;
-    int32_t frc = g_pw.grab_memfd_frame(timeout_ms, &frame);
+    int32_t frc = (g_pw.grab_memfd_frame != NULL)
+                      ? g_pw.grab_memfd_frame(timeout_ms, &frame)
+                      : dracua_pw_capture_live_memfd_frame(timeout_ms, &frame);
     int64_t end_ms = dracua_mono_ms();
     if (frc == DRACUA_LINUX_ERR_CAPTURE_TIMEOUT ||
         (start_ms >= 0 && end_ms >= start_ms && (uint32_t)(end_ms - start_ms) >= timeout_ms &&
@@ -827,6 +967,12 @@ static int32_t dracua_capture_wayland(uint32_t max_edge, uint32_t quality, uint3
         return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
     }
 
+    struct stat st;
+    if (fstat(frame.fd, &st) != 0 || st.st_size <= 0 ||
+        (uint64_t)st.st_size < (uint64_t)frame.map_size) {
+        close(frame.fd);
+        return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
+    }
     void *mapped = mmap(NULL, frame.map_size, PROT_READ, MAP_SHARED, frame.fd, 0);
     close(frame.fd);
     if (mapped == MAP_FAILED) {
