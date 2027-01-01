@@ -592,6 +592,7 @@ pub struct CdpBufferedEvent {
     pub method: str
     @std.Json(raw) pub params_json: str = "{}"
     pub received_mono_ms: u64 = 0
+    @std.Json(omit_empty) pub page_url: str = ""
 }
 
 @derive(Eq, Show)
@@ -603,6 +604,8 @@ pub struct CdpEventRing {
     pub dialog_open: bool = false
     pub dialog_open_seq: u64 = 0
     pub dialog_closed_seq: u64 = 0
+    pub page_url: str = ""
+    pub main_frame_id: Option<str> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -614,6 +617,24 @@ priv struct CdpEventMessage {
 pub const MAX_DIAG_TEXT_BYTES: u64 = 512
 
 @derive(Eq, Show, std.Json)
+priv struct CdpFrameObj {
+    id: str = ""
+    @std.Json(omit_empty) parentId: Option<str> = .None
+    url: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpFrameNavigatedParams {
+    @std.Json(omit_empty) frame: Option<CdpFrameObj> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpWithinDocNavParams {
+    @std.Json(omit_empty) frameId: Option<str> = .None
+    url: str = ""
+}
+
+@derive(Eq, Show, std.Json)
 priv struct ScrubNetReqObj {
     url: str = ""
     method: str = ""
@@ -623,6 +644,79 @@ priv struct ScrubNetReqObj {
 priv struct ScrubNetRespObj {
     url: str = ""
     @std.Json(omit_empty) status: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpNetOriginParams {
+    @std.Json(omit_empty) frameId: Option<str> = .None
+    @std.Json(omit_empty) documentURL: Option<str> = .None
+    @std.Json(omit_empty, rename: "type") resource_type: Option<str> = .None
+    @std.Json(omit_empty) request: Option<ScrubNetReqObj> = .None
+    @std.Json(omit_empty) response: Option<ScrubNetRespObj> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubConsoleArg {
+    @std.Json(omit_empty, raw) value: str = ""
+    @std.Json(omit_empty) description: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubConsoleCallParams {
+    @std.Json(rename: "type") kind: str = "log"
+    args: Vec<ScrubConsoleArg> = []
+    @std.Json(omit_empty) redacted: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubLogEntryObj {
+    level: str = "info"
+    text: str = ""
+    @std.Json(omit_empty) source: Option<str> = .None
+    @std.Json(omit_empty) url: Option<str> = .None
+    @std.Json(omit_empty) lineNumber: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubLogAddedParams {
+    @std.Json(omit_empty) entry: Option<ScrubLogEntryObj> = .None
+    @std.Json(omit_empty) redacted: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubExceptionObj {
+    @std.Json(omit_empty) description: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubExceptionDetailsObj {
+    text: str = ""
+    @std.Json(omit_empty) url: Option<str> = .None
+    @std.Json(omit_empty) lineNumber: Option<u64> = .None
+    @std.Json(omit_empty) exception: Option<ScrubExceptionObj> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubExceptionThrownParams {
+    @std.Json(omit_empty) exceptionDetails: Option<ScrubExceptionDetailsObj> = .None
+    @std.Json(omit_empty) redacted: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubDialogOpenParams {
+    @std.Json(omit_empty, rename: "type") kind: Option<str> = .None
+    @std.Json(omit_empty) message: Option<str> = .None
+    @std.Json(omit_empty) url: Option<str> = .None
+    @std.Json(omit_empty) defaultPrompt: Option<str> = .None
+    @std.Json(omit_empty) hasBrowserHandler: Option<bool> = .None
+    @std.Json(omit_empty) redacted: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubDialogClosedParams {
+    @std.Json(omit_empty) result: Option<bool> = .None
+    @std.Json(omit_empty) userInput: Option<str> = .None
+    @std.Json(omit_empty) redacted: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -657,11 +751,90 @@ priv fn diag_sensitive_header_len(buf: [u8], at: u64) -> u64 {
     0
 }
 
+priv fn diag_match_exact(buf: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > buf.len() { return false }
+    for i in 0..needle.len() { if buf[at + i] != needle.byte(i) { return false } }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a') + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A') + 10u8) }
+    .None
+}
+
+/// Percent-decodes `%XX` escapes (and optionally `+` as space) safely without trapping on
+/// truncated `%` sequences or invalid UTF-8 bytes.
+pub fn percent_decode_ascii(s: str, plus_as_space: bool) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if plus_as_space && b == '+' {
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        if b == '%' && i + 2 < raw.len() {
+            if hex_nibble(raw[i + 1]) is .Some(hi) {
+                if hex_nibble(raw[i + 2]) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    if (try std.text.from_utf8(std.bytes.Bytes.into_vec(move out))) is .Ok(decoded) {
+        return decoded
+    }
+    let ascii_out = std.bytes.Bytes.with_capacity(raw.len())
+    let j: u64 = 0
+    while j < raw.len() {
+        let b = raw[j]
+        if plus_as_space && b == '+' {
+            ascii_out.push_byte(' ')
+            j += 1
+            continue
+        }
+        if b == '%' && j + 2 < raw.len() {
+            if hex_nibble(raw[j + 1]) is .Some(hi) {
+                if hex_nibble(raw[j + 2]) is .Some(lo) {
+                    let dec: u8 = (hi << 4) | lo
+                    if dec < 128u8 {
+                        ascii_out.push_byte(dec)
+                        j += 3
+                        continue
+                    }
+                }
+            }
+        }
+        ascii_out.push_byte(b)
+        j += 1
+    }
+    ascii_out.to_str() ?? s.clone()
+}
+
+priv fn percent_decode_bounded(s: str, plus_as_space: bool) -> str {
+    let cur = s.clone()
+    for _ in 0..2 {
+        let next = percent_decode_ascii(cur, plus_as_space)
+        if next == cur { break }
+        cur = next
+    }
+    cur
+}
+
 /// Redacts inline `Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization`, and `X-Api-Key`
-/// header values in diagnostic text while preserving surrounding JSON structure.
+/// header values in diagnostic text while preserving surrounding structure and remaining idempotent.
 pub fn redact_sensitive_header_kv(text: str) -> str {
     let raw = std.bytes.of_str(text)
     let out = std.bytes.Bytes.with_capacity(raw.len())
+    let rlen = dracua.core.REDACTED.len()
     let i: u64 = 0
     while i < raw.len() {
         let bnd = i == 0 || !diag_word_b(raw[i - 1])
@@ -688,9 +861,32 @@ pub fn redact_sensitive_header_kv(text: str) -> str {
                 } else {
                     0u8
                 }
+                let start_scan = p
+                if diag_match_exact(raw, p, dracua.core.REDACTED) {
+                    let after = p + rlen
+                    let at_end = if escaped_q {
+                        after == raw.len() || (after + 1 < raw.len() && raw[after] == '\\' && raw[after + 1] == '"')
+                            || raw[after] == '"' || raw[after] == '\r' || raw[after] == '\n'
+                    } else if q != 0u8 {
+                        after == raw.len() || raw[after] == q
+                    } else {
+                        after == raw.len() || raw[after] == '\r' || raw[after] == '\n' || raw[after] == '&'
+                            || raw[after] == '"' || raw[after] == '\'' || raw[after] == '}' || raw[after] == ']'
+                    }
+                    if at_end {
+                        out.push_bytes(raw[i..after])
+                        i = after
+                        continue
+                    }
+                    start_scan = after
+                }
                 out.push_bytes(raw[i..p])
-                let stop = p
+                let stop = start_scan
                 while stop < raw.len() {
+                    if !escaped_q && q == 0u8 && diag_match_exact(raw, stop, dracua.core.REDACTED) {
+                        stop += rlen
+                        continue
+                    }
                     let c = raw[stop]
                     if escaped_q {
                         if c == '\\' && stop + 1 < raw.len() && raw[stop + 1] == '"' { break }
@@ -748,12 +944,131 @@ pub fn redact_embedded_url_userinfo(text: str) -> str {
     out.to_str() ?? dracua.core.REDACTED
 }
 
-/// Applies session secret, credential shape, sensitive header, and URL userinfo redaction in memory.
-pub fn redact_diag_text_with_secrets(raw: str, raw_secrets: [str]) -> (str, bool) {
+/// Applies session secret, credential shape, sensitive header, and URL userinfo redaction without
+/// scanning embedded URLs (safe to call from URL redaction without recursion cycles).
+pub fn redact_plain_text_with_secrets(raw: str, raw_secrets: [str]) -> (str, bool) {
     let step1 = dracua.core.redact_text(raw, raw_secrets)
     let step2 = redact_sensitive_header_kv(step1)
     let cleaned = redact_embedded_url_userinfo(step2)
     (cleaned.clone(), cleaned != raw)
+}
+
+priv fn is_url_scheme_start_b(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_url_scheme_char_b(b: u8) -> bool {
+    is_url_scheme_start_b(b) || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+}
+
+priv fn is_embedded_url_stop_b(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\'' || b == '"'
+        || b == '<' || b == '>' || b == ')' || b == ']' || b == '}' || b == ',' || b == ';'
+}
+
+priv fn is_percent_token_stop_b(b: u8) -> bool {
+    is_embedded_url_stop_b(b) || b == '(' || b == '[' || b == '{'
+}
+
+priv fn redact_embedded_urls_depth(text: str, raw_secrets: [str], depth: u64) -> str {
+    if depth >= 2 || !text.contains("://") { return text.clone() }
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let emitted: u64 = 0
+    let i: u64 = 0
+    while i + 3 <= raw.len() {
+        if raw[i] == ':' && raw[i + 1] == '/' && raw[i + 2] == '/' {
+            let sstart = i
+            while sstart > emitted && is_url_scheme_char_b(raw[sstart - 1]) { sstart -= 1 }
+            let valid_scheme = sstart < i && is_url_scheme_start_b(raw[sstart])
+                && (sstart == 0 || !diag_word_b(raw[sstart - 1]))
+            if valid_scheme {
+                let uend = i + 3
+                while uend < raw.len() && !is_embedded_url_stop_b(raw[uend]) { uend += 1 }
+                out.push_bytes(raw[emitted..sstart])
+                let span_buf = std.bytes.Bytes.with_capacity(uend - sstart)
+                span_buf.push_bytes(raw[sstart..uend])
+                if (try span_buf.to_str()) is .Ok(span) {
+                    let (red_u, _) = redact_browser_url_depth(span, raw_secrets, depth)
+                    out.push_str(red_u)
+                } else {
+                    out.push_str(dracua.core.REDACTED)
+                }
+                emitted = uend
+                i = uend
+                continue
+            }
+        }
+        i += 1
+    }
+    if emitted < raw.len() { out.push_bytes(raw[emitted..raw.len()]) }
+    out.to_str() ?? dracua.core.REDACTED
+}
+
+priv fn redact_percent_encoded_spans_depth(text: str, raw_secrets: [str], depth: u64) -> str {
+    if depth >= 2 || !text.contains("%") { return text.clone() }
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if is_percent_token_stop_b(raw[i]) {
+            out.push_byte(raw[i])
+            i += 1
+            continue
+        }
+        let start = i
+        let has_pct = false
+        while i < raw.len() && !is_percent_token_stop_b(raw[i]) {
+            if raw[i] == '%' { has_pct = true }
+            i += 1
+        }
+        if !has_pct {
+            out.push_bytes(raw[start..i])
+            continue
+        }
+        let tok_buf = std.bytes.Bytes.with_capacity(i - start)
+        tok_buf.push_bytes(raw[start..i])
+        let .Ok(tok) = try tok_buf.to_str() else {
+            out.push_str(dracua.core.REDACTED)
+            continue
+        }
+        let replaced: Option<str> = .None
+        if tok.contains("=") {
+            let qr = redact_query_pairs_depth(tok, raw_secrets, depth + 1)
+            if qr != tok { replaced = .Some(qr) }
+        }
+        if replaced.is_none() {
+            let dec = percent_decode_bounded(tok, true)
+            if dec != tok {
+                if dec.contains("=") {
+                    let qr_dec = redact_query_pairs_depth(dec, raw_secrets, depth + 1)
+                    if qr_dec != dec { replaced = .Some(qr_dec) }
+                }
+                if replaced.is_none() {
+                    let (r_dec, ch_dec) = redact_diag_text_depth(dec, raw_secrets, depth + 1)
+                    if ch_dec { replaced = .Some(r_dec) }
+                }
+            }
+        }
+        match replaced {
+            .Some(r) => out.push_str(r),
+            .None => out.push_bytes(raw[start..i]),
+        }
+    }
+    out.to_str() ?? dracua.core.REDACTED
+}
+
+priv fn redact_diag_text_depth(raw: str, raw_secrets: [str], depth: u64) -> (str, bool) {
+    let s1 = if depth < 2 { redact_embedded_urls_depth(raw, raw_secrets, depth) } else { raw.clone() }
+    let (s2, _) = redact_plain_text_with_secrets(s1, raw_secrets)
+    let s3 = if depth < 2 { redact_percent_encoded_spans_depth(s2, raw_secrets, depth) } else { s2 }
+    (s3.clone(), s3 != raw)
+}
+
+/// Applies embedded URL, session secret, credential shape, sensitive header, URL userinfo,
+/// and percent-encoded secret redaction in memory.
+pub fn redact_diag_text_with_secrets(raw: str, raw_secrets: [str]) -> (str, bool) {
+    redact_diag_text_depth(raw, raw_secrets, 0)
 }
 
 priv fn is_sensitive_query_key(lk: str) -> bool {
@@ -763,29 +1078,99 @@ priv fn is_sensitive_query_key(lk: str) -> bool {
         || lk.contains("ticket") || lk.contains("nonce") || lk.contains("x-amz")
 }
 
-priv fn redact_query_pairs_with_secrets(qs: str, raw_secrets: [str]) -> str {
+priv fn redact_query_pairs_depth(qs: str, raw_secrets: [str], depth: u64) -> str {
     let out: Vec<str> = []
     for part in qs.split("&") {
         let eq: Option<u64> = for i in 0..part.len() { if part.byte(i) == '=' { break .Some(i) } } else { .None }
         if eq is .Some(pos) {
             let k = part[0..pos].clone()
             let v = part[(pos + 1)..part.len()].clone()
-            if is_sensitive_query_key(std.text.ascii_lower_str(k.trim())) {
+            let k_dec = percent_decode_bounded(k, true)
+            if is_sensitive_query_key(std.text.ascii_lower_str(k_dec.trim())) {
                 out.push("$k=${dracua.core.REDACTED}")
             } else {
-                let (rv, _) = redact_diag_text_with_secrets(v, raw_secrets)
-                out.push("$k=$rv")
+                let (rv_base, _) = if depth < 2 {
+                    redact_diag_text_depth(v, raw_secrets, depth + 1)
+                } else {
+                    redact_plain_text_with_secrets(v, raw_secrets)
+                }
+                let chosen = rv_base
+                if depth < 2 && (v.contains("%") || v.contains("+")) {
+                    let v_dec = percent_decode_bounded(v, true)
+                    if v_dec != v {
+                        let (rv_dec, ch_dec) = redact_diag_text_depth(v_dec, raw_secrets, depth + 1)
+                        if ch_dec {
+                            chosen = rv_dec
+                        } else if v_dec.contains("=") {
+                            let rq_dec = redact_query_pairs_depth(v_dec, raw_secrets, depth + 1)
+                            if rq_dec != v_dec { chosen = rq_dec }
+                        }
+                    }
+                }
+                out.push("$k=$chosen")
             }
         } else {
-            let (rp, _) = redact_diag_text_with_secrets(part, raw_secrets)
-            out.push(rp)
+            let (rp_base, _) = if depth < 2 {
+                redact_diag_text_depth(part, raw_secrets, depth + 1)
+            } else {
+                redact_plain_text_with_secrets(part, raw_secrets)
+            }
+            let chosen = rp_base
+            if depth < 2 && (part.contains("%") || part.contains("+")) {
+                let p_dec = percent_decode_bounded(part, true)
+                if p_dec != part {
+                    if p_dec.contains("=") {
+                        let rq_dec = redact_query_pairs_depth(p_dec, raw_secrets, depth + 1)
+                        if rq_dec != p_dec { chosen = rq_dec }
+                    } else {
+                        let (rp_dec, ch_dec) = redact_diag_text_depth(p_dec, raw_secrets, depth + 1)
+                        if ch_dec { chosen = rp_dec }
+                    }
+                }
+            }
+            out.push(chosen)
         }
     }
     std.text.join(out, "&")
 }
 
-/// Redacts userinfo, sensitive query parameters, fragments, and session secrets from a browser URL.
-pub fn redact_browser_url_with_secrets(raw_url: str, raw_secrets: [str]) -> (str, bool) {
+priv fn redact_url_base_with_secrets(base_raw: str, raw_secrets: [str]) -> str {
+    let (plain, _) = redact_plain_text_with_secrets(base_raw, raw_secrets)
+    if !plain.contains("%") { return plain }
+    let path_start: Option<u64> = match try plain.find("://") {
+        .Ok(spos) => for i in (spos + 3)..plain.len() { if plain.byte(i) == '/' { break .Some(i) } } else { .None },
+        .Err(_) => .Some(0),
+    }
+    let .Some(ps) = path_start else { return plain }
+    let prefix = plain[0..ps].clone()
+    let path = plain[ps..plain.len()].clone()
+    if !path.contains("%") { return plain }
+    let segs: Vec<str> = []
+    let any_seg_changed = false
+    for seg in path.split("/") {
+        if seg.contains("%") {
+            let s_dec = percent_decode_bounded(seg, false)
+            if s_dec != seg {
+                let (rs, ch) = redact_plain_text_with_secrets(s_dec, raw_secrets)
+                if ch {
+                    segs.push(rs)
+                    any_seg_changed = true
+                    continue
+                }
+            }
+        }
+        segs.push(seg.clone())
+    }
+    if any_seg_changed { return "$prefix${std.text.join(segs, "/")}" }
+    let full_dec = percent_decode_bounded(path, false)
+    if full_dec != path {
+        let (rf, ch_f) = redact_plain_text_with_secrets(full_dec, raw_secrets)
+        if ch_f { return "$prefix$rf" }
+    }
+    plain
+}
+
+priv fn redact_browser_url_depth(raw_url: str, raw_secrets: [str], depth: u64) -> (str, bool) {
     let work = raw_url.clone()
     if (try work.find("://")) is .Ok(spos) {
         let apos = spos + 3
@@ -805,19 +1190,37 @@ pub fn redact_browser_url_with_secrets(raw_url: str, raw_secrets: [str]) -> (str
     let qp: Option<u64> = for i in 0..pre.len() { if pre.byte(i) == '?' { break .Some(i) } } else { .None }
     let base_raw = match qp { .Some(i) => pre[0..i].clone(), .None => pre.clone() }
     let q_opt: Option<str> = match qp { .Some(i) => .Some(pre[(i + 1)..pre.len()].clone()), .None => .None }
-    let (built, _) = redact_diag_text_with_secrets(base_raw, raw_secrets)
-    if q_opt is .Some(qs) { built = "$built?${redact_query_pairs_with_secrets(qs, raw_secrets)}" }
+    let built = redact_url_base_with_secrets(base_raw, raw_secrets)
+    if q_opt is .Some(qs) { built = "$built?${redact_query_pairs_depth(qs, raw_secrets, depth)}" }
     if frag is .Some(fr) {
         let rf = if fr.contains("=") {
-            redact_query_pairs_with_secrets(fr, raw_secrets)
+            redact_query_pairs_depth(fr, raw_secrets, depth)
+        } else if depth < 2 && (fr.contains("%") || fr.contains("+")) {
+            let fr_dec = percent_decode_bounded(fr, true)
+            if fr_dec != fr && fr_dec.contains("=") {
+                let rq_fr = redact_query_pairs_depth(fr_dec, raw_secrets, depth + 1)
+                if rq_fr != fr_dec { rq_fr } else {
+                    let (r, _) = redact_diag_text_depth(fr, raw_secrets, depth + 1)
+                    r
+                }
+            } else {
+                let (r, _) = redact_diag_text_depth(fr, raw_secrets, depth + 1)
+                r
+            }
         } else {
-            let (r, _) = redact_diag_text_with_secrets(fr, raw_secrets)
+            let (r, _) = redact_plain_text_with_secrets(fr, raw_secrets)
             r
         }
         built = "$built#$rf"
     }
     let capped = dracua.core.truncate_utf8_bytes(built, MAX_DIAG_TEXT_BYTES)
     (capped.clone(), capped != raw_url)
+}
+
+/// Redacts userinfo, sensitive query parameters, fragments, percent-encoded bypasses, and session
+/// secrets from a browser URL.
+pub fn redact_browser_url_with_secrets(raw_url: str, raw_secrets: [str]) -> (str, bool) {
+    redact_browser_url_depth(raw_url, raw_secrets, 0)
 }
 
 priv fn ring_push_bounded(mut buf: Vec<CdpBufferedEvent>, item: CdpBufferedEvent, cap: u64) -> bool {
@@ -908,11 +1311,195 @@ priv fn scrub_network_cdp_params(trimmed: str, raw_secrets: [str]) -> str {
     encoded
 }
 
-priv fn redact_cdp_event_params(kind: CdpEventKind, raw_params: str, raw_secrets: [str]) -> str {
+priv fn format_scrub_console_arg(arg: ScrubConsoleArg) -> str {
+    let rv = arg.value.trim()
+    if !rv.is_empty() {
+        if (try std.json.Value.parse(rv)) is .Ok(jv) {
+            if jv.as_str() is .Some(s) { return s }
+        }
+        if rv != "null" { return rv }
+    }
+    match arg.description {
+        .Some(d) => d.clone(),
+        .None => "",
+    }
+}
+
+priv fn scrub_console_cdp_params(method: str, trimmed: str, raw_secrets: [str]) -> str {
+    if method == "Runtime.consoleAPICalled" {
+        if (try std.json.decode<ScrubConsoleCallParams>(trimmed)) is .Ok(parsed) {
+            let parts: Vec<str> = []
+            for a in parsed.args {
+                let s = format_scrub_console_arg(a)
+                if !s.is_empty() { parts.push(s) }
+            }
+            let joined = std.text.join(parts, " ")
+            let (clean_kind, ch_k) = redact_diag_text_with_secrets(parsed.kind, raw_secrets)
+            let (clean_text_full, ch_t) = redact_diag_text_with_secrets(joined, raw_secrets)
+            let clean_text = dracua.core.truncate_utf8_bytes(clean_text_full, MAX_DIAG_TEXT_BYTES)
+            let any_red = ch_k || ch_t || clean_text.contains(dracua.core.REDACTED)
+            let out_args: Vec<ScrubConsoleArg> = if clean_text.is_empty() {
+                []
+            } else {
+                [ScrubConsoleArg { value: std.json.encode(clean_text) }]
+            }
+            let enc = std.json.encode(ScrubConsoleCallParams {
+                kind: dracua.core.truncate_utf8_bytes(clean_kind, 32)
+                args: out_args
+                redacted: if any_red { .Some(true) } else { .None }
+            })
+            if enc.len() <= CDP_EVENT_MAX_PARAMS_BYTES { return enc }
+            return "{\"type\":${std.json.encode(dracua.core.truncate_utf8_bytes(clean_kind, 32))},\"args\":[],\"redacted\":true}"
+        }
+    } else if method == "Log.entryAdded" {
+        if (try std.json.decode<ScrubLogAddedParams>(trimmed)) is .Ok(parsed) {
+            if parsed.entry is .Some(ent) {
+                let any_red = false
+                let (clean_lvl, ch_l) = redact_diag_text_with_secrets(ent.level, raw_secrets)
+                if ch_l { any_red = true }
+                let (clean_txt_full, ch_t) = redact_diag_text_with_secrets(ent.text, raw_secrets)
+                if ch_t || clean_txt_full.contains(dracua.core.REDACTED) { any_red = true }
+                let clean_src: Option<str> = match ent.source {
+                    .Some(s) => {
+                        let (rs, ch_s) = redact_diag_text_with_secrets(s, raw_secrets)
+                        if ch_s { any_red = true }
+                        .Some(dracua.core.truncate_utf8_bytes(rs, 64))
+                    }
+                    .None => .None,
+                }
+                let clean_url: Option<str> = match ent.url {
+                    .Some(u) => {
+                        let (ru, ch_u) = redact_browser_url_with_secrets(u, raw_secrets)
+                        if ch_u || ru.contains(dracua.core.REDACTED) { any_red = true }
+                        .Some(ru)
+                    }
+                    .None => .None,
+                }
+                let enc = std.json.encode(ScrubLogAddedParams {
+                    entry: .Some(ScrubLogEntryObj {
+                        level: dracua.core.truncate_utf8_bytes(clean_lvl, 32)
+                        text: dracua.core.truncate_utf8_bytes(clean_txt_full, MAX_DIAG_TEXT_BYTES)
+                        source: clean_src
+                        url: clean_url
+                        lineNumber: ent.lineNumber
+                    })
+                    redacted: if any_red { .Some(true) } else { .None }
+                })
+                if enc.len() <= CDP_EVENT_MAX_PARAMS_BYTES { return enc }
+            }
+        }
+    } else if method == "Runtime.exceptionThrown" {
+        if (try std.json.decode<ScrubExceptionThrownParams>(trimmed)) is .Ok(parsed) {
+            if parsed.exceptionDetails is .Some(ed) {
+                let any_red = false
+                let (clean_txt_full, ch_t) = redact_diag_text_with_secrets(ed.text, raw_secrets)
+                if ch_t || clean_txt_full.contains(dracua.core.REDACTED) { any_red = true }
+                let clean_url: Option<str> = match ed.url {
+                    .Some(u) => {
+                        let (ru, ch_u) = redact_browser_url_with_secrets(u, raw_secrets)
+                        if ch_u || ru.contains(dracua.core.REDACTED) { any_red = true }
+                        .Some(ru)
+                    }
+                    .None => .None,
+                }
+                let clean_ex: Option<ScrubExceptionObj> = match ed.exception {
+                    .Some(ex) => match ex.description {
+                        .Some(d) => {
+                            let (rd, ch_d) = redact_diag_text_with_secrets(d, raw_secrets)
+                            if ch_d || rd.contains(dracua.core.REDACTED) { any_red = true }
+                            .Some(ScrubExceptionObj { description: .Some(dracua.core.truncate_utf8_bytes(rd, MAX_DIAG_TEXT_BYTES)) })
+                        }
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                let enc = std.json.encode(ScrubExceptionThrownParams {
+                    exceptionDetails: .Some(ScrubExceptionDetailsObj {
+                        text: dracua.core.truncate_utf8_bytes(clean_txt_full, MAX_DIAG_TEXT_BYTES)
+                        url: clean_url
+                        lineNumber: ed.lineNumber
+                        exception: clean_ex
+                    })
+                    redacted: if any_red { .Some(true) } else { .None }
+                })
+                if enc.len() <= CDP_EVENT_MAX_PARAMS_BYTES { return enc }
+            }
+        }
+    }
+    "{\"redacted\":true}"
+}
+
+priv fn scrub_dialog_cdp_params(method: str, trimmed: str, raw_secrets: [str]) -> str {
+    if method == "Page.javascriptDialogOpening" {
+        if (try std.json.decode<ScrubDialogOpenParams>(trimmed)) is .Ok(parsed) {
+            let any_red = false
+            let clean_msg: Option<str> = match parsed.message {
+                .Some(m) => {
+                    let (rm, ch) = redact_diag_text_with_secrets(m, raw_secrets)
+                    if ch || rm.contains(dracua.core.REDACTED) { any_red = true }
+                    .Some(dracua.core.truncate_utf8_bytes(rm, MAX_DIAG_TEXT_BYTES))
+                }
+                .None => .None,
+            }
+            let clean_url: Option<str> = match parsed.url {
+                .Some(u) => {
+                    let (ru, ch) = redact_browser_url_with_secrets(u, raw_secrets)
+                    if ch || ru.contains(dracua.core.REDACTED) { any_red = true }
+                    .Some(ru)
+                }
+                .None => .None,
+            }
+            let clean_prompt: Option<str> = match parsed.defaultPrompt {
+                .Some(p) => {
+                    let (rp, ch) = redact_diag_text_with_secrets(p, raw_secrets)
+                    if ch || rp.contains(dracua.core.REDACTED) { any_red = true }
+                    .Some(dracua.core.truncate_utf8_bytes(rp, MAX_DIAG_TEXT_BYTES))
+                }
+                .None => .None,
+            }
+            let enc = std.json.encode(ScrubDialogOpenParams {
+                kind: parsed.kind
+                message: clean_msg
+                url: clean_url
+                defaultPrompt: clean_prompt
+                hasBrowserHandler: parsed.hasBrowserHandler
+                redacted: if any_red { .Some(true) } else { .None }
+            })
+            if enc.len() <= CDP_EVENT_MAX_PARAMS_BYTES { return enc }
+        }
+    } else if method == "Page.javascriptDialogClosed" {
+        if (try std.json.decode<ScrubDialogClosedParams>(trimmed)) is .Ok(parsed) {
+            let any_red = false
+            let clean_in: Option<str> = match parsed.userInput {
+                .Some(u) => {
+                    let (ru, ch) = redact_diag_text_with_secrets(u, raw_secrets)
+                    if ch || ru.contains(dracua.core.REDACTED) { any_red = true }
+                    .Some(dracua.core.truncate_utf8_bytes(ru, MAX_DIAG_TEXT_BYTES))
+                }
+                .None => .None,
+            }
+            let enc = std.json.encode(ScrubDialogClosedParams {
+                result: parsed.result
+                userInput: clean_in
+                redacted: if any_red { .Some(true) } else { .None }
+            })
+            if enc.len() <= CDP_EVENT_MAX_PARAMS_BYTES { return enc }
+        }
+    }
+    "{\"redacted\":true}"
+}
+
+priv fn redact_cdp_event_params(kind: CdpEventKind, method: str, raw_params: str, raw_secrets: [str]) -> str {
     let trimmed = raw_params.trim()
     if trimmed.is_empty() { return "{}" }
     if kind == .Network {
         return scrub_network_cdp_params(trimmed, raw_secrets)
+    }
+    if kind == .Console {
+        return scrub_console_cdp_params(method, trimmed, raw_secrets)
+    }
+    if kind == .Dialog {
+        return scrub_dialog_cdp_params(method, trimmed, raw_secrets)
     }
     let (cleaned, _) = redact_diag_text_with_secrets(trimmed, raw_secrets)
     if cleaned.len() > CDP_EVENT_MAX_PARAMS_BYTES {
@@ -924,8 +1511,33 @@ priv fn redact_cdp_event_params(kind: CdpEventKind, raw_params: str, raw_secrets
     cleaned
 }
 
+priv fn sanitize_page_url_for_origin(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "about:blank" { return "about:blank" }
+    if dracua.core.extract_url_host(trimmed) is .Some(host) {
+        let scheme = if lower.starts_with("http://") { "http" } else { "https" }
+        return "$scheme://$host"
+    }
+    "invalid://untrusted"
+}
+
+priv fn cdp_matches_main_frame(ring: CdpEventRing, frame_id: Option<str>) -> bool {
+    match ring.main_frame_id {
+        .None => true,
+        .Some(mf) => match frame_id {
+            .None => true,
+            .Some(fid) => {
+                let t = fid.trim()
+                t.is_empty() || t == mf
+            }
+        }
+    }
+}
+
 /// Parses and redacts an unsolicited CDP event frame into `ring` against `raw_secrets`,
-/// returning `.Some(method)` when an event was seen.
+/// tracking top-level main-frame page origin and returning `.Some(method)` when an event was seen.
 pub fn record_cdp_event_with_secrets(
     mut ring: CdpEventRing,
     text: str,
@@ -935,6 +1547,62 @@ pub fn record_cdp_event_with_secrets(
     let .Ok(msg) = try std.json.decode<CdpEventMessage>(text) else { return .None }
     let m = msg.method.trim()
     if m.is_empty() { return .None }
+    if m == "Page.frameNavigated" {
+        if (try std.json.decode<CdpFrameNavigatedParams>(msg.params)) is .Ok(p) {
+            if p.frame is .Some(f) {
+                let is_top = match f.parentId {
+                    .None => true,
+                    .Some(pid) => pid.trim().is_empty(),
+                }
+                if is_top {
+                    let fid = f.id.trim()
+                    if !fid.is_empty() { ring.main_frame_id = .Some(fid) }
+                    let su = sanitize_page_url_for_origin(f.url)
+                    if !su.is_empty() { ring.page_url = su }
+                }
+            }
+        }
+    } else if m == "Page.navigatedWithinDocument" {
+        if (try std.json.decode<CdpWithinDocNavParams>(msg.params)) is .Ok(p) {
+            if cdp_matches_main_frame(ring, p.frameId) {
+                let su = sanitize_page_url_for_origin(p.url)
+                if !su.is_empty() { ring.page_url = su }
+            }
+        }
+    } else if m == "Network.requestWillBeSent" {
+        if (try std.json.decode<CdpNetOriginParams>(msg.params)) is .Ok(p) {
+            if cdp_matches_main_frame(ring, p.frameId) {
+                let is_doc = match p.resource_type {
+                    .Some(rt) => std.text.eq_ignore_ascii_case(rt.trim(), "document"),
+                    .None => false,
+                }
+                if is_doc {
+                    if p.request is .Some(req) {
+                        let su = sanitize_page_url_for_origin(req.url)
+                        if !su.is_empty() { ring.page_url = su }
+                    }
+                } else if p.documentURL is .Some(du) {
+                    let su = sanitize_page_url_for_origin(du)
+                    if !su.is_empty() { ring.page_url = su }
+                }
+            }
+        }
+    } else if m == "Network.responseReceived" {
+        if (try std.json.decode<CdpNetOriginParams>(msg.params)) is .Ok(p) {
+            if cdp_matches_main_frame(ring, p.frameId) {
+                let is_doc = match p.resource_type {
+                    .Some(rt) => std.text.eq_ignore_ascii_case(rt.trim(), "document"),
+                    .None => false,
+                }
+                if is_doc {
+                    if p.response is .Some(resp) {
+                        let su = sanitize_page_url_for_origin(resp.url)
+                        if !su.is_empty() { ring.page_url = su }
+                    }
+                }
+            }
+        }
+    }
     if m == "Page.javascriptDialogOpening" {
         ring.dialog_open = true
         ring.dialog_open_seq = ring.dialog_open_seq.saturating_add(1)
@@ -952,8 +1620,14 @@ pub fn record_cdp_event_with_secrets(
         .None
     }
     if kind is .Some(k) {
-        let safe_params = redact_cdp_event_params(k, msg.params, raw_secrets)
-        let ev = CdpBufferedEvent { kind: k, method: m.clone(), params_json: safe_params, received_mono_ms: now_ms }
+        let safe_params = redact_cdp_event_params(k, m, msg.params, raw_secrets)
+        let ev = CdpBufferedEvent {
+            kind: k
+            method: m.clone()
+            params_json: safe_params
+            received_mono_ms: now_ms
+            page_url: ring.page_url.clone()
+        }
         let dr = match k {
             .Console => ring_push_bounded(mut ring.console, ev, CDP_EVENT_RING_CAP),
             .Network => ring_push_bounded(mut ring.network, ev, CDP_EVENT_RING_CAP),
@@ -1327,9 +2001,17 @@ priv struct ActiveTabSlot {
     tab_id: str
 }
 
+@derive(Eq, Show)
+priv struct TabUrlSlot {
+    target_id: str
+    tab_id: str
+    url: str
+}
+
 pub linear struct CdpConnPool {
     entries: Vec<PersistentCdpEntry>
     active_tabs: Vec<ActiveTabSlot>
+    tab_urls: Vec<TabUrlSlot>
     next_poll_token: u64
     max_conns: u64
 }
@@ -1338,8 +2020,74 @@ pub fn CdpConnPool.new() -> CdpConnPool {
     CdpConnPool {
         entries: Vec.new_linear<PersistentCdpEntry>()
         active_tabs: []
+        tab_urls: []
         next_poll_token: CDP_POLL_TOKEN_BASE
         max_conns: MAX_PERSISTENT_CDP_CONNS
+    }
+}
+
+priv fn cdp_pool_store_tab_url_slot(mut pool: CdpConnPool, target_id: str, tab_key: str, safe_url: str) {
+    for i in 0..pool.tab_urls.len() {
+        if pool.tab_urls[i].target_id == target_id && pool.tab_urls[i].tab_id == tab_key {
+            pool.tab_urls[i] = TabUrlSlot { target_id: target_id.clone(), tab_id: tab_key.clone(), url: safe_url.clone() }
+            return
+        }
+    }
+    pool.tab_urls.push(TabUrlSlot { target_id: target_id.clone(), tab_id: tab_key.clone(), url: safe_url.clone() })
+}
+
+priv fn cdp_pool_lookup_tab_url(pool: CdpConnPool, target_id: str, tab_id: str) -> str {
+    for s in pool.tab_urls {
+        if s.target_id == target_id && s.tab_id == tab_id { return s.url.clone() }
+    }
+    for s in pool.tab_urls {
+        if s.target_id == target_id && s.tab_id.is_empty() { return s.url.clone() }
+    }
+    ""
+}
+
+/// Syncs the known page origin URL for `(target_id, tab_id)` in the pool and on any live matching
+/// event ring (used when `browser_live.blood` observes an off-list URL via `cdp_list_targets`).
+pub fn cdp_pool_set_tab_url(mut pool: CdpConnPool, target_id: str, tab_id: Option<str>, url: str) {
+    if target_id.is_empty() { return }
+    let safe_url = sanitize_page_url_for_origin(url)
+    if safe_url.is_empty() { return }
+    let eff_tab: Option<str> = match tab_id {
+        .Some(t) => .Some(t.clone()),
+        .None => cdp_pool_active_tab(pool, target_id),
+    }
+    let tab_key = eff_tab ?? ""
+    cdp_pool_store_tab_url_slot(mut pool, target_id, tab_key, safe_url)
+    for i in 0..pool.entries.len_linear() {
+        if pool.entries[i].conn.dead || pool.entries[i].target_id != target_id { continue }
+        if eff_tab is .Some(w) { if pool.entries[i].tab_id != w { continue } }
+        pool.entries[i].conn.events.page_url = safe_url.clone()
+    }
+}
+
+/// Seeds the known page origin URL for `(target_id, tab_id)` only when the live ring's `page_url`
+/// is empty (or before a connection opens), avoiding overwriting an off-list origin before drain.
+pub fn cdp_pool_seed_tab_url_if_empty(mut pool: CdpConnPool, target_id: str, tab_id: Option<str>, url: str) {
+    if target_id.is_empty() { return }
+    let safe_url = sanitize_page_url_for_origin(url)
+    if safe_url.is_empty() { return }
+    let eff_tab: Option<str> = match tab_id {
+        .Some(t) => .Some(t.clone()),
+        .None => cdp_pool_active_tab(pool, target_id),
+    }
+    let tab_key = eff_tab ?? ""
+    let has_slot = for s in pool.tab_urls {
+        if s.target_id == target_id && s.tab_id == tab_key { break true }
+    } else { false }
+    if !has_slot {
+        cdp_pool_store_tab_url_slot(mut pool, target_id, tab_key, safe_url)
+    }
+    for i in 0..pool.entries.len_linear() {
+        if pool.entries[i].conn.dead || pool.entries[i].target_id != target_id { continue }
+        if eff_tab is .Some(w) { if pool.entries[i].tab_id != w { continue } }
+        if pool.entries[i].conn.events.page_url.is_empty() {
+            pool.entries[i].conn.events.page_url = safe_url.clone()
+        }
     }
 }
 
@@ -1373,6 +2121,11 @@ pub fn cdp_pool_evict_tab(mut pool: CdpConnPool, target_id: str, tab_id: str) {
         if !(s.target_id == target_id && s.tab_id == tab_id) { kept.push(s.clone()) }
     }
     pool.active_tabs = kept
+    let kept_urls: Vec<TabUrlSlot> = []
+    for u in pool.tab_urls {
+        if !(u.target_id == target_id && u.tab_id == tab_id) { kept_urls.push(u.clone()) }
+    }
+    pool.tab_urls = kept_urls
 }
 
 pub fn cdp_pool_evict_target(mut pool: CdpConnPool, target_id: str) {
@@ -1387,6 +2140,11 @@ pub fn cdp_pool_evict_target(mut pool: CdpConnPool, target_id: str) {
         if s.target_id != target_id { kept.push(s.clone()) }
     }
     pool.active_tabs = kept
+    let kept_urls: Vec<TabUrlSlot> = []
+    for u in pool.tab_urls {
+        if u.target_id != target_id { kept_urls.push(u.clone()) }
+    }
+    pool.tab_urls = kept_urls
 }
 
 pub fn cdp_pool_events(pool: CdpConnPool, target_id: str, tab_id: Option<str>) -> Option<CdpEventRing> {
@@ -1480,7 +2238,7 @@ priv fn cdp_pool_ensure_conn(
     }
     let rem_ms = dl.saturating_sub(mono_ms())
     if rem_ms == 0 { return .Err(.BrowserCdpUnavailable) }
-    let page_ws_url = resolve_page_ws_url_with_timeout(ws_url, eff_tab, rem_ms)?
+    let (page_ws_url, target_page_url) = resolve_page_target_with_timeout(ws_url, eff_tab, rem_ms)?
     let _ = dracua.core.validate_cdp_ws_url(page_ws_url)?
     if cdp_pool_find_live(pool, target_id, ws_url, .None, .Some(page_ws_url.clone())) is .Some(idx) {
         pool.entries[idx].conn.secrets = secrets.clone()
@@ -1499,18 +2257,24 @@ priv fn cdp_pool_ensure_conn(
             }
         }
     }
-    let conn = cdp_open_ws_with_deadline(page_ws_url, dl)?
-    conn.secrets = secrets.clone()
-    if cdp_enable_pool_domains(mut conn, dl) is .Err(code) {
-        cdp_close_ws(move conn, mono_ms().saturating_add(50))
-        return .Err(code)
-    }
     let resolved_tab = match eff_tab {
         .Some(t) => t,
         .None => match try page_ws_url.find("/devtools/page/") {
             .Ok(pos) => if pos + 15 < page_ws_url.len() { page_ws_url[(pos + 15)..page_ws_url.len()].clone() } else { "" },
             .Err(_) => "",
         },
+    }
+    let conn = cdp_open_ws_with_deadline(page_ws_url, dl)?
+    conn.secrets = secrets.clone()
+    let init_origin = sanitize_page_url_for_origin(target_page_url)
+    if !init_origin.is_empty() {
+        conn.events.page_url = init_origin
+    } else {
+        conn.events.page_url = cdp_pool_lookup_tab_url(pool, target_id, resolved_tab)
+    }
+    if cdp_enable_pool_domains(mut conn, dl) is .Err(code) {
+        cdp_close_ws(move conn, mono_ms().saturating_add(50))
+        return .Err(code)
     }
     let idx = pool.entries.len_linear()
     pool.entries.push_linear(PersistentCdpEntry {
@@ -1743,6 +2507,11 @@ pub fn cdp_pool_sync_poller(
         if live_target_ids.contains(s.target_id) { kept_tabs.push(s.clone()) }
     }
     pool.active_tabs = kept_tabs
+    let kept_urls: Vec<TabUrlSlot> = []
+    for u in pool.tab_urls {
+        if live_target_ids.contains(u.target_id) { kept_urls.push(u.clone()) }
+    }
+    pool.tab_urls = kept_urls
     for i in 0..pool.entries.len_linear() {
         if pool.entries[i].poll_token == 0 && !pool.entries[i].conn.dead {
             let tok = pool.next_poll_token
@@ -2194,19 +2963,17 @@ pub fn cdp_list_page_targets_with_timeout(
     .Ok(pages)
 }
 
-/// Resolves a browser-level `/devtools/browser/...` or page-level `/devtools/page/...` loopback URL
-/// to one validated loopback page WebSocket URL (`/devtools/page/...`).
-pub fn resolve_page_ws_url_with_timeout(
+priv fn resolve_page_target_with_timeout(
     ws_url: str,
     preferred_tab_id: Option<str>,
     timeout_ms: u64
-) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+) -> Result<(str, str), dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     let (_, _, path) = dracua.core.validate_cdp_ws_url(ws_url)?
     if path.starts_with("/devtools/page/") {
         match preferred_tab_id {
-            .None => { return .Ok(ws_url.clone()) }
+            .None => { return .Ok((ws_url.clone(), "")) }
             .Some(want_id) => {
-                if path == "/devtools/page/$want_id" { return .Ok(ws_url.clone()) }
+                if path == "/devtools/page/$want_id" { return .Ok((ws_url.clone(), "")) }
             }
         }
     }
@@ -2214,15 +2981,26 @@ pub fn resolve_page_ws_url_with_timeout(
     if preferred_tab_id is .Some(want_id) {
         for p in pages {
             if p.id == want_id {
-                if p.ws_url is .Some(u) { return .Ok(u.clone()) }
+                if p.ws_url is .Some(u) { return .Ok((u.clone(), p.url.clone())) }
             }
         }
         return .Err(.BrowserEndpointMismatch)
     }
     for p in pages {
-        if p.ws_url is .Some(u) { return .Ok(u.clone()) }
+        if p.ws_url is .Some(u) { return .Ok((u.clone(), p.url.clone())) }
     }
     .Err(.BrowserCdpUnavailable)
+}
+
+/// Resolves a browser-level `/devtools/browser/...` or page-level `/devtools/page/...` loopback URL
+/// to one validated loopback page WebSocket URL (`/devtools/page/...`).
+pub fn resolve_page_ws_url_with_timeout(
+    ws_url: str,
+    preferred_tab_id: Option<str>,
+    timeout_ms: u64
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let (page_ws, _) = resolve_page_target_with_timeout(ws_url, preferred_tab_id, timeout_ms)?
+    .Ok(page_ws)
 }
 
 @derive(Eq, Show, std.Json)
@@ -3534,5 +4312,256 @@ test "#354 #386 chained JavaScript dialog keeps dialog_open true until second di
         std.sync.Shared.release_mutex(move launch_shared)
         assert first_unverifiable && still_open_after_first && blocked_while_second_open
         assert second_confirmed && closed_after_second && cmd_ok_after_second
+    }
+}
+
+@derive(Eq, Show)
+priv struct B4OriginSrvState {
+    pending_pushes: Vec<str> = []
+    pushes_sent: u64 = 0
+    done: bool = false
+}
+
+priv fn b4_serve_origin_events(
+    listener: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<B4OriginSrvState>>,
+    dl: u64
+) needs { std.sys.Net, std.sys.Clock } {
+    while mono_ms() < dl {
+        match try std.sys.Net.accept(listener) {
+            .Ok(cfd) => {
+                if (try std.sys.Net.set_nonblocking(cfd, true)).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let rx = std.bytes.Bytes.new()
+                let hend: Option<u64> = .None
+                while hend.is_none() && mono_ms() < dl {
+                    let ch = std.bytes.Bytes.new()
+                    let .Ok(n) = net_recv_with_deadline(cfd, mut ch, dl) else { break }
+                    if n == 0 { break }
+                    rx.push_bytes(ch.view_of())
+                    hend = find_header_end(rx.view_of())
+                }
+                let .Some(he) = hend else { std.sys.Net.close_quiet(move cfd); continue }
+                let hb = std.bytes.Bytes.with_capacity(he)
+                hb.push_bytes(rx.view_of()[0..he])
+                let .Ok(req) = try hb.to_str() else { std.sys.Net.close_quiet(move cfd); continue }
+                let key: Option<str> = for ln in req.split("\r\n") {
+                    if std.text.ascii_lower_str(ln).starts_with("sec-websocket-key:") {
+                        break .Some(ln[18..ln.len()].trim())
+                    }
+                } else { .None }
+                let .Some(k) = key else { std.sys.Net.close_quiet(move cfd); continue }
+                let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_compute_accept_key(k)}\r\n\r\n"
+                if net_send_with_deadline(cfd, std.bytes.of_str(hs).view_of(), dl).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let rest = std.bytes.Bytes.with_capacity(rx.len() - he)
+                rest.push_bytes(rx.view_of()[he..rx.len()])
+                rx = rest
+                while mono_ms() < dl {
+                    let batch = std.sync.Shared.with_mutex(shared) { mut s =>
+                        std.mem.take(mut s.pending_pushes)
+                    }
+                    let push_failed = for ev_msg in batch {
+                        if !b3_send_ws_text(cfd, ev_msg, dl) { break true }
+                        std.sync.Shared.with_mutex(shared) { mut s => s.pushes_sent += 1 }
+                    } else { false }
+                    if push_failed { break }
+                    match decode_ws_frame(rx.view_of()) {
+                        .Ok(dec) => {
+                            let tail = std.bytes.Bytes.with_capacity(rx.len() - dec.consumed)
+                            tail.push_bytes(rx.view_of()[dec.consumed..rx.len()])
+                            rx = tail
+                            if dec.frame.opcode == .Close { break }
+                            if dec.frame.opcode != .Text { continue }
+                            let .Ok(txt) = try std.text.from_utf8(dec.frame.payload) else { break }
+                            let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(txt) else { break }
+                            if cmd.method == "Page.navigate" {
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{\"frameId\":\"F1\"}}", dl) { break }
+                            } else {
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                            }
+                        }
+                        .Err(.Incomplete) => {
+                            let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+                            if is_done { break }
+                            let ch = std.bytes.Bytes.new()
+                            match try std.sys.Net.recv(cfd, mut ch) {
+                                .Ok(n) => { if n == 0 { break }; rx.push_bytes(ch.view_of()) }
+                                .Err(e) => { if e.kind == .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)) } else { break } }
+                            }
+                        }
+                        .Err(_) => { break }
+                    }
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+                    if is_done { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else { break }
+            }
+        }
+    }
+}
+
+priv fn b4_push_and_wait(
+    shared: std.sync.Shared<std.sync.Mutex<B4OriginSrvState>>,
+    frames: Vec<str>,
+    dl: u64
+) needs { std.sys.Clock } {
+    let want = std.sync.Shared.with_mutex(shared) { mut s =>
+        for f in frames { s.pending_pushes.push(f.clone()) }
+        s.pushes_sent + frames.len()
+    }
+    while mono_ms() < dl {
+        let got = std.sync.Shared.with_mutex(shared) { mut s => s.pushes_sent }
+        if got >= want { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.sys.Clock.sleep(std.time.millis(5))
+}
+
+test "PR-B4 R1 B1a off-list redirect with interim check then return to allowed URL drops off-list events and keeps allowed console and third-party Fetch" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab1"
+        let shared = std.sync.Shared.new_mutex(B4OriginSrvState {})
+        let launch_shared = std.sync.Shared.new_mutex(B4PoolLauncherState { page_url: page_url.clone() })
+        let dl = mono_ms().saturating_add(6_000)
+        let interim_refused = false
+        let con_json = ""
+        let net_json = ""
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { b4_serve_origin_events(listener, shared, dl) }
+            provide { std.sys.MemFs, B4PoolLauncher(launch_shared) } {
+                let _ = try std.sys.Fs.make_dir_all("/usr/bin")
+                let _ = try std.sys.write_text("/usr/bin/chromium", "bin")
+                let st = SessionStore.new(std.crypto.SipKey.from_bytes([81u8; 16]))
+                let m = dracua.core.CapabilityManifest { label: "b4-r1-b1a", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+                if st.create_session(m, "tok-b1a") is .Ok(sess) {
+                    let sid = sess.session_id.clone()
+                    if st.open_browser(sid, "tok-b1a", BrowserOpenConfig { base_temp_dir: "/tmp/b4b1a", allowed_domains: ["example.com"] }) is .Ok(t) {
+                        let tid = t.target_id.clone()
+                        if handle_browser_navigate_pooled(mut st, mut pool, sid, "tok-b1a", BrowserNavigateParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), url: "https://example.com/" }).is_ok() {
+                            // Tab moves off-list, emits off-list console and Document request.
+                            std.sync.Shared.with_mutex(launch_shared) { mut s => s.tab1_url = "https://offlist.invalid/acct" }
+                            b4_push_and_wait(shared, [
+                                "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"doc-off\",\"frameId\":\"F1\",\"type\":\"Document\",\"request\":{\"url\":\"https://offlist.invalid/acct/jane-doe?member=99172\",\"method\":\"GET\"}}}"
+                                "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"OFFLIST-PAGE balance 4021 for Jane Doe\"}]}}"
+                            ], dl)
+                            // Interim console call while off-list MUST be refused.
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b1a", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "console", limit: .Some(10) }) is .Err(env) {
+                                interim_refused = env.code == .ProfileGrantRequired
+                            }
+                            // Tab returns to allowed example.com and logs allowed console + third-party Fetch subresource.
+                            std.sync.Shared.with_mutex(launch_shared) { mut s => s.tab1_url = "https://example.com/" }
+                            b4_push_and_wait(shared, [
+                                "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"F1\",\"url\":\"https://example.com/\"}}}"
+                                "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"ALLOWED-HOME ready\"}]}}"
+                                "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"fetch-3p\",\"frameId\":\"F1\",\"documentURL\":\"https://example.com/\",\"type\":\"Fetch\",\"request\":{\"url\":\"https://cdn.other.invalid/data.json\",\"method\":\"GET\"}}}"
+                                "{\"method\":\"Network.responseReceived\",\"params\":{\"requestId\":\"fetch-3p\",\"frameId\":\"F1\",\"type\":\"Fetch\",\"response\":{\"url\":\"https://cdn.other.invalid/data.json\",\"status\":200}}}"
+                            ], dl)
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b1a", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "console", limit: .Some(10) }) is .Ok(cj) { con_json = cj }
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b1a", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "network", limit: .Some(10) }) is .Ok(nj) { net_json = nj }
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move launch_shared)
+        assert interim_refused
+        assert con_json.contains("ALLOWED-HOME ready")
+        assert !con_json.contains("OFFLIST-PAGE") && !con_json.contains("Jane Doe") && !con_json.contains("4021")
+        assert net_json.contains("https://cdn.other.invalid/data.json")
+        assert !net_json.contains("offlist.invalid") && !net_json.contains("jane-doe") && !net_json.contains("99172")
+    }
+}
+
+test "PR-B4 R1 B1b silent off-list round-trip with no interim call drops all off-list console and Document network events" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab1"
+        let shared = std.sync.Shared.new_mutex(B4OriginSrvState {})
+        let launch_shared = std.sync.Shared.new_mutex(B4PoolLauncherState { page_url: page_url.clone() })
+        let dl = mono_ms().saturating_add(6_000)
+        let con_json = ""
+        let net_json = ""
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { b4_serve_origin_events(listener, shared, dl) }
+            provide { std.sys.MemFs, B4PoolLauncher(launch_shared) } {
+                let _ = try std.sys.Fs.make_dir_all("/usr/bin")
+                let _ = try std.sys.write_text("/usr/bin/chromium", "bin")
+                let st = SessionStore.new(std.crypto.SipKey.from_bytes([82u8; 16]))
+                let m = dracua.core.CapabilityManifest { label: "b4-r1-b1b", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+                if st.create_session(m, "tok-b1b") is .Ok(sess) {
+                    let sid = sess.session_id.clone()
+                    if st.open_browser(sid, "tok-b1b", BrowserOpenConfig { base_temp_dir: "/tmp/b4b1b", allowed_domains: ["example.com"] }) is .Ok(t) {
+                        let tid = t.target_id.clone()
+                        if handle_browser_navigate_pooled(mut st, mut pool, sid, "tok-b1b", BrowserNavigateParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), url: "https://example.com/" }).is_ok() {
+                            // Silent round-trip: off-list navigation, off-list events, then back to example.com with NO interim dracua call.
+                            b4_push_and_wait(shared, [
+                                "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"F1\",\"url\":\"https://offlist.invalid/acct\"}}}"
+                                "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"doc-off-2\",\"frameId\":\"F1\",\"type\":\"Document\",\"request\":{\"url\":\"https://offlist.invalid/acct/secret-statement\",\"method\":\"GET\"}}}"
+                                "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"SILENT-OFFLIST-LEAK account 8842\"}]}}"
+                                "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"F1\",\"url\":\"https://example.com/\"}}}"
+                                "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"doc-ok-2\",\"frameId\":\"F1\",\"type\":\"Document\",\"request\":{\"url\":\"https://example.com/\",\"method\":\"GET\"}}}"
+                                "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"BACK-ON-ALLOWED ok\"}]}}"
+                            ], dl)
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b1b", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "console", limit: .Some(10) }) is .Ok(cj) { con_json = cj }
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b1b", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "network", limit: .Some(10) }) is .Ok(nj) { net_json = nj }
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move launch_shared)
+        assert con_json.contains("BACK-ON-ALLOWED ok")
+        assert !con_json.contains("SILENT-OFFLIST-LEAK") && !con_json.contains("8842")
+        assert net_json.contains("https://example.com/")
+        assert !net_json.contains("offlist.invalid") && !net_json.contains("secret-statement")
     }
 }

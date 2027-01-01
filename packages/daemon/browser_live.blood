@@ -117,6 +117,31 @@ priv fn resolve_pinned_tab_id(
     }
 }
 
+priv fn verify_live_tab_allowed_domains_with_url(
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    timeout_ms: u64
+) -> Result<Option<str>, (dracua.core.RefusalCode, Option<str>)> needs { BrowserLauncher } {
+    if target.allowed_domains.is_empty() { return .Ok(.None) }
+    let .Some(want) = tab_id else { return .Err((.BrowserCdpUnavailable, .None)) }
+    let pages = match BrowserLauncher.cdp_list_targets(target.ws_url, timeout_ms) {
+        .Ok(ps) => ps,
+        .Err(code) => { return .Err((code, .None)) }
+    }
+    let picked: Option<CdpPageTarget> = .None
+    for p in pages {
+        if p.id == want && p.ws_url.is_some() {
+            picked = .Some(p.clone())
+            break
+        }
+    }
+    let .Some(page) = picked else { return .Err((.BrowserEndpointMismatch, .None)) }
+    if !dracua.core.url_matches_allowed_domains(page.url, target.allowed_domains) {
+        return .Err((.ProfileGrantRequired, .Some(page.url.clone())))
+    }
+    .Ok(.Some(page.url.clone()))
+}
+
 /// Checks the pinned live tab's current URL against `target.allowed_domains` by querying
 /// `BrowserLauncher.cdp_list_targets`. No-op when `target.allowed_domains` is empty.
 /// Fails closed if `tab_id` is omitted, target listing fails, the pinned tab is missing, or the
@@ -126,21 +151,31 @@ pub fn verify_live_tab_allowed_domains(
     tab_id: Option<str>,
     timeout_ms: u64
 ) -> Result<(), dracua.core.RefusalCode> needs { BrowserLauncher } {
-    if target.allowed_domains.is_empty() { return .Ok(()) }
-    let .Some(want) = tab_id else { return .Err(.BrowserCdpUnavailable) }
-    let pages = BrowserLauncher.cdp_list_targets(target.ws_url, timeout_ms)?
-    let picked: Option<CdpPageTarget> = .None
-    for p in pages {
-        if p.id == want && p.ws_url.is_some() {
-            picked = .Some(p.clone())
-            break
+    match verify_live_tab_allowed_domains_with_url(target, tab_id, timeout_ms) {
+        .Ok(_) => .Ok(()),
+        .Err((code, _)) => .Err(code),
+    }
+}
+
+priv fn make_allowed_domains_refusal(
+    code: dracua.core.RefusalCode,
+    session_label: str,
+    session_id: str
+) -> dracua.core.ErrorEnvelope {
+    if code == .ProfileGrantRequired {
+        let base_env = refused(.ProfileGrantRequired, .Policy, session_label, session_id)
+        let hint = dracua.core.EscalationHint {
+            reason: "Active tab URL is outside the browser target's allowed_domains allowlist."
+            ..base_env.hint
+        }
+        return dracua.core.ErrorEnvelope {
+            message: "Active tab URL host is not in allowed_domains."
+            hint: hint
+            ..base_env
         }
     }
-    let .Some(page) = picked else { return .Err(.BrowserEndpointMismatch) }
-    if !dracua.core.url_matches_allowed_domains(page.url, target.allowed_domains) {
-        return .Err(.ProfileGrantRequired)
-    }
-    .Ok(())
+    let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
+    refused(code, stage, session_label, session_id)
 }
 
 priv fn ensure_live_tab_allowed_domains(
@@ -151,23 +186,71 @@ priv fn ensure_live_tab_allowed_domains(
 ) -> Result<(), dracua.core.ErrorEnvelope> needs { BrowserLauncher } {
     match verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS) {
         .Ok(()) => .Ok(()),
-        .Err(code) => {
-            if code == .ProfileGrantRequired {
-                let base_env = refused(.ProfileGrantRequired, .Policy, session_label, session_id)
-                let hint = dracua.core.EscalationHint {
-                    reason: "Active tab URL is outside the browser target's allowed_domains allowlist."
-                    ..base_env.hint
-                }
-                return .Err(dracua.core.ErrorEnvelope {
-                    message: "Active tab URL host is not in allowed_domains."
-                    hint: hint
-                    ..base_env
-                })
+        .Err(code) => .Err(make_allowed_domains_refusal(code, session_label, session_id)),
+    }
+}
+
+priv fn verify_live_tab_allowed_domains_pooled(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>
+) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock, BrowserLauncher } {
+    match verify_live_tab_allowed_domains_with_url(target, tab_id, DEFAULT_CDP_TIMEOUT_MS) {
+        .Ok(url_opt) => {
+            if url_opt is .Some(u) { cdp_pool_seed_tab_url_if_empty(mut pool, target.target_id, tab_id, u) }
+            true
+        }
+        .Err((_, observed_url)) => {
+            if observed_url is .Some(off_u) {
+                cdp_pool_set_tab_url(mut pool, target.target_id, tab_id, off_u)
+                let _ = cdp_pool_drain_target_with_secrets(mut pool, target.target_id, tab_id, secrets)
             }
-            let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
-            .Err(refused(code, stage, session_label, session_id))
+            false
         }
     }
+}
+
+priv fn ensure_live_tab_allowed_domains_pooled(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>,
+    session_label: str,
+    session_id: str
+) -> Result<(), dracua.core.ErrorEnvelope> needs { std.sys.Net, std.sys.Random, std.sys.Clock, BrowserLauncher } {
+    match verify_live_tab_allowed_domains_with_url(target, tab_id, DEFAULT_CDP_TIMEOUT_MS) {
+        .Ok(url_opt) => {
+            if url_opt is .Some(u) { cdp_pool_seed_tab_url_if_empty(mut pool, target.target_id, tab_id, u) }
+            .Ok(())
+        }
+        .Err((code, observed_url)) => {
+            if observed_url is .Some(off_u) {
+                cdp_pool_set_tab_url(mut pool, target.target_id, tab_id, off_u)
+                let _ = cdp_pool_drain_target_with_secrets(mut pool, target.target_id, tab_id, secrets)
+            }
+            .Err(make_allowed_domains_refusal(code, session_label, session_id))
+        }
+    }
+}
+
+priv fn resolve_and_ensure_pinned_tab_pooled(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    requested_tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>,
+    session_label: str,
+    session_id: str
+) -> Result<Option<str>, dracua.core.ErrorEnvelope> needs { std.sys.Net, std.sys.Random, std.sys.Clock, BrowserLauncher } {
+    let pinned_tab_id = match resolve_pinned_tab_id(target, requested_tab_id, DEFAULT_CDP_TIMEOUT_MS) {
+        .Ok(tid) => tid,
+        .Err(code) => {
+            let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
+            return .Err(refused(code, stage, session_label, session_id))
+        }
+    }
+    ensure_live_tab_allowed_domains_pooled(mut pool, target, pinned_tab_id, secrets, session_label, session_id)?
+    .Ok(pinned_tab_id)
 }
 
 priv fn resolve_and_ensure_pinned_tab(
@@ -2120,6 +2203,7 @@ priv struct CdpConsoleArg {
 priv struct CdpConsoleCallParams {
     @std.Json(rename: "type") kind: str = "log"
     args: Vec<CdpConsoleArg> = []
+    @std.Json(omit_empty) redacted: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -2134,6 +2218,7 @@ priv struct CdpLogEntryObj {
 @derive(Eq, Show, std.Json)
 priv struct CdpLogAddedParams {
     @std.Json(omit_empty) entry: Option<CdpLogEntryObj> = .None
+    @std.Json(omit_empty) redacted: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -2152,6 +2237,7 @@ priv struct CdpExceptionDetailsObj {
 @derive(Eq, Show, std.Json)
 priv struct CdpExceptionThrownParams {
     @std.Json(omit_empty) exceptionDetails: Option<CdpExceptionDetailsObj> = .None
+    @std.Json(omit_empty) redacted: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -2235,17 +2321,26 @@ priv fn format_console_arg(arg: CdpConsoleArg) -> str {
     }
 }
 
-/// Summarizes and redacts bounded console, log, and exception events from `ring.console`.
+/// Summarizes and redacts bounded console, log, and exception events from `ring.console`,
+/// dropping events captured on off-list or untagged main-frame origins when `allowed_domains` is non-empty.
 pub fn summarize_console_ring(
     ring: CdpEventRing,
     level_filter: str,
     limit: u64,
-    ctx: dracua.core.SessionContext
+    ctx: dracua.core.SessionContext,
+    allowed_domains: [str]
 ) -> (Vec<BrowserConsoleEntry>, bool) {
+    let doms: Vec<str> = []
+    for d in allowed_domains { doms.push(d.clone()) }
     let cap = std.num.clamp(limit, 1, CDP_EVENT_RING_CAP)
     let matched: Vec<BrowserConsoleEntry> = []
     let any_red = false
     for ev in ring.console {
+        if !doms.is_empty() {
+            if ev.page_url.is_empty() || !dracua.core.url_matches_allowed_domains(ev.page_url, doms) {
+                continue
+            }
+        }
         let lvl = "info"
         let raw_text = ""
         let src: Option<str> = .None
@@ -2253,6 +2348,7 @@ pub fn summarize_console_ring(
         let line_opt: Option<u64> = .None
         if ev.method == "Runtime.consoleAPICalled" {
             if (try std.json.decode<CdpConsoleCallParams>(ev.params_json)) is .Ok(p) {
+                if p.redacted == .Some(true) { any_red = true }
                 lvl = normalize_console_level(p.kind)
                 let parts: Vec<str> = []
                 for a in p.args {
@@ -2264,6 +2360,7 @@ pub fn summarize_console_ring(
             }
         } else if ev.method == "Log.entryAdded" {
             if (try std.json.decode<CdpLogAddedParams>(ev.params_json)) is .Ok(p) {
+                if p.redacted == .Some(true) { any_red = true }
                 if p.entry is .Some(ent) {
                     lvl = normalize_console_level(ent.level)
                     raw_text = ent.text
@@ -2276,6 +2373,7 @@ pub fn summarize_console_ring(
             lvl = "error"
             src = .Some("exception")
             if (try std.json.decode<CdpExceptionThrownParams>(ev.params_json)) is .Ok(p) {
+                if p.redacted == .Some(true) { any_red = true }
                 if p.exceptionDetails is .Some(ed) {
                     let desc = match ed.exception { .Some(ex) => ex.description ?? "", .None => "" }
                     raw_text = if desc.is_empty() { ed.text } else if ed.text.is_empty() { desc } else { "${ed.text}: $desc" }
@@ -2310,21 +2408,49 @@ pub fn summarize_console_ring(
     (out, any_red)
 }
 
-/// Summarizes and redacts bounded network events from `ring.network` with zero cookies, headers, or bodies.
+/// Summarizes and redacts bounded network events from `ring.network` with zero cookies, headers,
+/// or bodies, dropping events captured on off-list or untagged main-frame origins and off-list
+/// Document requests when `allowed_domains` is non-empty.
 pub fn summarize_network_ring(
     ring: CdpEventRing,
     limit: u64,
-    ctx: dracua.core.SessionContext
+    ctx: dracua.core.SessionContext,
+    allowed_domains: [str]
 ) -> (Vec<BrowserNetworkEntry>, bool) {
+    let doms: Vec<str> = []
+    for d in allowed_domains { doms.push(d.clone()) }
     let cap = std.num.clamp(limit, 1, CDP_EVENT_RING_CAP)
     let entries: Vec<BrowserNetworkEntry> = []
     let starts: Vec<u64> = []
+    let dropped_rids: Vec<str> = []
     let any_red = false
     for ev in ring.network {
         let .Ok(p) = try std.json.decode<CdpNetEventParams>(ev.params_json) else { continue }
-        if p.redacted == .Some(true) { any_red = true }
         let rid = p.requestId.trim()
         if rid.is_empty() { continue }
+        if !doms.is_empty() {
+            if ev.page_url.is_empty() || !dracua.core.url_matches_allowed_domains(ev.page_url, doms) {
+                if !dropped_rids.contains(rid) { dropped_rids.push(rid.clone()) }
+                continue
+            }
+            let is_doc = match p.resource_type {
+                .Some(rt) => std.text.eq_ignore_ascii_case(rt.trim(), "document"),
+                .None => false,
+            }
+            if is_doc {
+                let doc_url = if ev.method == "Network.requestWillBeSent" {
+                    match p.request { .Some(req) => req.url.trim(), .None => "" }
+                } else if ev.method == "Network.responseReceived" {
+                    match p.response { .Some(resp) => resp.url.trim(), .None => "" }
+                } else { "" }
+                if !doc_url.is_empty() && !dracua.core.url_matches_allowed_domains(doc_url, doms) {
+                    if !dropped_rids.contains(rid) { dropped_rids.push(rid.clone()) }
+                    continue
+                }
+            }
+        }
+        if dropped_rids.contains(rid) { continue }
+        if p.redacted == .Some(true) { any_red = true }
         let idx: Option<u64> = for i in 0..entries.len() { if entries[i].request_id == rid { break .Some(i) } } else { .None }
         let pos: u64 = match idx {
             .Some(i) => i,
@@ -2347,6 +2473,16 @@ pub fn summarize_network_ring(
             if p.resource_type.is_some() { cur.resource_type = p.resource_type.clone() }
         } else if ev.method == "Network.responseReceived" {
             if p.response is .Some(resp) {
+                if !doms.is_empty() && !resp.url.trim().is_empty() {
+                    let cur_is_doc = match cur.resource_type {
+                        .Some(rt) => std.text.eq_ignore_ascii_case(rt.trim(), "document"),
+                        .None => false,
+                    }
+                    if cur_is_doc && !dracua.core.url_matches_allowed_domains(resp.url.trim(), doms) {
+                        if !dropped_rids.contains(rid) { dropped_rids.push(rid.clone()) }
+                        continue
+                    }
+                }
                 if cur.url.is_empty() && !resp.url.is_empty() {
                     let (ru, ch) = redact_browser_url(resp.url, ctx)
                     if ch || ru.contains(dracua.core.REDACTED) { any_red = true }
@@ -2368,9 +2504,23 @@ pub fn summarize_network_ring(
         }
         entries[pos] = cur
     }
-    if entries.len() <= cap { return (entries, any_red) }
+    let filtered: Vec<BrowserNetworkEntry> = []
+    for e in entries {
+        if dropped_rids.contains(e.request_id) { continue }
+        if !doms.is_empty() {
+            let is_doc = match e.resource_type {
+                .Some(rt) => std.text.eq_ignore_ascii_case(rt.trim(), "document"),
+                .None => false,
+            }
+            if is_doc && !e.url.is_empty() && !dracua.core.url_matches_allowed_domains(e.url, doms) {
+                continue
+            }
+        }
+        filtered.push(e.clone())
+    }
+    if filtered.len() <= cap { return (filtered, any_red) }
     let out: Vec<BrowserNetworkEntry> = []
-    for i in (entries.len() - cap)..entries.len() { out.push(entries[i].clone()) }
+    for i in (filtered.len() - cap)..filtered.len() { out.push(filtered[i].clone()) }
     (out, any_red)
 }
 
@@ -2872,7 +3022,7 @@ pub fn handle_browser_act(
             .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
         }
         let lim = std.num.clamp(params.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)
-        let (entries, was_red) = summarize_console_ring(CdpEventRing {}, lvl, lim, ctx)
+        let (entries, was_red) = summarize_console_ring(CdpEventRing {}, lvl, lim, ctx, target.allowed_domains)
         ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
         return .Ok(std.json.encode(BrowserConsoleResult {
             session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
@@ -2882,7 +3032,7 @@ pub fn handle_browser_act(
 
     if params.action == "network" {
         let lim = std.num.clamp(params.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)
-        let (entries, was_red) = summarize_network_ring(CdpEventRing {}, lim, ctx)
+        let (entries, was_red) = summarize_network_ring(CdpEventRing {}, lim, ctx, target.allowed_domains)
         ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
         return .Ok(std.json.encode(BrowserNetworkResult {
             session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
@@ -3936,14 +4086,14 @@ priv fn pool_read_post_action_diff(
     confirmed_changed: bool
 ) -> (Option<u64>, str) needs { std.sys.Net, std.sys.Random, std.sys.Clock, BrowserLauncher } {
     if !params.include_snapshot { return (.None, "") }
-    if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
+    if !verify_live_tab_allowed_domains_pooled(mut pool, target, tab_id, ctx.secrets) {
         return (.None, "")
     }
     let after_tree: Option<dracua.core.TreeRead> = match after_opt {
         .Some(t) => .Some(t.clone()),
         .None => match pool_read_ax_tree(mut pool, target, tab_id, frame_id, ctx, budget) { .Ok(t) => .Some(t), .Err(_) => .None },
     }
-    if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
+    if !verify_live_tab_allowed_domains_pooled(mut pool, target, tab_id, ctx.secrets) {
         return (.None, "")
     }
     let .Some(at) = after_tree else { return (.None, "") }
@@ -4062,8 +4212,9 @@ pub fn handle_browser_navigate_pooled(
         }
     }
     if !target.allowed_domains.is_empty() && requested_tab.is_some() {
-        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+        ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
     }
+    cdp_pool_seed_tab_url_if_empty(mut pool, target.target_id, active_tab_id, url)
     let cmd = dracua.core.cdp_page_navigate(1, url)
     let raw = match pool_send_cdp(mut pool, target, active_tab_id, ctx.secrets, cmd.method, cmd.params) {
         .Ok(r) => r,
@@ -4098,10 +4249,10 @@ pub fn handle_browser_navigate_pooled(
     let nav_text: Option<str> = .None
     if params.include_snapshot {
         let nav_fmt = match normalize_browser_snapshot_format(params.snapshot_format) { .Ok(f) => f.clone(), .Err(_) => "aria_yaml" }
-        if verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
+        if verify_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets) {
             let base_b = dracua.core.SnapshotOptions {}.budget()
             if pool_read_ax_tree(mut pool, target, active_tab_id, .None, ctx, base_b) is .Ok(safe_tree) {
-                if verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
+                if verify_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets) {
                     let outline = dracua.core.format_browser_outline(
                         safe_tree, safe_tree.elements
                         dracua.core.BrowserOutlineOptions {
@@ -4142,7 +4293,7 @@ pub fn handle_browser_snapshot_pooled(
         .Some(t) => .Some(t.clone()),
         .None => cdp_pool_active_tab(pool, target.target_id),
     }
-    let active_tab_id = resolve_and_ensure_pinned_tab(target, requested_tab, ctx.session_label, session_id)?
+    let active_tab_id = resolve_and_ensure_pinned_tab_pooled(mut pool, target, requested_tab, ctx.secrets, ctx.session_label, session_id)?
     let base_b = dracua.core.SnapshotOptions {}.budget()
     let budget = dracua.core.SnapshotBudget {
         depth_budget: match params.depth { .Some(d) => std.num.clamp(d, 1, 64), .None => base_b.depth_budget }
@@ -4152,7 +4303,7 @@ pub fn handle_browser_snapshot_pooled(
         .Ok(t) => t,
         .Err(c) => { return .Err(refused(c, .Readback, ctx.session_label, session_id)) }
     }
-    ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+    ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
     let elems = match dracua.core.scope_browser_elements(tree.elements, params.root_ref, params.query) {
         .Ok(scoped) => scoped,
         .Err(code) => { return .Err(refused(code, if code == .StaleElementToken { .Token } else { .Policy }, ctx.session_label, session_id)) }
@@ -4163,7 +4314,7 @@ pub fn handle_browser_snapshot_pooled(
             let box_res = cdp_pool_fetch_boxes(
                 mut pool, target.target_id, target.ws_url, active_tab_id, ids, ctx.secrets, DEFAULT_CDP_TIMEOUT_MS
             )
-            ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+            ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
             if box_res is .Ok(boxes) { apply_snapshot_boxes(mut elems, boxes) }
         }
     }
@@ -4213,7 +4364,7 @@ pub fn handle_browser_act_pooled(
         .Ok(f) => f,
         .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
     }
-    let active_tab_id = resolve_and_ensure_pinned_tab(target, requested_tab, ctx.session_label, session_id)?
+    let active_tab_id = resolve_and_ensure_pinned_tab_pooled(mut pool, target, requested_tab, ctx.secrets, ctx.session_label, session_id)?
 
     if eff.action == "console" {
         let lvl = match validate_console_filter_level(eff.level) {
@@ -4223,8 +4374,8 @@ pub fn handle_browser_act_pooled(
         let lim = std.num.clamp(eff.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)
         let _ = cdp_pool_drain_target_with_secrets(mut pool, target.target_id, active_tab_id, ctx.secrets)
         let ring = cdp_pool_events(pool, target.target_id, active_tab_id) ?? CdpEventRing {}
-        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
-        let (entries, was_red) = summarize_console_ring(ring, lvl, lim, ctx)
+        ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
+        let (entries, was_red) = summarize_console_ring(ring, lvl, lim, ctx, target.allowed_domains)
         return .Ok(std.json.encode(BrowserConsoleResult {
             session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
             level: lvl, entries: entries, dropped: ring.dropped, redacted: was_red
@@ -4235,8 +4386,8 @@ pub fn handle_browser_act_pooled(
         let lim = std.num.clamp(eff.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)
         let _ = cdp_pool_drain_target_with_secrets(mut pool, target.target_id, active_tab_id, ctx.secrets)
         let ring = cdp_pool_events(pool, target.target_id, active_tab_id) ?? CdpEventRing {}
-        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
-        let (entries, was_red) = summarize_network_ring(ring, lim, ctx)
+        ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
+        let (entries, was_red) = summarize_network_ring(ring, lim, ctx, target.allowed_domains)
         return .Ok(std.json.encode(BrowserNetworkResult {
             session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
             entries: entries, dropped: ring.dropped, redacted: was_red
@@ -4311,12 +4462,12 @@ pub fn handle_browser_act_pooled(
                 return .Err(refused(c, .Dispatch, ctx.session_label, session_id))
             }
         }
-        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+        ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
         let files = match collect_isolated_downloads_with_wait(downloads_dir, want_file, lim, eff.timeout_ms) {
             .Ok(f) => f,
             .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
         }
-        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+        ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
         return .Ok(std.json.encode(BrowserDownloadResult {
             session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
             download_dir: downloads_dir, files: files, isolated: true, configured: true
@@ -4349,7 +4500,7 @@ pub fn handle_browser_act_pooled(
         if pool_send_cdp(mut pool, target, active_tab_id, ctx.secrets, "Page.navigateToHistoryEntry", "{\"entryId\":${prev.id}}") is .Err(c) {
             return .Err(refused(c, .Dispatch, ctx.session_label, session_id))
         }
-        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+        ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
         if BrowserLauncher.cdp_list_targets(target.ws_url, DEFAULT_CDP_TIMEOUT_MS) is .Ok(pages) {
             for p in pages {
                 let matches_tab = match active_tab_id { .Some(want) => p.id == want && p.ws_url.is_some(), .None => p.ws_url.is_some() }
@@ -4382,7 +4533,7 @@ pub fn handle_browser_act_pooled(
         let samples: u64 = 0
         let matched = false
         while true {
-            ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+            ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
             samples += 1
             let sel_state: WaitProbeState = match want_sel {
                 .Some(sel) => match cdp_pool_resolve_selector(mut pool, target.target_id, target.ws_url, active_tab_id, frame_id, sel, ctx.secrets, DEFAULT_CDP_TIMEOUT_MS) {
@@ -4399,7 +4550,7 @@ pub fn handle_browser_act_pooled(
                 },
                 .None => if eff.gone { .Absent } else { .Present },
             }
-            ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+            ensure_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets, ctx.session_label, session_id)?
             let satisfied = if eff.gone {
                 sel_state == .Absent && txt_state == .Absent
             } else {
@@ -4783,10 +4934,10 @@ pub fn handle_browser_act_pooled(
     for sample_num in 1..3 {
         if elem_id is .Some(bid) {
             if before_state_opt is .Some(b_state) {
-                let pre_el_allowed = verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
+                let pre_el_allowed = verify_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets)
                 match pool_resolve_element_state(mut pool, target, active_tab_id, bid, .None, ctx.secrets) {
                     .Found { state: a_state } => {
-                        let post_el_allowed = pre_el_allowed && verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
+                        let post_el_allowed = pre_el_allowed && verify_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets)
                         if direct_element_mutated(b_state, a_state) {
                             let (rev_opt, diff_json): (Option<u64>, str) = if post_el_allowed {
                                 pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, eff, true)
@@ -4808,7 +4959,7 @@ pub fn handle_browser_act_pooled(
                 }
             }
         }
-        let pre_allowed = verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
+        let pre_allowed = verify_live_tab_allowed_domains_pooled(mut pool, target, active_tab_id, ctx.secrets)
         let tr = pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget)
         if tr.is_err() && pool_target_dialog_open(pool, target.target_id, active_tab_id) {
             return .Ok(encode_dialog_interrupted_act(base, receipt))

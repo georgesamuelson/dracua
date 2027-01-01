@@ -1,0 +1,29 @@
+# Red-First Evidence: PR-B4 Round 1 Fixes (B1, B2, and Follow-Ups #1, #2, and #3; Closes #354)
+# Date: 2027-01-01
+# Base commit: 46edab2dc32bef4f1712b4db0a54969e1b3d0dc1
+# Command: blood test --no-color -k "PR-B4 R1"
+# Result: exit 1 (executed=5, passed=0, failed=5)
+
+query-v2 test scope=workspace
+dracua.daemon.PR-B4 R1 B1a off-list redirect with interim check then return to allowed URL drops off-list events and keeps allowed console and third-party Fetch (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R1 B1a off-list redirect with interim check then return to allowed URL drops off-list events and keeps allowed console and third-party Fetch (packages/daemon/browser_cdp_client.blood:3724)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R1 B1a off-list redirect with interim check then return to allowed URL drops off-list events and keeps allowed console and third-party Fetch' --engine native
+dracua.daemon.PR-B4 R1 B1b silent off-list round-trip with no interim call drops all off-list console and Document network events (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R1 B1b silent off-list round-trip with no interim call drops all off-list console and Document network events (packages/daemon/browser_cdp_client.blood:3788)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R1 B1b silent off-list round-trip with no interim call drops all off-list console and Document network events' --engine native
+dracua.daemon.PR-B4 R1 B2 embedded URLs inside console text redact session, code, sig, access_token, and X-Amz-Signature (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R1 B2 embedded URLs inside console text redact session, code, sig, access_token, and X-Amz-Signature (packages/daemon/browser_live_tests.blood:5915)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R1 B2 embedded URLs inside console text redact session, code, sig, access_token, and X-Amz-Signature' --engine native
+dracua.daemon.PR-B4 R1 Follow-up #1 and #3 large console.error keeps error level, separate Authorization arg preserves text, and double redaction never outputs [redacted]] (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R1 Follow-up #1 and #3 large console.error keeps error level, separate Authorization arg preserves text, and double redaction never outputs [redacted]] (packages/daemon/browser_live_tests.blood:5978)
+0 != 1
+
+  rerun: blood test 'dracua.daemon.PR-B4 R1 Follow-up #1 and #3 large console.error keeps error level, separate Authorization arg preserves text, and double redaction never outputs [redacted]]' --engine native
+dracua.daemon.PR-B4 R1 Follow-up #2 percent-encoding bypasses are redacted in both URL fields and console text (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R1 Follow-up #2 percent-encoding bypasses are redacted in both URL fields and console text (packages/daemon/browser_live_tests.blood:5940)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R1 Follow-up #2 percent-encoding bypasses are redacted in both URL fields and console text' --engine native
+listed=0 picked=5 executed=5 passed=0 failed=5 skipped=0 refused=0

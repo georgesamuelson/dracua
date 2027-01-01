@@ -5803,11 +5803,11 @@ test "#354 console and network redaction strips cookies, auth headers, userinfo,
     let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"value\":\"Cookie: sid=sample-cookie-val sample-private-phrase\"}]}}", 10, ctx.secret_values())
     let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"level\":\"warning\",\"text\":\"warn msg\",\"url\":\"https://example.com/a?code=sample-code-val&page=2\"}}}", 20, ctx.secret_values())
     let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Runtime.exceptionThrown\",\"params\":{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"Authorization: Bearer sample-auth-header\"}}}}", 30, ctx.secret_values())
-    let (errs, red_e) = summarize_console_ring(ring, "error", 10, ctx)
+    let (errs, red_e) = summarize_console_ring(ring, "error", 10, ctx, [])
     assert errs.len() == 1 && errs[0].level == "error" && red_e && !errs[0].text.contains("sample-auth-header")
-    let (all2, red_a) = summarize_console_ring(ring, "all", 2, ctx)
+    let (all2, red_a) = summarize_console_ring(ring, "all", 2, ctx, [])
     assert all2.len() == 2 && red_a && all2[0].level == "warning" && all2[1].level == "error"
-    let (all3, _) = summarize_console_ring(ring, "all", 10, ctx)
+    let (all3, _) = summarize_console_ring(ring, "all", 10, ctx, [])
     let cj = std.json.encode(all3)
     assert !cj.contains("sample-cookie-val") && !cj.contains("sample-private-phrase") && !cj.contains("sample-code-val") && !cj.contains("sample-auth-header") && cj.contains("page=2")
     let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-1\",\"type\":\"Fetch\",\"request\":{\"url\":\"https://alice:sample-pass-val@example.com/v1?page=3&session=sample-sess-val&sig=sample-sig-val#code=sample-frag-val\",\"method\":\"POST\",\"headers\":{\"Cookie\":\"sid=sample-net-ck\",\"Authorization\":\"Bearer sample-net-auth\",\"Proxy-Authorization\":\"Basic sample-proxy-auth\",\"X-Api-Key\":\"sample-api-hdr\"},\"postData\":\"sample-post-body\"}}}", 100, ctx.secret_values())
@@ -5822,7 +5822,7 @@ test "#354 console and network redaction strips cookies, auth headers, userinfo,
             && !ev.params_json.contains("sample-resp-ck") && !ev.params_json.contains("sample-post-body")
             && !ev.params_json.contains("sample-resp-body")
     }
-    let (nets, red_n) = summarize_network_ring(ring, 10, ctx)
+    let (nets, red_n) = summarize_network_ring(ring, 10, ctx, [])
     assert nets.len() == 2 && red_n && nets[0].method == .Some("POST") && nets[0].status == .Some(201) && nets[0].duration_ms == .Some(50) && nets[1].duration_ms == .Some(40)
     let nj = std.json.encode(nets)
     assert nj.contains("page=3") && nj.contains("[redacted]")
@@ -5904,4 +5904,89 @@ test "#354 isolated download confines files, enforces takeover/handoff/domains, 
         assert reaped.targets_closed == 1
         assert !(try std.sys.Fs.exists(di.download_dir)).unwrap_or(true)
     }
+}
+
+test "PR-B4 R1 B2 embedded URLs inside console text redact session, code, sig, access_token, and X-Amz-Signature" {
+    let m = dracua.core.CapabilityManifest { label: "b4-r1-b2", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+    let ctx = dracua.core.SessionContext { session_label: "b4-r1-b2", session_id: "s-b2", manifest: m, last_activity_mono_ms: 0 }
+    let msg = "Access to fetch at 'https://api.example.com/v1?session=SAMPLEA&code=SAMPLEB&sig=SAMPLEC&access_token=SAMPLED' from origin 'https://example.com' blocked by CORS; presigned https://s3.example.com/obj?X-Amz-Signature=SAMPLESIG&keep=1"
+    let (direct_clean, direct_changed) = redact_diag_text_with_secrets(msg, [])
+    assert direct_changed && direct_clean.contains("[redacted]") && direct_clean.contains("keep=1")
+    assert !direct_clean.contains("SAMPLEA") && !direct_clean.contains("SAMPLEB") && !direct_clean.contains("SAMPLEC")
+        && !direct_clean.contains("SAMPLED") && !direct_clean.contains("SAMPLESIG")
+
+    let ring = CdpEventRing {}
+    let ev_json = "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"level\":\"error\",\"source\":\"network\",\"text\":${std.json.encode(msg)}}}}"
+    let _ = record_cdp_event_with_secrets(mut ring, ev_json, 50, ctx.secret_values())
+    assert ring.console.len() == 1
+    assert !ring.console[0].params_json.contains("SAMPLEA") && !ring.console[0].params_json.contains("SAMPLEB")
+        && !ring.console[0].params_json.contains("SAMPLEC") && !ring.console[0].params_json.contains("SAMPLED")
+        && !ring.console[0].params_json.contains("SAMPLESIG")
+    let (entries, was_red) = summarize_console_ring(ring, "error", 10, ctx, [])
+    assert entries.len() == 1 && was_red && entries[0].text.contains("[redacted]") && entries[0].text.contains("keep=1")
+    assert !entries[0].text.contains("SAMPLEA") && !entries[0].text.contains("SAMPLEB")
+        && !entries[0].text.contains("SAMPLEC") && !entries[0].text.contains("SAMPLED")
+        && !entries[0].text.contains("SAMPLESIG")
+}
+
+test "PR-B4 R1 Follow-up #2 percent-encoding bypasses are redacted in both URL fields and console text" {
+    let m = dracua.core.CapabilityManifest { label: "b4-r1-f2", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+    let ctx = dracua.core.SessionContext { session_label: "b4-r1-f2", session_id: "s-f2", manifest: m, last_activity_mono_ms: 0 }
+    ctx.remember_secret("sample pass@word")
+    let secs = ctx.secret_values()
+
+    // 1. URL fields: percent-encoded query key, nested percent-encoded URL, and percent-encoded registered secret.
+    let (u1, c1) = redact_browser_url_with_secrets("https://api.example.com/cb?%74oken=SAMPLEVAL&page=1", secs)
+    assert c1 && !u1.contains("SAMPLEVAL") && u1.contains("page=1") && u1.contains("[redacted]")
+    let (u2, c2) = redact_browser_url_with_secrets("https://api.example.com/cb?next=https%3A%2F%2Fapi.example.com%2Fv1%3Ftoken%3DSAMPLEVAL", secs)
+    assert c2 && !u2.contains("SAMPLEVAL") && u2.contains("[redacted]")
+    let (u3, c3) = redact_browser_url_with_secrets("https://api.example.com/cb?q=sample%20pass%40word", secs)
+    assert c3 && !u3.contains("sample%20pass%40word") && !u3.contains("sample pass@word") && u3.contains("[redacted]")
+    let (u4, c4) = redact_browser_url_with_secrets("https://api.example.com/u/sample%20pass%40word/profile", secs)
+    assert c4 && !u4.contains("sample%20pass%40word") && !u4.contains("sample pass@word") && u4.contains("[redacted]")
+
+    // 2. Console text: both embedded URL and standalone percent-encoded spans.
+    let ring = CdpEventRing {}
+    let txt1 = "Redirect https://api.example.com/cb?%74oken=SAMPLEVAL&next=https%3A%2F%2Fapi.example.com%2Fv1%3Ftoken%3DSAMPLEVAL&q=sample%20pass%40word"
+    let txt2 = "Raw %74oken=SAMPLEVAL next=https%3A%2F%2Fapi.example.com%2Fv1%3Ftoken%3DSAMPLEVAL q=sample%20pass%40word"
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":${std.json.encode(txt1)}}]}}", 10, secs)
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":${std.json.encode(txt2)}}]}}", 20, secs)
+    for ev in ring.console {
+        assert !ev.params_json.contains("SAMPLEVAL") && !ev.params_json.contains("sample%20pass%40word") && !ev.params_json.contains("sample pass@word")
+    }
+    let (entries, was_red) = summarize_console_ring(ring, "error", 10, ctx, [])
+    assert entries.len() == 2 && was_red
+    for ent in entries {
+        assert !ent.text.contains("SAMPLEVAL") && !ent.text.contains("sample%20pass%40word") && !ent.text.contains("sample pass@word") && ent.text.contains("[redacted]")
+    }
+}
+
+test "PR-B4 R1 Follow-up #1 and #3 large console.error keeps error level, separate Authorization arg preserves text, and double redaction never outputs [redacted]]" {
+    let m = dracua.core.CapabilityManifest { label: "b4-r1-f13", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+    let ctx = dracua.core.SessionContext { session_label: "b4-r1-f13", session_id: "s-f13", manifest: m, last_activity_mono_ms: 0 }
+
+    // 1. Large (>6 KB) console.error with 30 stack frames must remain under level "error" with message text preserved.
+    let frames: Vec<str> = []
+    for i in 0..30 {
+        frames.push("{\"functionName\":\"handleCheckoutStep$i\",\"scriptId\":\"90$i\",\"url\":\"https://app.example.com/static/chunks/checkout-bundle-part-$i-verylongassetfilename-webpack-runtime-chunk.js\",\"lineNumber\":${100 + i},\"columnNumber\":12}")
+    }
+    let big_params = "{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"Boom: payment gateway timeout\"}],\"stackTrace\":{\"callFrames\":[${std.text.join(frames, ",")}]}}"
+    assert big_params.len() > 6_000
+    let ring = CdpEventRing {}
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":$big_params}", 100, ctx.secret_values())
+    let (errs1, _) = summarize_console_ring(ring, "error", 10, ctx, [])
+    assert errs1.len() == 1 && errs1[0].level == "error" && errs1[0].text.contains("Boom: payment gateway timeout")
+
+    // 2. Logging "Authorization:" and a header value as separate args preserves redacted message text without JSON corruption.
+    let ring2 = CdpEventRing {}
+    let _ = record_cdp_event_with_secrets(mut ring2, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"Authorization:\"},{\"type\":\"string\",\"value\":\"Bearer SAMPLEAUTH\"}]}}", 200, ctx.secret_values())
+    let (errs2, red2) = summarize_console_ring(ring2, "error", 10, ctx, [])
+    assert errs2.len() == 1 && red2 && errs2[0].level == "error"
+    assert errs2[0].text.contains("Authorization:") && errs2[0].text.contains("[redacted]")
+    assert !errs2[0].text.contains("SAMPLEAUTH") && !errs2[0].text.contains("[redacted]]")
+
+    // 3. Double redaction must be idempotent and never produce "[redacted]]".
+    let (once, ch1) = redact_diag_text_with_secrets("Authorization: Bearer SAMPLEAUTH", [])
+    let (twice, _) = redact_diag_text_with_secrets(once, [])
+    assert ch1 && once == "Authorization: [redacted]" && twice == once && !twice.contains("[redacted]]")
 }
