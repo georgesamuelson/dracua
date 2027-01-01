@@ -36,6 +36,61 @@ pub fn ax_action_requires_foreground(action: str) -> bool {
         || std.text.eq_ignore_ascii_case(trimmed, "AXShowAlternateUI")
 }
 
+/// Scope string for a one-shot foreground approval bound to one operation and window.
+pub fn foreground_scope(op: ActionOp, window_id: u64) -> str { "${action_op_name(op)}:$window_id" }
+
+/// Finds the unique unexpired, unconsumed, human-approved one-shot grant for `(session_id, kind, scope)`.
+/// Fails closed (`.None`) when zero or multiple live matching grants exist.
+pub fn find_unique_one_shot_grant(
+    r: TokenRegistry, session_id: str, kind: GrantKind, scope: str, now_ms: u64
+) -> Option<OneShotGrant> {
+    if session_id.is_empty() || (kind == .Destructive && scope.is_empty()) { return .None }
+    let matched: Option<OneShotGrant> = .None
+    for g in r.grants.values_view() {
+        if !g.human_approved || g.consumed || g.kind != kind || g.session_id != session_id || now_ms >= g.expires_at_ms { continue }
+        let scope_ok = match kind {
+            .Destructive => g.scope == scope,
+            .Foreground => g.scope.is_empty() || (!scope.is_empty() && g.scope == scope),
+        }
+        if !scope_ok { continue }
+        if matched.is_some() { return .None }
+        matched = .Some(g.clone())
+    }
+    matched
+}
+
+/// Lists all live, unexpired, unconsumed, human-approved one-shot grants belonging to `session_id`, sorted by `grant_id`.
+pub fn list_active_one_shot_grants(r: TokenRegistry, session_id: str, now_ms: u64) -> Vec<OneShotGrant> {
+    let out: Vec<OneShotGrant> = []
+    if session_id.is_empty() { return out }
+    for g in r.grants.values_view() {
+        if g.human_approved && !g.consumed && g.session_id == session_id && now_ms < g.expires_at_ms { out.push(g.clone()) }
+    }
+    out.sort_by { a, b => a.grant_id.cmp(b.grant_id) }
+    out
+}
+
+priv fn peek_scoped_foreground_grant(r: TokenRegistry, grant_id: Option<str>, fg_scope: str) -> Option<OneShotGrant> {
+    let .Some(id) = grant_id else { return .None }
+    let .Some(g) = r.peek_grant(id) else { return .None }
+    if !g.scope.is_empty() && g.scope != fg_scope { .None } else { .Some(g) }
+}
+
+priv fn resolve_auto_grant_id(
+    r: TokenRegistry, explicit: Option<str>, enabled: bool, session_id: str, kind: GrantKind, scope: str, now_ms: u64
+) -> Option<str> {
+    if explicit is .Some(id) { return .Some(id.clone()) }
+    if !enabled { return .None }
+    match find_unique_one_shot_grant(r, session_id, kind, scope, now_ms) {
+        .Some(g) => .Some(g.grant_id.clone()), .None => .None,
+    }
+}
+
+priv fn grant_expired_at(r: TokenRegistry, grant_id: Option<str>, now_ms: u64) -> bool {
+    let .Some(id) = grant_id else { return false }
+    match r.peek_grant(id) { .Some(g) => now_ms >= g.expires_at_ms, .None => false }
+}
+
 /// The accessibility action that does what a step asks, if the element offers one.
 pub fn semantic_action(step: ActionStep, element: Option<UIElement>) -> Option<str> {
     let .Some(e) = element else { return .None }
@@ -1156,7 +1211,12 @@ priv fn run_step_inner(
     }
 
     let select_now = Ticker.now()
-    let rung = match select_rung_for_session(step, element, known, ctx, select_now.mono_ms) {
+    let fg_scope = foreground_scope(step.op, window_id)
+    let resolved_fg_id = resolve_auto_grant_id(r, step.foreground_grant_id, !ctx.manifest.background_only, ctx.session_id, .Foreground, fg_scope, select_now.wall_ms)
+    let rung_step = if step.foreground_grant_id.is_none() && resolved_fg_id.is_some() {
+        ActionStep { foreground_grant_id: resolved_fg_id.clone(), ..step.clone() }
+    } else { step.clone() }
+    let rung = match select_rung_for_session(rung_step, element, known, ctx, select_now.mono_ms) {
         .Ok(found) => found,
         .Err(why) => { return refuse(why.code, .Policy, why.rung, surface, label) }
     }
@@ -1174,12 +1234,14 @@ priv fn run_step_inner(
 
     let risky = step_is_destructive(step, element, before, input.at)
     let check_now = Ticker.now()
+    let d_scope = destructive_scope(step.op, window_id, risky)
+    let resolved_confirm_id = resolve_auto_grant_id(r, step.confirm_token, risky.is_some(), ctx.session_id, .Destructive, d_scope, check_now.wall_ms)
     let full = PolicyRequest {
         rung: .Some(rung)
         destructive: risky.is_some()
-        destructive_scope: destructive_scope(step.op, window_id, risky)
-        confirm_grant: if step.confirm_token is .Some(id) { r.peek_grant(id) } else { .None }
-        foreground_grant: if step.foreground_grant_id is .Some(id) { r.peek_grant(id) } else { .None }
+        destructive_scope: d_scope
+        confirm_grant: if resolved_confirm_id is .Some(id) { r.peek_grant(id) } else { .None }
+        foreground_grant: peek_scoped_foreground_grant(r, resolved_fg_id, fg_scope)
         guest_hid_paused: ctx.is_guest_hid_paused()
         guest_hid_lease_verified: ctx.has_verified_vm_lease(check_now.mono_ms)
         ..request
@@ -1217,9 +1279,13 @@ priv fn run_step_inner(
         page_before = .Some(page)
         // Re-check policy with a fresh clock so a grant or VM lease that expired during the page read is never spent.
         check_now = Ticker.now()
+        let cdp_scope = destructive_scope(step.op, window_id, risky)
+        resolved_confirm_id = resolve_auto_grant_id(r, step.confirm_token, risky.is_some(), ctx.session_id, .Destructive, cdp_scope, check_now.wall_ms)
         full = PolicyRequest {
             destructive: risky.is_some()
-            destructive_scope: destructive_scope(step.op, window_id, risky)
+            destructive_scope: cdp_scope
+            confirm_grant: if resolved_confirm_id is .Some(id) { r.peek_grant(id) } else { .None }
+            foreground_grant: peek_scoped_foreground_grant(r, resolved_fg_id, fg_scope)
             guest_hid_paused: ctx.is_guest_hid_paused()
             guest_hid_lease_verified: ctx.has_verified_vm_lease(check_now.mono_ms)
             ..full
@@ -1248,17 +1314,17 @@ priv fn run_step_inner(
         if ctx.is_guest_hid_paused() && ctx.has_verified_vm_lease(spend_now.mono_ms) {
             return refuse(.UserInterference, .Policy, rung, surface, label)
         }
-        if ctx.manifest.background_only {
-            return refuse(.BackgroundOnlyViolation, .Policy, rung, surface, label)
-        }
-        if !r.spend_grant(step.foreground_grant_id ?? "") {
-            return refuse(.ForegroundGrantConsumed, .Policy, rung, surface, label)
-        }
+        if ctx.manifest.background_only { return refuse(.BackgroundOnlyViolation, .Policy, rung, surface, label) }
+        if grant_expired_at(r, resolved_fg_id, spend_now.wall_ms) { return refuse(.ForegroundGrantExpired, .Policy, rung, surface, label) }
+    }
+    if risky.is_some() && grant_expired_at(r, resolved_confirm_id, spend_now.wall_ms) {
+        return refuse(.DestructiveConfirmationRequired, .Policy, rung, surface, label)
+    }
+    if rung == .ForegroundHid && !uses_guest_hid {
+        if !r.spend_grant(resolved_fg_id ?? "") { return refuse(.ForegroundGrantConsumed, .Policy, rung, surface, label) }
     }
     if risky.is_some() {
-        if !r.spend_grant(step.confirm_token ?? "") {
-            return refuse(.DestructiveConfirmationRequired, .Policy, rung, surface, label)
-        }
+        if !r.spend_grant(resolved_confirm_id ?? "") { return refuse(.DestructiveConfirmationRequired, .Policy, rung, surface, label) }
     }
 
     let base_read = page_before ?? before
@@ -2256,6 +2322,90 @@ test "#272 coordinate_cover_safe detects value_chars and value_truncated drift b
         let view = lp_look(mut r, ctx)
         let a = execute_step(mut r, mut ctx, view, click_row)
         assert a.outcome == .Refused && a.refusal_code == .Some(.StaleRevision) && FakeDesktop.load().sent.is_empty()
+    }
+}
+
+priv fn d1a_snap(mut r: TokenRegistry, ctx: SessionContext) -> Option<str> needs { Ticker, Windows, Accessibility, Displays } {
+    match take_snapshot(mut r, ctx, TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }, SnapshotOptions {}) {
+        .Ok(v) => .Some(v.view_id.clone()), .Err(_) => .None,
+    }
+}
+
+priv fn d1a_grant_consumed(r: TokenRegistry, gid: str) -> bool {
+    match r.peek_grant(gid) { .Some(g) => g.consumed, .None => false }
+}
+
+test "#355 foreground grant auto-resolves once on retry and refuses reuse, expiry, mismatch, and ambiguity" {
+    let open = CapabilityManifest {
+        background_only: false, rung_ceiling: .ForegroundHid
+        foreground_grant: .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: true })
+        ..fake_manifest("qa")
+    }
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let fixed: [u8; 16] = b"d1a-ladder-fg-01"
+        let r = TokenRegistry.new(std.crypto.SipKey.from_bytes(fixed))
+        let ctx = SessionContext { session_label: "qa", session_id: "s-fg", manifest: open.clone(), last_activity_mono_ms: 5_000 }
+        let now = FakeDesktop.load().now.wall_ms
+        let fg_scope = foreground_scope(.FocusWindow, FAKE_WINDOW)
+
+        // Foreign session, unapproved, expired, and scope-mismatched grants all fail closed.
+        let _ = r.issue_grant("s-other", .Foreground, fg_scope, true, now + 30_000)
+        let _ = r.issue_grant("s-fg", .Foreground, fg_scope, false, now + 30_000)
+        let _ = r.issue_grant("s-fg", .Foreground, fg_scope, true, now)
+        let wrong_scope = r.issue_grant("s-fg", .Foreground, foreground_scope(.Click, FAKE_WINDOW), true, now + 30_000)
+        let v0 = d1a_snap(mut r, ctx); let ref0 = execute_step(mut r, mut ctx, v0, ActionStep { op: .FocusWindow })
+        assert ref0.outcome == .Refused && ref0.refusal_code == .Some(.ForegroundGrantRequired)
+        assert FakeDesktop.load().sent.is_empty() && !d1a_grant_consumed(r, wrong_scope)
+
+        // One unique unexpired human-approved scoped foreground grant auto-resolves and spends once.
+        let gid = r.issue_grant("s-fg", .Foreground, fg_scope, true, now + 30_000)
+        let v1 = d1a_snap(mut r, ctx); let ok1 = execute_step(mut r, mut ctx, v1, ActionStep { op: .FocusWindow })
+        assert ok1.outcome == .Confirmed && ok1.rung_used == .ForegroundHid && FakeDesktop.load().sent == ["focus-window 912"]
+        assert d1a_grant_consumed(r, gid)
+
+        // Second retry refuses cleanly; two live matching grants fail closed on ambiguity.
+        let v2 = d1a_snap(mut r, ctx); let ref2 = execute_step(mut r, mut ctx, v2, ActionStep { op: .FocusWindow })
+        assert ref2.outcome == .Refused && ref2.refusal_code == .Some(.ForegroundGrantRequired) && FakeDesktop.load().sent.len() == 1
+        let g_a = r.issue_grant("s-fg", .Foreground, fg_scope, true, now + 30_000)
+        let g_b = r.issue_grant("s-fg", .Foreground, fg_scope, true, now + 30_000)
+        let v3 = d1a_snap(mut r, ctx); let amb = execute_step(mut r, mut ctx, v3, ActionStep { op: .FocusWindow })
+        assert amb.outcome == .Refused && amb.refusal_code == .Some(.ForegroundGrantRequired)
+        assert !d1a_grant_consumed(r, g_a) && !d1a_grant_consumed(r, g_b)
+    }
+}
+
+test "#355 destructive grant auto-resolves once on retry and refuses reuse, expiry, mismatch, and ambiguity" {
+    let allow_del = CapabilityManifest { allow_destructive: true, ..fake_manifest("qa") }
+    let w = FakeWorld { script: [FakeStep { effect: .RemoveElement { element_id: 2 } }], ..fake_textedit() }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let fixed: [u8; 16] = b"d1a-ladder-ds-02"
+        let r = TokenRegistry.new(std.crypto.SipKey.from_bytes(fixed))
+        let ctx = SessionContext { session_label: "qa", session_id: "s-del", manifest: allow_del.clone(), last_activity_mono_ms: 5_000 }
+        let now = FakeDesktop.load().now.wall_ms
+        let want_scope = destructive_scope(.AxPress, FAKE_WINDOW, .Some(4))
+
+        // Foreign session, unapproved, expired, and mismatched-scope destructive grants fail closed.
+        let _ = r.issue_grant("s-other", .Destructive, want_scope, true, now + 30_000)
+        let _ = r.issue_grant("s-del", .Destructive, want_scope, false, now + 30_000)
+        let _ = r.issue_grant("s-del", .Destructive, want_scope, true, now)
+        let bad_scope = r.issue_grant("s-del", .Destructive, destructive_scope(.Click, FAKE_WINDOW, .Some(4)), true, now + 30_000)
+        let v0 = d1a_snap(mut r, ctx); let ref0 = execute_step(mut r, mut ctx, v0, ActionStep { op: .AxPress, element_id: .Some(4) })
+        assert ref0.outcome == .Refused && ref0.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert FakeDesktop.load().sent.is_empty() && !d1a_grant_consumed(r, bad_scope)
+
+        // One unique unexpired human-approved destructive grant auto-resolves and spends once.
+        let cid = r.issue_grant("s-del", .Destructive, want_scope, true, now + 30_000)
+        let v1 = d1a_snap(mut r, ctx); let ok1 = execute_step(mut r, mut ctx, v1, ActionStep { op: .AxPress, element_id: .Some(4) })
+        assert ok1.outcome == .Confirmed && FakeDesktop.load().sent == ["ax 912:4 AXPress"] && d1a_grant_consumed(r, cid)
+
+        // Second retry refuses cleanly; two live matching grants fail closed on ambiguity.
+        let v2 = d1a_snap(mut r, ctx); let ref2 = execute_step(mut r, mut ctx, v2, ActionStep { op: .AxPress, element_id: .Some(4) })
+        assert ref2.outcome == .Refused && ref2.refusal_code == .Some(.DestructiveConfirmationRequired) && FakeDesktop.load().sent.len() == 1
+        let c_a = r.issue_grant("s-del", .Destructive, want_scope, true, now + 30_000)
+        let c_b = r.issue_grant("s-del", .Destructive, want_scope, true, now + 30_000)
+        let v3 = d1a_snap(mut r, ctx); let amb = execute_step(mut r, mut ctx, v3, ActionStep { op: .AxPress, element_id: .Some(4) })
+        assert amb.outcome == .Refused && amb.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert !d1a_grant_consumed(r, c_a) && !d1a_grant_consumed(r, c_b)
     }
 }
 

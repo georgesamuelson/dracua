@@ -211,6 +211,12 @@ pub struct ListWindowsParams {
     @std.Json(omit_empty) pub window_id: Option<u64> = .None
 }
 
+/// Parameters for the `apps_trust` method.
+@derive(Eq, Show, std.Json)
+pub struct AppsTrustParams {
+    @std.Json(omit_empty) pub bundle_id: Option<str> = .None
+}
+
 /// Parameters for the `wait` method.
 @derive(Eq, Show, std.Json)
 pub struct WaitParams {
@@ -985,6 +991,22 @@ pub fn dispatch_ipc_with_policy_xvfb_and_launcher(
         return match handle_list_apps(mut st, sid, req.caller_token ?? "") {
             .Ok(apps) => ok_resp(id, std.json.encode(apps)),
             .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "session_status" {
+        let sid = match resolve_session_id(st, req) { .Ok(found) => found, .Err(env) => { return env_err(id, env) } }
+        return match handle_session_status(mut st, sid, req.caller_token ?? "") {
+            .Ok(status) => ok_resp(id, std.json.encode(status)), .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "apps_trust" {
+        let params = if req.params.is_empty() { AppsTrustParams {} } else {
+            let .Ok(parsed) = try std.json.decode<AppsTrustParams>(req.params) else { return msg_err(id, "invalid apps_trust parameters") }
+            parsed
+        }
+        let sid = match resolve_session_id(st, req) { .Ok(found) => found, .Err(env) => { return env_err(id, env) } }
+        return match handle_apps_trust(mut st, sid, req.caller_token ?? "", params.bundle_id) {
+            .Ok(trust) => ok_resp(id, std.json.encode(trust)), .Err(env) => env_err(id, env),
         }
     }
     if m == "list_windows" {
