@@ -568,6 +568,45 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_parse_drag_target(const uint8_t *text
     return DRACUA_LINUX_OK;
 }
 
+DRACUA_LINUX_INTERNAL int32_t dracua_linux_parse_scroll_secondary(const uint8_t *text_utf8,
+                                                                  size_t text_len,
+                                                                  uint32_t primary_button,
+                                                                  uint32_t *out_button,
+                                                                  uint32_t *out_notches) {
+    if (text_utf8 == NULL || out_button == NULL || out_notches == NULL || primary_button > 3u) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    *out_button = 0u;
+    *out_notches = 0u;
+    /* Format: "<dir>,<notches>" where dir in 0..3 (orthogonal axis) and notches in 1..100. */
+    if (text_len < 3u || text_len > 5u) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    if (text_utf8[0] < '0' || text_utf8[0] > '3' || text_utf8[1] != ',') {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    uint32_t sec_btn = (uint32_t)(text_utf8[0] - '0');
+    if ((sec_btn >> 1) == (primary_button >> 1)) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    uint32_t notches = 0u;
+    for (size_t i = 2u; i < text_len; i++) {
+        if (text_utf8[i] < '0' || text_utf8[i] > '9') {
+            return DRACUA_LINUX_ERR_INVALID_ARG;
+        }
+        notches = notches * 10u + (uint32_t)(text_utf8[i] - '0');
+        if (notches > 100u) {
+            return DRACUA_LINUX_ERR_INVALID_ARG;
+        }
+    }
+    if (notches == 0u) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    *out_button = sec_btn;
+    *out_notches = notches;
+    return DRACUA_LINUX_OK;
+}
+
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_event(const dracua_linux_event_t *event,
                                                           const uint8_t *text_utf8,
                                                           size_t text_len) {
@@ -621,14 +660,21 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_event(const dracua_linux_eve
             }
             return DRACUA_LINUX_OK;
 
-        case DRACUA_LINUX_EVENT_MOUSE_SCROLL:
-            if (!isfinite(event->local_x) || !isfinite(event->local_y) || text_len > 0u) {
+        case DRACUA_LINUX_EVENT_MOUSE_SCROLL: {
+            if (!isfinite(event->local_x) || !isfinite(event->local_y)) {
                 return DRACUA_LINUX_ERR_INVALID_ARG;
             }
             if (event->button > 3u || event->click_count == 0u || event->click_count > 100u) {
                 return DRACUA_LINUX_ERR_INVALID_ARG;
             }
+            if (text_len > 0u) {
+                uint32_t sec_btn = 0u;
+                uint32_t sec_notches = 0u;
+                return dracua_linux_parse_scroll_secondary(text_utf8, text_len, event->button,
+                                                           &sec_btn, &sec_notches);
+            }
             return DRACUA_LINUX_OK;
+        }
 
         case DRACUA_LINUX_EVENT_MOUSE_DRAG: {
             if (!isfinite(event->local_x) || !isfinite(event->local_y)) {

@@ -393,6 +393,17 @@ static void test_hover_scroll_drag_and_defaults(void) {
     scroll.button = 0u;
     scroll.click_count = 0u;
     CHECK(dracua_linux_validate_event(&scroll, NULL, 0u) == DRACUA_LINUX_ERR_INVALID_ARG);
+    /* #300: diagonal scroll encodes orthogonal secondary axis "<dir>,<notches>". */
+    scroll.button = 1u;
+    scroll.click_count = 2u;
+    const uint8_t diag_ok[] = "3,2";
+    const uint8_t diag_same_axis[] = "0,2";
+    const uint8_t diag_zero[] = "3,0";
+    CHECK(dracua_linux_validate_event(&scroll, diag_ok, sizeof(diag_ok) - 1u) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_validate_event(&scroll, diag_same_axis, sizeof(diag_same_axis) - 1u) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_validate_event(&scroll, diag_zero, sizeof(diag_zero) - 1u) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
 
     /* Drag (MOUSE_DRAG) with strict target parsing. */
     dracua_linux_event_t drag = {
@@ -451,6 +462,16 @@ static void test_jpeg_encoder_and_downscale(void) {
     CHECK(sw == 16u && sh == 12u);
     CHECK(scaled != NULL);
     free(scaled);
+
+    /* #313: JPEG SOF0 dimensions cap at 65,535. */
+    uint8_t *wide = (uint8_t *)calloc(65536u, 3u);
+    CHECK(wide != NULL);
+    jpeg = NULL;
+    jlen = 0u;
+    CHECK(dracua_jpeg_encode_rgb24(wide, 65536u, 1u, 80u, &jpeg, &jlen) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+    free(jpeg);
+    free(wide);
     free(rgb);
 }
 

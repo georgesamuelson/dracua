@@ -3,7 +3,7 @@
 # X11/Wayland/D-Bus/PipeWire headers or types), verifies 4-way ABI symbol agreement across the
 # header, compiled object/shared library, package.blood, and native.blood, verifies ABI version
 # parity, zero $ORIGIN linker flags, and zero third-party links beyond dl and pthread, and runs
-# ffi/linux/shim_unit_test.c and ffi/linux/posix_mock_test.c under ASan + UBSan.
+# ffi/linux/shim_unit_test.c and ffi/linux/posix_mock_test.c under ASan + UBSan and ThreadSanitizer.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -95,7 +95,7 @@ c_version=$(sed -nE 's/^#define DRACUA_LINUX_ABI_VERSION ([0-9]+)$/\1/p' "$HDR")
 blood_version=$(sed -nE 's/^pub const EXPECTED_ABI_VERSION: i32 = ([0-9]+)$/\1/p' "$NATIVE")
 [ -n "$c_version" ] && [ "$c_version" = "$blood_version" ] || fail "ABI version differs: header '$c_version', native.blood '$blood_version'"
 
-# 5. Build and execute the C11 unit and POSIX mock harnesses under ASan + UBSan.
+# 5. Build and execute the C11 unit and POSIX mock harnesses under ASan + UBSan and TSan.
 SAN_CC=clang
 if ! printf 'int main(void){return 0;}\n' | clang -x c - -fsanitize=address,undefined -o "$TMP/san_probe" >/dev/null 2>&1; then
   if command -v gcc >/dev/null 2>&1; then SAN_CC=gcc; fi
@@ -112,4 +112,19 @@ units=$(tail -1 "$TMP/unit.log")
 posix_units=$(tail -1 "$TMP/posix_mock.log")
 [[ "$posix_units" =~ ^[1-9][0-9]*\ posix\ mock\ checks,\ 0\ failed$ ]] || fail "posix mock tests printed no result: $posix_units"
 
-echo "pure C11 header, core compiles, $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version, $units, $posix_units"
+TSAN_CC=""
+for cand in clang gcc; do
+  if command -v "$cand" >/dev/null 2>&1 &&
+     printf '#include <pthread.h>\nint main(void){return 0;}\n' | "$cand" -x c - -fsanitize=thread -pthread -o "$TMP/tsan_probe" >/dev/null 2>&1; then
+    TSAN_CC="$cand"
+    break
+  fi
+done
+[ -n "$TSAN_CC" ] || fail "no C compiler with ThreadSanitizer support found"
+"$TSAN_CC" -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread \
+  -I"$DIR" "$POSIX_MOCK" -lm -pthread -o "$TMP/posix_mock_tsan" || fail "$POSIX_MOCK does not build under TSan"
+"$TMP/posix_mock_tsan" > "$TMP/posix_mock_tsan.log" 2>&1 || { cat "$TMP/posix_mock_tsan.log"; fail "posix mock TSan tests failed"; }
+tsan_units=$(tail -1 "$TMP/posix_mock_tsan.log")
+[[ "$tsan_units" =~ ^[1-9][0-9]*\ posix\ mock\ checks,\ 0\ failed$ ]] || fail "posix mock TSan tests printed no result: $tsan_units"
+
+echo "pure C11 header, core compiles, $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version, $units, $posix_units, tsan $tsan_units"

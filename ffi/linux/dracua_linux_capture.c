@@ -2,8 +2,9 @@
  * dracua Linux window capture backend & pure-C11 baseline sRGB JPEG encoder.
  *
  * - X11 / Xvfb: XComposite + XShm offscreen pixmap capture, with clean fallback to XGetImage
- *   on bare Xvfb (implemented and mock-verified; Untested on live macOS host). Always destroys
- *   XImage via img->f.destroy_image(img).
+ *   on bare Xvfb (verified live on Xvfb: with Composite enabled a covered window captures its own
+ *   offscreen backing pixmap, while without Composite an occluded window's XGetImage fallback
+ *   cannot isolate covered pixels). Always destroys XImage via img->f.destroy_image(img).
  * - Wayland: live PipeWire MemFd capture is Not implemented in production (only portal grant
  *   enforcement, DMA-BUF-only refusal without GBM/EGL, and mock MemFd decoder/encoder tests
  *   exist today; production Wayland capture fails closed with
@@ -26,6 +27,7 @@
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -189,20 +191,16 @@ static int dracua_jpeg_mag_bits(int v, uint32_t *out_bits) {
     return nb;
 }
 
-static float dracua_cosf(float x) {
-    /* Input domain for DCT is [0, pi]; reduce modulo 2*pi defensively. */
-    const float two_pi = 6.28318530717958647692f;
-    const float pi = 3.14159265358979323846f;
-    while (x > pi) {
-        x -= two_pi;
-    }
-    while (x < -pi) {
-        x += two_pi;
-    }
-    float x2 = x * x;
-    return 1.0f - x2 / 2.0f + (x2 * x2) / 24.0f - (x2 * x2 * x2) / 720.0f +
-           (x2 * x2 * x2 * x2) / 40320.0f - (x2 * x2 * x2 * x2 * x2) / 3628800.0f;
-}
+static const float DRACUA_DCT_COS[8][8] = {
+    {1.000000000f, 1.000000000f, 1.000000000f, 1.000000000f, 1.000000000f, 1.000000000f, 1.000000000f, 1.000000000f},
+    {0.980785280f, 0.831469612f, 0.555570233f, 0.195090322f, -0.195090322f, -0.555570233f, -0.831469612f, -0.980785280f},
+    {0.923879533f, 0.382683432f, -0.382683432f, -0.923879533f, -0.923879533f, -0.382683432f, 0.382683432f, 0.923879533f},
+    {0.831469612f, -0.195090322f, -0.980785280f, -0.555570233f, 0.555570233f, 0.980785280f, 0.195090322f, -0.831469612f},
+    {0.707106781f, -0.707106781f, -0.707106781f, 0.707106781f, 0.707106781f, -0.707106781f, -0.707106781f, 0.707106781f},
+    {0.555570233f, -0.980785280f, 0.195090322f, 0.831469612f, -0.831469612f, -0.195090322f, 0.980785280f, -0.555570233f},
+    {0.382683432f, -0.923879533f, 0.923879533f, -0.382683432f, -0.382683432f, 0.923879533f, -0.923879533f, 0.382683432f},
+    {0.195090322f, -0.555570233f, 0.831469612f, -0.980785280f, 0.980785280f, -0.831469612f, 0.555570233f, -0.195090322f},
+};
 
 static int dracua_round_int(float v) {
     return (v >= 0.0f) ? (int)(v + 0.5f) : (int)(v - 0.5f);
@@ -211,24 +209,12 @@ static int dracua_round_int(float v) {
 static void dracua_encode_block(dracua_jbuf_t *jb, const float in[64], const uint8_t qt[64],
                                 const dracua_huff_lut_t *dc_lut, const dracua_huff_lut_t *ac_lut,
                                 int *prev_dc) {
-    static const float PI = 3.14159265358979323846f;
-    static int cos_ready = 0;
-    static float cos_tbl[8][8];
-    if (!cos_ready) {
-        for (int u = 0; u < 8; u++) {
-            for (int x = 0; x < 8; x++) {
-                cos_tbl[u][x] = dracua_cosf(((2.0f * (float)x + 1.0f) * (float)u * PI) / 16.0f);
-            }
-        }
-        cos_ready = 1;
-    }
-
     float tmp[64];
     for (int y = 0; y < 8; y++) {
         for (int u = 0; u < 8; u++) {
             float sum = 0.0f;
             for (int x = 0; x < 8; x++) {
-                sum += in[y * 8 + x] * cos_tbl[u][x];
+                sum += in[y * 8 + x] * DRACUA_DCT_COS[u][x];
             }
             float cu = (u == 0) ? 0.7071067811865475f : 1.0f;
             tmp[y * 8 + u] = 0.5f * cu * sum;
@@ -239,7 +225,7 @@ static void dracua_encode_block(dracua_jbuf_t *jb, const float in[64], const uin
         for (int v = 0; v < 8; v++) {
             float sum = 0.0f;
             for (int y = 0; y < 8; y++) {
-                sum += tmp[y * 8 + u] * cos_tbl[v][y];
+                sum += tmp[y * 8 + u] * DRACUA_DCT_COS[v][y];
             }
             float cv = (v == 0) ? 0.7071067811865475f : 1.0f;
             float dct = 0.5f * cv * sum;
@@ -307,7 +293,7 @@ static void dracua_scale_qt(uint8_t out[64], const uint8_t base[64], uint32_t qu
 static int32_t dracua_downscale_rgb24(const uint8_t *src, uint32_t src_w, uint32_t src_h,
                                       uint32_t max_edge, uint8_t **out_rgb, uint32_t *out_w,
                                       uint32_t *out_h) {
-    if (src == NULL || src_w == 0u || src_h == 0u) {
+    if (src == NULL || src_w == 0u || src_h == 0u || src_w > 65535u || src_h > 65535u) {
         return DRACUA_LINUX_ERR_INVALID_ARG;
     }
     uint32_t dw = src_w;
@@ -326,6 +312,9 @@ static int32_t dracua_downscale_rgb24(const uint8_t *src, uint32_t src_w, uint32
         if (dh == 0u) {
             dh = 1u;
         }
+    }
+    if (dw > 65535u || dh > 65535u) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
     }
     size_t nbytes = (size_t)dw * (size_t)dh * 3u;
     uint8_t *dst = (uint8_t *)malloc(nbytes);
@@ -381,7 +370,8 @@ DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_jpeg_encode_rgb24(const uint8_t *rg
                                                                uint32_t height, uint32_t quality,
                                                                uint8_t **out_jpeg,
                                                                size_t *out_len) {
-    if (rgb == NULL || width == 0u || height == 0u || out_jpeg == NULL || out_len == NULL) {
+    if (rgb == NULL || width == 0u || height == 0u || width > 65535u || height > 65535u ||
+        out_jpeg == NULL || out_len == NULL) {
         return DRACUA_LINUX_ERR_INVALID_ARG;
     }
     *out_jpeg = NULL;
@@ -561,15 +551,16 @@ static uint8_t *dracua_ximage_to_rgb24(X11Image *img) {
 }
 
 static uint8_t *dracua_pw_frame_to_rgb24(const dracua_pw_frame_info_t *f, const uint8_t *mapped) {
-    if (f == NULL || mapped == NULL || f->width == 0u || f->height == 0u) {
+    if (f == NULL || mapped == NULL || f->width == 0u || f->height == 0u ||
+        f->width > 65535u || f->height > 65535u) {
         return NULL;
     }
     size_t min_stride = (size_t)f->width * 4u;
     if (f->stride < min_stride) {
         return NULL;
     }
-    size_t need = (size_t)f->offset + (size_t)f->stride * (size_t)f->height;
-    if (need > f->map_size) {
+    if ((size_t)f->offset > f->map_size ||
+        (size_t)f->stride > (f->map_size - (size_t)f->offset) / (size_t)f->height) {
         return NULL;
     }
     uint8_t *rgb = (uint8_t *)malloc((size_t)f->width * (size_t)f->height * 3u);
@@ -767,9 +758,9 @@ static int32_t dracua_capture_x11(uint64_t window_id, uint32_t max_edge, uint32_
 
 /* ---------------------------------------------------------------- Wayland PipeWire capture */
 
-static int32_t dracua_capture_wayland(uint32_t max_edge, uint32_t quality, uint32_t timeout_ms,
-                                      dracua_linux_capture_t *meta, uint8_t *jpeg_buf,
-                                      size_t jpeg_cap) {
+static int32_t dracua_capture_wayland(uint64_t window_id, uint32_t max_edge, uint32_t quality,
+                                      uint32_t timeout_ms, dracua_linux_capture_t *meta,
+                                      uint8_t *jpeg_buf, size_t jpeg_cap) {
     pthread_mutex_lock(&g_state_mu);
     dracua_linux_portal_state_t pstate = g_portal_lc.state;
     pthread_mutex_unlock(&g_state_mu);
@@ -789,7 +780,7 @@ static int32_t dracua_capture_wayland(uint32_t max_edge, uint32_t quality, uint3
     dracua_pw_frame_info_t frame;
     memset(&frame, 0, sizeof(frame));
     frame.fd = -1;
-    int32_t frc = g_pw.grab_memfd_frame(timeout_ms, &frame);
+    int32_t frc = g_pw.grab_memfd_frame(window_id, timeout_ms, &frame);
     int64_t end_ms = dracua_mono_ms();
     if (frc == DRACUA_LINUX_ERR_CAPTURE_TIMEOUT ||
         (start_ms >= 0 && end_ms >= start_ms && (uint32_t)(end_ms - start_ms) >= timeout_ms &&
@@ -806,6 +797,14 @@ static int32_t dracua_capture_wayland(uint32_t max_edge, uint32_t quality, uint3
         return frc;
     }
 
+    /* Stream must stay bound to the requested window_id. */
+    if (frame.window_id != window_id) {
+        if (frame.fd >= 0) {
+            close(frame.fd);
+        }
+        return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+    }
+
     /* Honest refusal for DMA-BUF-only streams (zero GBM/EGL dependency). */
     if (frame.data_type != DRACUA_PW_DATA_MEMFD) {
         if (frame.fd >= 0) {
@@ -820,11 +819,20 @@ static int32_t dracua_capture_wayland(uint32_t max_edge, uint32_t quality, uint3
         }
         return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
     }
-    if (frame.fd < 0 || frame.map_size == 0u || frame.width == 0u || frame.height == 0u) {
+    if (frame.fd < 0 || frame.map_size == 0u || frame.width == 0u || frame.height == 0u ||
+        frame.width > 65535u || frame.height > 65535u) {
         if (frame.fd >= 0) {
             close(frame.fd);
         }
         return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
+    }
+
+    /* Verify real MemFd backing file size via fstat before mmap to prevent SIGBUS. */
+    struct stat st;
+    if (fstat(frame.fd, &st) != 0 || st.st_size <= 0 ||
+        (uint64_t)st.st_size < (uint64_t)frame.map_size) {
+        close(frame.fd);
+        return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
     }
 
     void *mapped = mmap(NULL, frame.map_size, PROT_READ, MAP_SHARED, frame.fd, 0);
@@ -863,7 +871,8 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_capture_window_jpeg(uint64_t window_id,
     int32_t session_kind = dracua_detect_session_kind();
     if (session_kind == DRACUA_LINUX_SESSION_WAYLAND ||
         session_kind == DRACUA_LINUX_SESSION_HEADLESS_WAYLAND) {
-        return dracua_capture_wayland(max_edge, quality, timeout_ms, meta, jpeg_buf, jpeg_cap);
+        return dracua_capture_wayland(window_id, max_edge, quality, timeout_ms, meta, jpeg_buf,
+                                      jpeg_cap);
     }
     return dracua_capture_x11(window_id, max_edge, quality, meta, jpeg_buf, jpeg_cap);
 }
