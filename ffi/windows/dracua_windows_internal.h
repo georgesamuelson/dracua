@@ -226,6 +226,38 @@ int32_t dracua_win_crop_bgra(const uint8_t *src, uint32_t src_w, uint32_t src_h,
                              uint32_t src_stride, const dracua_win_crop_rect_t *crop, uint8_t *dst,
                              size_t dst_cap, size_t *out_bytes);
 
+/* ---------------------------------------------------------------- #328 Named Pipe local IPC */
+#define DRACUA_WIN_PIPE_SDDL "D:P(A;;GA;;;OW)"
+#define DRACUA_WIN_PIPE_PREFIX "\\\\.\\pipe\\dracua-"
+#define DRACUA_WIN_PIPE_MAX_NAME_LEN 255u
+#define DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE 0x00000008u
+#define DRACUA_WIN_PIPE_OPEN_FIRST_INSTANCE 0x00080000u
+#define DRACUA_WIN_MOCK_MAX_PIPES 4u
+#define DRACUA_WIN_MOCK_MAX_CONNS 8u
+#define DRACUA_WIN_MOCK_BUF_CAP 1024u
+
+int32_t dracua_win_pipe_build_name(const char *user, uint32_t ch, uint8_t *out, size_t cap, uint64_t *len);
+int32_t dracua_win_pipe_validate_name(const uint8_t *name, size_t len);
+int32_t dracua_win_pipe_human_name_for(const uint8_t *agent, size_t alen, uint8_t *out, size_t cap, uint64_t *len);
+int32_t dracua_win_pipe_validate_security_policy(const char *sddl, uint32_t pm, uint32_t om, int32_t first, int32_t sid_ok);
+int32_t dracua_win_strip_verbatim_drive_prefix(const char *path, uint8_t *out, size_t cap, uint64_t *len);
+int32_t dracua_win_is_denied_app_spelling(const char *app_path);
+int32_t dracua_win_is_denied_profile_or_upload_path(const char *path);
+
+typedef struct dracua_win_mock_broker {
+    uint64_t next_handle;
+    struct { int32_t active; uint64_t handle; uint32_t owner_sid, max_inst; char name[256]; } ls[DRACUA_WIN_MOCK_MAX_PIPES];
+    struct { int32_t active, accepted, c_closed, s_closed; uint64_t ls_h, c_h, s_h; uint32_t c_sid; uint8_t c2s[DRACUA_WIN_MOCK_BUF_CAP], s2c[DRACUA_WIN_MOCK_BUF_CAP]; size_t c2s_n, s2c_n; } cs[DRACUA_WIN_MOCK_MAX_CONNS];
+} dracua_win_mock_broker_t;
+
+void dracua_win_mock_pipe_init(dracua_win_mock_broker_t *b);
+int32_t dracua_win_mock_pipe_listen(dracua_win_mock_broker_t *b, const uint8_t *n, size_t nl, uint32_t sid, uint32_t max_i, const char *sddl, uint32_t pm, uint32_t om, uint64_t *out);
+int32_t dracua_win_mock_pipe_connect(dracua_win_mock_broker_t *b, const uint8_t *n, size_t nl, uint32_t sid, int32_t rem, uint64_t *out);
+int32_t dracua_win_mock_pipe_accept(dracua_win_mock_broker_t *b, uint64_t ls, uint32_t sid, uint64_t *out);
+int32_t dracua_win_mock_pipe_write(dracua_win_mock_broker_t *b, uint64_t conn, const uint8_t *buf, size_t len, uint64_t *out);
+int32_t dracua_win_mock_pipe_read(dracua_win_mock_broker_t *b, uint64_t conn, uint8_t *buf, size_t cap, uint64_t *out);
+int32_t dracua_win_mock_pipe_close(dracua_win_mock_broker_t *b, uint64_t h);
+
 #ifdef __cplusplus
 }
 #endif

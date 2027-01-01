@@ -2,7 +2,7 @@ namespace dracua.windows
 
 /// ABI version this package was written against. Keep equal to
 /// `DRACUA_WINDOWS_ABI_VERSION` in `dracua_windows_abi.h`.
-pub const EXPECTED_ABI_VERSION: i32 = 1
+pub const EXPECTED_ABI_VERSION: i32 = 2
 
 /// Frozen core status codes (0..-16) from `dracua_windows_abi.h`.
 pub const OK: i32 = 0
@@ -37,6 +37,10 @@ pub const ERR_WIN_UIA_TIMEOUT: i32 = -32
 pub const ERR_WIN_WGC_UNAVAILABLE: i32 = -33
 pub const ERR_WIN_SURFACE_UNSUPPORTED: i32 = -34
 pub const ERR_WIN_HOOK_UNAVAILABLE: i32 = -35
+pub const ERR_WIN_IPC_TIMEOUT: i32 = -36
+pub const ERR_WIN_IPC_CLOSED: i32 = -37
+pub const ERR_WIN_IPC_BUSY: i32 = -38
+pub const ERR_WIN_IPC_EXISTS: i32 = -39
 
 /// Internal error status.
 pub const ERR_INTERNAL: i32 = -99
@@ -64,6 +68,10 @@ pub const SURFACE_UIA_XAML: u32 = 2
 pub const SURFACE_UIA_WPF: u32 = 3
 pub const SURFACE_CHROMIUM: u32 = 4
 pub const SURFACE_POINTER_READING: u32 = 5
+
+/// Local named-pipe channels for `Native.pipe_default_name`.
+pub const PIPE_CHANNEL_AGENT: u32 = 0
+pub const PIPE_CHANNEL_HUMAN: u32 = 1
 
 const FIRST_TEXT_BYTES: u64 = 65536
 const FIRST_JPEG_BYTES: u64 = 1048576
@@ -164,6 +172,13 @@ pub extern service Native {
     fn set_window_frame(pid: i32, window_id: u64, frame: WinFrame) -> i32 = "dracua_windows_set_window_frame"
     fn human_events(window_id: u64, mut out_count: u64) -> i32 = "dracua_windows_human_events"
     fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_ms: u32, mut meta: CaptureMeta, mut jpeg: [u8]) -> i32 = "dracua_windows_capture_window_jpeg"
+    fn pipe_default_name(channel: u32, mut name: [u8], mut name_len: u64) -> i32 = "dracua_windows_pipe_default_name"
+    fn pipe_listen(pipe_name: [u8], max_instances: u32, mut out_listener: u64) -> i32 = "dracua_windows_pipe_listen"
+    fn pipe_accept(listener_handle: u64, timeout_ms: u32, mut out_conn: u64) -> i32 = "dracua_windows_pipe_accept"
+    fn pipe_connect(pipe_name: [u8], timeout_ms: u32, mut out_conn: u64) -> i32 = "dracua_windows_pipe_connect"
+    fn pipe_read(conn_handle: u64, timeout_ms: u32, mut buf: [u8], mut out_bytes: u64) -> i32 = "dracua_windows_pipe_read"
+    fn pipe_write(conn_handle: u64, timeout_ms: u32, data: [u8], mut out_bytes: u64) -> i32 = "dracua_windows_pipe_write"
+    fn pipe_close(handle: u64) -> i32 = "dracua_windows_pipe_close"
 }
 
 /// `Native.doctor_probe`, plus the normalized executable path or AUMID it reported.
@@ -324,10 +339,13 @@ pub fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_
     }
 }
 
+@derive(Eq, Show)
+pub enum PipeRead { Chunk { data: Vec<u8> }, Eof, Timeout }
+
 test "windows shim reports expected ABI version" {
     provide { Native } {
         assert abi_matches()
-        assert Native.abi_version() == 1
+        assert Native.abi_version() == 2
     }
 }
 
@@ -356,5 +374,17 @@ test "windows non-Windows host stubs fail closed with ERR_UNSUPPORTED" {
 
         let frame = WinFrame { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
         assert Native.set_window_frame(100, 200, frame) == ERR_UNSUPPORTED
+
+        let pipe_len: u64 = 5
+        assert Native.pipe_default_name(PIPE_CHANNEL_AGENT, mut buf, mut pipe_len) == ERR_UNSUPPORTED
+        assert pipe_len == 0
+        let h: u64 = 9
+        assert Native.pipe_listen(std.bytes.of_str("\\\\.\\pipe\\dracua-alice-agent"), 8, mut h) == ERR_UNSUPPORTED
+        assert h == 0
+        assert Native.pipe_accept(1, 50, mut h) == ERR_UNSUPPORTED
+        assert Native.pipe_connect(std.bytes.of_str("\\\\.\\pipe\\dracua-alice-agent"), 50, mut h) == ERR_UNSUPPORTED
+        assert Native.pipe_read(1, 50, mut buf, mut pipe_len) == ERR_UNSUPPORTED
+        assert Native.pipe_write(1, 50, std.bytes.of_str("hi"), mut pipe_len) == ERR_UNSUPPORTED
+        assert Native.pipe_close(1) == ERR_UNSUPPORTED
     }
 }

@@ -17,6 +17,13 @@ Package {
             "dracua_windows_set_window_frame"
             "dracua_windows_human_events"
             "dracua_windows_capture_window_jpeg"
+            "dracua_windows_pipe_default_name"
+            "dracua_windows_pipe_listen"
+            "dracua_windows_pipe_accept"
+            "dracua_windows_pipe_connect"
+            "dracua_windows_pipe_read"
+            "dracua_windows_pipe_write"
+            "dracua_windows_pipe_close"
         ]
         macos: Link {
             c_sources: ["dracua_windows_core.c"]

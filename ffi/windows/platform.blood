@@ -956,3 +956,95 @@ pub fn read_doctor() -> Result<DoctorFacts, i32> needs { Native } {
 
 /// Every Windows platform layer at once, for use beside `Native`.
 pub bundle WinPlatform = { WinAccessibility, WinWindows, WinInput, WinCapture, WinDisplays, WinBrowser }
+
+// ---------------------------------------------------------------- #328 Named Pipe & path helpers
+pub fn pipe_error_message(status: i32) -> str {
+    if status == ERR_INVALID_ARG { "invalid Windows named-pipe argument or path" }
+    else if status == ERR_PERMISSION_MISSING { "Windows named-pipe same-user ACL check failed" }
+    else if status == ERR_WIN_IPC_TIMEOUT { "Windows named-pipe operation timed out" }
+    else if status == ERR_WIN_IPC_CLOSED { "Windows named-pipe connection closed" }
+    else if status == ERR_WIN_IPC_BUSY { "Windows named-pipe instance busy" }
+    else if status == ERR_WIN_IPC_EXISTS { "Windows named-pipe is already owned by another process" }
+    else if status == ERR_UNSUPPORTED { "Windows named-pipe IPC is unsupported on this host" }
+    else { "Windows named-pipe IPC error $status" }
+}
+priv fn pipe_hres(s: i32, h: u64) -> Result<u64, str> { if s != OK { .Err(pipe_error_message(s)) } else { .Ok(h) } }
+pub fn win_pipe_default_name(is_human: bool) -> Result<str, str> needs { Native } {
+    let buf = Vec.filled<u8>(320, 0)
+    let len: u64 = 0
+    let s = Native.pipe_default_name(if is_human { PIPE_CHANNEL_HUMAN } else { PIPE_CHANNEL_AGENT }, mut buf, mut len)
+    if s != OK { return .Err(pipe_error_message(s)) }
+    try { .Ok(text_of(buf, len)?) } catch { NativeError { status } => .Err(pipe_error_message(status)) }
+}
+pub fn win_pipe_listen(pipe_name: str, max_instances: u32) -> Result<u64, str> needs { Native } {
+    let h: u64 = 0
+    pipe_hres(Native.pipe_listen(std.bytes.of_str(pipe_name), max_instances, mut h), h)
+}
+pub fn win_pipe_accept(listener: u64, timeout_ms: u32) -> Result<Option<u64>, str> needs { Native } {
+    let h: u64 = 0
+    let s = Native.pipe_accept(listener, timeout_ms, mut h)
+    if s == ERR_WIN_IPC_TIMEOUT { .Ok(.None) } else if s != OK { .Err(pipe_error_message(s)) } else { .Ok(.Some(h)) }
+}
+pub fn win_pipe_connect(pipe_name: str, timeout_ms: u32) -> Result<u64, str> needs { Native } {
+    let h: u64 = 0
+    pipe_hres(Native.pipe_connect(std.bytes.of_str(pipe_name), timeout_ms, mut h), h)
+}
+pub fn win_pipe_read(conn: u64, timeout_ms: u32, max_bytes: u64) -> Result<PipeRead, str> needs { Native } {
+    let cap = std.num.clamp(max_bytes, 1, 65_536)
+    let buf = Vec.filled<u8>(cap, 0)
+    let got: u64 = 0
+    let s = Native.pipe_read(conn, timeout_ms, mut buf, mut got)
+    if s == ERR_WIN_IPC_TIMEOUT { return .Ok(.Timeout) }
+    if s != OK { return .Err(pipe_error_message(s)) }
+    if got == 0 { return .Ok(.Eof) }
+    if got > cap { return .Err(pipe_error_message(ERR_INTERNAL)) }
+    buf.truncate(got)
+    .Ok(.Chunk { data: buf })
+}
+pub fn win_pipe_write(conn: u64, timeout_ms: u32, data: str) -> Result<(), str> needs { Native } {
+    let written: u64 = 0
+    let raw = std.bytes.of_str(data)
+    let s = Native.pipe_write(conn, timeout_ms, raw, mut written)
+    if s != OK { .Err(pipe_error_message(s)) } else if written != raw.len() { .Err(pipe_error_message(ERR_WIN_IPC_CLOSED)) } else { .Ok(()) }
+}
+pub fn win_pipe_close(handle: u64) -> Result<(), str> needs { Native } {
+    let s = Native.pipe_close(handle)
+    if s != OK { .Err(pipe_error_message(s)) } else { .Ok(()) }
+}
+pub fn strip_windows_verbatim_drive_prefix(path: str) -> Option<str> {
+    let t = path.trim()
+    let raw = if t.starts_with("\\\\?\\") { t[4..t.len()].clone() } else { t.clone() }
+    if raw.len() < 4 || raw.byte(1) != ':' || (raw.byte(2) != '\\' && raw.byte(2) != '/') { return .None }
+    let d = raw.byte(0)
+    if (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') { .Some(raw) } else { .None }
+}
+priv fn strip_win_trailing_dots(seg: str) -> str {
+    let end = seg.len()
+    while end > 0 && (seg.byte(end - 1) == '.' || seg.byte(end - 1) == ' ') { end -= 1 }
+    seg[0..end].clone()
+}
+pub fn is_windows_denied_app_spelling(app_path: str) -> bool {
+    let raw = strip_windows_verbatim_drive_prefix(app_path) ?? app_path.trim().clone()
+    let clean = strip_win_trailing_dots(exe_name(raw.replace("/", "\\")))
+    dracua.core.is_hard_denied_app(clean) || clean.starts_with("1passw~") || clean.starts_with("bitwar~") || clean.starts_with("keepas~") || clean.starts_with("creden~")
+}
+pub fn is_windows_denied_upload_path(path: str) -> bool {
+    let raw = strip_windows_verbatim_drive_prefix(path) ?? path.trim().clone()
+    let segs: Vec<str> = []
+    let rebuilt = ""
+    for part in std.text.ascii_lower_str(raw).replace("\\", "/").split("/") {
+        let c = strip_win_trailing_dots(part.clone())
+        if !c.is_empty() {
+            rebuilt = if segs.is_empty() { c.clone() } else { "$rebuilt\\$c" }
+            segs.push(c)
+        }
+    }
+    if segs.is_empty() || dracua.core.is_sensitive_upload_path(rebuilt) { return true }
+    let n = segs.len()
+    for i in 0..n {
+        let s = segs[i]
+        if (s == "appdata" || s.starts_with("appdat~")) && i + 3 < n && (segs[i + 1] == "roaming" || segs[i + 1] == "local") && (segs[i + 2] == "mozilla" || segs[i + 2].starts_with("mozill~")) && (segs[i + 3] == "firefox" || segs[i + 3].starts_with("firefo~")) { return true }
+        if (s == "chrome" || s.starts_with("chrome ") || s == "edge" || s.starts_with("edge ") || s == "chromium" || s.starts_with("chromi~")) && i + 1 < n && (segs[i + 1] == "user data" || segs[i + 1].starts_with("userda~")) { return true }
+    }
+    false
+}

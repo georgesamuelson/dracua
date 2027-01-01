@@ -1,0 +1,24 @@
+# Red-First Evidence: PR-D1b Windows Named Pipe Local IPC Transport (Closes #328)
+# Date: 2027-01-01
+# Base commit: 616e32900ea02d529f5213547686c024c18e168f
+
+## 1. Missing C11 Named Pipe ABI, SDDL policy, and Windows denylist helpers
+
+Command:
+clang -std=c11 -Wall -Wextra -Werror -Iffi/windows -x c - -c -o /dev/null
+
+Output:
+<stdin>:4:12: error: call to undeclared function 'dracua_windows_pipe_listen'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+<stdin>:5:12: error: call to undeclared function 'dracua_win_pipe_validate_security_policy'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+<stdin>:6:12: error: call to undeclared function 'dracua_win_is_denied_app_spelling'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+<stdin>:7:12: error: call to undeclared function 'dracua_win_is_denied_profile_or_upload_path'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+<stdin>:5:53: error: use of undeclared identifier 'DRACUA_WIN_PIPE_SDDL'
+5 errors generated.
+EXIT=1
+
+## 2. Missing Windows Named Pipe adapter hooks in daemon IPC and -D_WIN32 gate coverage
+
+Commands:
+grep -n "dracua_windows_pipe_" ffi/windows/dracua_windows_abi.h -> EXIT=1
+grep -n "WinPipeTransport\|serve_windows_named_pipe" packages/daemon/ipc.blood -> EXIT=1
+grep -n -- "-D_WIN32" scripts/gate/ffi-windows.sh -> EXIT=1

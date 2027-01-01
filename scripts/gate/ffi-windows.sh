@@ -84,7 +84,9 @@ case "$UNAME_S" in
   *)
     clang -x c -fsyntax-only -std=c11 -Wall -Wextra -Werror "$HDR"
     clang -std=c11 -Wall -Wextra -Werror -fsyntax-only -I"$DIR" "$CORE"
+    clang -std=c11 -Wall -Wextra -Werror -D_WIN32 -fsyntax-only -I"$DIR" "$CORE"
     clang++ -std=c++20 -x c++ -Wall -Wextra -Werror "${CXX_SDK_FLAGS[@]}" -c -I"$DIR" "$CORE" -o "$TMP/core_cxx20.o"
+    clang++ -std=c++20 -x c++ -Wall -Wextra -Werror -D_WIN32 "${CXX_SDK_FLAGS[@]}" -fsyntax-only -I"$DIR" "$CORE"
 
     cat <<'EOF' > "$TMP/extern_c_probe.cpp"
 #include <cmath>
@@ -108,8 +110,10 @@ EOF
       fail "$CORE exports unexpected global symbol(s): $(echo "$stray" | head -1)"
     fi
     { grep -E '^dracua_windows_' "$TMP/all_exports" || true; } > "$TMP/object"
+    { grep -oE 'int32_t[[:space:]]+dracua_windows_[a-z0-9_]+[[:space:]]*\(' "$WIN32" || true; } \
+      | awk '{print $2}' | tr -d '(' | sort -u > "$TMP/win32_src"
 
-    for side in object object_cxx20 manifest service; do
+    for side in object object_cxx20 win32_src manifest service; do
       diff "$TMP/header" "$TMP/$side" > "$TMP/diff" || { cat "$TMP/diff"; fail "header and $side disagree on ABI symbols"; }
     done
 
@@ -126,12 +130,18 @@ EOF
     units=$(tail -1 "$TMP/unit.log")
     [[ "$units" =~ ^[1-9][0-9]*\ shim\ checks,\ 0\ failed$ ]] || fail "shim unit tests printed no result: $units"
 
+    "$SAN_CC" -std=c11 -g -Wall -Wextra -Werror -D_WIN32 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+      -I"$DIR" "$UNIT" "$CORE" -lm -o "$TMP/unit_win32" || fail "$UNIT does not build with -D_WIN32"
+    "$TMP/unit_win32" > "$TMP/unit_win32.log" 2>&1 || { cat "$TMP/unit_win32.log"; fail "shim -D_WIN32 unit tests failed"; }
+    units_win32=$(tail -1 "$TMP/unit_win32.log")
+    [[ "$units_win32" =~ ^[1-9][0-9]*\ shim\ checks,\ 0\ failed$ ]] || fail "shim -D_WIN32 unit tests printed no result: $units_win32"
+
     "$SAN_CXX" -std=c++17 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
       "${CXX_SDK_FLAGS[@]}" -I"$DIR" "$WORKER_UNIT" -pthread -o "$TMP/worker_unit" || fail "$WORKER_UNIT does not build"
     ASAN_OPTIONS=detect_stack_use_after_return=1 "$TMP/worker_unit" > "$TMP/worker_unit.log" 2>&1 || { cat "$TMP/worker_unit.log"; fail "worker unit tests failed"; }
     worker_units=$(tail -1 "$TMP/worker_unit.log")
     [[ "$worker_units" =~ ^[1-9][0-9]*\ worker\ checks,\ 0\ failed$ ]] || fail "worker unit tests printed no result: $worker_units"
 
-    echo "pure C11 header, portable core (C11+C++20) + C++17 worker compile, $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version, $units, $worker_units"
+    echo "pure C11 header, portable core (C11+C++20+-D_WIN32) + C++17 worker compile, $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version, $units, $units_win32 (-D_WIN32), $worker_units"
     ;;
 esac

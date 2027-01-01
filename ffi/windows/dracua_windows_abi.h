@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_WINDOWS_ABI_VERSION 1
+#define DRACUA_WINDOWS_ABI_VERSION 2
 
 /* Frozen core status codes (0..-16), aligned with dracua_macos_abi.h. */
 #define DRACUA_WINDOWS_OK 0
@@ -66,6 +66,10 @@ extern "C" {
 #define DRACUA_WINDOWS_ERR_WIN_WGC_UNAVAILABLE (-33)
 #define DRACUA_WINDOWS_ERR_WIN_SURFACE_UNSUPPORTED (-34)
 #define DRACUA_WINDOWS_ERR_WIN_HOOK_UNAVAILABLE (-35)
+#define DRACUA_WINDOWS_ERR_WIN_IPC_TIMEOUT (-36)
+#define DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED (-37)
+#define DRACUA_WINDOWS_ERR_WIN_IPC_BUSY (-38)
+#define DRACUA_WINDOWS_ERR_WIN_IPC_EXISTS (-39)
 
 /* Shared internal error code. */
 #define DRACUA_WINDOWS_ERR_INTERNAL (-99)
@@ -100,6 +104,10 @@ extern "C" {
 #define DRACUA_WINDOWS_SURFACE_UIA_WPF 3
 #define DRACUA_WINDOWS_SURFACE_CHROMIUM 4
 #define DRACUA_WINDOWS_SURFACE_POINTER_READING 5
+
+/* Local named-pipe channels for dracua_windows_pipe_default_name. */
+#define DRACUA_WINDOWS_PIPE_CHANNEL_AGENT 0
+#define DRACUA_WINDOWS_PIPE_CHANNEL_HUMAN 1
 
 /* 32-byte read-only doctor capability probe. */
 typedef struct dracua_windows_doctor {
@@ -266,6 +274,21 @@ int32_t dracua_windows_human_events(uint64_t window_id, uint64_t *out_count);
 int32_t dracua_windows_capture_window_jpeg(uint64_t window_id, uint32_t max_edge, uint32_t quality,
                                            uint32_t timeout_ms, dracua_windows_capture_t *meta,
                                            uint8_t *jpeg_buf, size_t jpeg_cap);
+
+/* Local-only owner-DACL (D:P(A;;GA;;;OW), PIPE_REJECT_REMOTE_CLIENTS) Named Pipe IPC (#328). */
+int32_t dracua_windows_pipe_default_name(uint32_t channel, uint8_t *name_buf, size_t name_cap,
+                                         uint64_t *out_len);
+int32_t dracua_windows_pipe_listen(const uint8_t *pipe_name_utf8, size_t pipe_name_len,
+                                   uint32_t max_instances, uint64_t *out_listener_handle);
+int32_t dracua_windows_pipe_accept(uint64_t listener_handle, uint32_t timeout_ms,
+                                   uint64_t *out_conn_handle);
+int32_t dracua_windows_pipe_connect(const uint8_t *pipe_name_utf8, size_t pipe_name_len,
+                                    uint32_t timeout_ms, uint64_t *out_conn_handle);
+int32_t dracua_windows_pipe_read(uint64_t conn_handle, uint32_t timeout_ms, uint8_t *buf,
+                                 size_t cap, uint64_t *out_bytes_read);
+int32_t dracua_windows_pipe_write(uint64_t conn_handle, uint32_t timeout_ms, const uint8_t *buf,
+                                  size_t len, uint64_t *out_bytes_written);
+int32_t dracua_windows_pipe_close(uint64_t handle);
 
 #ifdef __cplusplus
 }

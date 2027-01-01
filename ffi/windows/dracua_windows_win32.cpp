@@ -23,8 +23,10 @@
 #endif
 
 #include <windows.h>
+#include <aclapi.h>
 #include <dwmapi.h>
 #include <oleauto.h>
+#include <sddl.h>
 #include <shellscalingapi.h>
 #include <uiautomation.h>
 #include <wincodec.h>
@@ -2052,6 +2054,156 @@ int32_t dracua_windows_capture_window_jpeg(uint64_t window_id, uint32_t max_edge
     }
 }
 
+/* ---------------------------------------------------------------- #328 Named Pipe local IPC */
+}  // extern "C"
+
+namespace {
+#ifndef PIPE_REJECT_REMOTE_CLIENTS
+#define PIPE_REJECT_REMOTE_CLIENTS 0x00000008u
+#endif
+struct WinPipeListener { std::mutex mu; std::wstring wname; uint32_t max_i = 64; HANDLE pipe = INVALID_HANDLE_VALUE; };
+struct WinPipeConn { std::mutex mu; HANDLE pipe = INVALID_HANDLE_VALUE; bool is_srv = false; };
+std::mutex g_pipe_mu;
+uint64_t g_pipe_next = 1;
+std::unordered_map<uint64_t, std::shared_ptr<WinPipeListener>> g_pipe_ls;
+std::unordered_map<uint64_t, std::shared_ptr<WinPipeConn>> g_pipe_cs;
+template <typename T> std::shared_ptr<T> find_pipe(std::unordered_map<uint64_t, std::shared_ptr<T>> &m, uint64_t id) {
+    std::lock_guard<std::mutex> lk(g_pipe_mu); auto it = m.find(id); return it == m.end() ? nullptr : it->second;
+}
+template <typename T> uint64_t put_pipe(std::unordered_map<uint64_t, std::shared_ptr<T>> &m, std::shared_ptr<T> v) {
+    std::lock_guard<std::mutex> lk(g_pipe_mu); uint64_t id = g_pipe_next++; m[id] = std::move(v); return id;
+}
+bool read_tok_sid(HANDLE tok, std::vector<uint8_t> &buf, PSID *out) {
+    DWORD n = 0; GetTokenInformation(tok, TokenUser, nullptr, 0, &n);
+    if (!n) return false;
+    buf.resize(n);
+    if (!GetTokenInformation(tok, TokenUser, buf.data(), n, &n)) return false;
+    *out = reinterpret_cast<TOKEN_USER *>(buf.data())->User.Sid; return *out != nullptr;
+}
+bool self_sid(std::vector<uint8_t> &buf, PSID *out) {
+    HANDLE t = nullptr; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return false;
+    bool ok = read_tok_sid(t, buf, out); CloseHandle(t); return ok;
+}
+bool verify_client_same_user(HANDLE pipe) {
+    std::vector<uint8_t> sb, pb; PSID ss = nullptr, ps = nullptr; HANDLE ct = nullptr;
+    if (!self_sid(sb, &ss) || !ImpersonateNamedPipeClient(pipe)) return false;
+    bool op = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &ct) != FALSE; RevertToSelf();
+    if (!op) return false;
+    bool ok = read_tok_sid(ct, pb, &ps) && EqualSid(ps, ss) != FALSE; CloseHandle(ct); return ok;
+}
+bool verify_owner_same_user(HANDLE pipe) {
+    std::vector<uint8_t> sb; PSID ss = nullptr, os = nullptr; PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!self_sid(sb, &ss) || GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &os, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS) return false;
+    bool ok = os != nullptr && EqualSid(os, ss) != FALSE; if (sd) LocalFree(sd); return ok;
+}
+int32_t create_owner_pipe(const std::wstring &wn, uint32_t max_i, bool first, HANDLE *out) {
+    *out = INVALID_HANDLE_VALUE; PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &sd, nullptr)) return DRACUA_WINDOWS_ERR_PERMISSION_MISSING;
+    DWORD om = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0u);
+    DWORD pm = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    int32_t pol = dracua_win_pipe_validate_security_policy(DRACUA_WIN_PIPE_SDDL, pm, om, first ? 1 : 0, 1);
+    if (pol != DRACUA_WINDOWS_OK) { LocalFree(sd); return pol; }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    DWORD n = !max_i ? 64u : (max_i > PIPE_UNLIMITED_INSTANCES ? PIPE_UNLIMITED_INSTANCES : max_i);
+    HANDLE h = CreateNamedPipeW(wn.c_str(), om, pm, n, 65536, 65536, 0, &sa); DWORD e = GetLastError(); LocalFree(sd);
+    if (h == INVALID_HANDLE_VALUE) return (first && (e == ERROR_ACCESS_DENIED || e == ERROR_PIPE_BUSY)) ? DRACUA_WINDOWS_ERR_WIN_IPC_EXISTS : DRACUA_WINDOWS_ERR_PERMISSION_MISSING;
+    *out = h; return DRACUA_WINDOWS_OK;
+}
+int32_t wait_ov(HANDLE h, OVERLAPPED &ov, uint32_t ms, DWORD *got) {
+    DWORD w = WaitForSingleObject(ov.hEvent, ms);
+    if (w == WAIT_TIMEOUT) { CancelIoEx(h, &ov); DWORD ig = 0; GetOverlappedResult(h, &ov, &ig, TRUE); return DRACUA_WINDOWS_ERR_WIN_IPC_TIMEOUT; }
+    if (w != WAIT_OBJECT_0) return DRACUA_WINDOWS_ERR_INTERNAL;
+    if (!GetOverlappedResult(h, &ov, got, FALSE)) { DWORD e = GetLastError(); *got = 0; return (e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED) ? DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED : DRACUA_WINDOWS_ERR_INTERNAL; }
+    return DRACUA_WINDOWS_OK;
+}
+int32_t pipe_io_step(HANDLE p, bool is_read, uint8_t *buf, const uint8_t *cbuf, DWORD n, uint32_t ms, DWORD *got) {
+    OVERLAPPED ov{}; ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); if (!ov.hEvent) return DRACUA_WINDOWS_ERR_INTERNAL;
+    int32_t rc = DRACUA_WINDOWS_OK; *got = 0;
+    if (!(is_read ? ReadFile(p, buf, n, got, &ov) : WriteFile(p, cbuf, n, got, &ov))) {
+        DWORD e = GetLastError();
+        rc = (e == ERROR_IO_PENDING) ? wait_ov(p, ov, ms, got) : ((e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED || e == ERROR_NO_DATA) ? DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED : DRACUA_WINDOWS_ERR_INTERNAL);
+    }
+    CloseHandle(ov.hEvent);
+    if (is_read && rc == DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED) { *got = 0; return DRACUA_WINDOWS_OK; }
+    return rc;
+}
+}  // namespace
+
+extern "C" {
+int32_t dracua_windows_pipe_default_name(uint32_t ch, uint8_t *buf, size_t cap, uint64_t *len) {
+    try {
+        if (!len) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        *len = 0; wchar_t u[256] = {}; DWORD n = 256;
+        if (!GetUserNameW(u, &n) || n <= 1) return DRACUA_WINDOWS_ERR_INTERNAL;
+        return dracua_win_pipe_build_name(wide_to_utf8(u, static_cast<int>(n - 1)).c_str(), ch, buf, cap, len);
+    } catch (...) { return DRACUA_WINDOWS_ERR_INTERNAL; }
+}
+int32_t dracua_windows_pipe_listen(const uint8_t *nm, size_t nl, uint32_t max_i, uint64_t *out) {
+    try {
+        if (!out) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        *out = 0; int32_t rc = dracua_win_pipe_validate_name(nm, nl); if (rc != DRACUA_WINDOWS_OK) return rc;
+        std::wstring wn = utf8_to_wide(nm, nl); HANDLE p = INVALID_HANDLE_VALUE;
+        if ((rc = create_owner_pipe(wn, max_i, true, &p)) != DRACUA_WINDOWS_OK) return rc;
+        auto ls = std::make_shared<WinPipeListener>(); ls->wname = std::move(wn); ls->max_i = max_i ? max_i : 64u; ls->pipe = p;
+        *out = put_pipe(g_pipe_ls, std::move(ls)); return DRACUA_WINDOWS_OK;
+    } catch (...) { return DRACUA_WINDOWS_ERR_INTERNAL; }
+}
+int32_t dracua_windows_pipe_accept(uint64_t lid, uint32_t ms, uint64_t *out) {
+    try {
+        if (!out || !lid) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        *out = 0; auto ls = find_pipe(g_pipe_ls, lid); if (!ls) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        std::lock_guard<std::mutex> io(ls->mu); if (ls->pipe == INVALID_HANDLE_VALUE) return DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED;
+        OVERLAPPED ov{}; ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); if (!ov.hEvent) return DRACUA_WINDOWS_ERR_INTERNAL;
+        int32_t rc = DRACUA_WINDOWS_OK; DWORD dm = 0;
+        if (!ConnectNamedPipe(ls->pipe, &ov)) { DWORD e = GetLastError(); if (e == ERROR_IO_PENDING) rc = wait_ov(ls->pipe, ov, ms, &dm); else if (e != ERROR_PIPE_CONNECTED) rc = DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED; }
+        CloseHandle(ov.hEvent); if (rc != DRACUA_WINDOWS_OK) return rc;
+        if (!verify_client_same_user(ls->pipe)) { DisconnectNamedPipe(ls->pipe); return DRACUA_WINDOWS_ERR_PERMISSION_MISSING; }
+        HANDLE acc = ls->pipe, nxt = INVALID_HANDLE_VALUE;
+        ls->pipe = (create_owner_pipe(ls->wname, ls->max_i, false, &nxt) == DRACUA_WINDOWS_OK) ? nxt : INVALID_HANDLE_VALUE;
+        auto c = std::make_shared<WinPipeConn>(); c->pipe = acc; c->is_srv = true; *out = put_pipe(g_pipe_cs, std::move(c)); return DRACUA_WINDOWS_OK;
+    } catch (...) { return DRACUA_WINDOWS_ERR_INTERNAL; }
+}
+int32_t dracua_windows_pipe_connect(const uint8_t *nm, size_t nl, uint32_t ms, uint64_t *out) {
+    try {
+        if (!out) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        *out = 0; int32_t rc = dracua_win_pipe_validate_name(nm, nl); if (rc != DRACUA_WINDOWS_OK) return rc;
+        std::wstring wn = utf8_to_wide(nm, nl); DWORD fl = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+        HANDLE h = CreateFileW(wn.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, fl, nullptr);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY && ms && WaitNamedPipeW(wn.c_str(), ms)) h = CreateFileW(wn.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, fl, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { DWORD e = GetLastError(); return e == ERROR_PIPE_BUSY ? DRACUA_WINDOWS_ERR_WIN_IPC_BUSY : (e == ERROR_ACCESS_DENIED ? DRACUA_WINDOWS_ERR_PERMISSION_MISSING : DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED); }
+        if (!verify_owner_same_user(h)) { CloseHandle(h); return DRACUA_WINDOWS_ERR_PERMISSION_MISSING; }
+        auto c = std::make_shared<WinPipeConn>(); c->pipe = h; *out = put_pipe(g_pipe_cs, std::move(c)); return DRACUA_WINDOWS_OK;
+    } catch (...) { return DRACUA_WINDOWS_ERR_INTERNAL; }
+}
+int32_t dracua_windows_pipe_read(uint64_t cid, uint32_t ms, uint8_t *buf, size_t cap, uint64_t *out) {
+    try {
+        if (!out || !cid || (cap && !buf)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        *out = 0; auto c = find_pipe(g_pipe_cs, cid); if (!c) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        if (!cap) return DRACUA_WINDOWS_OK;
+        std::lock_guard<std::mutex> io(c->mu); if (c->pipe == INVALID_HANDLE_VALUE) return DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED;
+        DWORD got = 0; int32_t rc = pipe_io_step(c->pipe, true, buf, nullptr, cap > 65536u ? 65536u : static_cast<DWORD>(cap), ms, &got); *out = static_cast<uint64_t>(got); return rc;
+    } catch (...) { return DRACUA_WINDOWS_ERR_INTERNAL; }
+}
+int32_t dracua_windows_pipe_write(uint64_t cid, uint32_t ms, const uint8_t *buf, size_t len, uint64_t *out) {
+    try {
+        if (!out || !cid || (len && !buf)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        *out = 0; auto c = find_pipe(g_pipe_cs, cid); if (!c) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        std::lock_guard<std::mutex> io(c->mu); if (c->pipe == INVALID_HANDLE_VALUE) return DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED;
+        size_t tot = 0; int32_t rc = DRACUA_WINDOWS_OK;
+        while (tot < len && rc == DRACUA_WINDOWS_OK) { DWORD sent = 0, ch = (len - tot) > 65536u ? 65536u : static_cast<DWORD>(len - tot); rc = pipe_io_step(c->pipe, false, nullptr, buf + tot, ch, ms, &sent); if (rc == DRACUA_WINDOWS_OK) tot += sent; }
+        *out = static_cast<uint64_t>(tot); return rc;
+    } catch (...) { return DRACUA_WINDOWS_ERR_INTERNAL; }
+}
+int32_t dracua_windows_pipe_close(uint64_t h) {
+    try {
+        if (!h) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        std::shared_ptr<WinPipeListener> ls; std::shared_ptr<WinPipeConn> c;
+        { std::lock_guard<std::mutex> lk(g_pipe_mu); if (auto it = g_pipe_ls.find(h); it != g_pipe_ls.end()) { ls = std::move(it->second); g_pipe_ls.erase(it); } else if (auto ci = g_pipe_cs.find(h); ci != g_pipe_cs.end()) { c = std::move(ci->second); g_pipe_cs.erase(ci); } }
+        if (ls) { std::lock_guard<std::mutex> io(ls->mu); if (ls->pipe != INVALID_HANDLE_VALUE) { CloseHandle(ls->pipe); ls->pipe = INVALID_HANDLE_VALUE; } return DRACUA_WINDOWS_OK; }
+        if (c) { std::lock_guard<std::mutex> io(c->mu); if (c->pipe != INVALID_HANDLE_VALUE) { if (c->is_srv) { FlushFileBuffers(c->pipe); DisconnectNamedPipe(c->pipe); } CloseHandle(c->pipe); c->pipe = INVALID_HANDLE_VALUE; } return DRACUA_WINDOWS_OK; }
+        return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    } catch (...) { return DRACUA_WINDOWS_ERR_INTERNAL; }
+}
 }  // extern "C"
 
 #endif /* _WIN32 */

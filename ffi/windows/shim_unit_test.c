@@ -280,7 +280,7 @@ static void test_buffer_protocol_and_host_stubs(void) {
     CHECK(len == 5 && memcmp(out, msg, 5) == 0);
 
     /* ABI version macro is verified unconditionally; host stubs exist only when !_WIN32. */
-    CHECK(DRACUA_WINDOWS_ABI_VERSION == 1);
+    CHECK(DRACUA_WINDOWS_ABI_VERSION == 2);
 #ifndef _WIN32
     CHECK(dracua_windows_abi_version() == DRACUA_WINDOWS_ABI_VERSION);
     dracua_windows_doctor_t doc;
@@ -326,6 +326,16 @@ static void test_buffer_protocol_and_host_stubs(void) {
     dracua_windows_capture_t cap;
     CHECK(dracua_windows_capture_window_jpeg(1, 1280, 80, 2000, &cap, out, sizeof(out)) ==
           DRACUA_WINDOWS_ERR_UNSUPPORTED);
+
+    uint64_t ph = 99;
+    CHECK(dracua_windows_pipe_default_name(DRACUA_WINDOWS_PIPE_CHANNEL_AGENT, out, sizeof(out), &out_len) ==
+          DRACUA_WINDOWS_ERR_UNSUPPORTED && out_len == 0);
+    CHECK(dracua_windows_pipe_listen(msg, 5, 8, &ph) == DRACUA_WINDOWS_ERR_UNSUPPORTED && ph == 0);
+    CHECK(dracua_windows_pipe_accept(1, 10, &ph) == DRACUA_WINDOWS_ERR_UNSUPPORTED && ph == 0);
+    CHECK(dracua_windows_pipe_connect(msg, 5, 10, &ph) == DRACUA_WINDOWS_ERR_UNSUPPORTED && ph == 0);
+    CHECK(dracua_windows_pipe_read(1, 10, out, sizeof(out), &out_len) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_windows_pipe_write(1, 10, msg, 5, &out_len) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
+    CHECK(dracua_windows_pipe_close(1) == DRACUA_WINDOWS_ERR_UNSUPPORTED);
 #endif
 }
 
@@ -667,6 +677,40 @@ static void test_w9_wgc_format_and_print_window_crop(void) {
           DRACUA_WINDOWS_ERR_INVALID_ARG);
 }
 
+static void test_named_pipe_ipc_and_denylist_328(void) {
+    uint8_t buf[320]; uint64_t len = 0;
+    CHECK(dracua_win_pipe_build_name("Alice.Smith", DRACUA_WINDOWS_PIPE_CHANNEL_AGENT, buf, sizeof(buf), &len) == DRACUA_WINDOWS_OK && len == 33u && !memcmp(buf, "\\\\.\\pipe\\dracua-alice_smith-agent", 33u));
+    CHECK(dracua_win_pipe_build_name("Alice.Smith", DRACUA_WINDOWS_PIPE_CHANNEL_HUMAN, buf, sizeof(buf), &len) == DRACUA_WINDOWS_OK && len == 33u && !memcmp(buf, "\\\\.\\pipe\\dracua-alice_smith-human", 33u));
+    CHECK(dracua_win_pipe_build_name("...", DRACUA_WINDOWS_PIPE_CHANNEL_AGENT, buf, sizeof(buf), &len) == DRACUA_WINDOWS_ERR_INVALID_ARG && dracua_win_pipe_build_name("alice", 9u, buf, sizeof(buf), &len) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+    const char *ag = "\\\\.\\pipe\\dracua-alice-agent", *hu = "\\\\.\\pipe\\dracua-alice-human";
+    CHECK(dracua_win_pipe_validate_name((const uint8_t *)ag, strlen(ag)) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_pipe_validate_name((const uint8_t *)"\\\\server\\pipe\\dracua-a", 22u) == DRACUA_WINDOWS_ERR_INVALID_ARG && dracua_win_pipe_validate_name((const uint8_t *)"\\\\.\\pipe\\dracua", 15u) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_pipe_validate_name((const uint8_t *)"\\\\.\\pipe\\dracua-a..b", 20u) == DRACUA_WINDOWS_ERR_INVALID_ARG && dracua_win_pipe_validate_name((const uint8_t *)"tcp://127.0.0.1:9222", 20u) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_pipe_human_name_for((const uint8_t *)ag, strlen(ag), buf, sizeof(buf), &len) == DRACUA_WINDOWS_OK && len == strlen(hu) && !memcmp(buf, hu, strlen(hu)) && dracua_win_pipe_human_name_for((const uint8_t *)hu, strlen(hu), buf, sizeof(buf), &len) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_pipe_validate_security_policy(DRACUA_WIN_PIPE_SDDL, DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE, DRACUA_WIN_PIPE_OPEN_FIRST_INSTANCE, 1, 1) == DRACUA_WINDOWS_OK && dracua_win_pipe_validate_security_policy(DRACUA_WIN_PIPE_SDDL, DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE, 0u, 0, 1) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_pipe_validate_security_policy("D:(A;;GA;;;WD)", DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE, DRACUA_WIN_PIPE_OPEN_FIRST_INSTANCE, 1, 1) == DRACUA_WINDOWS_ERR_PERMISSION_MISSING && dracua_win_pipe_validate_security_policy(DRACUA_WIN_PIPE_SDDL, 0u, DRACUA_WIN_PIPE_OPEN_FIRST_INSTANCE, 1, 1) == DRACUA_WINDOWS_ERR_PERMISSION_MISSING);
+    CHECK(dracua_win_pipe_validate_security_policy(DRACUA_WIN_PIPE_SDDL, DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE, 0u, 1, 1) == DRACUA_WINDOWS_ERR_PERMISSION_MISSING && dracua_win_pipe_validate_security_policy(DRACUA_WIN_PIPE_SDDL, DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE, 0u, 0, 0) == DRACUA_WINDOWS_ERR_PERMISSION_MISSING);
+    dracua_win_mock_broker_t br; dracua_win_mock_pipe_init(&br);
+    uint64_t ls = 0, ls2 = 0, cli = 0, srv = 0, n = 0;
+    CHECK(dracua_win_mock_pipe_listen(&br, (const uint8_t *)ag, strlen(ag), 1001u, 1u, DRACUA_WIN_PIPE_SDDL, DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE, DRACUA_WIN_PIPE_OPEN_FIRST_INSTANCE, &ls) == DRACUA_WINDOWS_OK && ls > 0);
+    CHECK(dracua_win_mock_pipe_listen(&br, (const uint8_t *)ag, strlen(ag), 1001u, 1u, DRACUA_WIN_PIPE_SDDL, DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE, DRACUA_WIN_PIPE_OPEN_FIRST_INSTANCE, &ls2) == DRACUA_WINDOWS_ERR_WIN_IPC_EXISTS);
+    CHECK(dracua_win_mock_pipe_connect(&br, (const uint8_t *)ag, strlen(ag), 1001u, 1, &cli) == DRACUA_WINDOWS_ERR_PERMISSION_MISSING && dracua_win_mock_pipe_connect(&br, (const uint8_t *)ag, strlen(ag), 2002u, 0, &cli) == DRACUA_WINDOWS_ERR_PERMISSION_MISSING);
+    CHECK(dracua_win_mock_pipe_accept(&br, ls, 1001u, &srv) == DRACUA_WINDOWS_ERR_WIN_IPC_TIMEOUT && dracua_win_mock_pipe_connect(&br, (const uint8_t *)ag, strlen(ag), 1001u, 0, &cli) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_mock_pipe_connect(&br, (const uint8_t *)ag, strlen(ag), 1001u, 0, &ls2) == DRACUA_WINDOWS_ERR_WIN_IPC_BUSY && dracua_win_mock_pipe_accept(&br, ls, 1001u, &srv) == DRACUA_WINDOWS_OK);
+    const char *req = "{\"id\":1,\"method\":\"ping\"}\n", *rep = "{\"id\":1,\"ok\":true}\n";
+    CHECK(dracua_win_mock_pipe_write(&br, cli, (const uint8_t *)req, strlen(req), &n) == DRACUA_WINDOWS_OK && n == strlen(req) && dracua_win_mock_pipe_read(&br, srv, buf, sizeof(buf), &n) == DRACUA_WINDOWS_OK && n == strlen(req) && !memcmp(buf, req, strlen(req)));
+    CHECK(dracua_win_mock_pipe_read(&br, srv, buf, sizeof(buf), &n) == DRACUA_WINDOWS_ERR_WIN_IPC_TIMEOUT && dracua_win_mock_pipe_write(&br, srv, (const uint8_t *)rep, strlen(rep), &n) == DRACUA_WINDOWS_OK && n == strlen(rep));
+    CHECK(dracua_win_mock_pipe_read(&br, cli, buf, sizeof(buf), &n) == DRACUA_WINDOWS_OK && n == strlen(rep) && !memcmp(buf, rep, strlen(rep)));
+    CHECK(dracua_win_mock_pipe_close(&br, cli) == DRACUA_WINDOWS_OK && dracua_win_mock_pipe_read(&br, srv, buf, sizeof(buf), &n) == DRACUA_WINDOWS_OK && n == 0u);
+    CHECK(dracua_win_mock_pipe_close(&br, srv) == DRACUA_WINDOWS_OK && dracua_win_mock_pipe_close(&br, srv) == DRACUA_WINDOWS_ERR_INVALID_ARG && dracua_win_mock_pipe_close(&br, ls) == DRACUA_WINDOWS_OK);
+    CHECK(dracua_win_strip_verbatim_drive_prefix("\\\\?\\C:\\Users\\alice\\AppData\\Local", buf, sizeof(buf), &len) == DRACUA_WINDOWS_OK && len == 28u && !memcmp(buf, "C:\\Users\\alice\\AppData\\Local", 28u));
+    CHECK(dracua_win_strip_verbatim_drive_prefix("\\\\?\\UNC\\srv\\share\\x", buf, sizeof(buf), &len) == DRACUA_WINDOWS_ERR_INVALID_ARG && dracua_win_strip_verbatim_drive_prefix("C:\\Users\\alice\\..\\evil", buf, sizeof(buf), &len) == DRACUA_WINDOWS_ERR_INVALID_ARG);
+    CHECK(dracua_win_is_denied_app_spelling("\\\\?\\C:\\Users\\alice\\1password.exe.") == 1 && dracua_win_is_denied_app_spelling("C:\\Tools\\BITWAR~1.EXE") == 1 && dracua_win_is_denied_app_spelling("C:\\Windows\\System32\\Consent.exe ") == 1 && dracua_win_is_denied_app_spelling("C:\\Windows\\System32\\notepad.exe") == 0);
+    CHECK(dracua_win_is_denied_profile_or_upload_path("\\\\?\\C:\\Users\\alice\\AppData\\Local\\Google\\Chrome.\\User Data.\\Default\\Cookies") == 1 && dracua_win_is_denied_profile_or_upload_path("C:\\Custom\\Google\\Chrome\\USERDA~1\\Default\\Cookies") == 1);
+    CHECK(dracua_win_is_denied_profile_or_upload_path("C:\\Users\\alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\abc\\logins.json") == 1 && dracua_win_is_denied_profile_or_upload_path("C:\\Users\\alice\\APPDAT~1\\Roaming\\MOZILL~1\\FIREFO~1\\key4.db") == 1);
+    CHECK(dracua_win_is_denied_profile_or_upload_path("C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Credentials\\blob") == 1 && dracua_win_is_denied_profile_or_upload_path("C:\\Users\\alice\\Documents\\report.pdf") == 0 && dracua_win_is_denied_profile_or_upload_path("C:\\Users\\alice\\AppData\\Local\\dracua\\profiles\\work") == 0);
+}
+
 int main(void) {
     test_multimonitor_dip_scaling();
     test_sendinput_virtual_desk_clamping();
@@ -682,6 +726,7 @@ int main(void) {
     test_w6_hwnd_owner_validation();
     test_w7_dwm_border_compensation_and_verification();
     test_w9_wgc_format_and_print_window_crop();
+    test_named_pipe_ipc_and_denylist_328();
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -637,6 +637,205 @@ int32_t dracua_win_crop_bgra(const uint8_t *src, uint32_t src_w, uint32_t src_h,
     return DRACUA_WINDOWS_OK;
 }
 
+/* ---------------------------------------------------------------- #328 Named Pipe & denylist */
+static int is_alnum_c(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
+static size_t norm_win_seg(const char *s, size_t n, char *d, size_t cap) {
+    while (n > 0u && (s[n - 1u] == '.' || s[n - 1u] == ' ')) n--;
+    if (n >= cap) n = cap - 1u;
+    for (size_t i = 0; i < n; i++) d[i] = ascii_lower(s[i]);
+    d[n] = '\0'; return n;
+}
+static int is_short83(const char *s, const char *p6) { size_t pl = strlen(p6); return strlen(s) >= pl + 2u && !memcmp(s, p6, pl) && s[pl] == '~' && s[pl + 1u] >= '1' && s[pl + 1u] <= '9'; }
+static int seg_has(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }
+static int seg_eq83(const char *s, const char *f, const char *p6) { return !strcmp(s, f) || is_short83(s, p6); }
+
+int32_t dracua_win_pipe_validate_name(const uint8_t *name, size_t len) {
+    const size_t pl = sizeof(DRACUA_WIN_PIPE_PREFIX) - 1u;
+    if (!name || len <= pl || len > DRACUA_WIN_PIPE_MAX_NAME_LEN || memcmp(name, DRACUA_WIN_PIPE_PREFIX, pl)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    size_t sl = len - pl; const uint8_t *suf = name + pl;
+    if (!sl || sl > 128u || suf[0] == '.' || suf[sl - 1u] == '.') return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    for (size_t i = 0; i < sl; i++) {
+        uint8_t c = suf[i];
+        if ((!is_alnum_c((char)c) && c != '-' && c != '_' && c != '.') || (c == '.' && i + 1u < sl && suf[i + 1u] == '.')) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    }
+    return DRACUA_WINDOWS_OK;
+}
+int32_t dracua_win_pipe_build_name(const char *user, uint32_t ch, uint8_t *out, size_t cap, uint64_t *len) {
+    if (!user || !len || ch > DRACUA_WINDOWS_PIPE_CHANNEL_HUMAN) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    char clean[65], full[256]; size_t cn = 0; int alnum = 0;
+    for (size_t i = 0; user[i] && cn < 64u; i++) {
+        unsigned char r = (unsigned char)user[i];
+        if (r < 0x20u || r == 0x7Fu) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        char c = ascii_lower((char)r);
+        if (is_alnum_c(c)) { clean[cn++] = c; alnum = 1; }
+        else if ((c == '-' || c == '_') && cn && clean[cn - 1u] != '_' && clean[cn - 1u] != '-') clean[cn++] = c;
+        else if (cn && clean[cn - 1u] != '_') clean[cn++] = '_';
+    }
+    while (cn && (clean[cn - 1u] == '_' || clean[cn - 1u] == '-')) cn--;
+    const size_t pl = sizeof(DRACUA_WIN_PIPE_PREFIX) - 1u;
+    if (!cn || !alnum || pl + cn + 6u > DRACUA_WIN_PIPE_MAX_NAME_LEN) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    memcpy(full, DRACUA_WIN_PIPE_PREFIX, pl); memcpy(full + pl, clean, cn); memcpy(full + pl + cn, ch ? "-human" : "-agent", 6u);
+    return dracua_win_copy_utf8_buf((const uint8_t *)full, pl + cn + 6u, out, cap, len);
+}
+int32_t dracua_win_pipe_human_name_for(const uint8_t *agent, size_t alen, uint8_t *out, size_t cap, uint64_t *len) {
+    int32_t rc = len ? dracua_win_pipe_validate_name(agent, alen) : DRACUA_WINDOWS_ERR_INVALID_ARG;
+    if (rc != DRACUA_WINDOWS_OK) return rc;
+    if (alen > 6u && !memcmp(agent + alen - 6u, "-human", 6u)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    const size_t pl = sizeof(DRACUA_WIN_PIPE_PREFIX) - 1u;
+    size_t bl = (alen > pl + 6u && !memcmp(agent + alen - 6u, "-agent", 6u)) ? (alen - 6u) : alen;
+    if (bl + 6u > DRACUA_WIN_PIPE_MAX_NAME_LEN) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    char buf[256]; memcpy(buf, agent, bl); memcpy(buf + bl, "-human", 6u);
+    return dracua_win_copy_utf8_buf((const uint8_t *)buf, bl + 6u, out, cap, len);
+}
+int32_t dracua_win_pipe_validate_security_policy(const char *sddl, uint32_t pm, uint32_t om, int32_t first, int32_t sid_ok) {
+    return (!sddl || strcmp(sddl, DRACUA_WIN_PIPE_SDDL) != 0 || !(pm & DRACUA_WIN_PIPE_FLAG_REJECT_REMOTE) ||
+            (first && !(om & DRACUA_WIN_PIPE_OPEN_FIRST_INSTANCE)) || !sid_ok)
+               ? DRACUA_WINDOWS_ERR_PERMISSION_MISSING : DRACUA_WINDOWS_OK;
+}
+int32_t dracua_win_strip_verbatim_drive_prefix(const char *path, uint8_t *out, size_t cap, uint64_t *len) {
+    if (!path || !len) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    const char *p = !strncmp(path, "\\\\?\\", 4u) ? (path + 4) : path; size_t n = strlen(p);
+    if (n < 4u || !((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) || p[1] != ':' || (p[2] != '\\' && p[2] != '/') || p[n - 1u] == '\\' || p[n - 1u] == '/') return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    for (size_t i = 3u, seg = 3u; i <= n; i++) {
+        if (i < n && ((unsigned char)p[i] < 0x20u || p[i] == 0x7F || p[i] == ':')) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+        if (i == n || p[i] == '\\' || p[i] == '/') {
+            size_t sl = i - seg;
+            if (!sl || (sl == 1u && p[seg] == '.') || (sl == 2u && p[seg] == '.' && p[seg + 1u] == '.')) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+            seg = i + 1u;
+        }
+    }
+    return dracua_win_copy_utf8_buf((const uint8_t *)p, n, out, cap, len);
+}
+int32_t dracua_win_is_denied_app_spelling(const char *app) {
+    if (!app || !*app) return 0;
+    const char *p = app; while (*p == ' ' || *p == '\t') p++;
+    if (!strncmp(p, "\\\\?\\", 4u)) p += 4;
+    size_t len = strlen(p); while (len && (p[len - 1u] == ' ' || p[len - 1u] == '\t')) len--;
+    const char *base = p; for (size_t i = 0; i < len; i++) if (p[i] == '\\' || p[i] == '/') base = p + i + 1u;
+    char nm[128]; size_t nl = norm_win_seg(base, (size_t)(p + len - base), nm, sizeof(nm));
+    static const char *const EXES[] = {"dracua.exe", "dracua-daemon.exe", "consent.exe", "credentialuibroker.exe", "1password.exe", "bitwarden.exe", "keepassxc.exe", "keepass.exe", "dashlane.exe", "lastpass.exe", "enpass.exe", "nordpass.exe", "proton pass.exe", "protonpass.exe", "roboform.exe", "keeperpasswordmanager.exe"};
+    for (size_t i = 0; i < sizeof(EXES) / sizeof(EXES[0]); i++) if (!strcmp(nm, EXES[i])) return 1;
+    static const char *const S6[] = {"1passw", "bitwar", "keepas", "dashla", "lastpa", "nordpa", "proton", "robofo", "keeper", "creden", "dracua"};
+    if (nl > 4u && !strcmp(nm + nl - 4u, ".exe")) for (size_t i = 0; i < sizeof(S6) / sizeof(S6[0]); i++) if (is_short83(nm, S6[i])) return 1;
+    return 0;
+}
+int32_t dracua_win_is_denied_profile_or_upload_path(const char *path) {
+    if (!path || !*path) return 1;
+    const char *p = path; while (*p == ' ' || *p == '\t') p++;
+    if (!strncmp(p, "\\\\?\\", 4u)) p += 4;
+    char segs[32][64]; size_t n = 0;
+    for (const char *c = p; *c && n < 32u;) {
+        while (*c == '\\' || *c == '/') c++;
+        const char *e = c; while (*e && *e != '\\' && *e != '/') e++;
+        if (e > c && norm_win_seg(c, (size_t)(e - c), segs[n], sizeof(segs[n]))) n++;
+        c = e;
+    }
+    if (!n) return 1;
+    for (size_t i = 0; i < n; i++) {
+        const char *s0 = segs[i];
+        if (!strcmp(s0, ".ssh") || !strcmp(s0, ".aws") || !strcmp(s0, ".gnupg") || !strcmp(s0, ".env") || seg_has(s0, ".env.")) return 1;
+        if (seg_eq83(s0, "appdata", "appdat") && i + 2u < n) {
+            const char *s1 = segs[i + 1u], *s2 = segs[i + 2u];
+            if (!strcmp(s1, "local") && (seg_eq83(s2, "chromium", "chromi") || seg_eq83(s2, "bravesoftware", "braves"))) return 1;
+            if (i + 3u < n) {
+                const char *s3 = segs[i + 3u];
+                if ((!strcmp(s1, "local") && !strcmp(s2, "google") && (!strcmp(s3, "chrome") || seg_has(s3, "chrome "))) ||
+                    ((!strcmp(s1, "local") || !strcmp(s1, "roaming")) && seg_eq83(s2, "mozilla", "mozill") && seg_eq83(s3, "firefox", "firefo")) ||
+                    (seg_eq83(s2, "microsoft", "micros") && ((!strcmp(s1, "local") && (!strcmp(s3, "edge") || seg_has(s3, "edge "))) || !strcmp(s3, "credentials") || !strcmp(s3, "protect") || !strcmp(s3, "vault")))) return 1;
+            }
+        }
+        if ((!strcmp(s0, "google") && i + 2u < n && (!strcmp(segs[i + 1u], "chrome") || seg_has(segs[i + 1u], "chrome ")) && seg_eq83(segs[i + 2u], "user data", "userda")) ||
+            (seg_eq83(s0, "microsoft", "micros") && i + 2u < n && (!strcmp(segs[i + 1u], "edge") || seg_has(segs[i + 1u], "edge ")) && seg_eq83(segs[i + 2u], "user data", "userda")) ||
+            (seg_eq83(s0, "bravesoftware", "braves") && i + 2u < n && seg_eq83(segs[i + 2u], "user data", "userda")) ||
+            (seg_eq83(s0, "chromium", "chromi") && i + 1u < n && seg_eq83(segs[i + 1u], "user data", "userda")) ||
+            (seg_eq83(s0, "mozilla", "mozill") && i + 2u < n && seg_eq83(segs[i + 1u], "firefox", "firefo") && seg_eq83(segs[i + 2u], "profiles", "profil"))) return 1;
+    }
+    return 0;
+}
+
+static size_t find_mock_ls(const dracua_win_mock_broker_t *b, const uint8_t *n, size_t nl) {
+    for (size_t i = 0; i < DRACUA_WIN_MOCK_MAX_PIPES; i++)
+        if (b->ls[i].active && strlen(b->ls[i].name) == nl && !memcmp(b->ls[i].name, n, nl)) return i;
+    return DRACUA_WIN_MOCK_MAX_PIPES;
+}
+static int find_mock_conn(dracua_win_mock_broker_t *b, uint64_t h, size_t *idx, int *ic) {
+    for (size_t i = 0; i < DRACUA_WIN_MOCK_MAX_CONNS; i++) {
+        if (b->cs[i].active && b->cs[i].c_h == h && !b->cs[i].c_closed) { *idx = i; *ic = 1; return 1; }
+        if (b->cs[i].active && b->cs[i].accepted && b->cs[i].s_h == h && !b->cs[i].s_closed) { *idx = i; *ic = 0; return 1; }
+    }
+    return 0;
+}
+void dracua_win_mock_pipe_init(dracua_win_mock_broker_t *b) { if (b) { memset(b, 0, sizeof(*b)); b->next_handle = 1u; } }
+int32_t dracua_win_mock_pipe_listen(dracua_win_mock_broker_t *b, const uint8_t *n, size_t nl, uint32_t sid, uint32_t max_i, const char *sddl, uint32_t pm, uint32_t om, uint64_t *out) {
+    if (!b || !out || !sid || !max_i) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    *out = 0u; int32_t rc = dracua_win_pipe_validate_name(n, nl);
+    if (rc != DRACUA_WINDOWS_OK || (rc = dracua_win_pipe_validate_security_policy(sddl, pm, om, 1, 1)) != DRACUA_WINDOWS_OK) return rc;
+    if (find_mock_ls(b, n, nl) != DRACUA_WIN_MOCK_MAX_PIPES) return DRACUA_WINDOWS_ERR_WIN_IPC_EXISTS;
+    size_t sl = DRACUA_WIN_MOCK_MAX_PIPES;
+    for (size_t i = 0; i < DRACUA_WIN_MOCK_MAX_PIPES; i++) if (!b->ls[i].active) { sl = i; break; }
+    if (sl == DRACUA_WIN_MOCK_MAX_PIPES) return DRACUA_WINDOWS_ERR_WIN_IPC_BUSY;
+    b->ls[sl].active = 1; b->ls[sl].handle = b->next_handle++; b->ls[sl].owner_sid = sid; b->ls[sl].max_inst = max_i;
+    memcpy(b->ls[sl].name, n, nl); b->ls[sl].name[nl] = '\0'; *out = b->ls[sl].handle; return DRACUA_WINDOWS_OK;
+}
+int32_t dracua_win_mock_pipe_connect(dracua_win_mock_broker_t *b, const uint8_t *n, size_t nl, uint32_t sid, int32_t rem, uint64_t *out) {
+    if (!b || !out || !sid) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    *out = 0u; int32_t rc = dracua_win_pipe_validate_name(n, nl);
+    if (rc != DRACUA_WINDOWS_OK) return rc;
+    if (rem) return DRACUA_WINDOWS_ERR_PERMISSION_MISSING;
+    size_t li = find_mock_ls(b, n, nl), sl = DRACUA_WIN_MOCK_MAX_CONNS; uint32_t cnt = 0;
+    if (li == DRACUA_WIN_MOCK_MAX_PIPES) return DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED;
+    if (b->ls[li].owner_sid != sid) return DRACUA_WINDOWS_ERR_PERMISSION_MISSING;
+    for (size_t i = 0; i < DRACUA_WIN_MOCK_MAX_CONNS; i++) {
+        if (b->cs[i].active && b->cs[i].ls_h == b->ls[li].handle) cnt++;
+        else if (!b->cs[i].active && sl == DRACUA_WIN_MOCK_MAX_CONNS) sl = i;
+    }
+    if (cnt >= b->ls[li].max_inst || sl == DRACUA_WIN_MOCK_MAX_CONNS) return DRACUA_WINDOWS_ERR_WIN_IPC_BUSY;
+    memset(&b->cs[sl], 0, sizeof(b->cs[sl]));
+    b->cs[sl].active = 1; b->cs[sl].ls_h = b->ls[li].handle; b->cs[sl].c_h = b->next_handle++; b->cs[sl].c_sid = sid;
+    *out = b->cs[sl].c_h; return DRACUA_WINDOWS_OK;
+}
+int32_t dracua_win_mock_pipe_accept(dracua_win_mock_broker_t *b, uint64_t ls, uint32_t sid, uint64_t *out) {
+    if (!b || !out || !ls || !sid) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    *out = 0u; int ok = 0;
+    for (size_t i = 0; i < DRACUA_WIN_MOCK_MAX_PIPES; i++) if (b->ls[i].active && b->ls[i].handle == ls) ok = 1;
+    if (!ok) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    for (size_t i = 0; i < DRACUA_WIN_MOCK_MAX_CONNS; i++)
+        if (b->cs[i].active && !b->cs[i].accepted && b->cs[i].ls_h == ls) {
+            if (b->cs[i].c_sid != sid) { b->cs[i].s_closed = 1; return DRACUA_WINDOWS_ERR_PERMISSION_MISSING; }
+            b->cs[i].accepted = 1; b->cs[i].s_h = b->next_handle++; *out = b->cs[i].s_h; return DRACUA_WINDOWS_OK;
+        }
+    return DRACUA_WINDOWS_ERR_WIN_IPC_TIMEOUT;
+}
+int32_t dracua_win_mock_pipe_write(dracua_win_mock_broker_t *b, uint64_t conn, const uint8_t *buf, size_t len, uint64_t *out) {
+    size_t i = 0; int ic = 0;
+    if (!b || !out || !conn || (len && !buf)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    *out = 0u; if (!find_mock_conn(b, conn, &i, &ic)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    if ((ic && b->cs[i].s_closed) || (!ic && b->cs[i].c_closed)) return DRACUA_WINDOWS_ERR_WIN_IPC_CLOSED;
+    uint8_t *q = ic ? b->cs[i].c2s : b->cs[i].s2c; size_t *ql = ic ? &b->cs[i].c2s_n : &b->cs[i].s2c_n;
+    if (len > DRACUA_WIN_MOCK_BUF_CAP - *ql) return DRACUA_WINDOWS_ERR_WIN_IPC_TIMEOUT;
+    if (len) memcpy(q + *ql, buf, len);
+    *ql += len; *out = (uint64_t)len; return DRACUA_WINDOWS_OK;
+}
+int32_t dracua_win_mock_pipe_read(dracua_win_mock_broker_t *b, uint64_t conn, uint8_t *buf, size_t cap, uint64_t *out) {
+    size_t i = 0; int ic = 0;
+    if (!b || !out || !conn || (cap && !buf)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    *out = 0u; if (!find_mock_conn(b, conn, &i, &ic)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    uint8_t *q = ic ? b->cs[i].s2c : b->cs[i].c2s; size_t *ql = ic ? &b->cs[i].s2c_n : &b->cs[i].c2s_n;
+    if (!*ql) return (ic ? b->cs[i].s_closed : b->cs[i].c_closed) ? DRACUA_WINDOWS_OK : DRACUA_WINDOWS_ERR_WIN_IPC_TIMEOUT;
+    size_t n = *ql < cap ? *ql : cap;
+    if (n) { memcpy(buf, q, n); if (n < *ql) memmove(q, q + n, *ql - n); *ql -= n; }
+    *out = (uint64_t)n; return DRACUA_WINDOWS_OK;
+}
+int32_t dracua_win_mock_pipe_close(dracua_win_mock_broker_t *b, uint64_t h) {
+    size_t i = 0; int ic = 0;
+    if (!b || !h) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    for (size_t k = 0; k < DRACUA_WIN_MOCK_MAX_PIPES; k++) if (b->ls[k].active && b->ls[k].handle == h) { b->ls[k].active = 0; return DRACUA_WINDOWS_OK; }
+    if (!find_mock_conn(b, h, &i, &ic)) return DRACUA_WINDOWS_ERR_INVALID_ARG;
+    if (ic) { b->cs[i].c_closed = 1; if (!b->cs[i].accepted || b->cs[i].s_closed) b->cs[i].active = 0; }
+    else { b->cs[i].s_closed = 1; if (b->cs[i].c_closed) b->cs[i].active = 0; }
+    return DRACUA_WINDOWS_OK;
+}
+
 /* ---------------------------------------------------------------- Non-Windows host stubs */
 #ifndef _WIN32
 
@@ -746,6 +945,14 @@ int32_t dracua_windows_capture_window_jpeg(uint64_t window_id, uint32_t max_edge
     if (meta) memset(meta, 0, sizeof(*meta));
     return DRACUA_WINDOWS_ERR_UNSUPPORTED;
 }
+
+int32_t dracua_windows_pipe_default_name(uint32_t ch, uint8_t *b, size_t c, uint64_t *l) { (void)ch; (void)b; (void)c; if (l) *l = 0; return DRACUA_WINDOWS_ERR_UNSUPPORTED; }
+int32_t dracua_windows_pipe_listen(const uint8_t *n, size_t nl, uint32_t m, uint64_t *h) { (void)n; (void)nl; (void)m; if (h) *h = 0; return DRACUA_WINDOWS_ERR_UNSUPPORTED; }
+int32_t dracua_windows_pipe_accept(uint64_t ls, uint32_t t, uint64_t *h) { (void)ls; (void)t; if (h) *h = 0; return DRACUA_WINDOWS_ERR_UNSUPPORTED; }
+int32_t dracua_windows_pipe_connect(const uint8_t *n, size_t nl, uint32_t t, uint64_t *h) { (void)n; (void)nl; (void)t; if (h) *h = 0; return DRACUA_WINDOWS_ERR_UNSUPPORTED; }
+int32_t dracua_windows_pipe_read(uint64_t c, uint32_t t, uint8_t *b, size_t cap, uint64_t *r) { (void)c; (void)t; (void)b; (void)cap; if (r) *r = 0; return DRACUA_WINDOWS_ERR_UNSUPPORTED; }
+int32_t dracua_windows_pipe_write(uint64_t c, uint32_t t, const uint8_t *b, size_t l, uint64_t *w) { (void)c; (void)t; (void)b; (void)l; if (w) *w = 0; return DRACUA_WINDOWS_ERR_UNSUPPORTED; }
+int32_t dracua_windows_pipe_close(uint64_t h) { (void)h; return DRACUA_WINDOWS_ERR_UNSUPPORTED; }
 
 #endif /* !_WIN32 */
 
