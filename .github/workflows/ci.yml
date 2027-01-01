@@ -1,0 +1,356 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows-ffi:
+    name: Windows native FFI (MSVC C++20 + C11)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Verify pure C11 header, zero Win32/WinRT leaks, and ABI contract parity
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = 'ffi/windows'
+          $hdr = "$dir/dracua_windows_abi.h"
+          $workerHdr = "$dir/dracua_windows_worker.hpp"
+          $win32 = "$dir/dracua_windows_win32.cpp"
+          $manifest = "$dir/package.blood"
+          $native = "$dir/native.blood"
+
+          foreach ($f in @(
+            $hdr,
+            "$dir/dracua_windows_internal.h",
+            $workerHdr,
+            "$dir/dracua_windows_core.c",
+            $win32,
+            "$dir/shim_unit_test.c",
+            "$dir/tests/windows_worker_test.cpp",
+            $manifest,
+            $native
+          )) {
+            if (-not (Test-Path $f)) { throw "missing required file: $f" }
+          }
+
+          $hdrLines = Get-Content $hdr
+          $badIncludes = $hdrLines | Where-Object {
+            $_ -match '^\s*#\s*include' -and $_ -notmatch '<std(int|def)\.h>'
+          }
+          if ($badIncludes) {
+            throw "$hdr may include only stddef.h and stdint.h: $($badIncludes | Select-Object -First 1)"
+          }
+
+          $win32LeakRe = '(^|[^A-Za-z0-9_])(windows\.h|HWND|HANDLE|DWORD|BOOL|HRESULT|LPARAM|WPARAM|RECT|POINT|HMONITOR|HDC|HHOOK|WCHAR|LPWSTR|LPCWSTR|IUIAutomation|UINT|ULONG|WINAPI|CALLBACK|SAFEARRAY|BSTR|VARIANT)([^A-Za-z0-9_]|$)'
+          $leaks = $hdrLines | Where-Object { $_ -cmatch $win32LeakRe }
+          if ($leaks) {
+            throw "$hdr leaks a Win32 or COM type: $($leaks | Select-Object -First 1)"
+          }
+
+          $workerLeaks = Get-Content $workerHdr | Where-Object {
+            $_ -match '^\s*#\s*include\s*[<"](windows|dwmapi|oleauto|uiautomation|wincodec|wtsapi32|d3d11|dxgi|roapi|winstring|wrl/|winrt/|shellscalingapi)'
+          }
+          if ($workerLeaks) {
+            throw "$workerHdr must contain zero Win32 or COM headers: $($workerLeaks | Select-Object -First 1)"
+          }
+
+          $winrtLeaks = Get-Content $win32 | Where-Object {
+            $_ -match '^\s*#\s*include\s*[<"]winrt/'
+          }
+          if ($winrtLeaks) {
+            throw "$win32 must use pure COM/WRL instead of <winrt/*>: $($winrtLeaks | Select-Object -First 1)"
+          }
+
+          cl /nologo /TC /std:c11 /W4 /WX /Zs $hdr
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $hdrText = Get-Content -Raw $hdr
+          $manifestText = Get-Content -Raw $manifest
+          $nativeText = Get-Content -Raw $native
+
+          $headerSyms = [regex]::Matches($hdrText, 'dracua_windows_[a-z0-9_]+(?=\s*\()') |
+            ForEach-Object { $_.Value } | Sort-Object -Unique
+          $manifestSyms = [regex]::Matches($manifestText, '"(dracua_windows_[a-z0-9_]+)"') |
+            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+          $serviceSyms = [regex]::Matches($nativeText, '=\s*"(dracua_windows_[a-z0-9_]+)"') |
+            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+
+          if ($headerSyms.Count -eq 0) { throw "$hdr declares no dracua_windows_* function" }
+          if (Compare-Object $headerSyms $manifestSyms) {
+            throw "header and package.blood disagree on ABI symbols"
+          }
+          if (Compare-Object $headerSyms $serviceSyms) {
+            throw "header and native.blood disagree on ABI symbols"
+          }
+
+          $cVer = [regex]::Match($hdrText, '(?m)^#define DRACUA_WINDOWS_ABI_VERSION (\d+)\s*$').Groups[1].Value
+          $bloodVer = [regex]::Match($nativeText, '(?m)^pub const EXPECTED_ABI_VERSION: i32 = (\d+)\s*$').Groups[1].Value
+          if (-not $cVer -or $cVer -ne $bloodVer) {
+            throw "ABI version differs: header '$cVer', native.blood '$bloodVer'"
+          }
+
+          Write-Host "Pure C11 header verified; $($headerSyms.Count) ABI symbols match across header, package.blood, and native.blood (ABI v$cVer)."
+
+      - name: Compile portable core natively as C11 and C++20 with MSVC
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path build-win-ci | Out-Null
+          cl /nologo /std:c11 /W4 /WX /c /I ffi/windows /Fo:build-win-ci\dracua_windows_core.obj ffi/windows/dracua_windows_core.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cl /nologo /TP /std:c++20 /W4 /WX /Zs /I ffi/windows ffi/windows/dracua_windows_core.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile native Win32/UIA3/WGC C++20 backend and verify 12 exported ABI symbols
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path build-win-ci | Out-Null
+          cl /nologo /std:c++20 /EHsc /W4 /c `
+            /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX `
+            /I ffi/windows `
+            /Fo:build-win-ci\dracua_windows_win32.obj `
+            ffi/windows/dracua_windows_win32.cpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $dump = & dumpbin /nologo /SYMBOLS build-win-ci\dracua_windows_win32.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $objSyms = $dump | ForEach-Object {
+            if ($_ -match 'SECT[0-9A-Fa-f]+.*External\s+\|\s+(dracua_windows_[a-z0-9_]+)\s*$') {
+              $Matches[1]
+            }
+          } | Sort-Object -Unique
+
+          $hdrText = Get-Content -Raw ffi/windows/dracua_windows_abi.h
+          $headerSyms = [regex]::Matches($hdrText, 'dracua_windows_[a-z0-9_]+(?=\s*\()') |
+            ForEach-Object { $_.Value } | Sort-Object -Unique
+
+          if ($objSyms.Count -ne 12) {
+            throw "Expected 12 exported dracua_windows_* symbols in dracua_windows_win32.obj, found $($objSyms.Count): $($objSyms -join ', ')"
+          }
+          $diff = Compare-Object $headerSyms $objSyms
+          if ($diff) {
+            throw "dracua_windows_abi.h and dracua_windows_win32.obj disagree on ABI symbols: $($diff | Out-String)"
+          }
+          Write-Host "dracua_windows_win32.obj compiled cleanly as C++20 with all $($objSyms.Count) dracua_windows_* ABI symbols."
+
+      - name: Compile, link, and run C11 shim unit tests and native Win32 ABI smoke link
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cl /nologo /std:c11 /W4 /c /I ffi/windows /Fo:build-win-ci\shim_unit_test.obj ffi/windows/shim_unit_test.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 1. Pure C11 portable core link (enabled on _WIN32 by #224).
+          link /nologo /OUT:build-win-ci\shim_unit_test_c11.exe `
+            build-win-ci\shim_unit_test.obj `
+            build-win-ci\dracua_windows_core.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $outC11 = & .\build-win-ci\shim_unit_test_c11.exe
+          if ($LASTEXITCODE -ne 0) {
+            $outC11
+            exit $LASTEXITCODE
+          }
+          $outC11
+          $lastC11 = ($outC11 | Select-Object -Last 1).Trim()
+          if ($lastC11 -notmatch '^[1-9][0-9]* shim checks, 0 failed$') {
+            throw "C11 shim unit tests printed unexpected summary: $lastC11"
+          }
+
+          # 2. Single-TU native Win32/UIA3/WGC link against the Windows SDK libraries from
+          # ffi/windows/package.blood (plus uuid.lib for COM CLSIDs). dracua_windows_win32.cpp
+          # embeds dracua_windows_core.c under extern "C", so link only dracua_windows_win32.obj.
+          $winLibs = @(
+            'user32.lib', 'gdi32.lib', 'ole32.lib', 'oleaut32.lib', 'advapi32.lib',
+            'shcore.lib', 'dwmapi.lib', 'uiautomationcore.lib', 'd3d11.lib', 'dxgi.lib',
+            'windowsapp.lib', 'runtimeobject.lib', 'windowscodecs.lib', 'wtsapi32.lib', 'uuid.lib'
+          )
+
+          link /nologo /OPT:NOREF /OUT:build-win-ci\shim_unit_test_win32.exe `
+            build-win-ci\shim_unit_test.obj `
+            build-win-ci\dracua_windows_win32.obj `
+            @winLibs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $outWin32 = & .\build-win-ci\shim_unit_test_win32.exe
+          if ($LASTEXITCODE -ne 0) {
+            $outWin32
+            exit $LASTEXITCODE
+          }
+          $outWin32
+          $lastWin32 = ($outWin32 | Select-Object -Last 1).Trim()
+          if ($lastWin32 -notmatch '^[1-9][0-9]* shim checks, 0 failed$') {
+            throw "Win32 single-TU shim unit tests printed unexpected summary: $lastWin32"
+          }
+
+          # 3. Verify dracua_windows_abi_version() resolves and returns DRACUA_WINDOWS_ABI_VERSION.
+          @'
+          #include <stdio.h>
+          #include "dracua_windows_abi.h"
+          int main(void) {
+              int32_t v = dracua_windows_abi_version();
+              if (v != DRACUA_WINDOWS_ABI_VERSION) {
+                  fprintf(stderr, "ABI mismatch: got %d, expected %d\n", (int)v, DRACUA_WINDOWS_ABI_VERSION);
+                  return 1;
+              }
+              printf("native windows abi version %d ok\n", (int)v);
+              return 0;
+          }
+          '@ | Set-Content -Encoding ASCII build-win-ci\abi_smoke.c
+
+          cl /nologo /std:c11 /W4 /WX /c /I ffi/windows /Fo:build-win-ci\abi_smoke.obj build-win-ci\abi_smoke.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          link /nologo /OPT:NOREF /OUT:build-win-ci\abi_smoke.exe `
+            build-win-ci\abi_smoke.obj `
+            build-win-ci\dracua_windows_win32.obj `
+            @winLibs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & .\build-win-ci\abi_smoke.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile and run C++17 worker pool tests natively on Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cl /nologo /std:c++17 /EHsc /W4 /I ffi/windows `
+            /Fo:build-win-ci\windows_worker_test.obj `
+            /Fe:build-win-ci\windows_worker_test.exe `
+            ffi/windows/tests/windows_worker_test.cpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $out = & .\build-win-ci\windows_worker_test.exe
+          if ($LASTEXITCODE -ne 0) {
+            $out
+            exit $LASTEXITCODE
+          }
+          $out
+          $last = ($out | Select-Object -Last 1).Trim()
+          if ($last -notmatch '^[1-9][0-9]* worker checks, 0 failed$') {
+            throw "worker unit tests printed unexpected summary: $last"
+          }
+
+  linux-ffi:
+    name: Linux native FFI, Xvfb/AT-SPI2 smoke, and non-Blood gates (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install clang, Xvfb, X11, and D-Bus test dependencies
+        run: |
+          # libdracua_linux.so links only dl and pthread and loads desktop libraries via dlopen.
+          # X11, Xvfb, D-Bus, and Python GI/D-Bus packages are installed here so
+          # scripts/test-linux-xvfb.sh can run live Xvfb, XInput2/XTest, and D-Bus AT-SPI2 tests.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            binutils \
+            xvfb \
+            xauth \
+            dbus \
+            libdbus-1-dev \
+            libx11-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcomposite-dev \
+            libxext-dev \
+            libxfixes-dev \
+            libxtst-dev \
+            python3 \
+            python3-dbus \
+            python3-gi
+
+      - name: Run G2-FFI-LINUX natively on Linux
+        run: bash scripts/gate/ffi-linux.sh
+
+      - name: Run Tier 2 Xvfb and D-Bus AT-SPI2 smoke tests
+        run: bash scripts/test-linux-xvfb.sh
+
+      - name: Run G2-FFI-WINDOWS portable core (C11+C++20) and C++17 worker checks on Linux
+        run: bash scripts/gate/ffi-windows.sh
+
+      - name: Run non-Darwin G2-FFI-MACOS and G4-APP-BUNDLE static checks
+        run: |
+          bash scripts/gate/ffi-macos.sh
+          bash scripts/gate/app-bundle.sh
+
+      - name: Run non-Blood contract, license, hygiene, and site gates
+        run: |
+          node scripts/gate/schema-check.mjs
+          node scripts/gate/mcp-schema-check.mjs
+          node scripts/gate/licenses.mjs
+          node scripts/gate/keyscan.mjs
+          node scripts/gate/doc-hygiene.mjs --only us-english
+          node scripts/gate/doc-hygiene.mjs --only oxford
+          node scripts/gate/doc-hygiene.mjs --only hygiene
+          node scripts/gate/doc-hygiene.mjs --only stale
+          node scripts/gate/site-check.mjs
+
+  macos-gate:
+    name: macOS native FFI, Dracua.app bundle, and contract gates
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Blood 0.0.26 gates (G0-PIN, G1-BLOOD-CHECK, G4-CABI, and BLOOD-TESTS) run locally on
+      # machines with Blood 0.0.26 installed until a downloadable Blood CI toolchain archive is
+      # published.
+
+      - name: Run macOS, Windows, and Linux FFI gates
+        run: |
+          bash scripts/gate/ffi-macos.sh
+          bash scripts/gate/ffi-windows.sh
+          bash scripts/gate/ffi-linux.sh
+
+      - name: Run contract schema and MCP budget gates
+        run: |
+          node scripts/gate/schema-check.mjs
+          node scripts/gate/mcp-schema-check.mjs
+
+      - name: Run G4-APP-BUNDLE Swift tests and bundle verification
+        run: bash scripts/gate/app-bundle.sh
+
+      - name: Run license, keyscan, hygiene, and site gates
+        run: |
+          node scripts/gate/licenses.mjs
+          node scripts/gate/keyscan.mjs
+          node scripts/gate/doc-hygiene.mjs --only us-english
+          node scripts/gate/doc-hygiene.mjs --only oxford
+          node scripts/gate/doc-hygiene.mjs --only hygiene
+          node scripts/gate/doc-hygiene.mjs --only stale
+          node scripts/gate/site-check.mjs

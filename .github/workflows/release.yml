@@ -1,0 +1,367 @@
+name: Cross-Platform FFI Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version label for dry-run workflow artifacts (for example, v0.2.0-rc1)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-windows-x64:
+    name: Build and package Windows x64 FFI
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build native Windows x64 FFI static library and archive
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+            $tag = "dev-$shortSha"
+          }
+
+          if ($tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' -or $tag.Contains('..')) {
+            throw "Invalid release version label: $tag"
+          }
+
+          New-Item -ItemType Directory -Force -Path build-win-rel, dist | Out-Null
+
+          # Compile portable C11 core and single-TU native Win32/UIA3/WGC C++20 backend.
+          cl /nologo /std:c11 /O2 /W4 /WX /c /I ffi/windows `
+            /Fo:build-win-rel\dracua_windows_core.obj `
+            ffi/windows/dracua_windows_core.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cl /nologo /std:c++20 /O2 /EHsc /W4 /c `
+            /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX `
+            /I ffi/windows `
+            /Fo:build-win-rel\dracua_windows_win32.obj `
+            ffi/windows/dracua_windows_win32.cpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify all 12 dracua_windows_* ABI v1 symbols before packaging.
+          $dump = & dumpbin /nologo /SYMBOLS build-win-rel\dracua_windows_win32.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $objSyms = $dump | ForEach-Object {
+            if ($_ -match 'SECT[0-9A-Fa-f]+.*External\s+\|\s+(dracua_windows_[a-z0-9_]+)\s*$') {
+              $Matches[1]
+            }
+          } | Sort-Object -Unique
+
+          $hdrText = Get-Content -Raw ffi/windows/dracua_windows_abi.h
+          $headerSyms = [regex]::Matches($hdrText, 'dracua_windows_[a-z0-9_]+(?=\s*\()') |
+            ForEach-Object { $_.Value } | Sort-Object -Unique
+
+          if ($objSyms.Count -ne 12 -or (Compare-Object $headerSyms $objSyms)) {
+            throw "Windows ABI symbol mismatch before packaging: found $($objSyms.Count) symbols"
+          }
+
+          # Archive the single-TU Win32 object (which already embeds dracua_windows_core.c).
+          lib /nologo /OUT:build-win-rel\dracua_windows_ffi.lib build-win-rel\dracua_windows_win32.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $bundleName = "dracua-ffi-$tag-windows-x64"
+          $stage = Join-Path "build-win-rel" $bundleName
+          New-Item -ItemType Directory -Force -Path `
+            (Join-Path $stage 'lib'), `
+            (Join-Path $stage 'obj'), `
+            (Join-Path $stage 'include'), `
+            (Join-Path $stage 'scripts') | Out-Null
+
+          Copy-Item build-win-rel\dracua_windows_ffi.lib (Join-Path $stage 'lib\dracua_windows_ffi.lib')
+          Copy-Item build-win-rel\dracua_windows_win32.obj (Join-Path $stage 'obj\dracua_windows_win32.obj')
+          Copy-Item build-win-rel\dracua_windows_core.obj (Join-Path $stage 'obj\dracua_windows_core.obj')
+          Copy-Item ffi\windows\dracua_windows_abi.h (Join-Path $stage 'include\dracua_windows_abi.h')
+          Copy-Item scripts\verify\windows-tier2.ps1 (Join-Path $stage 'scripts\windows-tier2.ps1')
+          Copy-Item LICENSE (Join-Path $stage 'LICENSE')
+
+          @"
+          Dracua Windows x64 Native FFI Package ($tag)
+
+          What is included:
+          - lib/dracua_windows_ffi.lib: MSVC x64 static library built from the single-TU
+            C++20 Win32/UIA3/COM-WRL WGC backend (embedding dracua_windows_core.c) exporting
+            all 12 DRACUA_WINDOWS_ABI_VERSION 1 symbols.
+          - obj/dracua_windows_win32.obj and obj/dracua_windows_core.obj: compiled MSVC x64
+            object files (C++20 native backend and standalone portable C11 core).
+          - include/dracua_windows_abi.h: pure C11 ABI v1 header (stddef.h and stdint.h only).
+          - scripts/windows-tier2.ps1: interactive Windows 11 Tier 2 verification harness.
+          - LICENSE: MIT License.
+
+          What is NOT included in this archive:
+          - No standalone dracua.exe Blood CLI binary is shipped here until a downloadable
+            Blood 0.0.26 CI toolchain archive is published.
+          - Live Windows local daemon IPC transport and Windows ACL enforcement remain
+            Not implemented on Blood 0.0.26.
+          - Signed and Apple-notarized macOS bundles (Dracua.app and dracua CLI) and
+            SHA256SUMS.txt are published separately per docs/RELEASE-SIGNING.md.
+          "@ | Set-Content -Encoding UTF8 (Join-Path $stage 'README.txt')
+
+          $zipPath = Join-Path "dist" "$bundleName.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
+          Write-Host "Packaged $zipPath"
+
+      - name: Upload Windows x64 FFI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dracua-ffi-windows-x64
+          path: dist/dracua-ffi-*-windows-x64.zip
+          if-no-files-found: error
+
+  package-linux-x64:
+    name: Build and package Linux x64 FFI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang, binutils, Xvfb, X11, and D-Bus dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            binutils \
+            xvfb \
+            xauth \
+            dbus \
+            libdbus-1-dev \
+            libx11-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcomposite-dev \
+            libxext-dev \
+            libxfixes-dev \
+            libxtst-dev \
+            python3 \
+            python3-dbus \
+            python3-gi
+
+      - name: Verify Linux FFI gate and Xvfb/AT-SPI2 smoke before packaging
+        run: |
+          bash scripts/gate/ffi-linux.sh
+          bash scripts/test-linux-xvfb.sh
+
+      - name: Build native Linux x64 FFI archives and tarball
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [ -n "${INPUT_TAG// /}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="dev-${GITHUB_SHA:0:7}"
+          fi
+
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || [[ "$TAG" == *..* ]]; then
+            echo "Invalid release version label: $TAG" >&2
+            exit 1
+          fi
+
+          BUNDLE="dracua-ffi-${TAG}-linux-x64"
+          WORK="build-linux-rel"
+          STAGE="${WORK}/${BUNDLE}"
+          mkdir -p "${STAGE}/lib" "${STAGE}/obj" "${STAGE}/include" "${STAGE}/scripts" dist
+
+          SOURCES=()
+          while IFS= read -r src; do
+            SOURCES+=("$src")
+          done < <(LC_ALL=C find ffi/linux -maxdepth 1 -type f -name 'dracua_linux_*.c' ! -name '*_test.c' | LC_ALL=C sort)
+          if [ "${#SOURCES[@]}" -eq 0 ]; then
+            echo "No Linux C sources discovered under ffi/linux/dracua_linux_*.c" >&2
+            exit 1
+          fi
+          OBJS=()
+          for src in "${SOURCES[@]}"; do
+            obj="${STAGE}/obj/$(basename "$src" .c).o"
+            clang -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -fvisibility=hidden -fPIC \
+              -Iffi/linux -c "$src" -o "$obj"
+            OBJS+=("$obj")
+          done
+
+          ar rcs "${STAGE}/lib/libdracua_linux_ffi.a" "${OBJS[@]}"
+          clang -shared "${OBJS[@]}" -ldl -pthread -o "${STAGE}/lib/libdracua_linux.so"
+
+          # Verify zero RPATH/RUNPATH, zero forbidden NEEDED libraries, and exact ABI symbol parity.
+          if readelf -d "${STAGE}/lib/libdracua_linux.so" | grep -qE '\((RPATH|RUNPATH)\)'; then
+            echo "libdracua_linux.so must not contain RPATH or RUNPATH" >&2
+            exit 1
+          fi
+          bad_needed=$(readelf -d "${STAGE}/lib/libdracua_linux.so" | sed -nE 's/.*\(NEEDED\).*\[([^]]+)\].*/\1/p' \
+            | grep -vE '^(libc|libdl|libpthread|ld-linux)([.-]|$)' || true)
+          if [ -n "$bad_needed" ]; then
+            echo "libdracua_linux.so links forbidden library: $bad_needed" >&2
+            exit 1
+          fi
+          { grep -oE 'dracua_linux_[a-z0-9_]+[[:space:]]*\(' ffi/linux/dracua_linux_abi.h || true; } \
+            | tr -d ' (' | sort -u > "${WORK}/hdr_syms"
+          nm -g -D --defined-only "${STAGE}/lib/libdracua_linux.so" | awk '{print $NF}' \
+            | grep -E '^dracua_linux_[a-z0-9_]+$' | sort -u > "${WORK}/so_syms"
+          diff -u "${WORK}/hdr_syms" "${WORK}/so_syms"
+
+          LINUX_ABI_VER=$(sed -nE 's/^#define DRACUA_LINUX_ABI_VERSION ([0-9]+)$/\1/p' ffi/linux/dracua_linux_abi.h)
+          if [ -z "$LINUX_ABI_VER" ]; then
+            echo "Could not parse DRACUA_LINUX_ABI_VERSION from ffi/linux/dracua_linux_abi.h" >&2
+            exit 1
+          fi
+
+          cp ffi/linux/dracua_linux_abi.h "${STAGE}/include/dracua_linux_abi.h"
+          cp scripts/test-linux-xvfb.sh "${STAGE}/scripts/test-linux-xvfb.sh"
+          chmod +x "${STAGE}/scripts/test-linux-xvfb.sh"
+          cp LICENSE "${STAGE}/LICENSE"
+
+          cat <<EOF > "${STAGE}/README.txt"
+          Dracua Linux x64 Native FFI Package (${TAG})
+
+          What is included:
+          - lib/libdracua_linux_ffi.a and lib/libdracua_linux.so: Linux x64 C11/POSIX FFI
+            libraries linking only dl and pthread (zero RPATH, zero RUNPATH, and optional
+            desktop libraries loaded at runtime via dlopen) exporting all DRACUA_LINUX_ABI_VERSION ${LINUX_ABI_VER}
+            symbols.
+          - obj/dracua_linux_*.o: compiled C11 PIC object files.
+          - include/dracua_linux_abi.h: pure C11 ABI v${LINUX_ABI_VER} header (stddef.h and stdint.h only).
+          - scripts/test-linux-xvfb.sh: Tier 2 Xvfb and D-Bus AT-SPI2 smoke harness.
+          - LICENSE: MIT License.
+
+          What is NOT included in this archive:
+          - No standalone dracua Blood CLI binary is shipped here until a downloadable
+            Blood 0.0.26 CI toolchain archive is published.
+          - Production Wayland EIS input sending, production Wayland PipeWire MemFd capture,
+            and per-session --substrate xvfb daemon display routing remain Not implemented.
+          - Signed and Apple-notarized macOS bundles (Dracua.app and dracua CLI) and
+            SHA256SUMS.txt are published separately per docs/RELEASE-SIGNING.md.
+          EOF
+
+          tar -czf "dist/${BUNDLE}.tar.gz" -C "${WORK}" "${BUNDLE}"
+          echo "Packaged dist/${BUNDLE}.tar.gz"
+
+      - name: Upload Linux x64 FFI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dracua-ffi-linux-x64
+          path: dist/dracua-ffi-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+  checksums:
+    name: Generate cross-platform SHA-256 checksums
+    runs-on: ubuntu-latest
+    needs:
+      - package-windows-x64
+      - package-linux-x64
+    steps:
+      - name: Download cross-platform FFI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dracua-ffi-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS-cross-platform.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          archives=(dracua-ffi-*-linux-x64.tar.gz dracua-ffi-*-windows-x64.zip)
+          if [ "${#archives[@]}" -ne 2 ]; then
+            echo "Expected 2 cross-platform archives, found ${#archives[@]}: ${archives[*]}" >&2
+            exit 1
+          fi
+
+          # Intentionally named SHA256SUMS-cross-platform.txt so it never clobbers the
+          # signed and notarized macOS SHA256SUMS.txt on the same GitHub Release tag.
+          LC_ALL=C sha256sum "${archives[@]}" > SHA256SUMS-cross-platform.txt
+          if grep -q '/' SHA256SUMS-cross-platform.txt; then
+            echo "SHA256SUMS-cross-platform.txt must contain basenames only" >&2
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS-cross-platform.txt
+          cat SHA256SUMS-cross-platform.txt
+
+      - name: Upload combined cross-platform release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dracua-ffi-cross-platform-release
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach cross-platform FFI assets to tag release
+    runs-on: ubuntu-latest
+    needs:
+      - checksums
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: dracua-ffi-cross-platform-release
+          path: release-assets
+
+      - name: Re-verify SHA256SUMS-cross-platform.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS-cross-platform.txt
+
+      - name: Attach archives and SHA256SUMS-cross-platform.txt to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(
+            release-assets/dracua-ffi-*-windows-x64.zip
+            release-assets/dracua-ffi-*-linux-x64.tar.gz
+            release-assets/SHA256SUMS-cross-platform.txt
+          )
+          if [ "${#assets[@]}" -ne 3 ]; then
+            echo "Expected 3 release assets, found ${#assets[@]}" >&2
+            exit 1
+          fi
+
+          # Never delete or overwrite existing macOS bundles or SHA256SUMS.txt on this tag.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Dracua $TAG" \
+              --notes "Cross-platform native FFI artifacts for $TAG (Windows x64 and Linux x64) with digests in SHA256SUMS-cross-platform.txt. Signed and Apple-notarized macOS bundles and SHA256SUMS.txt are published separately per docs/RELEASE-SIGNING.md."
+          fi
