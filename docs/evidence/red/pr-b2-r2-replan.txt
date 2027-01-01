@@ -1,0 +1,32 @@
+$ blood test --no-color -k "PR-B2 R2 Replan"
+query-v2 test scope=workspace
+dracua.daemon.PR-B2 R2 Replan LiveCdpBrowser.read_page pins tab and refuses mid-read redirect when tab-new opens in front (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R2 Replan LiveCdpBrowser.read_page pins tab and refuses mid-read redirect when tab-new opens in front (packages/daemon/browser_live_tests.blood:3998)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R2 Replan LiveCdpBrowser.read_page pins tab and refuses mid-read redirect when tab-new opens in front' --engine native
+dracua.daemon.PR-B2 R2 Replan click pre-read bracket withholds transient off-list diff and revision (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R2 Replan click pre-read bracket withholds transient off-list diff and revision (packages/daemon/browser_live_tests.blood:3887)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R2 Replan click pre-read bracket withholds transient off-list diff and revision' --engine native
+dracua.daemon.PR-B2 R2 Replan click without tab_id withholds off-list diff and revision when tab-new opens in front (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R2 Replan click without tab_id withholds off-list diff and revision when tab-new opens in front (packages/daemon/browser_live_tests.blood:3703)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R2 Replan click without tab_id withholds off-list diff and revision when tab-new opens in front' --engine native
+dracua.daemon.PR-B2 R2 Replan eval_readonly, screenshot, and dom_snapshot include_boxes refuse mid-call off-list redirect (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R2 Replan eval_readonly, screenshot, and dom_snapshot include_boxes refuse mid-call off-list redirect (packages/daemon/browser_live_tests.blood:3915)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R2 Replan eval_readonly, screenshot, and dom_snapshot include_boxes refuse mid-call off-list redirect' --engine native
+dracua.daemon.PR-B2 R2 Replan navigate include_snapshot without tab_id withholds snapshot when tab-new opens in front of redirected tab-live (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R2 Replan navigate include_snapshot without tab_id withholds snapshot when tab-new opens in front of redirected tab-live (packages/daemon/browser_live_tests.blood:3825)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R2 Replan navigate include_snapshot without tab_id withholds snapshot when tab-new opens in front of redirected tab-live' --engine native
+dracua.daemon.PR-B2 R2 Replan set_input_files without tab_id withholds off-list diff and revision when tab-new opens in front (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R2 Replan set_input_files without tab_id withholds off-list diff and revision when tab-new opens in front (packages/daemon/browser_live_tests.blood:3740)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R2 Replan set_input_files without tab_id withholds off-list diff and revision when tab-new opens in front' --engine native
+dracua.daemon.PR-B2 R2 Replan type and select without tab_id withhold off-list diff and revision when tab-new opens in front (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R2 Replan type and select without tab_id withhold off-list diff and revision when tab-new opens in front (packages/daemon/browser_live_tests.blood:3769)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R2 Replan type and select without tab_id withhold off-list diff and revision when tab-new opens in front' --engine native
+listed=0 picked=8 executed=8 passed=1 failed=7 skipped=0 refused=0
+exit=1

@@ -81,35 +81,62 @@ pub layer LauncherCdpTransport(
     }
 }
 
-/// Checks the live tab's current URL against `target.allowed_domains` by querying
+/// Resolves the active tab ID once per call so dispatch, reads, selectors, boxes, and
+/// `allowed_domains` checks stay pinned to the exact same tab even if another tab opens in front.
+priv fn resolve_pinned_tab_id(
+    target: BrowserTarget,
+    requested_tab_id: Option<str>,
+    timeout_ms: u64
+) -> Result<Option<str>, dracua.core.RefusalCode> needs { BrowserLauncher } {
+    if requested_tab_id is .Some(want) { return .Ok(.Some(want.clone())) }
+    match BrowserLauncher.cdp_list_targets(target.ws_url, timeout_ms) {
+        .Ok(pages) => {
+            for p in pages {
+                if p.ws_url == .Some(target.ws_url.clone()) && !p.id.is_empty() {
+                    return .Ok(.Some(p.id.clone()))
+                }
+            }
+            for p in pages {
+                if p.ws_url.is_some() && !p.id.is_empty() {
+                    return .Ok(.Some(p.id.clone()))
+                }
+            }
+            if !target.allowed_domains.is_empty() {
+                .Err(.BrowserCdpUnavailable)
+            } else {
+                .Ok(.None)
+            }
+        }
+        .Err(code) => {
+            if !target.allowed_domains.is_empty() {
+                .Err(code)
+            } else {
+                .Ok(.None)
+            }
+        }
+    }
+}
+
+/// Checks the pinned live tab's current URL against `target.allowed_domains` by querying
 /// `BrowserLauncher.cdp_list_targets`. No-op when `target.allowed_domains` is empty.
-/// Fails closed if target listing fails, an explicit `tab_id` is missing, or the live tab URL
-/// moved off-list (for example, via redirect, link click, or attaching to an off-list `tab_id`).
+/// Fails closed if `tab_id` is omitted, target listing fails, the pinned tab is missing, or the
+/// pinned tab URL moved off-list (for example, via redirect, link click, or off-list attachment).
 pub fn verify_live_tab_allowed_domains(
     target: BrowserTarget,
     tab_id: Option<str>,
     timeout_ms: u64
 ) -> Result<(), dracua.core.RefusalCode> needs { BrowserLauncher } {
     if target.allowed_domains.is_empty() { return .Ok(()) }
+    let .Some(want) = tab_id else { return .Err(.BrowserCdpUnavailable) }
     let pages = BrowserLauncher.cdp_list_targets(target.ws_url, timeout_ms)?
     let picked: Option<CdpPageTarget> = .None
-    if tab_id is .Some(want) {
-        for p in pages {
-            if p.id == want && p.ws_url.is_some() {
-                picked = .Some(p.clone())
-                break
-            }
-        }
-        if picked.is_none() { return .Err(.BrowserEndpointMismatch) }
-    } else {
-        for p in pages {
-            if p.ws_url.is_some() {
-                picked = .Some(p.clone())
-                break
-            }
+    for p in pages {
+        if p.id == want && p.ws_url.is_some() {
+            picked = .Some(p.clone())
+            break
         }
     }
-    let .Some(page) = picked else { return .Err(.BrowserCdpUnavailable) }
+    let .Some(page) = picked else { return .Err(.BrowserEndpointMismatch) }
     if !dracua.core.url_matches_allowed_domains(page.url, target.allowed_domains) {
         return .Err(.ProfileGrantRequired)
     }
@@ -143,6 +170,23 @@ priv fn ensure_live_tab_allowed_domains(
     }
 }
 
+priv fn resolve_and_ensure_pinned_tab(
+    target: BrowserTarget,
+    requested_tab_id: Option<str>,
+    session_label: str,
+    session_id: str
+) -> Result<Option<str>, dracua.core.ErrorEnvelope> needs { BrowserLauncher } {
+    let pinned_tab_id = match resolve_pinned_tab_id(target, requested_tab_id, DEFAULT_CDP_TIMEOUT_MS) {
+        .Ok(tid) => tid,
+        .Err(code) => {
+            let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
+            return .Err(refused(code, stage, session_label, session_id))
+        }
+    }
+    ensure_live_tab_allowed_domains(target, pinned_tab_id, session_label, session_id)?
+    .Ok(pinned_tab_id)
+}
+
 priv struct LiveBrowserDomCache {
     populated: bool = false
     truncated: bool = false
@@ -166,12 +210,14 @@ pub layer LiveCdpBrowser(
         budget: dracua.core.SnapshotBudget
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
         let .Some(bt) = target else { return .Err(.BrowserCdpUnavailable) }
-        verify_live_tab_allowed_domains(bt, preferred_tab_id, timeout_ms)?
-        let tree = provide { LauncherCdpTransport(bt.ws_url, preferred_tab_id, timeout_ms) } {
+        let pinned_tab = resolve_pinned_tab_id(bt, preferred_tab_id, timeout_ms)?
+        verify_live_tab_allowed_domains(bt, pinned_tab, timeout_ms)?
+        let tree = provide { LauncherCdpTransport(bt.ws_url, pinned_tab, timeout_ms) } {
             provide { dracua.core.CdpBrowserLayer(bt.target_id.clone(), secrets.clone()) } {
                 dracua.core.Browser.read_page(window_id, budget)
             }
         }?
+        verify_live_tab_allowed_domains(bt, pinned_tab, timeout_ms)?
         let valid_ids: Vec<u64> = []
         for e in tree.elements {
             if dracua.core.is_cdp_actionable_dom_element(e) { valid_ids.push(e.element_id) }
@@ -194,7 +240,15 @@ pub layer LiveCdpBrowser(
                 route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(.BrowserCdpUnavailable)
             }
         }
-        if verify_live_tab_allowed_domains(bt, preferred_tab_id, timeout_ms) is .Err(code) {
+        let pinned_tab = match resolve_pinned_tab_id(bt, preferred_tab_id, timeout_ms) {
+            .Ok(tid) => tid,
+            .Err(code) => {
+                return dracua.core.Dispatch {
+                    route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(code)
+                }
+            }
+        }
+        if verify_live_tab_allowed_domains(bt, pinned_tab, timeout_ms) is .Err(code) {
             return dracua.core.Dispatch {
                 route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(code)
             }
@@ -212,7 +266,7 @@ pub layer LiveCdpBrowser(
                 }
             }
         }
-        provide { LauncherCdpTransport(bt.ws_url, preferred_tab_id, timeout_ms) } {
+        provide { LauncherCdpTransport(bt.ws_url, pinned_tab, timeout_ms) } {
             provide { dracua.core.CdpBrowserLayer(bt.target_id.clone(), secrets.clone()) } {
                 dracua.core.Browser.send(window_id, element_id, action)
             }
@@ -1606,12 +1660,19 @@ pub fn handle_browser_navigate(
                 ..base_env
             })
         }
-        if params.tab_id.is_some() {
-            ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
+    }
+    let active_tab_id = match resolve_pinned_tab_id(target, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) {
+        .Ok(tid) => tid,
+        .Err(code) => {
+            let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
+            return .Err(refused(code, stage, ctx.session_label, session_id))
         }
     }
+    if !target.allowed_domains.is_empty() && params.tab_id.is_some() {
+        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+    }
     let cmd = dracua.core.cdp_page_navigate(1, url)
-    let (reply_res, hist_res) = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+    let (reply_res, hist_res) = provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
         let nav_r = dracua.core.CdpTransport.send_cdp(target.target_id, cmd.method, cmd.params)
         let has_nav_err = match nav_r {
             .Ok(nav_raw) => match try std.json.decode<NavigateReplyBody>(nav_raw) {
@@ -1642,7 +1703,7 @@ pub fn handle_browser_navigate(
     }
     if BrowserLauncher.cdp_list_targets(target.ws_url, DEFAULT_CDP_TIMEOUT_MS) is .Ok(pages) {
         for p in pages {
-            let matches_tab = match params.tab_id { .Some(want) => p.id == want && p.ws_url.is_some(), .None => p.ws_url.is_some() }
+            let matches_tab = match active_tab_id { .Some(want) => p.id == want && p.ws_url.is_some(), .None => p.ws_url.is_some() }
             if matches_tab {
                 if is_browser_error_page_url(p.url) { return .Err(navigation_failed_envelope(ctx, session_id, "Navigation landed on error page (${p.url.trim()}).")) }
                 break
@@ -1653,9 +1714,9 @@ pub fn handle_browser_navigate(
     let nav_text: Option<str> = .None
     if params.include_snapshot {
         let nav_fmt = match normalize_browser_snapshot_format(params.snapshot_format) { .Ok(f) => f.clone(), .Err(_) => "aria_yaml" }
-        if verify_live_tab_allowed_domains(target, params.tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
-            if read_browser_tree(target, params.tab_id, .None, ctx) is .Ok(safe_tree) {
-                if verify_live_tab_allowed_domains(target, params.tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
+        if verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
+            if read_browser_tree(target, active_tab_id, .None, ctx) is .Ok(safe_tree) {
+                if verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
                     let outline = dracua.core.format_browser_outline(
                         safe_tree, safe_tree.elements
                         dracua.core.BrowserOutlineOptions {
@@ -1703,9 +1764,9 @@ pub fn handle_browser_snapshot(
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
     }
-    ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
-    let tree = match read_browser_tree(target, params.tab_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
-    ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
+    let active_tab_id = resolve_and_ensure_pinned_tab(target, params.tab_id, ctx.session_label, session_id)?
+    let tree = match read_browser_tree(target, active_tab_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
+    ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
     let elems = match dracua.core.scope_browser_elements(tree.elements, params.root_ref, params.query) {
         .Ok(scoped) => scoped,
         .Err(code) => { return .Err(refused(code, if code == .StaleElementToken { .Token } else { .Policy }, ctx.session_label, session_id)) }
@@ -1727,9 +1788,11 @@ pub fn handle_browser_snapshot(
             }
         }
         if !ids.is_empty() {
-            if BrowserLauncher.cdp_fetch_boxes(
-                target.ws_url, params.tab_id, ids, DEFAULT_CDP_TIMEOUT_MS
-            ) is .Ok(boxes) {
+            let box_res = BrowserLauncher.cdp_fetch_boxes(
+                target.ws_url, active_tab_id, ids, DEFAULT_CDP_TIMEOUT_MS
+            )
+            ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+            if box_res is .Ok(boxes) {
                 for b in boxes {
                     for i in 0..elems.len() {
                         if elems[i].element_id == b.element_id {
@@ -1808,7 +1871,7 @@ pub fn handle_browser_act(
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
     }
-    ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
+    let active_tab_id = resolve_and_ensure_pinned_tab(target, params.tab_id, ctx.session_label, session_id)?
 
     if params.action == "eval_readonly" {
         if target.profile_mode != .Isolated || !ctx.secrets.is_empty() {
@@ -1845,9 +1908,10 @@ pub fn handle_browser_act(
         update_session_context_of(mut st, session_id, ctx, wall_ms())
         let raw_secrets: Vec<str> = []
         for s in ctx.secrets { raw_secrets.push(s.expose().to_owned()) }
-        let eval_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+        let eval_res = provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
             dracua.core.cdp_eval_readonly(target.target_id, safe_expr, raw_secrets)
         }
+        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
         return match eval_res {
             .Ok(outcome) => .Ok(std.json.encode(BrowserEvalResult {
                 session_label: ctx.session_label.clone()
@@ -1891,9 +1955,10 @@ pub fn handle_browser_act(
         ctx.record_action(mono_ms())
         update_session_context_of(mut st, session_id, ctx, wall_ms())
         let cap_params = std.json.encode(CaptureScreenshotParams { format: fmt.clone(), quality: quality })
-        let cap_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+        let cap_res = provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
             dracua.core.CdpTransport.send_cdp(target.target_id, "Page.captureScreenshot", cap_params)
         }
+        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
         let raw = match cap_res {
             .Ok(r) => r,
             .Err(_) => { return .Err(refused(.CaptureUnavailable, .Readback, ctx.session_label, session_id)) }
@@ -1919,8 +1984,8 @@ pub fn handle_browser_act(
         let has_r = match params.role { .Some(r) => !r.trim().is_empty(), .None => false }
         if !has_q && !has_r { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
         if query_text is .Some(q) { if dracua.core.utf8_char_count(q) > dracua.core.MAX_QUERY_LEN { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) } }
-        let tree = match read_browser_tree(target, params.tab_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
-        ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
+        let tree = match read_browser_tree(target, active_tab_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
+        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
         let scoped = match dracua.core.scope_browser_elements(tree.elements, params.root_ref, .None) { .Ok(elems) => elems, .Err(code) => { return .Err(refused(code, if code == .StaleElementToken { .Token } else { .Policy }, ctx.session_label, session_id)) } }
         let found = dracua.core.find_browser_elements(scoped, query_text, params.role, dracua.core.MAX_FIND_MATCHES)
         let is_truncated = found.truncated || tree.truncated
@@ -1990,7 +2055,7 @@ pub fn handle_browser_act(
         }
 
         let budget = dracua.core.SnapshotOptions {}.budget()
-        let outcome_json = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+        let outcome_json = provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
             provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } {
                 let before = match dracua.core.Browser.read_page(1, budget) {
                     .Ok(t) => redact_browser_tree(ctx, t),
@@ -2010,7 +2075,7 @@ pub fn handle_browser_act(
                 if elem_id.is_none() {
                     if pending_selector is .Some(sel) {
                         match BrowserLauncher.cdp_resolve_selector(
-                            target.ws_url, params.tab_id, sel, DEFAULT_CDP_TIMEOUT_MS
+                            target.ws_url, active_tab_id, sel, DEFAULT_CDP_TIMEOUT_MS
                         ) {
                             .Ok(bid) => { elem_id = .Some(bid) }
                             .Err(code) => {
@@ -2084,14 +2149,14 @@ pub fn handle_browser_act(
                 match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                     .Found { state: after_up } => {
                         if direct_element_mutated(before_upload, after_up) {
-                            let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, .Some(before.clone()), .None, params, true)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, .Some(before.clone()), .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, 1, rev_opt, diff_json))
                         }
                     }
                     _ => {}
                 }
                 complete_browser_dom_readback(
-                    target, params.tab_id, ctx, base, receipt, before, budget, params
+                    target, active_tab_id, ctx, base, receipt, before, budget, params
                     "DOM.setFileInputFiles was sent, and two reads show no DOM change."
                 )
             }
@@ -2152,7 +2217,7 @@ pub fn handle_browser_act(
 
     if elem_id.is_none() {
         if pending_selector is .Some(sel) {
-            match BrowserLauncher.cdp_resolve_selector(target.ws_url, params.tab_id, sel, DEFAULT_CDP_TIMEOUT_MS) {
+            match BrowserLauncher.cdp_resolve_selector(target.ws_url, active_tab_id, sel, DEFAULT_CDP_TIMEOUT_MS) {
                 .Ok(bid) => { elem_id = .Some(bid) }
                 .Err(code) => { return .Ok(encode_refused_act(ctx, session_id, start_mono, params.secret, false, code, .Token)) }
             }
@@ -2160,7 +2225,7 @@ pub fn handle_browser_act(
     }
 
     let budget = dracua.core.SnapshotOptions {}.budget()
-    let outcome_json = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+    let outcome_json = provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
         if op == .Select {
             let .Some(bid) = elem_id else { return .Ok(encode_refused_act(ctx, session_id, start_mono, params.secret, false, .InvalidCoordinates, .Token)) }
             let .Some(want) = select_want else { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
@@ -2195,7 +2260,7 @@ pub fn handle_browser_act(
                 match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                     .Found { state: post_state } => {
                         if select_state_matches(post_state, matched_val, matched_txt, matched_idx, want) {
-                            let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, true)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, samples, rev_opt, diff_json))
                         }
                         let observed = "${post_state.selected_index}\0${post_state.selected_value}\0${post_state.selected_text}"
@@ -2206,7 +2271,7 @@ pub fn handle_browser_act(
                 if !should_continue_verify_poll(deadline, samples) { break }
             }
             if stable_unmatched {
-                let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, false)
+                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, false)
                 return .Ok(encode_noop_dom_with_diff(base, receipt, samples, "Select events were dispatched, and two post-reads show the requested option is not selected.", rev_opt, diff_json))
             }
             return .Ok(encode_unverifiable_dom(base, receipt, .Some(samples), "Select events were dispatched, but post-read could not confirm the selected option value."))
@@ -2264,7 +2329,7 @@ pub fn handle_browser_act(
                     .Found { state: after_state } => {
                         let verdict = evaluate_type_verdict(before_state, after_state, input.text, params.secret)
                         if verdict == .Confirmed {
-                            let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, true)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, samples, rev_opt, diff_json))
                         }
                         if verdict == .Unchanged {
@@ -2277,7 +2342,7 @@ pub fn handle_browser_act(
                 if !should_continue_verify_poll(deadline, samples) { break }
             }
             if stable_unchanged {
-                let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, false)
+                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, false)
                 return .Ok(encode_noop_dom_with_diff(base, receipt, samples, "Input.insertText was sent, and two stable post-reads show the target element value did not change.", rev_opt, diff_json))
             }
             return .Ok(encode_unverifiable_dom(base, receipt, .Some(samples), "Input.insertText was sent, but post-read could not confirm that the target element reflects the typed text."))
@@ -2312,19 +2377,20 @@ pub fn handle_browser_act(
 
         let after1_res: Result<dracua.core.TreeRead, dracua.core.RefusalCode> = .Err(.BrowserCdpUnavailable)
         let after2_res: Result<dracua.core.TreeRead, dracua.core.RefusalCode> = .Err(.BrowserCdpUnavailable)
+        let after2_pre_allowed = false
         for sample_num in 1..3 {
             if elem_id is .Some(bid) {
                 if before_state_opt is .Some(b_state) {
                     match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                         .Found { state: a_state } => {
                             if direct_element_mutated(b_state, a_state) {
-                                let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, true)
+                                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, true)
                                 return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
                             }
                         }
                         .Missing => {
                             if b_state.from_dom_probe {
-                                let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, true)
+                                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, true)
                                 return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
                             }
                         }
@@ -2332,21 +2398,30 @@ pub fn handle_browser_act(
                     }
                 }
             }
+            let pre_allowed = verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
             let tr = read_best_effort_tree(target.target_id, ctx, budget)
             if before_tree_opt is .Some(bt) {
                 if tr is .Ok(a_tree) {
                     if a_tree.revision != bt.revision {
-                        let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, .Some(bt.clone()), .Some(a_tree.clone()), params, true)
+                        let (rev_opt, diff_json): (Option<u64>, str) = if pre_allowed {
+                            read_post_action_diff(target, active_tab_id, ctx, budget, .Some(bt.clone()), .Some(a_tree.clone()), params, true)
+                        } else {
+                            (.None, "")
+                        }
                         return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
                     }
                 }
             }
-            if sample_num == 1 { after1_res = tr } else { after2_res = tr }
+            if sample_num == 1 { after1_res = tr } else { after2_res = tr; after2_pre_allowed = pre_allowed }
         }
         if after1_res is .Ok(a1_tree) {
             if after2_res is .Ok(a2_tree) {
                 if a2_tree.revision == a1_tree.revision && !a2_tree.truncated && !a2_tree.elements.is_empty() {
-                    let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .Some(a2_tree.clone()), params, false)
+                    let (rev_opt, diff_json): (Option<u64>, str) = if after2_pre_allowed {
+                        read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .Some(a2_tree.clone()), params, false)
+                    } else {
+                        (.None, "")
+                    }
                     return .Ok(encode_noop_dom_with_diff(base, receipt, 2, "The browser action was sent, and two reads show no DOM change.", rev_opt, diff_json))
                 }
             }
