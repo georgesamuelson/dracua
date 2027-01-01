@@ -1,0 +1,10 @@
+{
+  "id": 8,
+  "method": "browser_handoff_resume",
+  "session_label": "frontend-qa",
+  "caller_token": "demo-caller-token",
+  "params": {
+    "target_id": "cdp_sess_1",
+    "handoff_id": "ho_01"
+  }
+}

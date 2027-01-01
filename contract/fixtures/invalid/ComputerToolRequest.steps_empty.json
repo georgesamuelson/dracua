@@ -1,0 +1,12 @@
+{
+  "expect_fail": {
+    "keyword": "minItems",
+    "path": "/steps",
+    "reason": "computer.steps requires at least one ActionStep (minItems: 1)."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "action": "batch",
+    "steps": []
+  }
+}

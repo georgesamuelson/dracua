@@ -94,3 +94,23 @@ test "a reply is one line that keeps its id" {
     let lost = frame_error("", RpcFault { code: PARSE_ERROR, message: "the message is not JSON" })
     assert lost == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"the message is not JSON\"}}\n"
 }
+
+test "#350 tools/list folds computer.step, advertises capture/inspect, aligns eval_readonly cap, and embeds full playbook" {
+    let text = tool_list_json()
+    assert text.len() <= 13_500
+    let tools = describe_tools()
+    assert tools[0].input_schema.contains("\"inspect\"")
+    assert tools[0].input_schema.contains("\"capture\"")
+    assert tools[1].input_schema.contains("\"maxLength\":${dracua.core.MAX_EVAL_READONLY_EXPRESSION_BYTES}")
+    assert dracua.core.MAX_EVAL_READONLY_EXPRESSION_BYTES == 512
+    assert tools[2].input_schema.contains("\"capture\"")
+    assert tools[2].input_schema.contains("\"steps\":{\"type\":\"array\",\"minItems\":1")
+    assert !tools[2].input_schema.contains("\"step\":{")
+
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("# dracua playbook")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 1. Before you act")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 2. The loop")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 3. The ladder")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 4. Without MCP")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 5. Reporting")
+}

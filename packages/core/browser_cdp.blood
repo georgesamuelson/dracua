@@ -1291,12 +1291,15 @@ priv fn parse_quoted_safe_selector_call(rest: str) -> Option<str> {
     .Some(rest[q_end + 2..rest.len()].clone())
 }
 
+/// Maximum byte length of a `browser.eval_readonly` expression, aligned with `contract/schema.json`.
+pub const MAX_EVAL_READONLY_EXPRESSION_BYTES: u64 = 512
+
 /// Fail-closed strict structural allowlist validator for `eval_readonly` expressions on isolated
 /// browser targets. Rejects `[`, `]`, `{`, `}`, `;`, `=>`, `function`, `+`, backticks, backslashes,
 /// `=`, control characters, and comments, and allows ONLY single safe read-only DOM/location reads.
 pub fn validate_eval_readonly_expression(expression: str) -> Result<str, RefusalCode> {
     let trimmed = expression.trim()
-    if trimmed.is_empty() || trimmed.len() > 512 {
+    if trimmed.is_empty() || trimmed.len() > MAX_EVAL_READONLY_EXPRESSION_BYTES {
         return .Err(.UnsupportedAction)
     }
     for i in 0..trimmed.len() {

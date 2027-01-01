@@ -1,0 +1,15 @@
+{
+  "expect_fail": {
+    "keyword": "additionalProperties",
+    "path": "/step",
+    "reason": "The duplicate computer.step property was folded into computer.steps (minItems: 1) to reclaim MCP tools/list budget."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "action": "step",
+    "step": {
+      "op": "ax_press",
+      "element_token": "v1.fqa001.1.4821:1"
+    }
+  }
+}
