@@ -10,8 +10,11 @@ cd "$(dirname "$0")/../.."
 DIR=ffi/linux
 HDR=$DIR/dracua_linux_abi.h
 INTERNAL=$DIR/dracua_linux_internal.h
+RUNTIME=$DIR/dracua_linux_runtime.h
 CORE=$DIR/dracua_linux_core.c
 POSIX=$DIR/dracua_linux_posix.c
+ATSPI=$DIR/dracua_linux_atspi.c
+CAPTURE=$DIR/dracua_linux_capture.c
 UNIT=$DIR/shim_unit_test.c
 POSIX_MOCK=$DIR/posix_mock_test.c
 MANIFEST=$DIR/package.blood
@@ -19,7 +22,7 @@ NATIVE=$DIR/native.blood
 
 fail() { echo "$1"; exit 1; }
 
-for f in "$HDR" "$INTERNAL" "$CORE" "$POSIX" "$UNIT" "$POSIX_MOCK" "$MANIFEST" "$NATIVE"; do
+for f in "$HDR" "$INTERNAL" "$RUNTIME" "$CORE" "$POSIX" "$ATSPI" "$CAPTURE" "$UNIT" "$POSIX_MOCK" "$MANIFEST" "$NATIVE"; do
   [ -f "$f" ] || fail "missing $f"
 done
 
@@ -45,7 +48,9 @@ fi
 
 # 3. Compile checks under strict C11.
 clang -x c -fsyntax-only -std=c11 -Wall -Wextra -Werror "$HDR"
-clang -std=c11 -Wall -Wextra -Werror -fsyntax-only -I"$DIR" "$POSIX"
+for src in "$POSIX" "$ATSPI" "$CAPTURE"; do
+  clang -std=c11 -Wall -Wextra -Werror -fsyntax-only -I"$DIR" "$src"
+done
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -58,19 +63,19 @@ UNAME_S=$(uname -s 2>/dev/null || echo unknown)
 
 if [ "$UNAME_S" = "Linux" ]; then
   OBJS=()
-  for src in "$CORE" "$POSIX"; do
+  for src in "$CORE" "$POSIX" "$ATSPI" "$CAPTURE"; do
     obj="$TMP/$(basename "$src" .c).o"
     clang -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fvisibility=hidden -fPIC -c -I"$DIR" "$src" -o "$obj"
     OBJS+=("$obj")
   done
-  clang -shared "${OBJS[@]}" -ldl -pthread -lm -o "$TMP/libdracua_linux.so"
+  clang -shared "${OBJS[@]}" -ldl -pthread -o "$TMP/libdracua_linux.so"
   nm -g -D --defined-only "$TMP/libdracua_linux.so" | awk '{print $NF}' | grep -E '^dracua_linux_[a-z0-9_]+$' | sort -u > "$TMP/object"
   if command -v readelf >/dev/null 2>&1; then
     if readelf -d "$TMP/libdracua_linux.so" | grep -qE '\((RPATH|RUNPATH)\)'; then
       fail "libdracua_linux.so must not contain RPATH or RUNPATH"
     fi
     bad_needed=$(readelf -d "$TMP/libdracua_linux.so" | sed -nE 's/.*\(NEEDED\).*\[([^]]+)\].*/\1/p' \
-      | grep -vE '^(libc|libdl|libpthread|libm|ld-linux)([.-]|$)' || true)
+      | grep -vE '^(libc|libdl|libpthread|ld-linux)([.-]|$)' || true)
     if [ -n "$bad_needed" ]; then
       fail "libdracua_linux.so links forbidden library: $(echo "$bad_needed" | head -1)"
     fi

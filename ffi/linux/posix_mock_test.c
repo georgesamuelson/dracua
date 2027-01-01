@@ -14,6 +14,8 @@
 
 #include "dracua_linux_core.c"
 #include "dracua_linux_posix.c"
+#include "dracua_linux_atspi.c"
+#include "dracua_linux_capture.c"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -45,8 +47,19 @@ struct DBusConnection {
 typedef enum mock_dbus_reply_kind {
     MOCK_DBUS_REPLY_NONE = 0,
     MOCK_DBUS_REPLY_BOOL = 1,
-    MOCK_DBUS_REPLY_VARIANT_U32 = 2
+    MOCK_DBUS_REPLY_VARIANT_U32 = 2,
+    MOCK_DBUS_REPLY_TREE = 3
 } mock_dbus_reply_kind_t;
+
+typedef struct mock_dbus_node {
+    int type;
+    uint32_t uval;
+    int32_t ival;
+    uint32_t bval;
+    char sval[192];
+    int first_child;
+    int next_sibling;
+} mock_dbus_node_t;
 
 struct DBusMessage {
     char destination[128];
@@ -55,12 +68,18 @@ struct DBusMessage {
     char method[128];
     char arg0[128];
     char arg1[128];
+    int32_t iarg0;
+    int32_t iarg1;
     int arg_count;
     int auto_start; /* libdbus defaults to 1: the bus may start the destination service. */
 
     mock_dbus_reply_kind_t reply_kind;
     uint32_t bool_val;
     uint32_t u32_val;
+    int msg_type;
+    mock_dbus_node_t *nodes;
+    int node_count;
+    int node_cap;
 };
 
 /* ---------------------------------------------------------------- mock state */
@@ -89,6 +108,52 @@ typedef struct mock_posix_state {
     int have_xtst;
     int have_xi;
     int have_xrandr;
+    int have_xext;
+    int have_xcomp;
+    int have_pw;
+
+    /* AT-SPI2 mock configuration. */
+    int atspi_mode; /* 0=off, 1=cache a(so), 2=BFS fallback, 3=cache ii */
+    int atspi_scenario; /* 0=default, 1=B1, 2=B2, 3=B3, 4=B4, 5=B5, 6=R2 ii negative child_count */
+    int atspi_b2_subcase; /* 0=two-win, 1=ambiguous, 2=single-contradict */
+    int atspi_b3_batch;
+    int atspi_b3_count;
+    int atspi_b4_fail_role;
+    int atspi_b4_fail_attrs;
+    int atspi_b4_text_calls;
+    int atspi_b5_subcase; /* 1=GetChildren fail, 2=BFS >256, 3=cache a(so) >256, 4=ii missing, 5=cache >4096, 6=queue overflow */
+    int atspi_r2_subcase; /* 1=ii -1 live 5 rows, 2=ii -1 fail, 3=ii -1 >256, 4=ii -1 0 kids, 5=ii 0 no live call, 6=ii 5 control */
+    int atspi_r2_target_get_children_calls;
+    int atspi_skip_cache_expected;
+    const char *atspi_toolkit;
+    int atspi_cache_calls;
+    int atspi_text_calls_on_secret;
+    int atspi_text_calls_on_normal;
+    uint32_t atspi_live_role_override;
+    const char *atspi_live_parent_override;
+    int atspi_do_action_calls;
+    int32_t atspi_last_do_action_idx;
+    int atspi_set_text_calls;
+    char atspi_last_text_value[128];
+
+    /* Optional multi-window X11 mock table (used when x11_win_count > 0). */
+    struct {
+        X11Window win;
+        long pid;
+        int x, y, w, h;
+        const char *title;
+    } x11_wins[8];
+    int x11_win_count;
+
+    /* X11 capture & PipeWire mock configuration. */
+    int x11_fail_xshm;
+    int x11_fail_xcomp;
+    int x11_xshm_calls;
+    int x11_xgetimage_calls;
+    int x11_xcomp_redirect_calls;
+    int x11_xcomp_unredirect_calls;
+    int x11_destroy_image_calls;
+    int pw_grab_mode; /* 0=none, 1=memfd, 2=dmabuf-only, 3=timeout */
 
     /* XInput2 monitor mock configuration and pipe-backed raw event queue. */
     int xi_select_fail;
@@ -203,6 +268,9 @@ static int g_handle_x11_tag = 1;
 static int g_handle_xtst_tag = 2;
 static int g_handle_xi_tag = 3;
 static int g_handle_xrandr_tag = 4;
+static int g_handle_xext_tag = 5;
+static int g_handle_xcomp_tag = 6;
+static int g_handle_pw_tag = 7;
 static int g_fake_display_obj = 99;
 
 /* Fake atoms. */
@@ -429,6 +497,101 @@ static void mock_dbus_message_set_auto_start(DBusMessage *msg, int auto_start) {
     }
 }
 
+static int mock_msg_add_node(DBusMessage *msg, int parent, int type, const char *sval,
+                             uint32_t uval, int32_t ival, uint32_t bval) {
+    if (msg->node_count == msg->node_cap) {
+        int ncap = (msg->node_cap == 0) ? 16 : msg->node_cap * 2;
+        mock_dbus_node_t *grown = (mock_dbus_node_t *)realloc(
+            msg->nodes, (size_t)ncap * sizeof(mock_dbus_node_t));
+        if (grown == NULL) {
+            return -1;
+        }
+        msg->nodes = grown;
+        msg->node_cap = ncap;
+    }
+    int id = msg->node_count++;
+    mock_dbus_node_t *n = &msg->nodes[id];
+    memset(n, 0, sizeof(*n));
+    n->type = type;
+    n->uval = uval;
+    n->ival = ival;
+    n->bval = bval;
+    n->first_child = -1;
+    n->next_sibling = -1;
+    if (sval != NULL) {
+        mock_copy_str(n->sval, sizeof(n->sval), sval);
+    }
+    if (parent >= 0) {
+        int *link = &msg->nodes[parent].first_child;
+        while (*link >= 0) {
+            link = &msg->nodes[*link].next_sibling;
+        }
+        *link = id;
+    }
+    return id;
+}
+
+static DBusMessage *mock_new_tree_reply(void) {
+    DBusMessage *reply = (DBusMessage *)calloc(1u, sizeof(DBusMessage));
+    if (reply == NULL) {
+        return NULL;
+    }
+    reply->reply_kind = MOCK_DBUS_REPLY_TREE;
+    reply->msg_type = DRACUA_DBUS_MESSAGE_TYPE_METHOD_RETURN;
+    g_mock.dbus_live_messages++;
+    return reply;
+}
+
+static int mock_add_ref(DBusMessage *msg, int parent, const char *bus, const char *path) {
+    int st = mock_msg_add_node(msg, parent, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+    mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_STRING, bus, 0u, 0, 0u);
+    mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_OBJECT_PATH, path, 0u, 0, 0u);
+    return st;
+}
+
+static void mock_add_cache_item_s(DBusMessage *msg, int arr, int use_ii_layout, const char *bus,
+                                  const char *path, const char *parent_path,
+                                  const char *child_path, const char *const *ifaces, size_t niface,
+                                  const char *name, uint32_t role, const char *desc,
+                                  uint32_t state0, uint32_t state1) {
+    int st = mock_msg_add_node(msg, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+    mock_add_ref(msg, st, bus, path);
+    mock_add_ref(msg, st, bus, "/org/a11y/atspi/accessible/root");
+    mock_add_ref(msg, st, bus, parent_path);
+    if (use_ii_layout) {
+        mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 0, 0u);
+        mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, child_path ? 1 : 0, 0u);
+    } else {
+        int ch = mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+        if (child_path != NULL) {
+            mock_add_ref(msg, ch, bus, child_path);
+        }
+    }
+    int ia = mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+    for (size_t i = 0u; i < niface; i++) {
+        mock_msg_add_node(msg, ia, DRACUA_DBUS_TYPE_STRING, ifaces[i], 0u, 0, 0u);
+    }
+    mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_STRING, name, 0u, 0, 0u);
+    mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_UINT32, NULL, role, 0, 0u);
+    mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_STRING, desc, 0u, 0, 0u);
+    int sa = mock_msg_add_node(msg, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+    mock_msg_add_node(msg, sa, DRACUA_DBUS_TYPE_UINT32, NULL, state0, 0, 0u);
+    mock_msg_add_node(msg, sa, DRACUA_DBUS_TYPE_UINT32, NULL, state1, 0, 0u);
+}
+
+static void mock_add_cache_item(DBusMessage *msg, int arr, int use_ii_layout, const char *bus,
+                                const char *path, const char *parent_path,
+                                const char *child_path, const char *const *ifaces, size_t niface,
+                                const char *name, uint32_t role, const char *desc,
+                                uint32_t state0) {
+    mock_add_cache_item_s(msg, arr, use_ii_layout, bus, path, parent_path, child_path, ifaces,
+                          niface, name, role, desc, state0, 0u);
+}
+
+static int mock_dbus_message_get_type(DBusMessage *msg) {
+    return (msg != NULL) ? msg->msg_type : 0;
+}
+
 static int mock_dbus_message_append_args(DBusMessage *msg, int first_arg_type, ...) {
     if (msg == NULL) {
         return 0;
@@ -446,6 +609,22 @@ static int mock_dbus_message_append_args(DBusMessage *msg, int first_arg_type, .
                 mock_copy_str(msg->arg1, sizeof(msg->arg1), val);
             }
             msg->arg_count++;
+        } else if (arg_type == DRACUA_DBUS_TYPE_INT32) {
+            const int32_t *ip = va_arg(ap, const int32_t *);
+            if (msg->arg_count == 0) {
+                msg->iarg0 = ip ? *ip : 0;
+            } else if (msg->arg_count == 1) {
+                msg->iarg1 = ip ? *ip : 0;
+            }
+            msg->arg_count++;
+        } else if (arg_type == DRACUA_DBUS_TYPE_UINT32) {
+            const uint32_t *up = va_arg(ap, const uint32_t *);
+            if (msg->arg_count == 0) {
+                msg->iarg0 = up ? (int32_t)(*up) : 0;
+            } else if (msg->arg_count == 1) {
+                msg->iarg1 = up ? (int32_t)(*up) : 0;
+            }
+            msg->arg_count++;
         } else {
             va_end(ap);
             return 0;
@@ -454,6 +633,998 @@ static int mock_dbus_message_append_args(DBusMessage *msg, int first_arg_type, .
     }
     va_end(ap);
     return 1;
+}
+
+static DBusMessage *mock_handle_atspi_r1_scenarios(DBusMessage *msg, DBusError *err) {
+    static const char *const ALL_IFACES[4] = {
+        "org.a11y.atspi.Action", "org.a11y.atspi.Component",
+        "org.a11y.atspi.Text", "org.a11y.atspi.EditableText"
+    };
+    static const char *const TEXT_IFACES[1] = {"org.a11y.atspi.Text"};
+    static const char *const ACT_IFACES[1] = {"org.a11y.atspi.Action"};
+    const char *bus = ":1.42";
+    const char *p_root = "/org/a11y/atspi/accessible/root";
+
+    if (strcmp(msg->iface, "org.a11y.Bus") == 0 && strcmp(msg->method, "GetAddress") == 0) {
+        DBusMessage *r = mock_new_tree_reply();
+        mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRING, "unix:path=/tmp/mock-a11y", 0u, 0, 0u);
+        return r;
+    }
+    if (strcmp(msg->iface, "org.freedesktop.DBus") == 0 &&
+        strcmp(msg->method, "GetConnectionUnixProcessID") == 0) {
+        DBusMessage *r = mock_new_tree_reply();
+        mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, 4242u, 0, 0u);
+        return r;
+    }
+    if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
+        strcmp(msg->method, "Get") == 0 &&
+        strcmp(msg->arg0, "org.a11y.atspi.Application") == 0 &&
+        strcmp(msg->arg1, "ToolkitName") == 0) {
+        DBusMessage *r = mock_new_tree_reply();
+        int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+        mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING,
+                          g_mock.atspi_toolkit ? g_mock.atspi_toolkit : "gtk4", 0u, 0, 0u);
+        return r;
+    }
+
+    /* Scenario 1: B1 GNOME atspi-constants.h roles & states. */
+    if (g_mock.atspi_scenario == 1) {
+        const char *p_f1 = "/org/b1/frame";
+        const char *p_w2 = "/org/b1/window";
+        const char *p_entry = "/org/b1/entry";
+        const char *p_text = "/org/b1/text";
+        const char *p_link = "/org/b1/link";
+        const char *p_cb = "/org/b1/cb";
+        const char *p_tog = "/org/b1/toggle";
+        const char *p_tb = "/org/b1/toolbar";
+        if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
+            strcmp(msg->method, "Get") == 0 &&
+            strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0 &&
+            strcmp(msg->arg1, "Name") == 0) {
+            const char *nm = "Node";
+            if (strcmp(msg->path, p_root) == 0) nm = "org.example.B1";
+            else if (strcmp(msg->path, p_f1) == 0) nm = "Main Frame";
+            else if (strcmp(msg->path, p_w2) == 0) nm = "Aux Window";
+            DBusMessage *r = mock_new_tree_reply();
+            int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, nm, 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->method, "GetChildren") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                if (strcmp(msg->destination, "org.a11y.atspi.Registry") == 0) {
+                    mock_add_ref(r, arr, bus, p_root);
+                } else if (strcmp(msg->path, p_root) == 0) {
+                    mock_add_ref(r, arr, bus, p_f1);
+                    mock_add_ref(r, arr, bus, p_w2);
+                }
+                return r;
+            }
+            if (strcmp(msg->method, "GetRole") == 0) {
+                uint32_t role = 61u;
+                if (strcmp(msg->path, p_f1) == 0) role = 23u;      /* ATSPI_ROLE_FRAME */
+                else if (strcmp(msg->path, p_w2) == 0) role = 69u; /* ATSPI_ROLE_WINDOW */
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, role, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetAttributes") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Cache") == 0 && strcmp(msg->method, "GetItems") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            /* Frame root with 6 children exercising exact GNOME constants. */
+            int st = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_add_ref(r, st, bus, p_f1);
+            mock_add_ref(r, st, bus, p_root);
+            mock_add_ref(r, st, bus, p_root);
+            int ch = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_add_ref(r, ch, bus, p_entry);
+            mock_add_ref(r, ch, bus, p_text);
+            mock_add_ref(r, ch, bus, p_link);
+            mock_add_ref(r, ch, bus, p_cb);
+            mock_add_ref(r, ch, bus, p_tog);
+            mock_add_ref(r, ch, bus, p_tb);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "Main Frame", 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_UINT32, NULL, 23u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+            int sa = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, sa, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8) | (1u << 24), 0, 0u);
+            mock_msg_add_node(r, sa, DRACUA_DBUS_TYPE_UINT32, NULL, 0u, 0, 0u);
+
+            mock_add_cache_item_s(r, arr, 0, bus, p_entry, p_f1, NULL, NULL, 0u, "B1Entry", 79u,
+                                  "", (1u << 8) | (1u << 12) | (1u << 24), 0u);
+            mock_add_cache_item_s(r, arr, 0, bus, p_text, p_f1, NULL, NULL, 0u, "B1Text", 61u,
+                                  "", (1u << 8) | (1u << 23), 0u);
+            mock_add_cache_item_s(r, arr, 0, bus, p_link, p_f1, NULL, NULL, 0u, "B1Link", 88u,
+                                  "", (1u << 8) | (1u << 10), 0u);
+            mock_add_cache_item_s(r, arr, 0, bus, p_cb, p_f1, NULL, NULL, 0u, "B1Indet", 7u,
+                                  "", (1u << 8), (1u << 0));
+            mock_add_cache_item_s(r, arr, 0, bus, p_tog, p_f1, NULL, NULL, 0u, "B1Toggle", 62u,
+                                  "", (1u << 8), 0u);
+            /* TOOL_BAR (63) with EDITABLE (1<<7) and SELECTABLE (1<<22) ONLY:
+               must NOT emit enabled:true, selected:true, or checked:unchecked. */
+            mock_add_cache_item_s(r, arr, 0, bus, p_tb, p_f1, NULL, NULL, 0u, "B1ToolBar", 63u,
+                                  "", (1u << 7) | (1u << 22), 0u);
+            return r;
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Component") == 0 &&
+            strcmp(msg->method, "GetExtents") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int st = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 400, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 300, 0u);
+            return r;
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Action") == 0 &&
+            strcmp(msg->method, "GetActions") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            return r;
+        }
+        return NULL;
+    }
+
+    /* Scenario 2: B2 multi-window X11 targeting & Wayland unknown window_id fail-closed. */
+    if (g_mock.atspi_scenario == 2) {
+        const char *p_fa = "/org/b2/frame_a";
+        const char *p_fb = "/org/b2/frame_b";
+        const char *p_ca = "/org/b2/child_a";
+        const char *p_cb = "/org/b2/child_b";
+        if (strcmp(msg->iface, "org.a11y.atspi.Cache") == 0 && strcmp(msg->method, "GetItems") == 0) {
+            if (err != NULL) {
+                err->name = "org.freedesktop.DBus.Error.UnknownMethod";
+                err->message = "use BFS";
+            }
+            return NULL;
+        }
+        if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
+            strcmp(msg->method, "Get") == 0 &&
+            strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->arg1, "Name") == 0) {
+                const char *nm = "Node";
+                if (strcmp(msg->path, p_root) == 0) nm = "org.example.Mail";
+                else if (strcmp(msg->path, p_fa) == 0)
+                    nm = (g_mock.atspi_b2_subcase == 1) ? "Shared" : "Inbox";
+                else if (strcmp(msg->path, p_fb) == 0)
+                    nm = (g_mock.atspi_b2_subcase == 1) ? "Shared" : "Compose";
+                else if (strcmp(msg->path, p_ca) == 0) nm = "Inbox Item";
+                else if (strcmp(msg->path, p_cb) == 0) nm = "Send Draft";
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, nm, 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->arg1, "Description") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->method, "GetChildren") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                if (strcmp(msg->destination, "org.a11y.atspi.Registry") == 0) {
+                    mock_add_ref(r, arr, bus, p_root);
+                } else if (strcmp(msg->path, p_root) == 0) {
+                    mock_add_ref(r, arr, bus, p_fa);
+                    if (g_mock.atspi_b2_subcase != 2) {
+                        mock_add_ref(r, arr, bus, p_fb);
+                    }
+                } else if (strcmp(msg->path, p_fa) == 0) {
+                    mock_add_ref(r, arr, bus, p_ca);
+                } else if (strcmp(msg->path, p_fb) == 0) {
+                    mock_add_ref(r, arr, bus, p_cb);
+                }
+                return r;
+            }
+            if (strcmp(msg->method, "GetRole") == 0) {
+                uint32_t role = (strcmp(msg->path, p_fa) == 0 || strcmp(msg->path, p_fb) == 0)
+                                    ? 23u
+                                    : 43u;
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, role, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetState") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetInterfaces") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRING, "org.a11y.atspi.Component", 0u,
+                                  0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetAttributes") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Component") == 0 &&
+            strcmp(msg->method, "GetExtents") == 0) {
+            int32_t x = 10, y = 20, w = 400, h = 300;
+            if (strcmp(msg->path, p_fb) == 0 && g_mock.atspi_b2_subcase != 1) {
+                x = 500;
+                y = 40;
+                w = 350;
+                h = 250;
+            }
+            DBusMessage *r = mock_new_tree_reply();
+            int st = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, x, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, y, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, w, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, h, 0u);
+            return r;
+        }
+        return NULL;
+    }
+
+    /* Scenario 3: B3 bulk > 4,096 LRU ID interning and retirement across batches. */
+    if (g_mock.atspi_scenario == 3) {
+        char p_frame[64];
+        snprintf(p_frame, sizeof(p_frame), "/org/b3/batch%d/frame", g_mock.atspi_b3_batch);
+        if (strcmp(msg->iface, "org.a11y.atspi.Cache") == 0 && strcmp(msg->method, "GetItems") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            int nkids = g_mock.atspi_b3_count;
+            int st = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_add_ref(r, st, bus, p_frame);
+            mock_add_ref(r, st, bus, p_root);
+            mock_add_ref(r, st, bus, p_root);
+            int ch = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            for (int i = 0; i < nkids; i++) {
+                char cp[64];
+                snprintf(cp, sizeof(cp), "/org/b3/batch%d/n%d", g_mock.atspi_b3_batch, i);
+                mock_add_ref(r, ch, bus, cp);
+            }
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "B3 Frame", 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_UINT32, NULL, 23u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+            int sa = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, sa, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+            for (int i = 0; i < nkids; i++) {
+                char cp[64];
+                snprintf(cp, sizeof(cp), "/org/b3/batch%d/n%d", g_mock.atspi_b3_batch, i);
+                mock_add_cache_item_s(r, arr, 0, bus, cp, p_frame, NULL, ACT_IFACES, 1u, "Btn",
+                                      43u, "", (1u << 8), 0u);
+            }
+            return r;
+        }
+        if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
+            strcmp(msg->method, "Get") == 0 &&
+            strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->arg1, "Name") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, "B3 Frame", 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->arg1, "Parent") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_add_ref(r, v, bus, p_frame);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->method, "GetChildren") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                if (strcmp(msg->destination, "org.a11y.atspi.Registry") == 0) {
+                    mock_add_ref(r, arr, bus, p_root);
+                } else if (strcmp(msg->path, p_root) == 0) {
+                    mock_add_ref(r, arr, bus, p_frame);
+                }
+                return r;
+            }
+            if (strcmp(msg->method, "GetRole") == 0) {
+                uint32_t role = (strstr(msg->path, "/frame") != NULL) ? 23u : 43u;
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, role, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetAttributes") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Component") == 0 &&
+            strcmp(msg->method, "GetExtents") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int st = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 10, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 20, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 320, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 240, 0u);
+            return r;
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Action") == 0) {
+            if (strcmp(msg->method, "GetActions") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                if (strstr(msg->path, "/n") != NULL) {
+                    int st = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+                    mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "click", 0u, 0, 0u);
+                    mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "Click", 0u, 0, 0u);
+                    mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+                }
+                return r;
+            }
+            if (strcmp(msg->method, "DoAction") == 0) {
+                g_mock.atspi_do_action_calls++;
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_BOOLEAN, NULL, 0u, 0, 1u);
+                return r;
+            }
+        }
+        return NULL;
+    }
+
+    /* Scenario 4: B4 fail-closed redaction on GetRole / GetAttributes D-Bus error. */
+    if (g_mock.atspi_scenario == 4) {
+        const char *p_frame = "/org/b4/frame";
+        const char *p_target = "/org/b4/target";
+        if (strcmp(msg->iface, "org.a11y.atspi.Cache") == 0 && strcmp(msg->method, "GetItems") == 0) {
+            if (err != NULL) {
+                err->name = "org.freedesktop.DBus.Error.UnknownMethod";
+                err->message = "use BFS";
+            }
+            return NULL;
+        }
+        if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
+            strcmp(msg->method, "Get") == 0 &&
+            strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->arg1, "Name") == 0) {
+                const char *nm = (strcmp(msg->path, p_frame) == 0) ? "Demo Window" : "Field";
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, nm, 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->arg1, "Description") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->method, "GetChildren") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                if (strcmp(msg->destination, "org.a11y.atspi.Registry") == 0) {
+                    mock_add_ref(r, arr, bus, p_root);
+                } else if (strcmp(msg->path, p_root) == 0) {
+                    mock_add_ref(r, arr, bus, p_frame);
+                } else if (strcmp(msg->path, p_frame) == 0) {
+                    mock_add_ref(r, arr, bus, p_target);
+                }
+                return r;
+            }
+            if (strcmp(msg->method, "GetRole") == 0) {
+                if (g_mock.atspi_b4_fail_role && strcmp(msg->path, p_target) == 0) {
+                    if (err != NULL) {
+                        err->name = "org.freedesktop.DBus.Error.NoReply";
+                        err->message = "simulated GetRole failure";
+                    }
+                    return NULL;
+                }
+                uint32_t role = (strcmp(msg->path, p_frame) == 0) ? 23u : 79u;
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, role, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetState") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetInterfaces") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                for (size_t i = 0u; i < 4u; i++) {
+                    mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRING, ALL_IFACES[i], 0u, 0, 0u);
+                }
+                return r;
+            }
+            if (strcmp(msg->method, "GetAttributes") == 0) {
+                if (g_mock.atspi_b4_fail_attrs && strcmp(msg->path, p_target) == 0) {
+                    if (err != NULL) {
+                        err->name = "org.freedesktop.DBus.Error.NoReply";
+                        err->message = "simulated GetAttributes failure";
+                    }
+                    return NULL;
+                }
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Component") == 0 &&
+            strcmp(msg->method, "GetExtents") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int st = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 10, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 20, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 320, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 240, 0u);
+            return r;
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Action") == 0 &&
+            strcmp(msg->method, "GetActions") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Text") == 0 && strcmp(msg->method, "GetText") == 0) {
+            if (strcmp(msg->path, p_target) == 0) {
+                g_mock.atspi_b4_text_calls++;
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRING, "secret-pw-123", 0u, 0, 0u);
+                return r;
+            }
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+            return r;
+        }
+        return NULL;
+    }
+
+    /* Scenario 5: B5 honest truncation & pending counts. */
+    if (g_mock.atspi_scenario == 5) {
+        const char *p_frame = "/org/b5/frame";
+        int sc = g_mock.atspi_b5_subcase;
+        if (strcmp(msg->iface, "org.a11y.atspi.Cache") == 0 && strcmp(msg->method, "GetItems") == 0) {
+            if (sc == 1 || sc == 2 || sc == 6) {
+                if (err != NULL) {
+                    err->name = "org.freedesktop.DBus.Error.UnknownMethod";
+                    err->message = "use BFS";
+                }
+                return NULL;
+            }
+            DBusMessage *r = mock_new_tree_reply();
+            int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            if (sc == 3) {
+                /* a(so) cache with 270 children (> 256 cap). */
+                int st = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+                mock_add_ref(r, st, bus, p_frame);
+                mock_add_ref(r, st, bus, p_root);
+                mock_add_ref(r, st, bus, p_root);
+                int ch = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                for (int i = 0; i < 270; i++) {
+                    char cp[48];
+                    snprintf(cp, sizeof(cp), "/org/b5/c%d", i);
+                    mock_add_ref(r, ch, bus, cp);
+                }
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "Demo Window", 0u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_UINT32, NULL, 23u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+                int sa = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, sa, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+                for (int i = 0; i < 270; i++) {
+                    char cp[48];
+                    snprintf(cp, sizeof(cp), "/org/b5/c%d", i);
+                    mock_add_cache_item_s(r, arr, 0, bus, cp, p_frame, NULL, TEXT_IFACES, 0u, "C",
+                                          29u, "", (1u << 8), 0u);
+                }
+            } else if (sc == 4) {
+                /* ii cache layout where frame reports expected_child_count=10 but only 3 exist. */
+                int st = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+                mock_add_ref(r, st, bus, p_frame);
+                mock_add_ref(r, st, bus, p_root);
+                mock_add_ref(r, st, bus, p_root);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 10, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "Demo Window", 0u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_UINT32, NULL, 23u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+                int sa = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, sa, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+                for (int i = 0; i < 3; i++) {
+                    char cp[48];
+                    snprintf(cp, sizeof(cp), "/org/b5/c%d", i);
+                    mock_add_cache_item_s(r, arr, 1, bus, cp, p_frame, NULL, NULL, 0u, "C", 29u,
+                                          "", (1u << 8), 0u);
+                }
+            } else if (sc == 5) {
+                /* Cache returns 4,105 items (> 4,096 DRACUA_ATSPI_CACHE_CAP). */
+                mock_add_cache_item_s(r, arr, 0, bus, p_frame, p_root, "/org/b5/k0", NULL, 0u,
+                                      "Demo Window", 23u, "", (1u << 8), 0u);
+                for (int i = 0; i < 4104; i++) {
+                    char cp[48];
+                    snprintf(cp, sizeof(cp), "/org/b5/k%d", i);
+                    mock_add_cache_item_s(r, arr, 0, bus, cp, p_frame, NULL, NULL, 0u, "K", 29u,
+                                          "", (1u << 8), 0u);
+                }
+            }
+            return r;
+        }
+        if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
+            strcmp(msg->method, "Get") == 0 &&
+            strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->arg1, "Name") == 0) {
+                const char *nm = (strcmp(msg->path, p_frame) == 0) ? "Demo Window" : "Item";
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, nm, 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->arg1, "Description") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->method, "GetChildren") == 0) {
+                if (sc == 1 && strcmp(msg->path, p_frame) == 0) {
+                    if (err != NULL) {
+                        err->name = "org.freedesktop.DBus.Error.NoReply";
+                        err->message = "simulated GetChildren failure";
+                    }
+                    return NULL;
+                }
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                if (strcmp(msg->destination, "org.a11y.atspi.Registry") == 0) {
+                    mock_add_ref(r, arr, bus, p_root);
+                } else if (strcmp(msg->path, p_root) == 0) {
+                    mock_add_ref(r, arr, bus, p_frame);
+                } else if (sc == 2 && strcmp(msg->path, p_frame) == 0) {
+                    for (int i = 0; i < 270; i++) {
+                        char cp[48];
+                        snprintf(cp, sizeof(cp), "/org/b5/c%d", i);
+                        mock_add_ref(r, arr, bus, cp);
+                    }
+                } else if (sc == 6 && strcmp(msg->path, p_frame) == 0) {
+                    /* 18 folders -> 240 leaves each = 4,339 nodes (overflows qcap=4096 while budget=5000). */
+                    for (int f = 0; f < 18; f++) {
+                        char fp[48];
+                        snprintf(fp, sizeof(fp), "/org/b5/f%d", f);
+                        mock_add_ref(r, arr, bus, fp);
+                    }
+                } else if (sc == 6 && strncmp(msg->path, "/org/b5/f", 9u) == 0) {
+                    int f = atoi(msg->path + 9);
+                    for (int k = 0; k < 240; k++) {
+                        char lp[48];
+                        snprintf(lp, sizeof(lp), "/org/b5/l_%d_%d", f, k);
+                        mock_add_ref(r, arr, bus, lp);
+                    }
+                }
+                return r;
+            }
+            if (strcmp(msg->method, "GetRole") == 0) {
+                uint32_t role = (strcmp(msg->path, p_frame) == 0) ? 23u : 29u;
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, role, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetState") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetInterfaces") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRING, "org.a11y.atspi.Value", 0u, 0,
+                                  0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetAttributes") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Component") == 0 &&
+            strcmp(msg->method, "GetExtents") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int st = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 10, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 20, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 320, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 240, 0u);
+            return r;
+        }
+        return NULL;
+    }
+
+    /* Scenario 6: R2 re-plan for GTK/ATK ii cache child_count < 0 live fallback. */
+    if (g_mock.atspi_scenario == 6) {
+        const char *p_frame = "/org/r2/frame";
+        const char *p_node = "/org/r2/tree";
+        int sc = g_mock.atspi_r2_subcase;
+        if (strcmp(msg->iface, "org.a11y.atspi.Cache") == 0 && strcmp(msg->method, "GetItems") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            /* Cached frame (ii layout, child_count = 1). */
+            int sf = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_add_ref(r, sf, bus, p_frame);
+            mock_add_ref(r, sf, bus, p_root);
+            mock_add_ref(r, sf, bus, p_root);
+            mock_msg_add_node(r, sf, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, sf, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 1, 0u);
+            int ifa = mock_msg_add_node(r, sf, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, ifa, DRACUA_DBUS_TYPE_STRING, "org.a11y.atspi.Value", 0u, 0, 0u);
+            mock_msg_add_node(r, sf, DRACUA_DBUS_TYPE_STRING, "Demo Window", 0u, 0, 0u);
+            mock_msg_add_node(r, sf, DRACUA_DBUS_TYPE_UINT32, NULL, 23u, 0, 0u);
+            mock_msg_add_node(r, sf, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+            int sfa = mock_msg_add_node(r, sf, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, sfa, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+
+            /* Cached tree_table child (ii layout, child_count = -1 / 0 / 5). */
+            int32_t node_cc = -1;
+            if (sc == 5) {
+                node_cc = 0;
+            } else if (sc == 6) {
+                node_cc = 5;
+            }
+            int sn = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_add_ref(r, sn, bus, p_node);
+            mock_add_ref(r, sn, bus, p_root);
+            mock_add_ref(r, sn, bus, p_frame);
+            mock_msg_add_node(r, sn, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, sn, DRACUA_DBUS_TYPE_INT32, NULL, 0u, node_cc, 0u);
+            int ina = mock_msg_add_node(r, sn, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, ina, DRACUA_DBUS_TYPE_STRING, "org.a11y.atspi.Value", 0u, 0, 0u);
+            mock_msg_add_node(r, sn, DRACUA_DBUS_TYPE_STRING, "Files", 0u, 0, 0u);
+            mock_msg_add_node(r, sn, DRACUA_DBUS_TYPE_UINT32, NULL, 66u, 0, 0u);
+            mock_msg_add_node(r, sn, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+            int sna = mock_msg_add_node(r, sn, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, sna, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
+            strcmp(msg->method, "Get") == 0 &&
+            strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->arg1, "Name") == 0) {
+                const char *nm = "Row";
+                if (strcmp(msg->path, p_frame) == 0) {
+                    nm = "Demo Window";
+                } else if (strcmp(msg->path, p_node) == 0) {
+                    nm = "Files";
+                }
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, nm, 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->arg1, "Description") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->method, "GetChildren") == 0) {
+                if (strcmp(msg->path, p_node) == 0) {
+                    g_mock.atspi_r2_target_get_children_calls++;
+                    if (sc == 2) {
+                        if (err != NULL) {
+                            err->name = "org.freedesktop.DBus.Error.NoReply";
+                            err->message = "simulated GetChildren timeout";
+                        }
+                        return NULL;
+                    }
+                    DBusMessage *r = mock_new_tree_reply();
+                    int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                    int n = (sc == 1) ? 5 : ((sc == 3) ? 260 : 0);
+                    for (int i = 0; i < n; i++) {
+                        char rp[48];
+                        snprintf(rp, sizeof(rp), "/org/r2/row%d", i);
+                        mock_add_ref(r, arr, bus, rp);
+                    }
+                    return r;
+                }
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                if (strcmp(msg->destination, "org.a11y.atspi.Registry") == 0) {
+                    mock_add_ref(r, arr, bus, p_root);
+                } else if (strcmp(msg->path, p_root) == 0) {
+                    mock_add_ref(r, arr, bus, p_frame);
+                }
+                return r;
+            }
+            if (strcmp(msg->method, "GetRole") == 0) {
+                uint32_t role = 91u; /* ATSPI_ROLE_TREE_ITEM */
+                if (strcmp(msg->path, p_frame) == 0) {
+                    role = 23u;
+                } else if (strcmp(msg->path, p_node) == 0) {
+                    role = 66u;
+                }
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, role, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetState") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, (1u << 8), 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetInterfaces") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRING, "org.a11y.atspi.Value", 0u, 0,
+                                  0u);
+                return r;
+            }
+            if (strcmp(msg->method, "GetAttributes") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.a11y.atspi.Component") == 0 &&
+            strcmp(msg->method, "GetExtents") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int st = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 10, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 20, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 320, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 240, 0u);
+            return r;
+        }
+        return NULL;
+    }
+
+    return NULL;
+}
+
+static DBusMessage *mock_handle_atspi_call(DBusMessage *msg, DBusError *err) {
+    if (g_mock.atspi_scenario != 0) {
+        return mock_handle_atspi_r1_scenarios(msg, err);
+    }
+    static const char *const ALL_IFACES[4] = {
+        "org.a11y.atspi.Action", "org.a11y.atspi.Component",
+        "org.a11y.atspi.Text", "org.a11y.atspi.EditableText"
+    };
+    const char *bus = ":1.42";
+    const char *p_root = "/org/a11y/atspi/accessible/root";
+    const char *p_frame = "/org/a11y/atspi/accessible/frame1";
+    const char *p_btn = "/org/a11y/atspi/accessible/btn1";
+    const char *p_pw = "/org/a11y/atspi/accessible/pw1";
+    const char *p_pw_child = "/org/a11y/atspi/accessible/pw1_child";
+    const char *p_entry = "/org/a11y/atspi/accessible/entry1";
+
+    if (strcmp(msg->iface, "org.a11y.Bus") == 0 && strcmp(msg->method, "GetAddress") == 0) {
+        DBusMessage *r = mock_new_tree_reply();
+        mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRING, "unix:path=/tmp/mock-a11y", 0u, 0, 0u);
+        return r;
+    }
+    if (strcmp(msg->iface, "org.freedesktop.DBus") == 0 &&
+        strcmp(msg->method, "GetConnectionUnixProcessID") == 0) {
+        DBusMessage *r = mock_new_tree_reply();
+        mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, 4242u, 0, 0u);
+        return r;
+    }
+    if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 &&
+        strcmp(msg->method, "Get") == 0) {
+        if (strcmp(msg->arg0, "org.a11y.atspi.Application") == 0 &&
+            strcmp(msg->arg1, "ToolkitName") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING,
+                              g_mock.atspi_toolkit ? g_mock.atspi_toolkit : "gtk4", 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0 &&
+            strcmp(msg->arg1, "Name") == 0) {
+            const char *nm = "Node";
+            if (strcmp(msg->path, p_root) == 0) nm = "org.example.App";
+            else if (strcmp(msg->path, p_frame) == 0) nm = "Demo Window";
+            else if (strcmp(msg->path, p_btn) == 0) nm = "Save";
+            else if (strcmp(msg->path, p_pw) == 0) nm = "User Input";
+            else if (strcmp(msg->path, p_pw_child) == 0) nm = "Inner";
+            else if (strcmp(msg->path, p_entry) == 0) nm = "Notes";
+            DBusMessage *r = mock_new_tree_reply();
+            int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, nm, 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0 &&
+            strcmp(msg->arg1, "Description") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, "desc", 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0 &&
+            strcmp(msg->arg1, "Parent") == 0) {
+            const char *par = p_frame;
+            if (g_mock.atspi_live_parent_override != NULL) {
+                par = g_mock.atspi_live_parent_override;
+            } else if (strcmp(msg->path, p_frame) == 0) {
+                par = p_root;
+            } else if (strcmp(msg->path, p_pw_child) == 0) {
+                par = p_pw;
+            }
+            DBusMessage *r = mock_new_tree_reply();
+            int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+            mock_add_ref(r, v, bus, par);
+            return r;
+        }
+    }
+    if (strcmp(msg->iface, "org.a11y.atspi.Cache") == 0 && strcmp(msg->method, "GetItems") == 0) {
+        g_mock.atspi_cache_calls++;
+        if (g_mock.atspi_mode == 2) {
+            if (err != NULL) {
+                err->name = "org.freedesktop.DBus.Error.UnknownMethod";
+                err->message = "cache disabled for BFS test";
+            }
+            return NULL;
+        }
+        int use_ii = (g_mock.atspi_mode == 3) ? 1 : 0;
+        DBusMessage *r = mock_new_tree_reply();
+        int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+        uint32_t enabled_and_sensitive = (1u << 8) | (1u << 24) | (1u << 25);
+        /* Frame with btn, pw, and entry children (for ii layout children are matched by parent). */
+        int st = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+        mock_add_ref(r, st, bus, p_frame);
+        mock_add_ref(r, st, bus, p_root);
+        mock_add_ref(r, st, bus, p_root);
+        if (use_ii) {
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 3, 0u);
+        } else {
+            int ch = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_add_ref(r, ch, bus, p_btn);
+            mock_add_ref(r, ch, bus, p_pw);
+            mock_add_ref(r, ch, bus, p_entry);
+        }
+        int ia = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+        mock_msg_add_node(r, ia, DRACUA_DBUS_TYPE_STRING, "org.a11y.atspi.Component", 0u, 0, 0u);
+        mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "Demo Window", 0u, 0, 0u);
+        mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_UINT32, NULL, 23u, 0, 0u);
+        mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+        int sa = mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+        mock_msg_add_node(r, sa, DRACUA_DBUS_TYPE_UINT32, NULL, enabled_and_sensitive, 0, 0u);
+
+        mock_add_cache_item(r, arr, use_ii, bus, p_btn, p_frame, NULL, ALL_IFACES, 2u, "Save", 43u,
+                            "Save doc", enabled_and_sensitive);
+        mock_add_cache_item(r, arr, use_ii, bus, p_pw, p_frame, p_pw_child, ALL_IFACES, 4u,
+                            "User Input", 40u, "secret-desc", enabled_and_sensitive);
+        mock_add_cache_item(r, arr, use_ii, bus, p_pw_child, p_pw, NULL, ALL_IFACES, 3u, "Child",
+                            61u, "child-desc", enabled_and_sensitive);
+        mock_add_cache_item(r, arr, use_ii, bus, p_entry, p_frame, NULL, ALL_IFACES, 4u, "Notes",
+                            79u, "normal-desc", enabled_and_sensitive);
+        return r;
+    }
+    if (strcmp(msg->iface, "org.a11y.atspi.Accessible") == 0) {
+        if (strcmp(msg->method, "GetChildren") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            if (strcmp(msg->path, p_root) == 0 &&
+                strcmp(msg->destination, "org.a11y.atspi.Registry") == 0) {
+                mock_add_ref(r, arr, bus, p_root);
+            } else if (strcmp(msg->path, p_root) == 0) {
+                mock_add_ref(r, arr, bus, p_frame);
+            } else if (strcmp(msg->path, p_frame) == 0) {
+                mock_add_ref(r, arr, bus, p_btn);
+                mock_add_ref(r, arr, bus, p_pw);
+                mock_add_ref(r, arr, bus, p_entry);
+            } else if (strcmp(msg->path, p_pw) == 0) {
+                mock_add_ref(r, arr, bus, p_pw_child);
+            }
+            return r;
+        }
+        if (strcmp(msg->method, "GetRole") == 0) {
+            uint32_t role = 61u;
+            if (g_mock.atspi_live_role_override != 0u) {
+                role = g_mock.atspi_live_role_override;
+            } else if (strcmp(msg->path, p_frame) == 0) role = 23u;
+            else if (strcmp(msg->path, p_btn) == 0) role = 43u;
+            else if (strcmp(msg->path, p_pw) == 0) role = 40u;
+            else if (strcmp(msg->path, p_pw_child) == 0) role = 61u;
+            else if (strcmp(msg->path, p_entry) == 0) role = 79u;
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_UINT32, NULL, role, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->method, "GetState") == 0) {
+            uint32_t s0 = (1u << 8) | (1u << 24) | (1u << 25);
+            DBusMessage *r = mock_new_tree_reply();
+            int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, s0, 0, 0u);
+            mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_UINT32, NULL, 0u, 0, 0u);
+            return r;
+        }
+        if (strcmp(msg->method, "GetInterfaces") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            for (size_t i = 0u; i < 4u; i++) {
+                mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRING, ALL_IFACES[i], 0u, 0, 0u);
+            }
+            return r;
+        }
+        if (strcmp(msg->method, "GetAttributes") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            return r;
+        }
+    }
+    if (strcmp(msg->iface, "org.a11y.atspi.Component") == 0 &&
+        strcmp(msg->method, "GetExtents") == 0) {
+        DBusMessage *r = mock_new_tree_reply();
+        int st = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+        mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 10, 0u);
+        mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 20, 0u);
+        mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 320, 0u);
+        mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, 240, 0u);
+        return r;
+    }
+    if (strcmp(msg->iface, "org.a11y.atspi.Action") == 0) {
+        if (strcmp(msg->method, "GetActions") == 0) {
+            DBusMessage *r = mock_new_tree_reply();
+            int arr = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
+            if (strcmp(msg->path, p_btn) == 0) {
+                int st = mock_msg_add_node(r, arr, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "click", 0u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "Click", 0u, 0, 0u);
+                mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
+            }
+            return r;
+        }
+        if (strcmp(msg->method, "DoAction") == 0) {
+            g_mock.atspi_do_action_calls++;
+            g_mock.atspi_last_do_action_idx = msg->iarg0;
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_BOOLEAN, NULL, 0u, 0, 1u);
+            return r;
+        }
+    }
+    if (strcmp(msg->iface, "org.a11y.atspi.Text") == 0 && strcmp(msg->method, "GetText") == 0) {
+        if (strcmp(msg->path, p_pw) == 0 || strcmp(msg->path, p_pw_child) == 0) {
+            g_mock.atspi_text_calls_on_secret++;
+            DBusMessage *r = mock_new_tree_reply();
+            mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRING, "TOP-SECRET-SENTINEL", 0u, 0, 0u);
+            return r;
+        }
+        g_mock.atspi_text_calls_on_normal++;
+        DBusMessage *r = mock_new_tree_reply();
+        mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRING, "hello-notes", 0u, 0, 0u);
+        return r;
+    }
+    if (strcmp(msg->iface, "org.a11y.atspi.EditableText") == 0 &&
+        strcmp(msg->method, "SetTextContents") == 0) {
+        g_mock.atspi_set_text_calls++;
+        mock_copy_str(g_mock.atspi_last_text_value, sizeof(g_mock.atspi_last_text_value),
+                      msg->arg0);
+        DBusMessage *r = mock_new_tree_reply();
+        mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_BOOLEAN, NULL, 0u, 0, 1u);
+        return r;
+    }
+    return NULL;
 }
 
 static DBusMessage *mock_dbus_connection_send_with_reply_and_block(DBusConnection *conn,
@@ -487,6 +1658,7 @@ static DBusMessage *mock_dbus_connection_send_with_reply_and_block(DBusConnectio
             return NULL;
         }
         reply->reply_kind = MOCK_DBUS_REPLY_BOOL;
+        reply->msg_type = DRACUA_DBUS_MESSAGE_TYPE_METHOD_RETURN;
         reply->bool_val = owned;
         g_mock.dbus_live_messages++;
         return reply;
@@ -524,9 +1696,17 @@ static DBusMessage *mock_dbus_connection_send_with_reply_and_block(DBusConnectio
             return NULL;
         }
         reply->reply_kind = MOCK_DBUS_REPLY_VARIANT_U32;
+        reply->msg_type = DRACUA_DBUS_MESSAGE_TYPE_METHOD_RETURN;
         reply->u32_val = ver;
         g_mock.dbus_live_messages++;
         return reply;
+    }
+
+    if (g_mock.atspi_mode > 0) {
+        DBusMessage *ar = mock_handle_atspi_call(msg, err);
+        if (ar != NULL) {
+            return ar;
+        }
     }
 
     if (err != NULL) {
@@ -538,6 +1718,7 @@ static DBusMessage *mock_dbus_connection_send_with_reply_and_block(DBusConnectio
 
 static void mock_dbus_message_unref(DBusMessage *msg) {
     if (msg != NULL) {
+        free(msg->nodes);
         g_mock.dbus_live_messages--;
         free(msg);
     }
@@ -549,7 +1730,10 @@ static int mock_dbus_message_iter_init(DBusMessage *msg, DBusMessageIter *iter) 
     }
     memset(iter, 0, sizeof(*iter));
     iter->dummy1 = msg;
-    iter->dummy4 = 0; /* top-level argument */
+    iter->dummy4 = 0; /* top-level argument / node index */
+    if (msg->reply_kind == MOCK_DBUS_REPLY_TREE) {
+        return (msg->node_count > 0) ? 1 : 0;
+    }
     return (msg->reply_kind != MOCK_DBUS_REPLY_NONE) ? 1 : 0;
 }
 
@@ -558,6 +1742,12 @@ static int mock_dbus_message_iter_get_arg_type(DBusMessageIter *iter) {
         return DRACUA_DBUS_TYPE_INVALID;
     }
     const DBusMessage *msg = (const DBusMessage *)iter->dummy1;
+    if (msg->reply_kind == MOCK_DBUS_REPLY_TREE) {
+        if (iter->dummy4 < 0 || iter->dummy4 >= msg->node_count) {
+            return DRACUA_DBUS_TYPE_INVALID;
+        }
+        return msg->nodes[iter->dummy4].type;
+    }
     if (msg->reply_kind == MOCK_DBUS_REPLY_BOOL && iter->dummy4 == 0) {
         return DRACUA_DBUS_TYPE_BOOLEAN;
     }
@@ -577,6 +1767,22 @@ static void mock_dbus_message_iter_get_basic(DBusMessageIter *iter, void *value)
         return;
     }
     const DBusMessage *msg = (const DBusMessage *)iter->dummy1;
+    if (msg->reply_kind == MOCK_DBUS_REPLY_TREE) {
+        if (iter->dummy4 < 0 || iter->dummy4 >= msg->node_count) {
+            return;
+        }
+        const mock_dbus_node_t *n = &msg->nodes[iter->dummy4];
+        if (n->type == DRACUA_DBUS_TYPE_STRING || n->type == DRACUA_DBUS_TYPE_OBJECT_PATH) {
+            *(const char **)value = n->sval;
+        } else if (n->type == DRACUA_DBUS_TYPE_UINT32) {
+            *(uint32_t *)value = n->uval;
+        } else if (n->type == DRACUA_DBUS_TYPE_INT32) {
+            *(int32_t *)value = n->ival;
+        } else if (n->type == DRACUA_DBUS_TYPE_BOOLEAN) {
+            *(uint32_t *)value = n->bval;
+        }
+        return;
+    }
     if (msg->reply_kind == MOCK_DBUS_REPLY_BOOL && iter->dummy4 == 0) {
         *(uint32_t *)value = msg->bool_val;
     } else if (msg->reply_kind == MOCK_DBUS_REPLY_VARIANT_U32 && iter->dummy4 == 1) {
@@ -590,11 +1796,29 @@ static void mock_dbus_message_iter_recurse(DBusMessageIter *iter, DBusMessageIte
     }
     memset(sub, 0, sizeof(*sub));
     sub->dummy1 = iter->dummy1;
+    const DBusMessage *msg = (const DBusMessage *)iter->dummy1;
+    if (msg->reply_kind == MOCK_DBUS_REPLY_TREE) {
+        if (iter->dummy4 >= 0 && iter->dummy4 < msg->node_count) {
+            sub->dummy4 = msg->nodes[iter->dummy4].first_child;
+        } else {
+            sub->dummy4 = -1;
+        }
+        return;
+    }
     sub->dummy4 = iter->dummy4 + 1;
 }
 
 static int mock_dbus_message_iter_next(DBusMessageIter *iter) {
-    (void)iter;
+    if (iter == NULL || iter->dummy1 == NULL) {
+        return 0;
+    }
+    const DBusMessage *msg = (const DBusMessage *)iter->dummy1;
+    if (msg->reply_kind == MOCK_DBUS_REPLY_TREE) {
+        if (iter->dummy4 >= 0 && iter->dummy4 < msg->node_count) {
+            iter->dummy4 = msg->nodes[iter->dummy4].next_sibling;
+            return (iter->dummy4 >= 0) ? 1 : 0;
+        }
+    }
     return 0;
 }
 
@@ -674,6 +1898,15 @@ static X11Atom mock_XInternAtom(X11Display *dpy, const char *name, int only_if_e
     return 0ul;
 }
 
+static int mock_find_x11_win(X11Window w) {
+    for (int i = 0; i < g_mock.x11_win_count; i++) {
+        if (g_mock.x11_wins[i].win == w) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static int mock_XGetWindowProperty(X11Display *dpy, X11Window w, X11Atom prop, long offset,
                                    long length, int del, X11Atom req_type, X11Atom *actual_type,
                                    int *actual_fmt, unsigned long *nitems,
@@ -688,6 +1921,34 @@ static int mock_XGetWindowProperty(X11Display *dpy, X11Window w, X11Atom prop, l
     *nitems = 0ul;
     *bytes_after = 0ul;
     *data = NULL;
+
+    if (g_mock.x11_win_count > 0) {
+        int idx = mock_find_x11_win(w);
+        if (idx >= 0) {
+            if (prop == ATOM_WM_PID) {
+                long *buf = (long *)malloc(sizeof(long));
+                if (buf == NULL) return 1;
+                buf[0] = g_mock.x11_wins[idx].pid;
+                *actual_type = 6ul;
+                *actual_fmt = 32;
+                *nitems = 1ul;
+                *data = (unsigned char *)buf;
+                return 0;
+            }
+            if (prop == ATOM_NET_WM_NAME && g_mock.x11_wins[idx].title != NULL) {
+                size_t len = strlen(g_mock.x11_wins[idx].title);
+                unsigned char *buf = (unsigned char *)malloc(len + 1u);
+                if (buf == NULL) return 1;
+                memcpy(buf, g_mock.x11_wins[idx].title, len + 1u);
+                *actual_type = 100ul;
+                *actual_fmt = 8;
+                *nitems = len;
+                *data = buf;
+                return 0;
+            }
+            return 1;
+        }
+    }
 
     if (w == g_mock.root_win && prop == ATOM_CLIENT_LIST) {
         unsigned long *buf = (unsigned long *)malloc(sizeof(unsigned long));
@@ -861,6 +2122,20 @@ static void mock_apply_pending_move(void) {
 
 static int mock_XGetWindowAttributes(X11Display *dpy, X11Window w, X11WindowAttributes *attrs) {
     (void)dpy;
+    if (g_mock.x11_win_count > 0) {
+        int idx = mock_find_x11_win(w);
+        if (idx < 0) {
+            return 0;
+        }
+        memset(attrs, 0, sizeof(*attrs));
+        attrs->x = g_mock.x11_wins[idx].x;
+        attrs->y = g_mock.x11_wins[idx].y;
+        attrs->width = g_mock.x11_wins[idx].w;
+        attrs->height = g_mock.x11_wins[idx].h;
+        attrs->root = g_mock.root_win;
+        attrs->map_state = 2;
+        return 1;
+    }
     if (w != g_mock.target_win ||
         (g_mock.fail_attrs_after_move != 0 && g_mock.move_resize_calls > 0)) {
         return 0;
@@ -881,6 +2156,18 @@ static int mock_XTranslateCoordinates(X11Display *dpy, X11Window src_w, X11Windo
                                       X11Window *child) {
     (void)dpy;
     (void)dest_w;
+    if (g_mock.x11_win_count > 0) {
+        int idx = mock_find_x11_win(src_w);
+        if (idx < 0 || g_mock.translate_fail != 0) {
+            return 0;
+        }
+        *dest_x = g_mock.x11_wins[idx].x + src_x;
+        *dest_y = g_mock.x11_wins[idx].y + src_y;
+        if (child != NULL) {
+            *child = 0ul;
+        }
+        return 1;
+    }
     if (src_w != g_mock.target_win || g_mock.translate_fail != 0) {
         return 0;
     }
@@ -1227,6 +2514,166 @@ static void mock_wait_xi_drained(void) {
     }
 }
 
+/* ---------------------------------------------------------------- mock capture / XShm / XComp / PW */
+
+static int mock_destroy_ximage(X11Image *img) {
+    g_mock.x11_destroy_image_calls++;
+    if (img != NULL) {
+        if (img->obdata != NULL) {
+            free(img->data);
+        }
+        free(img);
+    }
+    return 1;
+}
+
+static void mock_fill_bgra(uint8_t *buf, int w, int h, int bpl) {
+    for (int y = 0; y < h; y++) {
+        uint8_t *row = buf + (size_t)y * (size_t)bpl;
+        for (int x = 0; x < w; x++) {
+            row[x * 4 + 0] = (uint8_t)(x * 16);
+            row[x * 4 + 1] = (uint8_t)(y * 16);
+            row[x * 4 + 2] = 180u;
+            row[x * 4 + 3] = 255u;
+        }
+    }
+}
+
+static X11Image *mock_XGetImage(X11Display *dpy, unsigned long d, int x, int y, unsigned int w,
+                                unsigned int h, unsigned long mask, int fmt) {
+    (void)dpy; (void)d; (void)x; (void)y; (void)mask; (void)fmt;
+    g_mock.x11_xgetimage_calls++;
+    X11Image *img = (X11Image *)calloc(1u, sizeof(X11Image));
+    if (img == NULL) return NULL;
+    img->width = (int)w;
+    img->height = (int)h;
+    img->depth = 24;
+    img->bits_per_pixel = 32;
+    img->bytes_per_line = (int)w * 4;
+    img->red_mask = 0x00FF0000ul;
+    img->green_mask = 0x0000FF00ul;
+    img->blue_mask = 0x000000FFul;
+    img->data = (char *)malloc((size_t)img->bytes_per_line * (size_t)img->height);
+    img->obdata = (char *)1; /* indicates heap-owned data */
+    mock_fill_bgra((uint8_t *)img->data, img->width, img->height, img->bytes_per_line);
+    img->f.destroy_image = mock_destroy_ximage;
+    return img;
+}
+
+static int mock_XFreePixmap(X11Display *dpy, X11Pixmap p) {
+    (void)dpy; (void)p;
+    return 1;
+}
+
+static int mock_XShmQueryExtension(X11Display *dpy) {
+    (void)dpy;
+    return g_mock.x11_fail_xshm ? 0 : 1;
+}
+
+static X11Image *mock_XShmCreateImage(X11Display *dpy, void *vis, unsigned int depth, int fmt,
+                                      char *data, X11ShmSegmentInfo *info, unsigned int w,
+                                      unsigned int h) {
+    (void)dpy; (void)vis; (void)depth; (void)fmt; (void)data; (void)info;
+    X11Image *img = (X11Image *)calloc(1u, sizeof(X11Image));
+    if (img == NULL) return NULL;
+    img->width = (int)w;
+    img->height = (int)h;
+    img->depth = 24;
+    img->bits_per_pixel = 32;
+    img->bytes_per_line = (int)w * 4;
+    img->red_mask = 0x00FF0000ul;
+    img->green_mask = 0x0000FF00ul;
+    img->blue_mask = 0x000000FFul;
+    img->f.destroy_image = mock_destroy_ximage;
+    return img;
+}
+
+static int mock_XShmAttach(X11Display *dpy, X11ShmSegmentInfo *info) {
+    (void)dpy; (void)info;
+    return g_mock.x11_fail_xshm ? 0 : 1;
+}
+
+static int mock_XShmDetach(X11Display *dpy, X11ShmSegmentInfo *info) {
+    (void)dpy; (void)info;
+    return 1;
+}
+
+static int mock_XShmGetImage(X11Display *dpy, unsigned long d, X11Image *img, int x, int y,
+                             unsigned long mask) {
+    (void)dpy; (void)d; (void)x; (void)y; (void)mask;
+    g_mock.x11_xshm_calls++;
+    if (g_mock.x11_fail_xshm) {
+        return 0;
+    }
+    mock_fill_bgra((uint8_t *)img->data, img->width, img->height, img->bytes_per_line);
+    return 1;
+}
+
+static int mock_XCompositeQueryExtension(X11Display *dpy, int *ev, int *er) {
+    (void)dpy;
+    if (ev) *ev = 0;
+    if (er) *er = 0;
+    return g_mock.x11_fail_xcomp ? 0 : 1;
+}
+
+static void mock_XCompositeRedirectWindow(X11Display *dpy, X11Window w, int update) {
+    (void)dpy; (void)w; (void)update;
+    g_mock.x11_xcomp_redirect_calls++;
+}
+
+static void mock_XCompositeUnredirectWindow(X11Display *dpy, X11Window w, int update) {
+    (void)dpy; (void)w; (void)update;
+    g_mock.x11_xcomp_unredirect_calls++;
+}
+
+static X11Pixmap mock_XCompositeNameWindowPixmap(X11Display *dpy, X11Window w) {
+    (void)dpy; (void)w;
+    return (X11Pixmap)0x777ul;
+}
+
+static void mock_pw_init(int *argc, char ***argv) { (void)argc; (void)argv; }
+static const char *mock_pw_version(void) { return "1.0.5"; }
+
+static int32_t mock_pw_grab_frame(uint32_t timeout_ms, dracua_pw_frame_info_t *out) {
+    (void)timeout_ms;
+    if (g_mock.pw_grab_mode == 3) {
+        return DRACUA_LINUX_ERR_CAPTURE_TIMEOUT;
+    }
+    if (g_mock.pw_grab_mode == 2) {
+        out->data_type = DRACUA_PW_DATA_DMABUF;
+        out->pixel_fmt = DRACUA_PW_FMT_BGRX;
+        out->width = 16u;
+        out->height = 16u;
+        out->fd = -1;
+        return DRACUA_LINUX_OK;
+    }
+    if (g_mock.pw_grab_mode == 1) {
+        char tmpl[] = "/tmp/dracua-pw-mock-XXXXXX";
+        int fd = mkstemp(tmpl);
+        if (fd < 0) return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
+        unlink(tmpl);
+        uint32_t w = 16u, h = 16u;
+        size_t stride = (size_t)w * 4u;
+        size_t sz = stride * (size_t)h;
+        uint8_t *buf = (uint8_t *)malloc(sz);
+        if (buf == NULL) { close(fd); return DRACUA_LINUX_ERR_INTERNAL; }
+        mock_fill_bgra(buf, (int)w, (int)h, (int)stride);
+        ssize_t wr = write(fd, buf, sz);
+        free(buf);
+        if (wr != (ssize_t)sz) { close(fd); return DRACUA_LINUX_ERR_INTERNAL; }
+        out->data_type = DRACUA_PW_DATA_MEMFD;
+        out->pixel_fmt = DRACUA_PW_FMT_BGRX;
+        out->fd = fd;
+        out->offset = 0u;
+        out->stride = (uint32_t)stride;
+        out->width = w;
+        out->height = h;
+        out->map_size = sz;
+        return DRACUA_LINUX_OK;
+    }
+    return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
+}
+
 /* ---------------------------------------------------------------- mock dlopen / dlsym / getenv */
 
 static void *dracua_mock_dlopen(const char *filename, int flag) {
@@ -1248,6 +2695,15 @@ static void *dracua_mock_dlopen(const char *filename, int flag) {
     }
     if (strcmp(filename, "libXrandr.so.2") == 0) {
         return g_mock.have_xrandr ? &g_handle_xrandr_tag : NULL;
+    }
+    if (strcmp(filename, "libXext.so.6") == 0) {
+        return g_mock.have_xext ? &g_handle_xext_tag : NULL;
+    }
+    if (strcmp(filename, "libXcomposite.so.1") == 0) {
+        return g_mock.have_xcomp ? &g_handle_xcomp_tag : NULL;
+    }
+    if (strcmp(filename, "libpipewire-0.3.so.0") == 0) {
+        return g_mock.have_pw ? &g_handle_pw_tag : NULL;
     }
     return NULL;
 }
@@ -1276,6 +2732,7 @@ static void *dracua_mock_dlsym(void *handle, const char *symbol) {
             return (void *)mock_dbus_message_append_args;
         if (strcmp(symbol, "dbus_connection_send_with_reply_and_block") == 0)
             return (void *)mock_dbus_connection_send_with_reply_and_block;
+        if (strcmp(symbol, "dbus_message_get_type") == 0) return (void *)mock_dbus_message_get_type;
         if (strcmp(symbol, "dbus_message_unref") == 0) return (void *)mock_dbus_message_unref;
         if (strcmp(symbol, "dbus_message_iter_init") == 0)
             return (void *)mock_dbus_message_iter_init;
@@ -1309,6 +2766,8 @@ static void *dracua_mock_dlsym(void *handle, const char *symbol) {
         if (strcmp(symbol, "XFreeEventData") == 0) return (void *)mock_XFreeEventData;
         if (strcmp(symbol, "XDisplayKeycodes") == 0) return (void *)mock_XDisplayKeycodes;
         if (strcmp(symbol, "XGetKeyboardMapping") == 0) return (void *)mock_XGetKeyboardMapping;
+        if (strcmp(symbol, "XGetImage") == 0) return (void *)mock_XGetImage;
+        if (strcmp(symbol, "XFreePixmap") == 0) return (void *)mock_XFreePixmap;
         if (strcmp(symbol, "XFlush") == 0) return (void *)mock_XFlush;
         if (strcmp(symbol, "XSync") == 0) return (void *)mock_XSync;
         if (strcmp(symbol, "XFree") == 0) return (void *)mock_XFree;
@@ -1327,6 +2786,24 @@ static void *dracua_mock_dlsym(void *handle, const char *symbol) {
     } else if (handle == &g_handle_xrandr_tag) {
         if (strcmp(symbol, "XRRGetMonitors") == 0) return (void *)mock_XRRGetMonitors;
         if (strcmp(symbol, "XRRFreeMonitors") == 0) return (void *)mock_XRRFreeMonitors;
+    } else if (handle == &g_handle_xext_tag) {
+        if (strcmp(symbol, "XShmQueryExtension") == 0) return (void *)mock_XShmQueryExtension;
+        if (strcmp(symbol, "XShmCreateImage") == 0) return (void *)mock_XShmCreateImage;
+        if (strcmp(symbol, "XShmAttach") == 0) return (void *)mock_XShmAttach;
+        if (strcmp(symbol, "XShmDetach") == 0) return (void *)mock_XShmDetach;
+        if (strcmp(symbol, "XShmGetImage") == 0) return (void *)mock_XShmGetImage;
+    } else if (handle == &g_handle_xcomp_tag) {
+        if (strcmp(symbol, "XCompositeQueryExtension") == 0)
+            return (void *)mock_XCompositeQueryExtension;
+        if (strcmp(symbol, "XCompositeRedirectWindow") == 0)
+            return (void *)mock_XCompositeRedirectWindow;
+        if (strcmp(symbol, "XCompositeUnredirectWindow") == 0)
+            return (void *)mock_XCompositeUnredirectWindow;
+        if (strcmp(symbol, "XCompositeNameWindowPixmap") == 0)
+            return (void *)mock_XCompositeNameWindowPixmap;
+    } else if (handle == &g_handle_pw_tag) {
+        if (strcmp(symbol, "pw_init") == 0) return (void *)mock_pw_init;
+        if (strcmp(symbol, "pw_get_library_version") == 0) return (void *)mock_pw_version;
     }
     return NULL;
 }
@@ -1469,19 +2946,18 @@ static void test_dbus_non_activating_probes_and_doctor(void) {
     CHECK(dracua_linux_ax_snapshot_json(&ax_req, &ax_stats, ax_buf, sizeof(ax_buf)) ==
           DRACUA_LINUX_ERR_DLOPEN_MISSING);
 
-    /* With libdbus-1.so.3 loaded, ax_snapshot_json probes org.a11y.Bus and fails closed honestly. */
+    /* With AT_SPI_BUS_ADDRESS set directly, ax_snapshot_json opens the a11y bus without session probing. */
     mock_reset();
     g_mock.env_atspi = "unix:path=/tmp/mock-atspi-bus";
     CHECK(dracua_linux_ax_snapshot_json(&ax_req, &ax_stats, ax_buf, sizeof(ax_buf)) ==
           DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE);
-    CHECK(g_mock.dbus_name_has_owner_a11y_calls == 1);
+    CHECK(g_mock.dbus_name_has_owner_a11y_calls == 0);
     CHECK(g_mock.dbus_open_private_calls == 1);
     CHECK(g_mock.dbus_activating_method_calls == 0);
     CHECK(g_mock.dbus_live_messages == 0);
     CHECK(g_mock.dbus_live_connections == 0);
-    /* Both private connections are closed before they are released, never only unreferenced. */
-    CHECK(g_mock.dbus_conn_close_calls == 2);
-    CHECK(g_mock.dbus_conn_unref_calls == 2);
+    CHECK(g_mock.dbus_conn_close_calls == 1);
+    CHECK(g_mock.dbus_conn_unref_calls == 1);
 
     /* With no accessibility bus, the session bus is the only connection, and it is still closed. */
     mock_reset();
@@ -2381,6 +3857,684 @@ static void test_193_r1_monitor_lifecycle_hardening(void) {
     pthread_mutex_unlock(&g_mon.mu);
 }
 
+static uint64_t mock_find_element_id_by_role(const char *json, const char *role_str) {
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"role\":\"%s\"", role_str);
+    const char *hit = strstr(json, needle);
+    if (hit == NULL) {
+        return 0u;
+    }
+    const char *eid = hit;
+    while (eid > json && strncmp(eid, "\"element_id\":", 13u) != 0) {
+        eid--;
+    }
+    if (strncmp(eid, "\"element_id\":", 13u) != 0) {
+        return 0u;
+    }
+    return (uint64_t)strtoull(eid + 13u, NULL, 10);
+}
+
+static void test_194_atspi_cache_bfs_redaction_and_perform(void) {
+    /* 1. Cache.GetItems a(so) path + Wayland frame listing + password/descendant redaction. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.atspi_mode = 1;
+    g_mock.atspi_toolkit = "gtk4";
+
+    uint8_t wbuf[2048];
+    uint64_t wlen = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, wbuf, sizeof(wbuf), &wlen) == DRACUA_LINUX_OK);
+    wbuf[wlen] = '\0';
+    CHECK(mock_is_valid_utf8(wbuf, (size_t)wlen) == 1);
+    CHECK(strstr((const char *)wbuf, "\"bundle_id\":\"org.example.App\"") != NULL);
+    CHECK(strstr((const char *)wbuf, "\"title\":\"Demo Window\"") != NULL);
+    CHECK(strstr((const char *)wbuf, "\"toolkit\":\"gtk4\"") != NULL);
+    const char *wid_p = strstr((const char *)wbuf, "\"window_id\":");
+    CHECK(wid_p != NULL);
+    uint64_t wid = wid_p ? (uint64_t)strtoull(wid_p + 12u, NULL, 10) : 0u;
+    CHECK(wid != 0u);
+
+    dracua_linux_ax_req_t req = {
+        .pid = 4242, .node_budget = 400u, .depth_budget = 32u, .time_budget_ms = 500u,
+        .window_id = wid
+    };
+    dracua_linux_ax_stats_t stats;
+    uint8_t jbuf[8192];
+    CHECK(dracua_linux_ax_snapshot_json(&req, &stats, jbuf, sizeof(jbuf)) == DRACUA_LINUX_OK);
+    jbuf[stats.bytes_written] = '\0';
+    CHECK(mock_is_valid_utf8(jbuf, (size_t)stats.bytes_written) == 1);
+    CHECK(stats.nodes_visited == 5u);
+    CHECK(g_mock.atspi_cache_calls == 1);
+    /* Zero GetText calls on password or descendant; normal entry text IS read (STATE_SENSITIVE != secret). */
+    CHECK(g_mock.atspi_text_calls_on_secret == 0);
+    CHECK(g_mock.atspi_text_calls_on_normal == 1);
+    CHECK(strstr((const char *)jbuf, "TOP-SECRET-SENTINEL") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"value\":\"[redacted]\",\"value_redacted\":true") != NULL);
+    CHECK(strstr((const char *)jbuf, "\"value\":\"hello-notes\"") != NULL);
+    CHECK(strstr((const char *)jbuf, "secret-desc") == NULL);
+    CHECK(strstr((const char *)jbuf, "child-desc") == NULL);
+
+    /* Action.DoAction & EditableText.SetTextContents succeed with live revalidation. */
+    uint64_t btn_id = mock_find_element_id_by_role((const char *)jbuf, "push_button");
+    uint64_t entry_id = mock_find_element_id_by_role((const char *)jbuf, "entry");
+    CHECK(btn_id != 0u && entry_id != 0u);
+    int32_t ax_err = 0;
+    CHECK(dracua_linux_ax_perform(4242, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn_id,
+                                  &ax_err) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_do_action_calls == 1 && g_mock.atspi_last_do_action_idx == 0);
+    CHECK(dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u,
+                                  (const uint8_t *)"updated", 7u, entry_id,
+                                  &ax_err) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_set_text_calls == 1 &&
+          strcmp(g_mock.atspi_last_text_value, "updated") == 0);
+
+    /* Live role drift retires the element and returns DRACUA_LINUX_ERR_ELEMENT_STALE (-13). */
+    g_mock.atspi_live_role_override = 29u; /* drifted to label */
+    CHECK(dracua_linux_ax_perform(4242, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn_id,
+                                  &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    g_mock.atspi_live_role_override = 0u;
+    CHECK(dracua_linux_ax_perform(4242, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn_id,
+                                  &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+
+    /* Live parent drift also retires and returns -13. */
+    g_mock.atspi_live_parent_override = "/org/a11y/atspi/accessible/other";
+    CHECK(dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u,
+                                  (const uint8_t *)"nope", 4u, entry_id,
+                                  &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    CHECK(g_mock.dbus_live_messages == 0);
+
+    /* 2. Older ii-layout Cache.GetItems works identically. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 3;
+    g_mock.atspi_toolkit = "gtk3";
+    g_mock.root_x = 10;
+    g_mock.root_y = 20;
+    g_mock.attr_w = 320;
+    g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    req.window_id = g_mock.target_win;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &stats, jbuf, sizeof(jbuf)) == DRACUA_LINUX_OK);
+    jbuf[stats.bytes_written] = '\0';
+    CHECK(mock_is_valid_utf8(jbuf, (size_t)stats.bytes_written) == 1);
+    CHECK(stats.nodes_visited == 5u);
+    CHECK(g_mock.atspi_text_calls_on_secret == 0);
+    CHECK(strstr((const char *)jbuf, "TOP-SECRET-SENTINEL") == NULL);
+    CHECK(g_mock.dbus_live_messages == 0);
+
+    /* 3. Chunked BFS fallback when Cache.GetItems fails. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 2;
+    g_mock.atspi_toolkit = "gtk3";
+    g_mock.root_x = 10;
+    g_mock.root_y = 20;
+    g_mock.attr_w = 320;
+    g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    req.window_id = g_mock.target_win;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &stats, jbuf, sizeof(jbuf)) == DRACUA_LINUX_OK);
+    jbuf[stats.bytes_written] = '\0';
+    CHECK(mock_is_valid_utf8(jbuf, (size_t)stats.bytes_written) == 1);
+    CHECK(stats.nodes_visited == 5u);
+    CHECK(g_mock.atspi_text_calls_on_secret == 0);
+    CHECK(strstr((const char *)jbuf, "TOP-SECRET-SENTINEL") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"value\":\"hello-notes\"") != NULL);
+    CHECK(g_mock.dbus_live_messages == 0);
+
+    /* 4. Chromium/Electron skips Cache.GetItems entirely. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 1;
+    g_mock.atspi_toolkit = "chromium";
+    g_mock.root_x = 10;
+    g_mock.root_y = 20;
+    g_mock.attr_w = 320;
+    g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    req.window_id = g_mock.target_win;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &stats, jbuf, sizeof(jbuf)) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_cache_calls == 0);
+    CHECK(stats.nodes_visited == 5u);
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_194_r1_b1_gnome_atspi_constants(void) {
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.atspi_mode = 1;
+    g_mock.atspi_scenario = 1;
+
+    /* Wayland listing recognizes both ATSPI_ROLE_FRAME (23) and ATSPI_ROLE_WINDOW (69). */
+    uint8_t wbuf[4096];
+    uint64_t wlen = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, wbuf, sizeof(wbuf) - 1u, &wlen) == DRACUA_LINUX_OK);
+    wbuf[wlen] = '\0';
+    CHECK(strstr((const char *)wbuf, "\"title\":\"Main Frame\"") != NULL);
+    CHECK(strstr((const char *)wbuf, "\"title\":\"Aux Window\"") != NULL);
+
+    const char *wid_p = strstr((const char *)wbuf, "\"window_id\":");
+    CHECK(wid_p != NULL);
+    uint64_t wid = wid_p ? (uint64_t)strtoull(wid_p + 12u, NULL, 10) : 0u;
+    CHECK(wid != 0u);
+
+    dracua_linux_ax_req_t req = {
+        .pid = 4242, .node_budget = 64u, .depth_budget = 8u, .time_budget_ms = 500u,
+        .window_id = wid
+    };
+    dracua_linux_ax_stats_t st;
+    uint8_t jbuf[8192];
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+    const char *json = (const char *)jbuf;
+
+    /* Verify exact GNOME roles & states. */
+    CHECK(strstr(json, "\"role\":\"frame\",\"title\":\"Main Frame\",\"enabled\":true") != NULL);
+    CHECK(strstr(json, "\"role\":\"entry\",\"title\":\"B1Entry\",\"enabled\":true,\"focused\":true") != NULL);
+    CHECK(strstr(json, "\"role\":\"text\",\"title\":\"B1Text\",\"enabled\":true,\"selected\":true") != NULL);
+    CHECK(strstr(json, "\"role\":\"link\",\"title\":\"B1Link\",\"enabled\":true,\"expanded\":true") != NULL);
+    CHECK(strstr(json, "\"role\":\"check_box\",\"title\":\"B1Indet\",\"enabled\":true,\"checked\":\"mixed\"") != NULL);
+    CHECK(strstr(json, "\"role\":\"toggle_button\",\"title\":\"B1Toggle\",\"enabled\":true,\"checked\":\"unchecked\"") != NULL);
+    /* TOOL_BAR (63) with EDITABLE (1<<7) and SELECTABLE (1<<22):
+       must NOT emit enabled:true, selected:true, or checked:unchecked. */
+    const char *tb = strstr(json, "\"title\":\"B1ToolBar\"");
+    CHECK(tb != NULL);
+    CHECK(strstr(json, "\"role\":\"tool_bar\",\"title\":\"B1ToolBar\",\"enabled\":false") != NULL);
+    if (tb != NULL) {
+        const char *tb_end = strchr(tb, '}');
+        CHECK(tb_end != NULL);
+        if (tb_end != NULL) {
+            size_t tblen = (size_t)(tb_end - tb);
+            char slice[512];
+            if (tblen >= sizeof(slice)) tblen = sizeof(slice) - 1u;
+            memcpy(slice, tb, tblen);
+            slice[tblen] = '\0';
+            CHECK(strstr(slice, "\"enabled\":true") == NULL);
+            CHECK(strstr(slice, "\"selected\":true") == NULL);
+            CHECK(strstr(slice, "\"checked\":") == NULL);
+        }
+    }
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_194_r1_b2_multi_window_matching(void) {
+    /* 1. Two-window X11 app: Window B ("Compose") returns Window B, never Window A ("Inbox"). */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 2;
+    g_mock.atspi_scenario = 2;
+    g_mock.atspi_b2_subcase = 0;
+    g_mock.x11_win_count = 3;
+    g_mock.x11_wins[0].win = 0x3001ul; g_mock.x11_wins[0].pid = 4242;
+    g_mock.x11_wins[0].x = 10; g_mock.x11_wins[0].y = 20; g_mock.x11_wins[0].w = 400; g_mock.x11_wins[0].h = 300;
+    g_mock.x11_wins[0].title = "Inbox";
+    g_mock.x11_wins[1].win = 0x3002ul; g_mock.x11_wins[1].pid = 4242;
+    g_mock.x11_wins[1].x = 500; g_mock.x11_wins[1].y = 40; g_mock.x11_wins[1].w = 350; g_mock.x11_wins[1].h = 250;
+    g_mock.x11_wins[1].title = "Compose";
+    g_mock.x11_wins[2].win = 0x3003ul; g_mock.x11_wins[2].pid = 4242;
+    g_mock.x11_wins[2].x = 900; g_mock.x11_wins[2].y = 900; g_mock.x11_wins[2].w = 200; g_mock.x11_wins[2].h = 200;
+    g_mock.x11_wins[2].title = "Settings";
+
+    dracua_linux_ax_req_t req = {
+        .pid = 4242, .node_budget = 64u, .depth_budget = 8u, .time_budget_ms = 500u,
+        .window_id = 0x3002ul
+    };
+    dracua_linux_ax_stats_t st;
+    uint8_t jbuf[4096];
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+    CHECK(strstr((const char *)jbuf, "\"title\":\"Compose\"") != NULL);
+    CHECK(strstr((const char *)jbuf, "\"title\":\"Send Draft\"") != NULL);
+    CHECK(strstr((const char *)jbuf, "\"title\":\"Inbox\"") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"title\":\"Inbox Item\"") == NULL);
+
+    /* 2. Unmatched Window C fails closed (never falls back to kids[0]). */
+    req.window_id = 0x3003ul;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) ==
+          DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+
+    /* 3. Ambiguous two-window app (both "Shared" at identical rect) fails closed. */
+    g_mock.atspi_b2_subcase = 1;
+    g_mock.x11_wins[0].title = "Shared";
+    req.window_id = 0x3001ul;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) ==
+          DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+
+    /* 4. Single-child contradiction (kc==1 "Inbox" vs X11 "Settings" at different rect) fails closed. */
+    g_mock.atspi_b2_subcase = 2;
+    req.window_id = 0x3003ul;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) ==
+          DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+
+    /* 5. Unknown Wayland window_id fails closed (never falls back to kids[0]). */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.atspi_mode = 2;
+    g_mock.atspi_scenario = 2;
+    g_mock.atspi_b2_subcase = 0;
+    req.window_id = 0xDEADBEEFul;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) ==
+          DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_194_r1_b3_id_table_lru_eviction(void) {
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 1;
+    g_mock.atspi_scenario = 3;
+    g_mock.atspi_b3_count = 99; /* 1 frame + 99 buttons = 100 distinct nodes per snapshot */
+    g_mock.root_x = 10;
+    g_mock.root_y = 20;
+    g_mock.attr_w = 320;
+    g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "B3 Frame";
+
+    uint8_t *jbuf = (uint8_t *)malloc(65536u);
+    CHECK(jbuf != NULL);
+    uint64_t prev_max_eid = 0u;
+    uint64_t first_btn_eid = 0u;
+    uint64_t last_btn_eid = 0u;
+    uint64_t total_nodes = 0u;
+
+    /* 45 snapshots * 100 distinct elements = 4,500 > 4,096 capacity. */
+    for (int b = 0; b < 45; b++) {
+        g_mock.atspi_b3_batch = b;
+        dracua_linux_ax_req_t req = {
+            .pid = 4242, .node_budget = 200u, .depth_budget = 8u, .time_budget_ms = 2000u,
+            .window_id = g_mock.target_win
+        };
+        dracua_linux_ax_stats_t st;
+        int32_t rc = dracua_linux_ax_snapshot_json(&req, &st, jbuf, 65535u);
+        CHECK(rc == DRACUA_LINUX_OK);
+        CHECK(st.nodes_visited == 100u);
+        CHECK(st.truncated == 0u);
+        jbuf[st.bytes_written] = '\0';
+
+        const char *p = (const char *)jbuf;
+        int seen_in_batch = 0;
+        while ((p = strstr(p, "\"element_id\":")) != NULL) {
+            uint64_t eid = (uint64_t)strtoull(p + 13u, NULL, 10);
+            CHECK(eid > prev_max_eid && eid <= DRACUA_LINUX_JSON_SAFE_MASK);
+            if (b == 0 && seen_in_batch == 1) {
+                first_btn_eid = eid;
+            }
+            if (b == 44 && seen_in_batch == 99) {
+                last_btn_eid = eid;
+            }
+            prev_max_eid = eid;
+            seen_in_batch++;
+            total_nodes++;
+            p += 13;
+        }
+        CHECK(seen_in_batch == 100);
+    }
+    CHECK(total_nodes == 4500u);
+    CHECK(first_btn_eid != 0u && last_btn_eid > first_btn_eid);
+
+    /* Evicted oldest element MUST fail ax_perform with DRACUA_LINUX_ERR_ELEMENT_STALE (-13). */
+    int32_t ax_err = 0;
+    CHECK(dracua_linux_ax_perform(4242, g_mock.target_win, (const uint8_t *)"press", 5u, NULL, 0u,
+                                  first_btn_eid, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+
+    /* Most recent element MUST still succeed. */
+    CHECK(dracua_linux_ax_perform(4242, g_mock.target_win, (const uint8_t *)"press", 5u, NULL, 0u,
+                                  last_btn_eid, &ax_err) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_do_action_calls == 1);
+    free(jbuf);
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_194_r1_b4_fail_closed_redaction_on_dbus_error(void) {
+    /* (a) GetRole D-Bus failure on live-walk node -> skip GetText, emit redacted, never leak secret. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 2;
+    g_mock.atspi_scenario = 4;
+    g_mock.atspi_b4_fail_role = 1;
+    g_mock.root_x = 10;
+    g_mock.root_y = 20;
+    g_mock.attr_w = 320;
+    g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+
+    dracua_linux_ax_req_t req = {
+        .pid = 4242, .node_budget = 64u, .depth_budget = 8u, .time_budget_ms = 500u,
+        .window_id = g_mock.target_win
+    };
+    dracua_linux_ax_stats_t st;
+    uint8_t jbuf[4096];
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+    CHECK(g_mock.atspi_b4_text_calls == 0);
+    CHECK(strstr((const char *)jbuf, "secret-pw-123") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"value\":\"[redacted]\",\"value_redacted\":true") != NULL);
+
+    /* (b) GetAttributes D-Bus failure on live-walk node -> skip GetText, emit redacted, never leak secret. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 2;
+    g_mock.atspi_scenario = 4;
+    g_mock.atspi_b4_fail_attrs = 1;
+    g_mock.root_x = 10;
+    g_mock.root_y = 20;
+    g_mock.attr_w = 320;
+    g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+    CHECK(g_mock.atspi_b4_text_calls == 0);
+    CHECK(strstr((const char *)jbuf, "secret-pw-123") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"value\":\"[redacted]\",\"value_redacted\":true") != NULL);
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_194_r1_b5_honest_truncation_and_pending(void) {
+    dracua_linux_ax_stats_t st;
+    uint8_t *big = (uint8_t *)malloc(1024u * 1024u);
+    CHECK(big != NULL);
+
+    /* (a) Failed GetChildren D-Bus call marks truncated=1, nodes_pending>=1, reason!=0. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 2;
+    g_mock.atspi_scenario = 5;
+    g_mock.atspi_b5_subcase = 1;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    dracua_linux_ax_req_t req = {
+        .pid = 4242, .node_budget = 400u, .depth_budget = 8u, .time_budget_ms = 2000u,
+        .window_id = g_mock.target_win
+    };
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending >= 1u);
+    CHECK(st.truncation_reason != DRACUA_LINUX_TRUNCATED_NONE);
+
+    /* (b1) Live BFS > 256 children (270) marks truncated=1 and counts 14 omitted children. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 2;
+    g_mock.atspi_scenario = 5;
+    g_mock.atspi_b5_subcase = 2;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending >= 14u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES);
+
+    /* (b2) a(so) cache > 256 children (270) marks truncated=1 and counts 14 omitted children. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 1;
+    g_mock.atspi_scenario = 5;
+    g_mock.atspi_b5_subcase = 3;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending >= 14u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES);
+
+    /* (c) Old ii cache layout with expected_child_count=10 > present=3 marks truncated=1, pending>=7. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 3;
+    g_mock.atspi_scenario = 5;
+    g_mock.atspi_b5_subcase = 4;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending >= 7u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES);
+
+    /* (d1) > 4,096 cache items (4,105) marks truncated=1 and counts >= 9 omitted items. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 1;
+    g_mock.atspi_scenario = 5;
+    g_mock.atspi_b5_subcase = 5;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending >= 9u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES);
+
+    /* (d2) Queue overflow (qcap=4096, node_budget=5000, 4,339 live BFS nodes) marks truncated=1. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 2;
+    g_mock.atspi_scenario = 5;
+    g_mock.atspi_b5_subcase = 6;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    req.node_budget = 5000u;
+    req.time_budget_ms = 5000u;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending >= 243u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES);
+
+    free(big);
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_194_r2_ii_negative_child_count_live_fallback(void) {
+    dracua_linux_ax_stats_t st;
+    uint8_t *big = (uint8_t *)malloc(1024u * 1024u);
+    CHECK(big != NULL);
+
+    /* 1. Cached ii frame -> tree_table (role 66) with child_count = -1 and 5 live uncached
+       tree_item (role 91) rows -> calls live GetChildren, visits 7 nodes, truncated=0, pending=0. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 3;
+    g_mock.atspi_scenario = 6;
+    g_mock.atspi_r2_subcase = 1;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    dracua_linux_ax_req_t req = {
+        .pid = 4242, .node_budget = 400u, .depth_budget = 8u, .time_budget_ms = 2000u,
+        .window_id = g_mock.target_win
+    };
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    big[st.bytes_written] = '\0';
+    CHECK(mock_is_valid_utf8(big, (size_t)st.bytes_written) == 1);
+    CHECK(g_mock.atspi_r2_target_get_children_calls == 1);
+    CHECK(st.nodes_visited == 7u);
+    CHECK(st.truncated == 0u);
+    CHECK(st.nodes_pending == 0u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE);
+    CHECK(strstr((const char *)big, "\"role\":\"tree_table\"") != NULL);
+    CHECK(strstr((const char *)big, "\"role\":\"tree_item\"") != NULL);
+
+    /* 2. Cached ii node with child_count = -1 whose live GetChildren fails ->
+       truncated=1, nodes_pending>=1, reason=DRACUA_LINUX_TRUNCATED_UNRESPONSIVE. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 3;
+    g_mock.atspi_scenario = 6;
+    g_mock.atspi_r2_subcase = 2;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_r2_target_get_children_calls == 1);
+    CHECK(st.nodes_visited == 2u);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending >= 1u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_UNRESPONSIVE);
+
+    /* 3. Cached ii node with child_count = -1 whose live GetChildren returns 260 (> 256) ->
+       truncated=1, nodes_pending>=4, reason=DRACUA_LINUX_TRUNCATED_NODES. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 3;
+    g_mock.atspi_scenario = 6;
+    g_mock.atspi_r2_subcase = 3;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_r2_target_get_children_calls == 1);
+    CHECK(st.nodes_visited == 258u);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending >= 4u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES);
+
+    /* 4. Cached ii node with child_count = -1 whose live GetChildren returns 0 children ->
+       truncated=0, nodes_pending=0. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 3;
+    g_mock.atspi_scenario = 6;
+    g_mock.atspi_r2_subcase = 4;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_r2_target_get_children_calls == 1);
+    CHECK(st.nodes_visited == 2u);
+    CHECK(st.truncated == 0u);
+    CHECK(st.nodes_pending == 0u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE);
+
+    /* 5. Cached ii node with child_count = 0 -> must NOT invoke live GetChildren on that node,
+       truncated=0, nodes_pending=0. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 3;
+    g_mock.atspi_scenario = 6;
+    g_mock.atspi_r2_subcase = 5;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_r2_target_get_children_calls == 0);
+    CHECK(st.nodes_visited == 2u);
+    CHECK(st.truncated == 0u);
+    CHECK(st.nodes_pending == 0u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE);
+
+    /* 6. Control: cached ii node with child_count = 5 and 0 cached children ->
+       truncated=1, nodes_pending=5, reason=DRACUA_LINUX_TRUNCATED_NODES. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 3;
+    g_mock.atspi_scenario = 6;
+    g_mock.atspi_r2_subcase = 6;
+    g_mock.root_x = 10; g_mock.root_y = 20; g_mock.attr_w = 320; g_mock.attr_h = 240;
+    g_mock.win_net_wm_name = "Demo Window";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, big, 1024u * 1024u - 1u) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_r2_target_get_children_calls == 0);
+    CHECK(st.nodes_visited == 2u);
+    CHECK(st.truncated == 1u);
+    CHECK(st.nodes_pending == 5u);
+    CHECK(st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES);
+
+    free(big);
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_194_capture_x11_xshm_fallback_and_pipewire(void) {
+    /* 1. X11 XComposite + XShm path. */
+    mock_reset();
+    g_mock.have_x11 = 1;
+    g_mock.have_xext = 1;
+    g_mock.have_xcomp = 1;
+    g_mock.env_display = ":99";
+    g_mock.env_xvfb = "1";
+    g_mock.target_win = 0x101ul;
+    g_mock.attr_w = 32;
+    g_mock.attr_h = 24;
+
+    dracua_linux_capture_t meta;
+    uint8_t jbuf[65536];
+    CHECK(dracua_linux_capture_window_jpeg(0x101ul, 16u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) ==
+          DRACUA_LINUX_OK);
+    CHECK(g_mock.x11_xcomp_redirect_calls == 1 && g_mock.x11_xcomp_unredirect_calls == 1);
+    CHECK(g_mock.x11_xshm_calls == 1 && g_mock.x11_xgetimage_calls == 0);
+    CHECK(g_mock.x11_destroy_image_calls == 1);
+    CHECK(meta.original_width == 32u && meta.original_height == 24u);
+    CHECK(meta.width == 16u && meta.height == 12u);
+    CHECK(meta.pixel_to_logical_x == 2.0 && meta.pixel_to_logical_y == 2.0);
+    CHECK(jbuf[0] == 0xFFu && jbuf[1] == 0xD8u);
+    CHECK(jbuf[meta.bytes_written - 2u] == 0xFFu && jbuf[meta.bytes_written - 1u] == 0xD9u);
+
+    /* 2. Bare Xvfb fallback to XGetImage when XShm/XComposite fail. */
+    g_mock.x11_fail_xshm = 1;
+    g_mock.x11_fail_xcomp = 1;
+    g_mock.x11_xshm_calls = 0;
+    g_mock.x11_xgetimage_calls = 0;
+    g_mock.x11_destroy_image_calls = 0;
+    CHECK(dracua_linux_capture_window_jpeg(0x101ul, 1280u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) ==
+          DRACUA_LINUX_OK);
+    CHECK(g_mock.x11_xgetimage_calls == 1 && g_mock.x11_destroy_image_calls == 1);
+    CHECK(meta.width == 32u && meta.height == 24u);
+    CHECK(meta.pixel_to_logical_x == 1.0 && meta.pixel_to_logical_y == 1.0);
+
+    /* 3. Production Wayland capture (grab_memfd_frame == NULL) fails closed with -8. */
+    mock_reset();
+    g_mock.have_pw = 1;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    dracua_ensure_runtime_init();
+    uint64_t ph = 0u;
+    dracua_linux_restore_meta_t rm;
+    memset(&rm, 0, sizeof(rm));
+    CHECK(dracua_linux_portal_lifecycle_activate(&g_portal_lc, 0, 1, 0, &rm, &ph) ==
+          DRACUA_LINUX_OK);
+    CHECK(g_pw.grab_memfd_frame == NULL);
+    CHECK(dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) ==
+          DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE);
+
+    /* 3b. Mock PipeWire MemFd capture decoder/encoder path (with active portal grant). */
+    g_pw.grab_memfd_frame = mock_pw_grab_frame;
+    g_mock.pw_grab_mode = 1; /* MemFd BGRx */
+    CHECK(dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) ==
+          DRACUA_LINUX_OK);
+    CHECK(meta.width == 16u && meta.height == 16u);
+    CHECK(jbuf[0] == 0xFFu && jbuf[1] == 0xD8u);
+
+    /* 4. DMA-BUF-only stream refuses honestly with DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE (-8). */
+    g_mock.pw_grab_mode = 2;
+    CHECK(dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) ==
+          DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE);
+
+    /* 5. Timeout surfaces honestly as DRACUA_LINUX_ERR_CAPTURE_TIMEOUT (-9). */
+    g_mock.pw_grab_mode = 3;
+    CHECK(dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 100u, &meta, jbuf, sizeof(jbuf)) ==
+          DRACUA_LINUX_ERR_CAPTURE_TIMEOUT);
+}
+
 int main(void) {
     test_b1_password_role_constant();
     test_dbus_non_activating_probes_and_doctor();
@@ -2395,6 +4549,14 @@ int main(void) {
     test_193_unicode_hover_scroll_and_drag_xtest();
     test_193_r1_utf8_and_latin1_window_metadata();
     test_193_r1_monitor_lifecycle_hardening();
+    test_194_atspi_cache_bfs_redaction_and_perform();
+    test_194_r1_b1_gnome_atspi_constants();
+    test_194_r1_b2_multi_window_matching();
+    test_194_r1_b3_id_table_lru_eviction();
+    test_194_r1_b4_fail_closed_redaction_on_dbus_error();
+    test_194_r1_b5_honest_truncation_and_pending();
+    test_194_r2_ii_negative_child_count_live_fallback();
+    test_194_capture_x11_xshm_fallback_and_pipewire();
     mock_reset();
 
     printf("%d posix mock checks, %d failed\n", g_checks, g_failures);

@@ -6,10 +6,13 @@
  * fail-closed stubs; touches no desktop, D-Bus service, or display server.
  */
 #include "dracua_linux_core.c"
+#define DRACUA_LINUX_TEST_JPEG 1
+#include "dracua_linux_capture.c"
 
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_checks = 0;
@@ -138,21 +141,56 @@ static void test_atspi_redaction_and_gtk3_budgets(void) {
 }
 
 static void test_monotonic_element_ids(void) {
-    dracua_linux_id_table_t tbl;
-    dracua_linux_id_table_init(&tbl);
+    dracua_linux_id_table_t *tbl = (dracua_linux_id_table_t *)calloc(1u, sizeof(*tbl));
+    CHECK(tbl != NULL);
+    dracua_linux_id_table_init(tbl);
 
-    uint64_t root_id = dracua_linux_id_table_intern(&tbl, ":1.42", "/org/a11y/atspi/accessible/0", 1u, 10u, 0u);
-    uint64_t btn_id = dracua_linux_id_table_intern(&tbl, ":1.42", "/org/a11y/atspi/accessible/1", 1u, 42u, root_id);
+    uint64_t root_id = dracua_linux_id_table_intern(tbl, ":1.42", "/org/a11y/atspi/accessible/0", 1u, 10u, 0u);
+    uint64_t btn_id = dracua_linux_id_table_intern(tbl, ":1.42", "/org/a11y/atspi/accessible/1", 1u, 42u, root_id);
     CHECK(root_id == 1u && btn_id == 2u);
-    CHECK(dracua_linux_id_table_intern(&tbl, ":1.42", "/org/a11y/atspi/accessible/1", 1u, 42u, root_id) == btn_id);
-    CHECK(dracua_linux_id_table_revalidate(&tbl, btn_id, 42u, root_id) == DRACUA_LINUX_OK);
-    CHECK(dracua_linux_id_table_revalidate(&tbl, btn_id, 99u, root_id) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    CHECK(dracua_linux_id_table_intern(tbl, ":1.42", "/org/a11y/atspi/accessible/1", 1u, 42u, root_id) == btn_id);
+    CHECK(dracua_linux_id_table_revalidate(tbl, btn_id, 42u, root_id) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_id_table_revalidate(tbl, btn_id, 99u, root_id) == DRACUA_LINUX_ERR_ELEMENT_STALE);
 
     /* Retiring an ID makes it stale forever; a new generation mints a fresh ID. */
-    dracua_linux_id_table_retire(&tbl, btn_id);
-    CHECK(dracua_linux_id_table_revalidate(&tbl, btn_id, 42u, root_id) == DRACUA_LINUX_ERR_ELEMENT_STALE);
-    uint64_t btn_v2 = dracua_linux_id_table_intern(&tbl, ":1.42", "/org/a11y/atspi/accessible/1", 2u, 42u, root_id);
+    dracua_linux_id_table_retire(tbl, btn_id);
+    CHECK(dracua_linux_id_table_revalidate(tbl, btn_id, 42u, root_id) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    uint64_t btn_v2 = dracua_linux_id_table_intern(tbl, ":1.42", "/org/a11y/atspi/accessible/1", 2u, 42u, root_id);
     CHECK(btn_v2 != btn_id && btn_v2 == 3u);
+
+    /* Verify capacity expanded past 512 up to 4096 entries. */
+    CHECK(DRACUA_LINUX_ID_TABLE_CAP == 4096u);
+    for (uint32_t i = 0u; i < 600u; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/org/a11y/atspi/accessible/bulk/%u", i);
+        uint64_t eid = dracua_linux_id_table_intern(tbl, ":1.42", path, 1u, 43u, root_id);
+        CHECK(eid != 0u);
+    }
+
+    /* Verify LRU interning evicts oldest active entries past 4,096 without reusing old IDs. */
+    dracua_linux_id_table_init(tbl);
+    uint64_t first_id = 0u;
+    uint64_t prev_id = 0u;
+    for (uint32_t i = 0u; i < DRACUA_LINUX_ID_TABLE_CAP; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/org/lru/%u", i);
+        uint64_t evicted = 99u;
+        uint64_t eid = dracua_linux_id_table_intern_lru(tbl, ":1.42", path, 1u, 43u, 0u, &evicted);
+        CHECK(eid > prev_id && evicted == 0u);
+        if (i == 0u) first_id = eid;
+        prev_id = eid;
+    }
+    /* Touch entry 0 so entry 1 becomes the oldest unseen entry. */
+    uint64_t evicted = 99u;
+    CHECK(dracua_linux_id_table_intern_lru(tbl, ":1.42", "/org/lru/0", 1u, 43u, 0u, &evicted) == first_id);
+    CHECK(evicted == 0u);
+    uint64_t next_id = dracua_linux_id_table_intern_lru(tbl, ":1.42", "/org/lru/overflow", 1u, 43u, 0u, &evicted);
+    CHECK(next_id > prev_id && next_id <= DRACUA_LINUX_JSON_SAFE_MASK);
+    CHECK(evicted == first_id + 1u);
+    CHECK(dracua_linux_id_table_revalidate(tbl, first_id, 43u, 0u) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_id_table_revalidate(tbl, evicted, 43u, 0u) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    CHECK(dracua_linux_id_table_revalidate(tbl, next_id, 43u, 0u) == DRACUA_LINUX_OK);
+    free(tbl);
 }
 
 static void test_portal_state_machine_and_restore_tokens(void) {
@@ -375,6 +413,47 @@ static void test_hover_scroll_drag_and_defaults(void) {
     CHECK(dracua_linux_validate_event(&drag, NULL, 0u) == DRACUA_LINUX_ERR_INVALID_ARG);
 }
 
+static void test_jpeg_encoder_and_downscale(void) {
+    uint32_t w = 32u, h = 24u;
+    uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3u);
+    CHECK(rgb != NULL);
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x < w; x++) {
+            uint8_t *p = rgb + ((size_t)y * w + x) * 3u;
+            p[0] = (uint8_t)(x * 8u);
+            p[1] = (uint8_t)(y * 10u);
+            p[2] = (uint8_t)((x + y) * 4u);
+        }
+    }
+    uint8_t *jpeg = NULL;
+    size_t jlen = 0u;
+    CHECK(dracua_jpeg_encode_rgb24(rgb, w, h, 80u, &jpeg, &jlen) == DRACUA_LINUX_OK);
+    CHECK(jpeg != NULL && jlen > 64u);
+    CHECK(jpeg[0] == 0xFFu && jpeg[1] == 0xD8u);
+    CHECK(jpeg[jlen - 2u] == 0xFFu && jpeg[jlen - 1u] == 0xD9u);
+    /* Locate SOF0 (0xFF 0xC0) and verify height/width. */
+    int found_sof0 = 0;
+    for (size_t i = 0u; i + 9u < jlen; i++) {
+        if (jpeg[i] == 0xFFu && jpeg[i + 1u] == 0xC0u) {
+            uint32_t jh = ((uint32_t)jpeg[i + 5u] << 8) | (uint32_t)jpeg[i + 6u];
+            uint32_t jw = ((uint32_t)jpeg[i + 7u] << 8) | (uint32_t)jpeg[i + 8u];
+            CHECK(jw == w && jh == h);
+            found_sof0 = 1;
+            break;
+        }
+    }
+    CHECK(found_sof0 == 1);
+    free(jpeg);
+
+    uint8_t *scaled = NULL;
+    uint32_t sw = 0u, sh = 0u;
+    CHECK(dracua_downscale_rgb24(rgb, w, h, 16u, &scaled, &sw, &sh) == DRACUA_LINUX_OK);
+    CHECK(sw == 16u && sh == 12u);
+    CHECK(scaled != NULL);
+    free(scaled);
+    free(rgb);
+}
+
 int main(void) {
     test_abi_layout_and_status_bands();
     test_session_classifier_and_capabilities();
@@ -385,6 +464,7 @@ int main(void) {
     test_buffer_protocol_and_nonlinux_stubs();
     test_frame_int_bounds_and_monitor_code();
     test_hover_scroll_drag_and_defaults();
+    test_jpeg_encoder_and_downscale();
 
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

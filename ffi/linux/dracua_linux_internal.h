@@ -29,7 +29,7 @@
 #define DRACUA_LINUX_DEFAULT_TIME_BUDGET_MS 500u
 #define DRACUA_LINUX_GTK3_CHUNK_MIN 4u
 #define DRACUA_LINUX_GTK3_CHUNK_MAX 8u
-#define DRACUA_LINUX_ID_TABLE_CAP 512u
+#define DRACUA_LINUX_ID_TABLE_CAP 4096u
 #define DRACUA_LINUX_MODIFIER_MASK \
     (DRACUA_LINUX_MODIFIER_SUPER | DRACUA_LINUX_MODIFIER_SHIFT | \
      DRACUA_LINUX_MODIFIER_ALT | DRACUA_LINUX_MODIFIER_CONTROL)
@@ -73,6 +73,7 @@ typedef struct dracua_linux_id_entry {
     uint64_t key_hash;
     uint64_t element_id;
     uint64_t parent_id;
+    uint64_t last_used;
     uint32_t role_id;
     uint32_t generation;
     int32_t active;
@@ -80,6 +81,7 @@ typedef struct dracua_linux_id_entry {
 
 typedef struct dracua_linux_id_table {
     uint64_t next_id;
+    uint64_t use_clock;
     uint32_t count;
     dracua_linux_id_entry_t entries[DRACUA_LINUX_ID_TABLE_CAP];
 } dracua_linux_id_table_t;
@@ -150,6 +152,13 @@ DRACUA_LINUX_INTERNAL uint64_t dracua_linux_id_table_intern(dracua_linux_id_tabl
                                                             uint32_t generation,
                                                             uint32_t role_id,
                                                             uint64_t parent_id);
+DRACUA_LINUX_INTERNAL uint64_t dracua_linux_id_table_intern_lru(dracua_linux_id_table_t *tbl,
+                                                                const char *bus_name,
+                                                                const char *object_path,
+                                                                uint32_t generation,
+                                                                uint32_t role_id,
+                                                                uint64_t parent_id,
+                                                                uint64_t *out_evicted_id);
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_id_table_revalidate(const dracua_linux_id_table_t *tbl,
                                                                uint64_t element_id,
                                                                uint32_t expected_role_id,
