@@ -1,0 +1,21 @@
+# Red-first pre-fix evidence for PR-D1a (#355): Push-Approval Black Hole, apps.trust, and apps.session_status
+# Pre-fix HEAD: b1352dc (origin/main)
+# Note: Blood 0.0.26 is not installed in this cloud VM; pre-fix defects are verified directly
+# against b1352dc source, and pinned `blood test` runs on the local T3 orchestrator.
+
+## Pre-fix defects on b1352dc
+1. `packages/daemon/sessions.blood:1265-1276`: `decide_pending_approval` mints a one-shot
+   `foreground_grant_id` or `confirm_token` and returns `HumanApprovalDecision` only over
+   `dracua-human.sock`; nothing records the decided receipt for caller retrieval.
+2. `packages/core/ladder.blood:249,1101-1102,1174,1179` & `packages/daemon/sessions.blood:1670`:
+   `select_rung_with_guest_hid`, `run_step_inner`, and cursor lease acquisition check only explicit
+   `step.foreground_grant_id` and `step.confirm_token`, so tokenless retries refuse and approved
+   one-shot grants expire unused after 30 s.
+3. `packages/mcp/server.blood:306-308,444-447` & `packages/daemon/ipc.blood`: `apps.session_status`
+   and `apps.trust` unconditionally refuse with `unsupported_action`, and no daemon IPC handler
+   exists for either method.
+
+## Red-first tests added (fail on b1352dc, pass after fix)
+- `packages/core/ladder.blood`: `#355 foreground grant auto-resolves...`, `#355 destructive grant auto-resolves...`
+- `packages/daemon/sessions.blood`: `#355 push-approved foreground and destructive grants...`, `#355 handle_apps_trust...`
+- `packages/mcp/server.blood`: `#355 MCP apps.session_status, apps.trust, and zero-copy-paste push-approval retries`

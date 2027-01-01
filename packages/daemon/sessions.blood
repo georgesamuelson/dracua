@@ -65,6 +65,37 @@ pub struct HumanApprovalDecision {
     @std.Json(omit_empty) pub profile_grant: Option<ProfileGrantReceipt> = .None, @std.Json(omit_empty) pub expires_at_ms: Option<u64> = .None
 }
 
+/// Caller-safe record of a human decision on a pending approval ticket, strictly scoped to one session.
+@derive(Eq, Show, std.Json)
+pub struct DecidedApproval {
+    pub approval_request_id: str, pub session_id: str, pub kind: PendingApprovalKind, pub approved: bool
+    @std.Json(omit_empty) pub scope: Option<str> = .None, @std.Json(omit_empty) pub foreground_grant_id: Option<str> = .None
+    @std.Json(omit_empty) pub confirm_token: Option<str> = .None, @std.Json(omit_empty) pub profile_grant_id: Option<str> = .None
+    @std.Json(omit_empty) pub profile_name: Option<str> = .None, pub decided_at_ms: u64, pub expires_at_ms: u64
+}
+
+/// One caller-owned live one-shot grant summary returned inside `SessionStatus`.
+@derive(Eq, Show, std.Json)
+pub struct SessionGrantInfo {
+    pub grant_id: str, pub kind: PendingApprovalKind, @std.Json(omit_empty) pub scope: Option<str> = .None, pub expires_at_ms: u64
+}
+
+/// Caller-scoped session status returned by daemon `session_status` and MCP `apps.session_status`.
+@derive(Eq, Show, std.Json)
+pub struct SessionStatus {
+    pub session_label: str, pub session_id: str, pub mode: dracua.core.SessionMode, pub state: SessionState
+    pub background_only: bool, pub allow_apps: Vec<str> = [], pub rung_ceiling: dracua.core.Rung = .BrowserCdp
+    pub allow_destructive: bool = false, pub takeover_paused: bool = false, pub created_at_ms: u64, pub last_activity_ms: u64
+    pub pending_approvals: Vec<PendingApproval> = [], pub decided_approvals: Vec<DecidedApproval> = [], pub active_grants: Vec<SessionGrantInfo> = []
+}
+
+/// Read-only OS trust and permission status returned by daemon `apps_trust` and MCP `apps.trust`.
+@derive(Eq, Show, std.Json)
+pub struct TrustStatus {
+    pub session_label: str, pub session_id: str, @std.Json(omit_empty) pub bundle_id: Option<str> = .None
+    pub trusted: bool, pub permissions: dracua.core.PermissionReport
+}
+
 @derive(Eq, Show, std.Json)
 pub struct HumanTakeoverResult {
     pub session_id: str, pub session_label: str, pub paused: bool, pub revoked_views: u64, pub revoked_captures: u64
@@ -99,6 +130,7 @@ pub struct SessionStore {
     priv browser_handoff_serial: u64
     priv pending_approvals: std.SecureMap<str, PendingApproval>
     priv pending_approval_serial: u64
+    priv decided_approvals: std.SecureMap<str, DecidedApproval>
     priv last_enqueued_approval_id: Option<str> = .None
     pub tokens: dracua.core.TokenRegistry
     pub leases: DesktopLeaseManager
@@ -129,6 +161,7 @@ pub fn SessionStore.new(hash_key: std.crypto.SipKey) -> SessionStore {
         browser_handoff_serial: 0
         pending_approvals: std.SecureMap.with_key(hash_key)
         pending_approval_serial: 0
+        decided_approvals: std.SecureMap.with_key(hash_key)
         last_enqueued_approval_id: .None
         tokens: dracua.core.TokenRegistry.new(hash_key)
         leases: DesktopLeaseManager.new(hash_key)
@@ -191,6 +224,7 @@ priv fn close(mut st: SessionStore, session_id: str, state: SessionState) -> boo
     st.profile_grants.retain { _, g => g.session_id != session_id }
     st.browser_handoffs.retain { _, h => h.session_id != session_id }
     st.pending_approvals.retain { _, p => p.session_id != session_id }
+    st.decided_approvals.retain { _, d => d.session_id != session_id }
     true
 }
 
@@ -359,11 +393,10 @@ pub fn HumanApproval.approved_by(a: HumanApproval) -> str { a.approved_by.clone(
 
 pub fn HumanApproval.approved_at_ms(a: HumanApproval) -> u64 { a.approved_at_ms }
 
-/// Mints a single-use, expiring foreground grant for an active session. Only the human-facing side of the
-/// daemon calls this with a `HumanApproval` receipt; agents and RPC callers never reach it.
-pub fn SessionStore.grant_foreground_once(
+priv fn grant_foreground_scoped_once(
     mut st: SessionStore,
     session_id: str,
+    scope: str,
     ttl_ms: u64,
     approval: HumanApproval
 ) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Clock } {
@@ -386,7 +419,18 @@ pub fn SessionStore.grant_foreground_once(
         if now >= until { return .Err(.ForegroundGrantExpired) }
         expires = std.num.min(expires, until)
     }
-    .Ok(st.tokens.issue_grant(session_id, .Foreground, "", true, expires))
+    .Ok(st.tokens.issue_grant(session_id, .Foreground, scope, true, expires))
+}
+
+/// Mints a single-use, expiring foreground grant for an active session. Only the human-facing side of the
+/// daemon calls this with a `HumanApproval` receipt; agents and RPC callers never reach it.
+pub fn SessionStore.grant_foreground_once(
+    mut st: SessionStore,
+    session_id: str,
+    ttl_ms: u64,
+    approval: HumanApproval
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    grant_foreground_scoped_once(mut st, session_id, "", ttl_ms, approval)
 }
 
 /// Mints a single-use, expiring confirmation grant for one destructive action scope, requiring a
@@ -573,6 +617,39 @@ priv fn prune_pending_approvals(mut st: SessionStore, now_ms: u64) {
     for did in drops { let _ = st.pending_approvals.remove(did) }
 }
 
+priv fn decided_grant_still_live(st: SessionStore, d: DecidedApproval, now_ms: u64) -> bool {
+    if now_ms >= d.expires_at_ms { return false }
+    if !d.approved { return true }
+    if d.kind == .PersistentProfile {
+        let .Some(pgid) = d.profile_grant_id else { return false }
+        let .Some(g) = st.profile_grants.get_cloned_str(pgid) else { return false }
+        return g.human_approved && g.session_id == d.session_id && now_ms < g.expires_at_ms
+    }
+    let gid_opt = if d.kind == .Foreground { d.foreground_grant_id.clone() } else { d.confirm_token.clone() }
+    let .Some(gid) = gid_opt else { return false }
+    let .Some(g) = st.tokens.peek_grant(gid) else { return false }
+    !g.consumed && g.human_approved && g.session_id == d.session_id && now_ms < g.expires_at_ms
+}
+
+priv fn prune_decided_approvals(mut st: SessionStore, now_ms: u64) {
+    let drops: Vec<str> = []
+    for d in st.decided_approvals.values_view() {
+        let active = match st.sessions.get_view_str(d.session_id) { .Some(s) => s.state == .Active, .None => false }
+        if !active || !decided_grant_still_live(st, d, now_ms) { drops.push(d.approval_request_id.clone()) }
+    }
+    for did in drops { let _ = st.decided_approvals.remove(did) }
+}
+
+priv fn record_decided_approval(mut st: SessionStore, d: DecidedApproval, now_ms: u64) {
+    prune_decided_approvals(mut st, now_ms)
+    while st.decided_approvals.len() >= MAX_PENDING_APPROVALS {
+        let oid: Option<str> = .None; let ots: u64 = 0
+        for item in st.decided_approvals.values_view() { if oid.is_none() || item.decided_at_ms < ots { oid = .Some(item.approval_request_id.clone()); ots = item.decided_at_ms } }
+        match oid { .Some(k) => { let _ = st.decided_approvals.remove(k) }, .None => { break } }
+    }
+    st.decided_approvals.insert(d.approval_request_id.clone(), d.clone())
+}
+
 priv fn enqueue_pending_approval(
     mut st: SessionStore, session_id: str, kind: PendingApprovalKind, raw_summary: str,
     scope: Option<str>, profile_name: Option<str>, requested_domains: Vec<str>, requested_visible: bool
@@ -631,6 +708,7 @@ pub fn SessionStore.panic_stop(mut st: SessionStore) -> PanicReport {
     st.profile_grants.clear()
     st.browser_handoffs.clear()
     st.pending_approvals.clear()
+    st.decided_approvals.clear()
     PanicReport {
         sessions: stopped
         tokens: st.tokens.revoke_all()
@@ -1259,20 +1337,35 @@ pub fn SessionStore.decide_pending_approval(
     let .Some(t) = st.pending_approvals.get_cloned_str(aid) else { return .Err(.StaleViewId) }
     let _ = st.pending_approvals.remove(aid)
     if !approved {
+        record_decided_approval(mut st, DecidedApproval {
+            approval_request_id: t.approval_request_id.clone(), session_id: t.session_id.clone()
+            kind: t.kind, approved: false, scope: t.scope.clone(), profile_name: t.profile_name.clone()
+            decided_at_ms: now, expires_at_ms: now.saturating_add(PENDING_APPROVAL_TTL_MS)
+        }, now)
         return .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: t.kind, approved: false })
     }
     match t.kind {
         .Foreground => {
             let ttl = std.num.min(ttl_ms ?? DEFAULT_GRANT_TTL_MS, DEFAULT_GRANT_TTL_MS)
-            let gid = st.grant_foreground_once(t.session_id, ttl, approval)?
-            let exp: Option<u64> = match st.tokens.peek_grant(gid) { .Some(g) => .Some(g.expires_at_ms), .None => .Some(now.saturating_add(ttl)) }
-            .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: .Foreground, approved: true, foreground_grant_id: .Some(gid), expires_at_ms: exp })
+            let gid = grant_foreground_scoped_once(mut st, t.session_id, t.scope ?? "", ttl, approval)?
+            let exp_ms = match st.tokens.peek_grant(gid) { .Some(g) => g.expires_at_ms, .None => now.saturating_add(ttl) }
+            record_decided_approval(mut st, DecidedApproval {
+                approval_request_id: t.approval_request_id.clone(), session_id: t.session_id.clone()
+                kind: .Foreground, approved: true, scope: t.scope.clone()
+                foreground_grant_id: .Some(gid.clone()), decided_at_ms: now, expires_at_ms: exp_ms
+            }, now)
+            .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: .Foreground, approved: true, foreground_grant_id: .Some(gid), expires_at_ms: .Some(exp_ms) })
         }
         .Destructive => {
             let ttl = std.num.min(ttl_ms ?? DEFAULT_GRANT_TTL_MS, DEFAULT_GRANT_TTL_MS)
             let cid = st.grant_destructive_once(t.session_id, t.scope ?? "", ttl, approval)?
-            let exp: Option<u64> = match st.tokens.peek_grant(cid) { .Some(g) => .Some(g.expires_at_ms), .None => .Some(now.saturating_add(ttl)) }
-            .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: .Destructive, approved: true, confirm_token: .Some(cid), expires_at_ms: exp })
+            let exp_ms = match st.tokens.peek_grant(cid) { .Some(g) => g.expires_at_ms, .None => now.saturating_add(ttl) }
+            record_decided_approval(mut st, DecidedApproval {
+                approval_request_id: t.approval_request_id.clone(), session_id: t.session_id.clone()
+                kind: .Destructive, approved: true, scope: t.scope.clone()
+                confirm_token: .Some(cid.clone()), decided_at_ms: now, expires_at_ms: exp_ms
+            }, now)
+            .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: .Destructive, approved: true, confirm_token: .Some(cid), expires_at_ms: .Some(exp_ms) })
         }
         .PersistentProfile => {
             let .Some(pname) = t.profile_name else { return .Err(.ProfileGrantRequired) }
@@ -1283,6 +1376,11 @@ pub fn SessionStore.decide_pending_approval(
                 allow_visible ?? t.requested_visible, ttl_ms ?? DEFAULT_PROFILE_GRANT_TTL_MS, approval
             )?
             let .Some(rec) = profile_grant_receipt_for(st, gid, pname) else { return .Err(.ProfileGrantRequired) }
+            record_decided_approval(mut st, DecidedApproval {
+                approval_request_id: t.approval_request_id.clone(), session_id: t.session_id.clone()
+                kind: .PersistentProfile, approved: true, profile_grant_id: .Some(rec.grant_id.clone())
+                profile_name: .Some(rec.profile_name.clone()), decided_at_ms: now, expires_at_ms: rec.expires_at_ms
+            }, now)
             .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: .PersistentProfile, approved: true, profile_grant: .Some(rec.clone()), expires_at_ms: .Some(rec.expires_at_ms) })
         }
     }
@@ -1297,6 +1395,7 @@ pub fn SessionStore.human_takeover(mut st: SessionStore, session_id: str) -> Res
     let rl = st.leases.revoke_session(session_id)
     let b0 = st.pending_approvals.len()
     st.pending_approvals.retain { _, p => !(p.session_id == session_id && p.kind == .Foreground) }
+    st.decided_approvals.retain { _, d => !(d.session_id == session_id && d.kind == .Foreground) }
     .Ok(HumanTakeoverResult {
         session_id: session_id.clone(), session_label: label, paused: true, revoked_views: rv
         revoked_captures: rc, revoked_foreground_grants: rf, revoked_leases: rl, cleared_pending_approvals: b0 - st.pending_approvals.len()
@@ -1629,6 +1728,19 @@ priv fn peek_step_destructive_scope(
     .Some(dracua.core.destructive_scope(first.op, bound.window.window_id, elem_id))
 }
 
+priv fn peek_step_foreground_scope(st: SessionStore, session_id: str, call: dracua.core.ActionCall) -> Option<str> needs { std.sys.Clock } {
+    let .Some(first) = call.steps.get_cloned(0) else { return .None }
+    let now = wall_ms()
+    if resolve_effective_view_id(call.view_id, first.view_id, first.element_token) is .Some(id) {
+        if st.tokens.peek_view(id, session_id, now) is .Ok(bound) { return .Some(dracua.core.foreground_scope(first.op, bound.window.window_id)) }
+    }
+    let cid = if call.capture_id.is_some() { call.capture_id.clone() } else { first.capture_id.clone() }
+    if cid is .Some(id) {
+        if st.tokens.peek_capture(id, session_id, now) is .Ok(cap) { return .Some(dracua.core.foreground_scope(first.op, cap.window.window_id)) }
+    }
+    .None
+}
+
 /// The answer to `dracua act`: one step or a batch, for the session's owner.
 ///
 /// The core decides everything about the action. This adds what only the daemon knows: who is calling, what
@@ -1654,6 +1766,7 @@ pub fn handle_act(
     }
     let ctx = found.context.clone()
     let peeked_scope = peek_step_destructive_scope(st, session_id, call)
+    let peeked_fg_scope = peek_step_foreground_scope(st, session_id, call)
     if st.live_browser_handoffs() > 0 {
         for pid in call_window_pids(st, session_id, call) {
             if paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, pid) is .Some(env) {
@@ -1668,6 +1781,13 @@ pub fn handle_act(
     let lease: Option<DesktopLease> = .None
     let asks_foreground = false
     for step in call.steps { if step.foreground_grant_id.is_some() { asks_foreground = true } }
+    if !asks_foreground && !ctx.manifest.background_only {
+        if dracua.core.find_unique_one_shot_grant(
+            st.tokens, session_id, .Foreground, peeked_fg_scope ?? "", wall_ms()
+        ).is_some() {
+            asks_foreground = true
+        }
+    }
     if asks_foreground && !ctx.manifest.background_only {
         if display is .Some(d) {
             match st.leases.acquire_lease(d, session_id, ctx.session_label, DEFAULT_LEASE_MS) {
@@ -1691,7 +1811,7 @@ pub fn handle_act(
         let op_name = match call.steps.get_cloned(0) { .Some(s0) => dracua.core.action_op_name(s0.op), .None => "act" }
         if answer.refusal_code == .Some(.ForegroundGrantRequired) {
             st.last_enqueued_approval_id = enqueue_pending_approval(
-                mut st, session_id, .Foreground, "One-shot foreground action ($op_name)", .None, .None, [], false
+                mut st, session_id, .Foreground, "One-shot foreground action ($op_name)", peeked_fg_scope, .None, [], false
             )
         } else if answer.refusal_code == .Some(.DestructiveConfirmationRequired) {
             st.last_enqueued_approval_id = enqueue_pending_approval(
@@ -1820,6 +1940,75 @@ pub fn handle_list_apps(
         }
     }
     .Ok(out)
+}
+
+/// Returns caller-scoped session status including pending approvals, decided/approved grant
+/// receipts, and live unexpired one-shot grants belonging strictly to `session_id`.
+pub fn handle_session_status(
+    mut st: SessionStore, session_id: str, caller_token: str
+) -> Result<SessionStatus, dracua.core.ErrorEnvelope> needs { std.sys.Clock } {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let now = wall_ms()
+    prune_pending_approvals(mut st, now); prune_decided_approvals(mut st, now)
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(refused_anonymous(.UnknownSession, .Policy)) }
+    let ctx = s.context.clone(); let m = ctx.manifest.clone()
+    let pending: Vec<PendingApproval> = []
+    for p in st.pending_approvals.values_view() {
+        if p.session_id == session_id { pending.push(PendingApproval { summary: ctx.redact(p.summary), ..p.clone() }) }
+    }
+    pending.sort_by { a, b => let c = a.created_at_ms.cmp(b.created_at_ms); if c == .Equal { a.approval_request_id.cmp(b.approval_request_id) } else { c } }
+    let decided: Vec<DecidedApproval> = []
+    for d in st.decided_approvals.values_view() { if d.session_id == session_id { decided.push(d.clone()) } }
+    decided.sort_by { a, b => let c = a.decided_at_ms.cmp(b.decided_at_ms); if c == .Equal { a.approval_request_id.cmp(b.approval_request_id) } else { c } }
+    let active: Vec<SessionGrantInfo> = []
+    for g in dracua.core.list_active_one_shot_grants(st.tokens, session_id, now) {
+        let kind: PendingApprovalKind = match g.kind { .Foreground => .Foreground, .Destructive => .Destructive }
+        let g_scope: Option<str> = if g.scope.is_empty() { .None } else { .Some(g.scope.clone()) }
+        active.push(SessionGrantInfo { grant_id: g.grant_id.clone(), kind: kind, scope: g_scope, expires_at_ms: g.expires_at_ms })
+    }
+    .Ok(SessionStatus {
+        session_label: ctx.session_label.clone(), session_id: session_id.clone(), mode: m.mode, state: s.state
+        background_only: m.background_only, allow_apps: m.allow_apps, rung_ceiling: m.rung_ceiling
+        allow_destructive: m.allow_destructive, takeover_paused: s.takeover_paused
+        created_at_ms: s.created_at_ms, last_activity_ms: s.last_activity_ms
+        pending_approvals: pending, decided_approvals: decided, active_grants: active
+    })
+}
+
+/// Returns read-only OS accessibility and capture trust status for an authorized session,
+/// optionally validating a target `bundle_id` against the session's allowlist and `HARD_DENY_APPS`.
+/// Never raises an OS permission prompt and never leaks non-allowlisted bundle IDs.
+pub fn handle_apps_trust(
+    mut st: SessionStore, session_id: str, caller_token: str, bundle_id: Option<str>
+) -> Result<TrustStatus, dracua.core.ErrorEnvelope> needs { std.sys.Clock, dracua.core.Accessibility } {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(refused_anonymous(.UnknownSession, .Policy)) }
+    let ctx = s.context.clone()
+    let clean_bundle: Option<str> = .None
+    if bundle_id is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
+        if dracua.core.check_app(ctx.manifest, trimmed) is .Err(code) {
+            return .Err(refused(code, .Policy, ctx.session_label, session_id))
+        }
+        clean_bundle = .Some(trimmed)
+    }
+    let raw_report = dracua.core.Accessibility.permissions()
+    let missing: Vec<str> = []
+    for app in raw_report.authorized_targets_missing {
+        if !ctx.manifest.allows_app(app) || dracua.core.is_hard_denied_app(app) { continue }
+        if clean_bundle is .Some(want) { if !std.text.eq_ignore_ascii_case(app.trim(), want) { continue } }
+        missing.push(app.clone())
+    }
+    let trusted = match raw_report.accessibility_scope {
+        .AllApps | .NotApplicable => true, .PerApp => missing.is_empty(), .None => false,
+    }
+    .Ok(TrustStatus {
+        session_label: ctx.session_label.clone(), session_id: session_id.clone(), bundle_id: clean_bundle
+        trusted: trusted, permissions: dracua.core.PermissionReport { authorized_targets_missing: missing, ..raw_report }
+    })
 }
 
 /// Lists on-screen windows strictly filtered to allowlisted non-denied apps plus optional
@@ -2474,3 +2663,135 @@ pub fn handle_run_script_live(
     }
     handle_run_script(mut st, session_id, caller_token, req)
 }
+
+priv layer D1aPerAppTrustAx: dracua.core.Accessibility {
+    fn permissions() -> dracua.core.PermissionReport {
+        dracua.core.PermissionReport {
+            accessibility_scope: .PerApp, screen_recording: .Granted, direct_capture: .NotDetermined
+            authorized_targets_missing: ["com.apple.Notes", "com.apple.Safari", "com.1password.1password"]
+        }
+    }
+    fn read_tree(_w: u64, _b: dracua.core.SnapshotBudget) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> { .Err(.UnsupportedAction) }
+    fn wait_settled(_w: u64, _t: u64) {}
+    fn perform(_w: u64, _e: u64, _a: str) -> dracua.core.Dispatch { dracua.core.Dispatch { route: .AxAction, delivered: .NotDelivered } }
+    fn perform_foreground(_w: u64, _e: u64, _a: str) -> dracua.core.Dispatch { dracua.core.Dispatch { route: .AxAction, delivered: .NotDelivered } }
+    fn set_value(_w: u64, _e: u64, _v: str) -> dracua.core.Dispatch { dracua.core.Dispatch { route: .AxValue, delivered: .NotDelivered } }
+}
+
+priv fn d1a_ipc_act(
+    mut st: SessionStore, id: u64, sid: str, tok: str, step: dracua.core.ActionStep, vid: str
+) -> IpcResponse needs {
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays, dracua.core.Input, dracua.core.Browser
+} {
+    dispatch_ipc(mut st, std.json.encode(IpcRequest {
+        id: id, method: "act", session_id: .Some(sid.clone()), caller_token: .Some(tok.clone())
+        params: std.json.encode(ActParams { steps: [step], view_id: .Some(vid) })
+    }))
+}
+
+test "#355 push-approved foreground and destructive grants deliver via session_status and auto-consume once on retry" {
+    let w = dracua.core.FakeWorld {
+        script: [dracua.core.FakeStep {}, dracua.core.FakeStep { effect: .RemoveElement { element_id: 2 } }]
+        ..dracua.core.fake_textedit()
+    }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(w), dracua.core.FakePlatform
+    } {
+        let fixed: [u8; 16] = b"d1a-daemon-test1"
+        let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+        let cap = std.text.repeat("0a", 32); let h = std.crypto.sha256(cap); let now = wall_ms()
+        let m_a = dracua.core.CapabilityManifest {
+            label: "d1a-a", mode: .LiveDesktop, allow_apps: ["com.apple.TextEdit"]
+            background_only: false, rung_ceiling: .ForegroundHid, allow_destructive: true
+            foreground_grant: .Some(dracua.core.ForegroundGrantPolicy {
+                enabled: true, max_actions: 1, expires_at_ms: .Some(now + 120_000), require_human_approval: true
+            })
+        }
+        let m_b = dracua.core.CapabilityManifest { label: "d1a-b", mode: .Background, allow_apps: ["com.apple.TextEdit"], background_only: true }
+        let .Ok(sa) = st.create_session(m_a, "tok-a") else { fail std.NotFound {} }
+        let .Ok(sb) = st.create_session(m_b, "tok-b") else { fail std.NotFound {} }
+        let sid_a = sa.session_id.clone(); let sid_b = sb.session_id.clone()
+        let sel = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+
+        // 1. Trigger foreground and destructive approval tickets without tokens.
+        let .Ok(v1) = handle_inspect(mut st, sid_a, "tok-a", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let r_fg0 = d1a_ipc_act(mut st, 1, sid_a, "tok-a", dracua.core.ActionStep { op: .FocusWindow }, v1.view_id)
+        assert !r_fg0.ok && r_fg0.error.is_some()
+        let .Ok(v2) = handle_inspect(mut st, sid_a, "tok-a", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let r_d0 = d1a_ipc_act(mut st, 2, sid_a, "tok-a", dracua.core.ActionStep { op: .AxPress, element_token: .Some(dracua.core.element_token_for(v2.view_id, 4)) }, v2.view_id)
+        assert !r_d0.ok && r_d0.error.is_some()
+
+        // 2. Human approves both tickets via dracua-human.sock.
+        let tickets = st.list_pending_approvals()
+        assert tickets.len() == 2
+        for i in 0..tickets.len() {
+            let dec_r = dispatch_human_ipc(mut st, h, std.json.encode(HumanIpcRequest {
+                id: 3 + i, human_token: cap.clone(), method: "human_decide_approval"
+                params: std.json.encode(HumanDecideApprovalParams { approval_request_id: tickets[i].approval_request_id.clone(), approved: true, approved_by: "george" })
+            }))
+            assert dec_r.ok
+        }
+
+        // 3. session_status delivers caller-owned decided grants to s-a, isolates s-b, and blocks wrong token.
+        let st_a_r = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 5, method: "session_status", session_id: .Some(sid_a.clone()), caller_token: .Some("tok-a") }))
+        assert st_a_r.ok
+        let st_a: SessionStatus = std.json.decode(st_a_r.result)?
+        assert st_a.session_id == sid_a && st_a.decided_approvals.len() == 2 && st_a.active_grants.len() == 2
+        assert st_a.decided_approvals[0].foreground_grant_id.is_some() && st_a.decided_approvals[1].confirm_token.is_some()
+        let st_b_r = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 6, method: "session_status", session_id: .Some(sid_b), caller_token: .Some("tok-b") }))
+        assert st_b_r.ok && !st_b_r.result.contains(sid_a)
+        let st_b: SessionStatus = std.json.decode(st_b_r.result)?
+        assert st_b.decided_approvals.is_empty() && st_b.active_grants.is_empty()
+        let bad_r = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 7, method: "session_status", session_id: .Some(sid_a.clone()), caller_token: .Some("wrong-tok") }))
+        assert !bad_r.ok && !std.json.encode(bad_r).contains(sid_a)
+
+        // 4. Retry foreground FocusWindow WITHOUT pasting foreground_grant_id: confirms once, then refuses.
+        let .Ok(v3) = handle_inspect(mut st, sid_a, "tok-a", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let r_fg1 = d1a_ipc_act(mut st, 8, sid_a, "tok-a", dracua.core.ActionStep { op: .FocusWindow }, v3.view_id)
+        assert r_fg1.ok
+        let fg_ans: dracua.core.ActionResponse = std.json.decode(r_fg1.result)?
+        assert fg_ans.outcome == .Confirmed && fg_ans.rung_used == .ForegroundHid && st.leases.holder("left").is_none()
+        let .Ok(v4) = handle_inspect(mut st, sid_a, "tok-a", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        assert !d1a_ipc_act(mut st, 9, sid_a, "tok-a", dracua.core.ActionStep { op: .FocusWindow }, v4.view_id).ok
+
+        // 5. Retry destructive AxPress WITHOUT pasting confirm_token: confirms once, then refuses.
+        let .Ok(v5) = handle_inspect(mut st, sid_a, "tok-a", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let r_d1 = d1a_ipc_act(mut st, 10, sid_a, "tok-a", dracua.core.ActionStep { op: .AxPress, element_token: .Some(dracua.core.element_token_for(v5.view_id, 4)) }, v5.view_id)
+        assert r_d1.ok
+        let d_ans: dracua.core.ActionResponse = std.json.decode(r_d1.result)?
+        assert d_ans.outcome == .Confirmed
+        let .Ok(v6) = handle_inspect(mut st, sid_a, "tok-a", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        assert !d1a_ipc_act(mut st, 11, sid_a, "tok-a", dracua.core.ActionStep { op: .AxPress, element_token: .Some(dracua.core.element_token_for(v6.view_id, 4)) }, v6.view_id).ok
+
+        // 6. Both consumed grants are pruned from session_status.
+        let st_end_r = dispatch_ipc(mut st, std.json.encode(IpcRequest { id: 12, method: "session_status", session_id: .Some(sid_a), caller_token: .Some("tok-a") }))
+        assert st_end_r.ok
+        let st_end: SessionStatus = std.json.decode(st_end_r.result)?
+        assert st_end.decided_approvals.is_empty() && st_end.active_grants.is_empty()
+    }
+}
+
+test "#355 handle_apps_trust reports filtered permissions and enforces allowlist, denylist, and caller auth" {
+    provide { std.sys.Clock.Test, D1aPerAppTrustAx } {
+        let fixed: [u8; 16] = b"d1a-daemon-test2"
+        let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+        let m = dracua.core.CapabilityManifest { label: "trust-qa", mode: .Background, allow_apps: ["com.apple.TextEdit", "com.apple.Notes"], background_only: true }
+        let .Ok(sess) = st.create_session(m, "tok-tr") else { fail std.NotFound {} }
+        let sid = sess.session_id.clone()
+        let .Ok(all_t) = handle_apps_trust(mut st, sid, "tok-tr", .None) else { fail std.NotFound {} }
+        assert !all_t.trusted && all_t.permissions.authorized_targets_missing == ["com.apple.Notes"]
+        let .Ok(te_t) = handle_apps_trust(mut st, sid, "tok-tr", .Some("com.apple.TextEdit")) else { fail std.NotFound {} }
+        assert te_t.trusted && te_t.permissions.authorized_targets_missing.is_empty()
+        let .Ok(notes_t) = handle_apps_trust(mut st, sid, "tok-tr", .Some("com.apple.Notes")) else { fail std.NotFound {} }
+        assert !notes_t.trusted && notes_t.permissions.authorized_targets_missing == ["com.apple.Notes"]
+        let .Err(na) = handle_apps_trust(mut st, sid, "tok-tr", .Some("com.apple.Safari")) else { fail std.NotFound {} }
+        assert na.code == .AppNotAllowlisted
+        let .Err(hd) = handle_apps_trust(mut st, sid, "tok-tr", .Some("com.dracua.app")) else { fail std.NotFound {} }
+        assert hd.code == .AppDenylisted
+        let .Err(bad) = handle_apps_trust(mut st, sid, "wrong-tok", .None) else { fail std.NotFound {} }
+        assert bad.code == .UnauthorizedCaller && bad.session_id.is_none()
+    }
+}
+
