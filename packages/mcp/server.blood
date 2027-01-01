@@ -303,10 +303,40 @@ priv fn dispatch_apps(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
-    if action == "list" || action == "session_status" {
+    if action == "session_status" {
         return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
     }
-    if action == "windows" || action == "inspect" {
+    if action == "list" {
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "list_apps"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "windows" {
+        let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must be a string" })
+        }
+        let .Ok(window_id) = opt_u64_field(args, "window_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "window_id must be a whole number" })
+        }
+        let .Ok(pid) = opt_u64_field(args, "pid") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "pid must be a whole number" })
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "list_windows"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.ListWindowsParams {
+                bundle_id: bundle_id, pid: pid, window_id: window_id
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "inspect" {
         let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must be a string" })
         }
@@ -871,8 +901,219 @@ priv fn dispatch_computer(
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
     }
-    if action == "run_script" || action == "verify" || action == "wait" {
-        return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
+    if action == "wait" {
+        let .Ok(view_id) = opt_str_field(args, "view_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "view_id must be a string" })
+        }
+        let .Ok(timeout_ms) = opt_u64_field(args, "timeout_ms") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "timeout_ms must be a whole number" })
+        }
+        let target: Option<dracua.core.TargetSelector> = match try args.get("target") {
+            .Err(_) => .None,
+            .Ok(tv) => {
+                if tv.is_null() {
+                    .None
+                } else {
+                    match try std.json.decode<dracua.core.TargetSelector>(tv.encode()) {
+                        .Ok(t) => .Some(t),
+                        .Err(_) => {
+                            return .Err(RpcFault { code: INVALID_PARAMS, message: "target is not a valid TargetSelector" })
+                        }
+                    }
+                }
+            }
+        }
+        let step_opt: Option<dracua.core.ActionStep> = match try args.get("step") {
+            .Err(_) => .None,
+            .Ok(sv) => {
+                if sv.is_null() {
+                    .None
+                } else {
+                    match try std.json.decode<dracua.core.ActionStep>(sv.encode()) {
+                        .Ok(s) => {
+                            if !dracua.core.is_wait_op(s.op) {
+                                return .Err(RpcFault {
+                                    code: INVALID_PARAMS
+                                    message: "wait step op must be wait_for_element, wait_for_settle, or wait_for_window"
+                                })
+                            }
+                            .Some(s)
+                        }
+                        .Err(_) => {
+                            return .Err(RpcFault { code: INVALID_PARAMS, message: "step is not a valid ActionStep" })
+                        }
+                    }
+                }
+            }
+        }
+        let predicates: Vec<dracua.core.VerifyPredicate> = match try args.get("predicates") {
+            .Err(_) => [],
+            .Ok(pv) => {
+                if pv.is_null() {
+                    []
+                } else {
+                    let .Ok(parsed) = try std.json.decode<Vec<dracua.core.VerifyPredicate>>(pv.encode()) else {
+                        return .Err(RpcFault { code: INVALID_PARAMS, message: "predicates must be an array of VerifyPredicate" })
+                    }
+                    if parsed.is_empty() || parsed.len() > dracua.core.MAX_PREDICATES {
+                        return .Err(RpcFault { code: INVALID_PARAMS, message: "predicates must contain 1 to 8 items" })
+                    }
+                    parsed
+                }
+            }
+        }
+        if step_opt.is_none() && predicates.is_empty() {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "wait requires step or predicates" })
+        }
+        if dracua.core.validate_wait_verify_params(predicates, timeout_ms, .None, .None) is .Err(why) {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: why })
+        }
+        if step_opt is .Some(s) {
+            if dracua.core.validate_wait_verify_params(s.expect, s.timeout_ms, s.stable_ms, s.stable_samples) is .Err(why) {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: why })
+            }
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "wait"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.WaitParams {
+                target: target
+                view_id: view_id
+                step: step_opt
+                predicates: predicates
+                timeout_ms: timeout_ms
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
+    }
+    if action == "verify" {
+        let .Ok(view_id) = opt_str_field(args, "view_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "view_id must be a string" })
+        }
+        let .Ok(timeout_ms) = opt_u64_field(args, "timeout_ms") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "timeout_ms must be a whole number" })
+        }
+        let target: Option<dracua.core.TargetSelector> = match try args.get("target") {
+            .Err(_) => .None,
+            .Ok(tv) => {
+                if tv.is_null() {
+                    .None
+                } else {
+                    match try std.json.decode<dracua.core.TargetSelector>(tv.encode()) {
+                        .Ok(t) => .Some(t),
+                        .Err(_) => {
+                            return .Err(RpcFault { code: INVALID_PARAMS, message: "target is not a valid TargetSelector" })
+                        }
+                    }
+                }
+            }
+        }
+        let step_opt: Option<dracua.core.ActionStep> = match try args.get("step") {
+            .Err(_) => .None,
+            .Ok(sv) => {
+                if sv.is_null() {
+                    .None
+                } else {
+                    match try std.json.decode<dracua.core.ActionStep>(sv.encode()) {
+                        .Ok(s) => {
+                            if s.op != .Verify {
+                                return .Err(RpcFault { code: INVALID_PARAMS, message: "verify step op must be verify" })
+                            }
+                            .Some(s)
+                        }
+                        .Err(_) => {
+                            return .Err(RpcFault { code: INVALID_PARAMS, message: "step is not a valid ActionStep" })
+                        }
+                    }
+                }
+            }
+        }
+        let predicates: Vec<dracua.core.VerifyPredicate> = match try args.get("predicates") {
+            .Err(_) => [],
+            .Ok(pv) => {
+                if pv.is_null() {
+                    []
+                } else {
+                    let .Ok(parsed) = try std.json.decode<Vec<dracua.core.VerifyPredicate>>(pv.encode()) else {
+                        return .Err(RpcFault { code: INVALID_PARAMS, message: "predicates must be an array of VerifyPredicate" })
+                    }
+                    if parsed.is_empty() || parsed.len() > dracua.core.MAX_PREDICATES {
+                        return .Err(RpcFault { code: INVALID_PARAMS, message: "predicates must contain 1 to 8 items" })
+                    }
+                    parsed
+                }
+            }
+        }
+        if dracua.core.validate_wait_verify_params(predicates, timeout_ms, .None, .None) is .Err(why) {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: why })
+        }
+        let has_preds = !predicates.is_empty()
+        if step_opt is .Some(s) {
+            if dracua.core.validate_wait_verify_params(s.expect, s.timeout_ms, s.stable_ms, s.stable_samples) is .Err(why) {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: why })
+            }
+            if !s.expect.is_empty() { has_preds = true }
+        }
+        if !has_preds {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "verify requires predicates or a verify step with expect" })
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "verify"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.VerifyParams {
+                target: target
+                view_id: view_id
+                step: step_opt
+                predicates: predicates
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+    if action == "run_script" {
+        let .Ok(view_id) = opt_str_field(args, "view_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "view_id must be a string" })
+        }
+        let .Ok(capture_id) = opt_str_field(args, "capture_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "capture_id must be a string" })
+        }
+        let target: Option<dracua.core.TargetSelector> = match try args.get("target") {
+            .Err(_) => .None,
+            .Ok(tv) => {
+                if tv.is_null() {
+                    .None
+                } else {
+                    match try std.json.decode<dracua.core.TargetSelector>(tv.encode()) {
+                        .Ok(t) => .Some(t),
+                        .Err(_) => {
+                            return .Err(RpcFault { code: INVALID_PARAMS, message: "target is not a valid TargetSelector" })
+                        }
+                    }
+                }
+            }
+        }
+        let .Ok(sv) = try args.get("script") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "run_script requires a script object" })
+        }
+        let .Ok(spec) = try std.json.decode<dracua.core.ScriptSpec>(sv.encode()) else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "script is not a valid ScriptSpec" })
+        }
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "run_script"
+            session_label: .Some(label.clone())
+            caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.RunScriptParams {
+                script: spec
+                view_id: view_id
+                capture_id: capture_id
+                target: target
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
     }
     .Err(RpcFault { code: INVALID_PARAMS, message: "unknown computer action" })
 }

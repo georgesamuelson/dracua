@@ -855,3 +855,355 @@ test "slow script step cut off after one read returns Unverifiable instead of Su
         assert !esc.reason.contains("two matching reads")
     }
 }
+
+test "#241 Verify action step evaluates predicates read-only without sending input" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .Verify
+            expect: [VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Save") }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert a.new_view_id.is_some()
+        assert FakeDesktop.load().sent.is_empty()
+
+        // Single-use view_id was spent by .Verify.
+        let spent = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(spent)
+        assert spent.outcome == .Refused
+        assert spent.refusal_code == .Some(.StaleViewId)
+
+        // Unsatisfied predicate on visible tree returns Unverifiable with trustworthy: true, changed: false.
+        let fail_step = ActionStep {
+            op: .Verify
+            expect: [VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("DoesNotExist") }]
+        }
+        let unsat = execute_step(mut r, mut ctx, a.new_view_id, fail_step)
+        sw_assert_honest(unsat)
+        assert unsat.outcome == .Unverifiable
+        assert unsat.evidence.trustworthy
+        assert !unsat.evidence.changed
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // Blind CanvasGpu surface returns Unverifiable with trustworthy: false (is_blind_read).
+    let base = fake_textedit()
+    let .Some(bw) = base.window else { fail std.NotFound {} }
+    let blind_world = FakeWorld {
+        window: .Some(WindowMeta { surface_kind: .CanvasGpu, ..bw })
+        tree: TreeRead { elements: [], ..base.tree }
+        traits_known: SurfaceTraits { surface_kind: .CanvasGpu }
+        ..base
+    }
+    provide { FakeDesktop.Memory(blind_world), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .Verify
+            expect: [VerifyPredicate { role: .Some("AXButton"), exists: .Some(true) }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Unverifiable
+        assert !a.evidence.trustworthy
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // Paused browser handoff (Browser.read_page -> UserInterference) refuses .Verify on Rung 3 CDP.
+    let web_base = fake_textedit()
+    let .Some(ww) = web_base.window else { fail std.NotFound {} }
+    let web_world = FakeWorld {
+        window: .Some(WindowMeta { app_bundle_id: "com.google.Chrome", surface_kind: .Chromium, ..ww })
+        traits_known: SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+        page_error: .Some(.UserInterference)
+        ..web_base
+    }
+    provide { FakeDesktop.Memory(web_world), FakePlatform } {
+        let r = sw_registry()
+        let m = CapabilityManifest {
+            allow_apps: ["com.google.Chrome"], ..fake_manifest("qa")
+        }
+        let ctx = sw_context(m)
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .Verify
+            expect: [VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Save") }]
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.rung_used == .BrowserCdp
+        assert a.refusal_code == .Some(.UserInterference)
+    }
+}
+
+test "#241 execute_verify returns honest VerifyResponse statuses and honors single-use view_id" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+
+        let .Ok(sat) = execute_verify(
+            mut r, mut ctx,
+            VerifyCall {
+                view_id: view.clone()
+                predicates: [VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Save") }]
+            }
+        ) else { fail std.NotFound {} }
+        assert sat.status == .Satisfied
+        assert sat.evidence.trustworthy
+        assert !sat.evidence.changed
+        assert sat.new_view_id.is_some()
+        assert sat.escalation.is_none()
+
+        // Single-use view_id is spent.
+        assert execute_verify(
+            mut r, mut ctx,
+            VerifyCall {
+                view_id: view
+                predicates: [VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Save") }]
+            }
+        ) == .Err(.StaleViewId)
+
+        // Unsatisfied on visible tree.
+        let .Ok(unsat) = execute_verify(
+            mut r, mut ctx,
+            VerifyCall {
+                view_id: sat.new_view_id
+                predicates: [VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Missing") }]
+            }
+        ) else { fail std.NotFound {} }
+        assert unsat.status == .Unsatisfied
+        assert unsat.evidence.trustworthy
+        assert unsat.escalation.is_some()
+
+        // Target without view_id refuses non-allowlisted app.
+        assert execute_verify(
+            mut r, mut ctx,
+            VerifyCall {
+                target: .Some(TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.Notes") })
+                predicates: [VerifyPredicate { exists: .Some(true) }]
+            }
+        ) == .Err(.AppNotAllowlisted)
+    }
+}
+
+priv struct MultiWinState {
+    polls: u64 = 0
+    appear_at: u64 = 1
+    windows: Vec<WindowMeta> = []
+}
+
+priv shareable service MultiWinBus {
+    fn load() -> MultiWinState;
+    fn store(st: MultiWinState);
+}
+
+priv layer MultiWinBus.Memory(move st: MultiWinState): MultiWinBus {
+    let cell: std.sync.Mutex<MultiWinState> = std.sync.Mutex.new(move st)
+    fn load() -> MultiWinState { cell.with { mut s => s.clone() } }
+    fn store(st: MultiWinState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv layer MultiWindowsLayer: Windows needs { MultiWinBus, FakeDesktop } {
+    fn list_apps() -> Vec<AppInfo> {
+        let out: Vec<AppInfo> = []
+        for w in MultiWinBus.load().windows {
+            out.push(AppInfo { pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind })
+        }
+        out
+    }
+    fn list_windows() -> Vec<WindowMeta> {
+        let st = MultiWinBus.load()
+        st.polls += 1
+        let polls = st.polls
+        MultiWinBus.store(st)
+        let out: Vec<WindowMeta> = []
+        for w in st.windows {
+            if w.window_id == 999 && polls < st.appear_at { continue }
+            out.push(w.clone())
+        }
+        out
+    }
+    fn find(window_id: u64) -> Option<WindowMeta> {
+        for w in MultiWinBus.load().windows {
+            if w.window_id == window_id { return .Some(w.clone()) }
+        }
+        .None
+    }
+    fn traits_of(_window_id: u64) -> SurfaceTraits { FakeDesktop.load().traits_known }
+    fn frontmost_pid() -> Option<u64> { FakeDesktop.load().frontmost_pid }
+    fn set_frame(_window_id: u64, _frame: NormalizedRect) -> Dispatch {
+        Dispatch { route: .AxValue, delivered: .NotDelivered }
+    }
+}
+
+test "#241 WaitForWindow polls allowlist-filtered windows and redacts titles" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let r = sw_registry()
+        let ctx = sw_ctx()
+        let view = sw_look(mut r, ctx)
+        let step = ActionStep {
+            op: .WaitForWindow
+            expect: [VerifyPredicate { label_contains: .Some("Untitled.txt") }]
+            timeout_ms: .Some(50)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        sw_assert_honest(a)
+        assert a.outcome == .Confirmed
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // Multi-window allowlist filtering, hard-deny filtering, title redaction, and delayed appearance.
+    let base = fake_textedit()
+    let .Some(te) = base.window else { fail std.NotFound {} }
+    let secret_te = WindowMeta { window_title: "Draft s3cr3t-title-val", ..te.clone() }
+    let dialog_te = WindowMeta {
+        window_id: 999, window_title: "Export Dialog", ..te.clone()
+    }
+    let notes_win = WindowMeta {
+        pid: 5001, window_id: 501, app_bundle_id: "com.apple.Notes", window_title: "Private Notes"
+        ..te.clone()
+    }
+    let pw_win = WindowMeta {
+        pid: 5002, window_id: 502, app_bundle_id: "com.1password.1password", window_title: "Vault Unlocked"
+        ..te.clone()
+    }
+    let mstate = MultiWinState {
+        appear_at: 3
+        windows: [secret_te, dialog_te, notes_win, pw_win]
+    }
+    provide { FakeDesktop.Memory(base), FakePlatform, MultiWinBus.Memory(mstate) } {
+        provide { MultiWindowsLayer } {
+            let r = sw_registry()
+            let ctx = sw_ctx()
+            ctx.remember_secret("s3cr3t-title-val")
+
+            // 1. Delayed allowlisted window appears on poll 3 without fixed sleep.
+            let target_te = TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+            let wait_dialog = execute_wait_for_window(
+                mut r, mut ctx, target_te,
+                ActionStep {
+                    op: .WaitForWindow
+                    expect: [VerifyPredicate { label_contains: .Some("Export Dialog") }]
+                    timeout_ms: .Some(50)
+                }
+            )
+            sw_assert_honest(wait_dialog)
+            assert wait_dialog.outcome == .Confirmed
+            assert MultiWinBus.load().polls >= 3
+
+            // 2. Secret in window title is redacted before label_contains matching (cannot probe secret).
+            let probe_secret = execute_wait_for_window(
+                mut r, mut ctx, target_te,
+                ActionStep {
+                    op: .WaitForWindow
+                    expect: [VerifyPredicate { label_contains: .Some("s3cr3t-title-val") }]
+                    timeout_ms: .Some(10)
+                }
+            )
+            sw_assert_honest(probe_secret)
+            assert probe_secret.outcome == .Unverifiable
+
+            // 3. Non-allowlisted and hard-denied windows are invisible to WaitForWindow.
+            let probe_notes = execute_wait_for_window(
+                mut r, mut ctx, TargetSelector { kind: .Window },
+                ActionStep {
+                    op: .WaitForWindow
+                    expect: [VerifyPredicate { label_contains: .Some("Private Notes") }]
+                    timeout_ms: .Some(10)
+                }
+            )
+            assert probe_notes.outcome == .Unverifiable
+
+            let probe_pw = execute_wait_for_window(
+                mut r, mut ctx, TargetSelector { kind: .Window },
+                ActionStep {
+                    op: .WaitForWindow
+                    expect: [VerifyPredicate { label_contains: .Some("Vault Unlocked") }]
+                    timeout_ms: .Some(10)
+                }
+            )
+            assert probe_pw.outcome == .Unverifiable
+
+            // 4. Explicit non-allowlisted or hard-denied target refuses immediately.
+            let ref_notes = execute_wait_for_window(
+                mut r, mut ctx,
+                TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.Notes") },
+                ActionStep { op: .WaitForWindow, timeout_ms: .Some(10) }
+            )
+            assert ref_notes.outcome == .Refused
+            assert ref_notes.refusal_code == .Some(.AppNotAllowlisted)
+
+            let ref_pw = execute_wait_for_window(
+                mut r, mut ctx,
+                TargetSelector { kind: .Window, app_bundle_id: .Some("com.1password.1password") },
+                ActionStep { op: .WaitForWindow, timeout_ms: .Some(10) }
+            )
+            assert ref_pw.outcome == .Refused
+            assert ref_pw.refusal_code == .Some(.AppDenylisted)
+        }
+    }
+}
+
+test "#241 parse_dracua_script parses instructions, verifies script_sha256, and enforces strict caps" {
+    let code = "[{\"kind\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_id\":3}},{\"kind\":\"if_predicate\",\"condition\":[{\"role\":\"AXCheckBox\",\"checked\":\"checked\"}],\"then_steps\":[{\"op\":\"verify\",\"expect\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}],\"else_steps\":[]},{\"kind\":\"repeat_until\",\"until\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}],\"body\":[{\"op\":\"wait_for_settle\"}],\"max_runs\":2}]"
+    let good_sha = std.enc.hex_32(std.crypto.sha256(code))
+
+    // Valid script + matching sha256.
+    let .Ok(insts) = parse_dracua_script(ScriptSpec {
+        language: "dracua-script"
+        code: code.clone()
+        script_sha256: .Some(good_sha.clone())
+    }) else { fail std.NotFound {} }
+    assert insts.len() == 3
+
+    // Mismatched sha256 fails closed.
+    let bad_sha = std.text.repeat("0", 64)
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script"
+        code: code.clone()
+        script_sha256: .Some(bad_sha)
+    }) == .Err(.UnsupportedAction)
+
+    // Wrong language, unknown instruction kind, unknown key, and secret_ref fail closed.
+    assert parse_dracua_script(ScriptSpec { language: "python", code: code.clone() }) == .Err(.UnsupportedAction)
+    assert parse_dracua_script(ScriptSpec { language: "dracua-script", code: "[{\"kind\":\"shell\"}]" }) == .Err(.UnsupportedAction)
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script"
+        code: "[{\"kind\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_id\":1},\"extra\":1}]"
+    }) == .Err(.UnsupportedAction)
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script"
+        code: "[{\"kind\":\"step\",\"step\":{\"op\":\"type\",\"secret_ref\":\"env:FOO\"}}]"
+    }) == .Err(.UnsupportedAction)
+
+    // Cap violations fail closed with ScriptLimitExceeded.
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script", code: code.clone(), max_iterations: 51
+    }) == .Err(.ScriptLimitExceeded)
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script", code: code.clone(), max_calls: 501
+    }) == .Err(.ScriptLimitExceeded)
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script", code: code.clone(), timeout_ms: 60_001
+    }) == .Err(.ScriptLimitExceeded)
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script", code: code.clone(), timeout_ms: 99
+    }) == .Err(.ScriptLimitExceeded)
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script", code: code.clone(), result_max_bytes: 255
+    }) == .Err(.ScriptLimitExceeded)
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script", code: code.clone(), result_max_bytes: 65_537
+    }) == .Err(.ScriptLimitExceeded)
+    // repeat_until max_runs exceeding max_iterations fails closed.
+    assert parse_dracua_script(ScriptSpec {
+        language: "dracua-script", code: code, max_iterations: 1
+    }) == .Err(.ScriptLimitExceeded)
+}

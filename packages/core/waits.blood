@@ -13,8 +13,86 @@ pub const MAX_WAIT_TIMEOUT_MS: u64 = 30_000
 /// Safety ceiling on poll iterations so a frozen test clock can never spin forever.
 priv const MAX_WAIT_POLLS: u64 = 1_000
 
+/// Minimum wait timeout in milliseconds, matching `ActionStep.timeout_ms` in `contract/schema.json`.
+pub const MIN_WAIT_TIMEOUT_MS: u64 = 10
+
+/// Stable duration range in milliseconds, matching `ActionStep.stable_ms` in `contract/schema.json`.
+pub const MIN_STABLE_MS: u64 = 10
+pub const MAX_STABLE_MS: u64 = 2_000
+
+/// Stable sample count range, matching `ActionStep.stable_samples` and `VerifyPredicate.stable_samples`.
+pub const MIN_STABLE_SAMPLES: u64 = 1
+pub const MAX_STABLE_SAMPLES: u64 = 10
+
+/// Maximum predicates in `expect` or `predicates`, matching `contract/schema.json`.
+pub const MAX_PREDICATES: u64 = 8
+
+/// Maximum `VerifyPredicate.timeout_ms`, matching `contract/schema.json`.
+pub const MAX_PREDICATE_TIMEOUT_MS: u64 = 10_000
+
 /// Whether an `ActionOp` is a state-driven wait step.
-pub fn is_wait_op(op: ActionOp) -> bool { op == .WaitForElement || op == .WaitForSettle }
+pub fn is_wait_op(op: ActionOp) -> bool {
+    op == .WaitForElement || op == .WaitForSettle || op == .WaitForWindow
+}
+
+/// Validates one `VerifyPredicate` against `contract/schema.json` ranges without silently clamping.
+pub fn validate_verify_predicate(p: VerifyPredicate) -> Result<(), str> {
+    if p.role is .Some(r) {
+        if r.is_empty() { return .Err("predicate role must not be empty") }
+    }
+    if p.label_contains is .Some(s) {
+        if s.is_empty() { return .Err("predicate label_contains must not be empty") }
+    }
+    if p.text_contains is .Some(s) {
+        if s.is_empty() { return .Err("predicate text_contains must not be empty") }
+    }
+    if p.window_bounds is .Some(r) {
+        if !rect_is_sane(r) { return .Err("predicate window_bounds is invalid") }
+    }
+    if p.timeout_ms is .Some(ms) {
+        if ms > MAX_PREDICATE_TIMEOUT_MS {
+            return .Err("predicate timeout_ms must be between 0 and 10000")
+        }
+    }
+    if p.stable_samples is .Some(n) {
+        if n < MIN_STABLE_SAMPLES || n > MAX_STABLE_SAMPLES {
+            return .Err("predicate stable_samples must be between 1 and 10")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates wait/verify parameters (`predicates`, `timeout_ms`, `stable_ms`, `stable_samples`)
+/// strictly against `contract/schema.json` ranges.
+pub fn validate_wait_verify_params(
+    predicates: [VerifyPredicate],
+    timeout_ms: Option<u64>,
+    stable_ms: Option<u64>,
+    stable_samples: Option<u64>
+) -> Result<(), str> {
+    if predicates.len() > MAX_PREDICATES {
+        return .Err("predicates must have at most 8 items")
+    }
+    for p in predicates {
+        validate_verify_predicate(p)?
+    }
+    if timeout_ms is .Some(ms) {
+        if ms < MIN_WAIT_TIMEOUT_MS || ms > MAX_WAIT_TIMEOUT_MS {
+            return .Err("timeout_ms must be between 10 and 30000")
+        }
+    }
+    if stable_ms is .Some(ms) {
+        if ms < MIN_STABLE_MS || ms > MAX_STABLE_MS {
+            return .Err("stable_ms must be between 10 and 2000")
+        }
+    }
+    if stable_samples is .Some(n) {
+        if n < MIN_STABLE_SAMPLES || n > MAX_STABLE_SAMPLES {
+            return .Err("stable_samples must be between 1 and 10")
+        }
+    }
+    .Ok(())
+}
 
 priv fn effective_wait_timeout(step: ActionStep, m: CapabilityManifest) -> u64 {
     let requested = step.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS
@@ -30,15 +108,391 @@ priv fn predicates_check_absence(preds: [VerifyPredicate]) -> bool {
     false
 }
 
-/// Runs `wait_for_element` or `wait_for_settle` using `Accessibility.wait_settled` and fresh reads until
-/// the predicate or settle criteria hold, a person intervenes, the window changes, or the deadline passes.
+priv fn filter_allowed_windows(
+    m: CapabilityManifest,
+    windows: [WindowMeta],
+    target: Option<TargetSelector>,
+    ctx: SessionContext
+) -> Vec<WindowMeta> {
+    let out: Vec<WindowMeta> = []
+    for w in windows {
+        if !m.allows_app(w.app_bundle_id) || is_hard_denied_app(w.app_bundle_id) {
+            continue
+        }
+        if target is .Some(sel) {
+            if sel.app_bundle_id is .Some(want_app) {
+                if !std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), want_app.trim()) { continue }
+            }
+            if sel.pid is .Some(want_pid) {
+                if w.pid != want_pid { continue }
+            }
+            if sel.window_id is .Some(want_wid) {
+                if w.window_id != want_wid { continue }
+            }
+            if sel.display_id is .Some(want_did) {
+                if w.display_id != want_did { continue }
+            }
+        }
+        out.push(WindowMeta {
+            window_title: ctx.redact(w.window_title)
+            ..w.clone()
+        })
+    }
+    out
+}
+
+priv fn window_has_element_only_criteria(p: VerifyPredicate) -> bool {
+    p.role.is_some() || p.value_equals.is_some() || p.enabled.is_some()
+        || p.selected.is_some() || p.checked.is_some() || p.expanded.is_some()
+}
+
+priv fn window_matches_predicate(w: WindowMeta, p: VerifyPredicate) -> bool {
+    if p.window_bounds is .Some(want) {
+        if !rect_is_sane(want) || !same_bounds(w.window_bounds, want) { return false }
+    }
+    if p.label_contains is .Some(sub) {
+        if !w.window_title.contains(sub) { return false }
+    }
+    if p.text_contains is .Some(sub) {
+        if !w.window_title.contains(sub) { return false }
+    }
+    true
+}
+
+/// Evaluates window-level predicates (`window_bounds`, `label_contains`, `text_contains`, `gone`,
+/// `exists`) against allowlist-filtered, title-redacted windows.
+pub fn evaluate_window_predicates(
+    preds: [VerifyPredicate],
+    windows: [WindowMeta]
+) -> PredicateVerdict {
+    if preds.is_empty() { return .Unsatisfied }
+    for pred in preds {
+        if !has_any_constraint(pred) || window_has_element_only_criteria(pred) {
+            return .Unsatisfied
+        }
+        if pred.exists == .Some(true) && pred.gone == .Some(true) { return .Unsatisfied }
+        if pred.exists == .Some(false) && pred.gone == .Some(false) { return .Unsatisfied }
+        let want_absent = pred.gone == .Some(true) || pred.exists == .Some(false)
+        let matched = for w in windows {
+            if window_matches_predicate(w, pred) { break true }
+        } else {
+            false
+        }
+        if want_absent {
+            if matched { return .Unsatisfied }
+        } else if !matched {
+            return .Unsatisfied
+        }
+    }
+    .Satisfied
+}
+
+priv fn find_first_matching_window(preds: [VerifyPredicate], windows: [WindowMeta]) -> Option<WindowMeta> {
+    for w in windows {
+        let all_ok = for p in preds {
+            let want_absent = p.gone == .Some(true) || p.exists == .Some(false)
+            if !want_absent && !window_matches_predicate(w, p) { break false }
+        } else {
+            true
+        }
+        if all_ok { return .Some(w.clone()) }
+    }
+    if windows.is_empty() { .None } else { .Some(windows[0].clone()) }
+}
+
+/// Read-only `.Verify` `ActionStep`: evaluates `step.expect` predicates against a fresh tree/window
+/// read without sending any input, honoring `is_blind_read`, single-use `view_id`, and paused browser
+/// handoff barriers.
+priv fn run_verify_step(
+    mut ctx: SessionContext,
+    scope: StepScope,
+    step: ActionStep,
+    touched: u64
+) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    finalize_step_run(mut ctx, run_verify_step_inner(ctx, scope, step, touched))
+}
+
+priv fn run_verify_step_inner(
+    ctx: SessionContext,
+    scope: StepScope,
+    step: ActionStep,
+    touched: u64
+) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    let bound = scope.bound.clone()
+    let label = ctx.session_label.clone()
+    let window_id = bound.window.window_id
+    let surface = bound.window.surface_kind
+
+    if step.expect.is_empty() {
+        return refuse(.UnsupportedAction, .Policy, .Accessibility, surface, label)
+    }
+    if scope.deadline_mono_ms is .Some(cap) {
+        if Ticker.now().mono_ms >= cap {
+            return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+        }
+    }
+    if Input.human_events(window_id) != touched {
+        return refuse(.UserInterference, .WindowWatch, .Accessibility, surface, label)
+    }
+    let bound_element: Option<ElementIdentity> = match resolve_bound_target(bound, step.element_token, step.element_id) {
+        .Ok(found) => found,
+        .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+    }
+    let target_id: Option<u64> = if bound_element is .Some(ident) { .Some(ident.element_id) } else { .None }
+    let checks_absence = predicates_check_absence(step.expect)
+    let target_only = target_id.is_some()
+
+    let live = Windows.find(window_id)
+    if watch_window(bound.window, bound.display_generation, live, Displays.generation()) is .Err(code) {
+        return refuse(code, .WindowWatch, .Accessibility, surface, label)
+    }
+    let .Some(window) = live else {
+        return refuse(.WindowChanged, .WindowWatch, .Accessibility, surface, label)
+    }
+
+    let known = Windows.traits_of(window_id)
+    let use_cdp = is_web(known.surface_kind) && known.browser_channel
+        && rung_number(ctx.manifest.rung_ceiling) >= 3
+    let rung: Rung = if use_cdp { .BrowserCdp } else { .Accessibility }
+    let kind: EvidenceKind = if use_cdp { .DomDiff } else { .AxDiff }
+
+    let tree: TreeRead = if use_cdp {
+        match Browser.read_page(window_id, bound.budget) {
+            .Ok(t) => ctx.redact_tree(t),
+            .Err(code) => {
+                if code == .UserInterference {
+                    return refuse_browser_handoff(surface, label)
+                }
+                return refuse(code, .Dispatch, .BrowserCdp, surface, label)
+            }
+        }
+    } else {
+        match Accessibility.read_tree(window_id, bound.budget) {
+            .Ok(t) => t.clone(),
+            .Err(code) => { return refuse(code, .WindowWatch, .Accessibility, surface, label) }
+        }
+    }
+    if Input.human_events(window_id) != touched {
+        return refuse(.UserInterference, .WindowWatch, rung, surface, label)
+    }
+    let live_after = Windows.find(window_id)
+    if watch_window(bound.window, bound.display_generation, live_after, Displays.generation()) is .Err(code) {
+        return refuse(code, .WindowWatch, rung, surface, label)
+    }
+    let .Some(win_after) = live_after else {
+        return refuse(.WindowChanged, .WindowWatch, rung, surface, label)
+    }
+
+    if bound_element is .Some(ident) {
+        if find_by_id(tree.elements, ident.element_id) is .Some(live_e) {
+            if !same_element(ident, live_e) {
+                return refuse(.StaleElementToken, .Token, rung, surface, label)
+            }
+        } else if !checks_absence {
+            return refuse(.StaleElementToken, .Token, rung, surface, label)
+        }
+    }
+
+    let verdict = evaluate_predicates_scoped(step.expect, tree, win_after, target_id, target_only, ctx)
+    let resolved = verdict == .Satisfied || verdict == .Unsatisfied
+    let blind = is_blind_read(surface, tree, target_id, resolved)
+    let now = Ticker.now()
+    let after_ax: Option<TreeRead> = if use_cdp {
+        (Accessibility.read_tree(window_id, bound.budget)).ok()
+    } else {
+        .Some(tree.clone())
+    }
+
+    if verdict == .Satisfied && !blind {
+        return StepRun {
+            outcome: .Confirmed
+            rung: rung
+            evidence: Evidence {
+                kind: kind
+                trustworthy: true
+                changed: true
+                checked_at_ms: .Some(now.wall_ms)
+                stable_samples: .Some(1)
+                surface_kind: .Some(surface)
+            }
+            after: after_ax
+        }
+    }
+
+    let (trustworthy, reason) = if verdict == .Unsatisfied && !blind {
+        (true, "The expected postcondition was not satisfied.")
+    } else {
+        (false, "The window did not expose enough information to verify the predicate.")
+    }
+    StepRun {
+        outcome: .Unverifiable
+        rung: rung
+        evidence: Evidence {
+            kind: kind
+            trustworthy: trustworthy
+            changed: false
+            checked_at_ms: .Some(now.wall_ms)
+            stable_samples: .Some(1)
+            surface_kind: .Some(surface)
+        }
+        stage: .Some(.Readback)
+        hint: .Some(unverified_hint(reason, label))
+        after: after_ax
+    }
+}
+
+/// Runs `wait_for_window` inside a bound step scope (with an existing `view_id`).
+priv fn run_wait_for_window_step(
+    ctx: SessionContext,
+    scope: StepScope,
+    step: ActionStep,
+    touched: u64
+) -> StepRun needs { Ticker, Accessibility, Windows, Input } {
+    let bound = scope.bound.clone()
+    let label = ctx.session_label.clone()
+    let bound_wid = bound.window.window_id
+    let surface = bound.window.surface_kind
+    let predicates: Vec<VerifyPredicate> = if step.expect.is_empty() {
+        [VerifyPredicate { exists: .Some(true) }]
+    } else {
+        step.expect.clone()
+    }
+    let checks_absence = predicates_check_absence(predicates)
+    let timeout_ms = effective_wait_timeout(step, ctx.manifest)
+    let start = Ticker.now()
+    if scope.deadline_mono_ms is .Some(cap) {
+        if start.mono_ms >= cap {
+            return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+        }
+    }
+    let step_deadline = start.mono_ms.saturating_add(timeout_ms)
+    let deadline = if scope.deadline_mono_ms is .Some(cap) {
+        std.num.min(step_deadline, cap)
+    } else {
+        step_deadline
+    }
+    let required_samples: u64 = std.num.clamp(
+        std.num.max(step.stable_samples ?? 1, expect_stable_samples(predicates)), 1, 10
+    )
+    let required_stable_ms: u64 = std.num.min(step.stable_ms ?? 0, 2_000)
+
+    let polls: u64 = 0
+    let stable_count: u64 = 0
+    let stable_since: u64 = start.mono_ms
+    let last_matched: Option<WindowMeta> = .None
+
+    while polls < MAX_WAIT_POLLS {
+        if scope.deadline_mono_ms is .Some(cap) {
+            if Ticker.now().mono_ms >= cap {
+                return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+            }
+        }
+        if Input.human_events(bound_wid) != touched {
+            return refuse(.UserInterference, .WindowWatch, .Accessibility, surface, label)
+        }
+        let filtered = filter_allowed_windows(ctx.manifest, Windows.list_windows(), .None, ctx)
+        let now = Ticker.now()
+        polls += 1
+        if scope.deadline_mono_ms is .Some(cap) {
+            if now.mono_ms >= cap {
+                return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+            }
+        }
+        let verdict = evaluate_window_predicates(predicates, filtered)
+        if verdict == .Satisfied {
+            if stable_count == 0 {
+                stable_count = 1
+                stable_since = now.mono_ms
+            } else {
+                stable_count += 1
+            }
+            if !checks_absence {
+                last_matched = find_first_matching_window(predicates, filtered)
+            } else {
+                last_matched = .None
+            }
+        } else {
+            stable_count = 0
+        }
+
+        if verdict == .Satisfied && stable_count >= required_samples
+            && now.mono_ms.saturating_sub(stable_since) >= required_stable_ms {
+            let after_tree: Option<TreeRead> = if !checks_absence {
+                let read_wid = if last_matched is .Some(mw) { mw.window_id } else { bound_wid }
+                (Accessibility.read_tree(read_wid, bound.budget)).ok()
+            } else {
+                .None
+            }
+            let out_surface = if last_matched is .Some(mw) { mw.surface_kind } else { surface }
+            return StepRun {
+                outcome: .Confirmed
+                rung: .Accessibility
+                evidence: Evidence {
+                    kind: .WindowGeometry
+                    trustworthy: true
+                    changed: true
+                    checked_at_ms: .Some(now.wall_ms)
+                    stable_samples: .Some(stable_count)
+                    surface_kind: .Some(out_surface)
+                }
+                after: after_tree
+            }
+        }
+
+        if now.mono_ms >= deadline { break }
+        let remaining = deadline.saturating_sub(now.mono_ms)
+        let before_wait = now.mono_ms
+        let settle_wid: u64 = if filtered.is_empty() {
+            if bound_wid > 0 { bound_wid } else { 1 }
+        } else {
+            filtered[0].window_id
+        }
+        Accessibility.wait_settled(settle_wid, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+        if scope.deadline_mono_ms is .Some(cap) {
+            if Ticker.now().mono_ms >= cap {
+                return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+            }
+        }
+        if Ticker.now().mono_ms <= before_wait && remaining > 0 { break }
+    }
+
+    let end = Ticker.now()
+    if scope.deadline_mono_ms is .Some(cap) {
+        if end.mono_ms >= cap {
+            return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
+        }
+    }
+    StepRun {
+        outcome: .Unverifiable
+        rung: .Accessibility
+        evidence: Evidence {
+            kind: .WindowGeometry
+            trustworthy: false
+            changed: false
+            checked_at_ms: .Some(end.wall_ms)
+            stable_samples: .Some(stable_count)
+            surface_kind: .Some(surface)
+        }
+        stage: .Some(.Readback)
+        hint: .Some(unverified_hint("The expected window state did not appear before the wait deadline.", label))
+    }
+}
+
+/// Runs `wait_for_element`, `wait_for_settle`, or `wait_for_window` using `Accessibility.wait_settled`
+/// and fresh reads until the predicate or settle criteria hold, a person intervenes, the window changes,
+/// or the deadline passes.
 priv fn run_wait_step(
     mut ctx: SessionContext,
     scope: StepScope,
     step: ActionStep,
     touched: u64
-) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays } {
-    finalize_step_run(mut ctx, run_wait_step_inner(ctx, scope, step, touched))
+) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    let run = if step.op == .WaitForWindow {
+        run_wait_for_window_step(ctx, scope, step, touched)
+    } else {
+        run_wait_step_inner(ctx, scope, step, touched)
+    }
+    finalize_step_run(mut ctx, run)
 }
 
 priv fn run_wait_step_inner(
@@ -46,7 +500,7 @@ priv fn run_wait_step_inner(
     scope: StepScope,
     step: ActionStep,
     touched: u64
-) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays } {
+) -> StepRun needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
     let bound = scope.bound.clone()
     let label = ctx.session_label.clone()
     let window_id = bound.window.window_id
@@ -113,9 +567,24 @@ priv fn run_wait_step_inner(
             return refuse(.WindowChanged, .WindowWatch, .Accessibility, surface, label)
         }
 
-        let tree = match Accessibility.read_tree(window_id, bound.budget) {
-            .Ok(t) => t.clone(),
-            .Err(code) => { return refuse(code, .WindowWatch, .Accessibility, surface, label) }
+        let known = Windows.traits_of(window_id)
+        let use_cdp = is_web(known.surface_kind) && known.browser_channel
+            && rung_number(ctx.manifest.rung_ceiling) >= 3
+        let tree = if use_cdp {
+            match Browser.read_page(window_id, bound.budget) {
+                .Ok(t) => ctx.redact_tree(t),
+                .Err(code) => {
+                    if code == .UserInterference {
+                        return refuse_browser_handoff(surface, label)
+                    }
+                    return refuse(code, .Dispatch, .BrowserCdp, surface, label)
+                }
+            }
+        } else {
+            match Accessibility.read_tree(window_id, bound.budget) {
+                .Ok(t) => t.clone(),
+                .Err(code) => { return refuse(code, .WindowWatch, .Accessibility, surface, label) }
+            }
         }
         if Input.human_events(window_id) != touched {
             return refuse(.UserInterference, .WindowWatch, .Accessibility, surface, label)
@@ -233,4 +702,364 @@ priv fn run_wait_step_inner(
         hint: .Some(unverified_hint(reason, label))
         after: last_tree
     }
+}
+
+/// Request to evaluate declarative postconditions read-only against a bound view or target window.
+@derive(Eq, Show)
+pub struct VerifyCall {
+    pub predicates: Vec<VerifyPredicate>
+    pub target: Option<TargetSelector> = .None
+    pub view_id: Option<str> = .None
+    pub element_token: Option<str> = .None
+    pub element_id: Option<u64> = .None
+}
+
+/// Evaluates `call.predicates` read-only without sending any input. Spends a single-use `view_id`
+/// when supplied, honors session allowlists, `is_blind_read`, and paused browser handoff barriers,
+/// and returns an honest `VerifyResponse` (`satisfied`, `unsatisfied`, or `unknown`).
+pub fn execute_verify(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    call: VerifyCall
+) -> Result<VerifyResponse, RefusalCode> needs {
+    Ticker, Accessibility, Windows, Input, Displays, Browser
+} {
+    let start = Ticker.now()
+    if call.predicates.is_empty() || call.predicates.len() > MAX_PREDICATES {
+        return .Err(.UnsupportedAction)
+    }
+    let view_id: Option<str> = call.view_id.clone()
+    if view_id.is_none() {
+        if call.element_token is .Some(t) { view_id = view_id_of_element(t) }
+    }
+
+    let bound_opt: Option<ViewBinding> = .None
+    let window: Option<WindowMeta> = .None
+    let disp_gen: u64 = Displays.generation()
+    let budget = SnapshotOptions {}.budget()
+    if view_id is .Some(vid) {
+        let peeked = r.peek_view(vid, ctx.session_id, start.wall_ms)?
+        let req = PolicyRequest {
+            app_bundle_id: peeked.window.app_bundle_id.clone(), op: .Verify, step_count: 1
+        }
+        evaluate_policy(ctx.manifest, req, ctx.usage(start.mono_ms), start.wall_ms)?
+        let token = move r.take_view(vid, ctx.session_id, start.wall_ms)?
+        let bound = ViewToken.consume(move token)
+        window = .Some(bound.window.clone())
+        disp_gen = bound.display_generation
+        budget = bound.budget
+        bound_opt = .Some(bound)
+    } else if call.target is .Some(target) {
+        let resolved = resolve_target(ctx.manifest, target)?
+        let req = PolicyRequest {
+            app_bundle_id: resolved.app_bundle_id.clone(), op: .Verify, step_count: 1
+        }
+        evaluate_policy(ctx.manifest, req, ctx.usage(start.mono_ms), start.wall_ms)?
+        window = .Some(resolved)
+    } else {
+        return .Err(.StaleViewId)
+    }
+
+    let .Some(seen_win) = window else { return .Err(.WindowChanged) }
+    let window_id = seen_win.window_id
+    let surface = seen_win.surface_kind
+    let touched = Input.human_events(window_id)
+
+    let bound_element: Option<ElementIdentity> = if bound_opt is .Some(bound) {
+        resolve_bound_target(bound, call.element_token, call.element_id)?
+    } else if call.element_token.is_some() {
+        return .Err(.StaleElementToken)
+    } else {
+        .None
+    }
+    let target_id: Option<u64> = if bound_element is .Some(ident) {
+        .Some(ident.element_id)
+    } else {
+        call.element_id
+    }
+    let target_only = target_id.is_some()
+    let checks_absence = predicates_check_absence(call.predicates)
+
+    let live = Windows.find(window_id)
+    watch_window(seen_win, disp_gen, live, Displays.generation())?
+
+    let known = Windows.traits_of(window_id)
+    let use_cdp = is_web(known.surface_kind) && known.browser_channel
+        && rung_number(ctx.manifest.rung_ceiling) >= 3
+    let kind: EvidenceKind = if use_cdp { .DomDiff } else { .AxDiff }
+
+    let tree: TreeRead = if use_cdp {
+        ctx.redact_tree(Browser.read_page(window_id, budget)?)
+    } else {
+        Accessibility.read_tree(window_id, budget)?
+    }
+    if Input.human_events(window_id) != touched {
+        pause_if_interference_code(mut ctx, .Some(.UserInterference))
+        return .Err(.UserInterference)
+    }
+    let live_after = Windows.find(window_id)
+    watch_window(seen_win, disp_gen, live_after, Displays.generation())?
+    let .Some(win_after) = live_after else { return .Err(.WindowChanged) }
+
+    if bound_element is .Some(ident) {
+        if find_by_id(tree.elements, ident.element_id) is .Some(live_e) {
+            if !same_element(ident, live_e) { return .Err(.StaleElementToken) }
+        } else if !checks_absence {
+            return .Err(.StaleElementToken)
+        }
+    }
+
+    let verdict = evaluate_predicates_scoped(call.predicates, tree, win_after, target_id, target_only, ctx)
+    let resolved = verdict == .Satisfied || verdict == .Unsatisfied
+    let blind = is_blind_read(surface, tree, target_id, resolved)
+    let end = Ticker.now()
+
+    let after_ax: Option<TreeRead> = if use_cdp {
+        (Accessibility.read_tree(window_id, budget)).ok()
+    } else {
+        .Some(tree.clone())
+    }
+    let new_view: Option<str> = if after_ax is .Some(ax_tree) {
+        let fresh = r.issue_view(ctx.session_id, win_after, ax_tree, Displays.generation(), end.wall_ms)
+        .Some(fresh.view_id.clone())
+    } else {
+        .None
+    }
+
+    let dur = end.mono_ms.saturating_sub(start.mono_ms)
+    if verdict == .Satisfied && !blind {
+        return .Ok(VerifyResponse {
+            session_label: ctx.session_label.clone()
+            session_id: ctx.session_id.clone()
+            status: .Satisfied
+            duration_ms: dur
+            evidence: Evidence {
+                kind: kind
+                trustworthy: true
+                changed: false
+                fresh_view_id: new_view.clone()
+                checked_at_ms: .Some(end.wall_ms)
+                stable_samples: .Some(1)
+                surface_kind: .Some(surface)
+            }
+            new_view_id: new_view
+        })
+    }
+    if verdict == .Unsatisfied && !blind {
+        return .Ok(VerifyResponse {
+            session_label: ctx.session_label.clone()
+            session_id: ctx.session_id.clone()
+            status: .Unsatisfied
+            duration_ms: dur
+            evidence: Evidence {
+                kind: kind
+                trustworthy: true
+                changed: false
+                fresh_view_id: new_view.clone()
+                checked_at_ms: .Some(end.wall_ms)
+                stable_samples: .Some(1)
+                surface_kind: .Some(surface)
+            }
+            new_view_id: new_view
+            escalation: .Some(unverified_hint("The expected postcondition was not satisfied.", ctx.session_label))
+        })
+    }
+    let unknown_msg = "The window did not expose enough information to evaluate the predicate."
+    .Ok(VerifyResponse {
+        session_label: ctx.session_label.clone()
+        session_id: ctx.session_id.clone()
+        status: .Unknown
+        unknown_reason: .Some(unknown_msg.clone())
+        duration_ms: dur
+        evidence: Evidence {
+            kind: kind
+            trustworthy: false
+            changed: false
+            fresh_view_id: new_view.clone()
+            checked_at_ms: .Some(end.wall_ms)
+            stable_samples: .Some(1)
+            surface_kind: .Some(surface)
+        }
+        new_view_id: new_view
+        escalation: .Some(unverified_hint(unknown_msg, ctx.session_label))
+    })
+}
+
+/// Waits for a window matching `target` and `step.expect` even before a `view_id` exists.
+/// Polls `Windows.list_windows()` with `Accessibility.wait_settled` up to `effective_wait_timeout`,
+/// strictly filtering to allowlisted non-denied apps, redacting window titles, and issuing a fresh
+/// `new_view_id` when a matching window is live and readable.
+pub fn execute_wait_for_window(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    target: TargetSelector,
+    step: ActionStep
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays } {
+    apply_interference_pause(mut ctx, execute_wait_for_window_inner(mut r, ctx, target, step))
+}
+
+priv fn execute_wait_for_window_inner(
+    mut r: TokenRegistry,
+    ctx: SessionContext,
+    target: TargetSelector,
+    step: ActionStep
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays } {
+    let start = Ticker.now()
+    let label = ctx.session_label.clone()
+    let base_refuse = ResponseBase {
+        session_label: label.clone()
+        session_id: ctx.session_id.clone()
+        rung_used: .Accessibility
+        duration_ms: 0
+    }
+    if target.kind != .Window {
+        let resp = make_refused(base_refuse, .UnsupportedSurface, .Policy, refusal_hint(.UnsupportedSurface, label))
+        resp.safe_to_retry = false
+        return resp
+    }
+    if target.app_bundle_id is .Some(app) {
+        if check_app(ctx.manifest, app) is .Err(code) {
+            let resp = make_refused(base_refuse, code, .Policy, refusal_hint(code, label))
+            resp.safe_to_retry = false
+            return resp
+        }
+    }
+    let policy_app: str = if target.app_bundle_id is .Some(app) {
+        app.clone()
+    } else if !ctx.manifest.allow_apps.is_empty() {
+        ctx.manifest.allow_apps[0].clone()
+    } else {
+        ""
+    }
+    let req = PolicyRequest { app_bundle_id: policy_app, op: .WaitForWindow, step_count: 1 }
+    if evaluate_policy(ctx.manifest, req, ctx.usage(start.mono_ms), start.wall_ms) is .Err(code) {
+        let resp = make_refused(base_refuse, code, .Policy, refusal_hint(code, label))
+        resp.safe_to_retry = waiting_helps(.Some(code))
+        return resp
+    }
+
+    let predicates: Vec<VerifyPredicate> = if step.expect.is_empty() {
+        [VerifyPredicate { exists: .Some(true) }]
+    } else {
+        step.expect.clone()
+    }
+    let checks_absence = predicates_check_absence(predicates)
+    let timeout_ms = effective_wait_timeout(step, ctx.manifest)
+    let deadline = start.mono_ms.saturating_add(timeout_ms)
+    let required_samples: u64 = std.num.clamp(
+        std.num.max(step.stable_samples ?? 1, expect_stable_samples(predicates)), 1, 10
+    )
+    let required_stable_ms: u64 = std.num.min(step.stable_ms ?? 0, 2_000)
+
+    let watch_wid = target.window_id ?? 0
+    let touched = if watch_wid > 0 { Input.human_events(watch_wid) } else { 0 }
+    let polls: u64 = 0
+    let stable_count: u64 = 0
+    let stable_since: u64 = start.mono_ms
+    let last_matched: Option<WindowMeta> = .None
+
+    while polls < MAX_WAIT_POLLS {
+        if watch_wid > 0 && Input.human_events(watch_wid) != touched {
+            let end = Ticker.now()
+            let b = ResponseBase {
+                duration_ms: end.mono_ms.saturating_sub(start.mono_ms), ..base_refuse.clone()
+            }
+            return make_refused(b, .UserInterference, .WindowWatch, refusal_hint(.UserInterference, label))
+        }
+        let filtered = filter_allowed_windows(ctx.manifest, Windows.list_windows(), .Some(target.clone()), ctx)
+        let now = Ticker.now()
+        polls += 1
+        let verdict = evaluate_window_predicates(predicates, filtered)
+        if verdict == .Satisfied {
+            if stable_count == 0 {
+                stable_count = 1
+                stable_since = now.mono_ms
+            } else {
+                stable_count += 1
+            }
+            if !checks_absence {
+                last_matched = find_first_matching_window(predicates, filtered)
+                if watch_wid == 0 {
+                    if last_matched is .Some(mw) {
+                        watch_wid = mw.window_id
+                        touched = Input.human_events(watch_wid)
+                    }
+                }
+            } else {
+                last_matched = .None
+            }
+        } else {
+            stable_count = 0
+        }
+
+        if verdict == .Satisfied && stable_count >= required_samples
+            && now.mono_ms.saturating_sub(stable_since) >= required_stable_ms {
+            let new_view: Option<str> = .None
+            let new_rev: Option<u64> = .None
+            let out_surface: Option<SurfaceKind> = .None
+            if !checks_absence {
+                if last_matched is .Some(mw) {
+                    out_surface = .Some(mw.surface_kind)
+                    if Accessibility.read_tree(mw.window_id, SnapshotOptions {}.budget()) is .Ok(tree) {
+                        let fresh = r.issue_view(ctx.session_id, mw, tree, Displays.generation(), now.wall_ms)
+                        new_view = .Some(fresh.view_id.clone())
+                        new_rev = .Some(fresh.tree_revision)
+                    }
+                }
+            }
+            let b = ResponseBase {
+                duration_ms: now.mono_ms.saturating_sub(start.mono_ms)
+                surface_kind: out_surface
+                ..base_refuse.clone()
+            }
+            let ev = Evidence {
+                kind: .WindowGeometry
+                trustworthy: true
+                changed: true
+                fresh_view_id: new_view.clone()
+                checked_at_ms: .Some(now.wall_ms)
+                stable_samples: .Some(stable_count)
+                surface_kind: out_surface
+            }
+            let fallback = make_unverifiable(
+                b,
+                Evidence { trustworthy: false, ..ev.clone() },
+                .None,
+                unverified_hint("The window wait result could not be proven.", label)
+            )
+            let ans = (try make_confirmed(b, ev, .None, new_view)).unwrap_or(fallback)
+            ans.new_tree_revision = new_rev
+            return ans
+        }
+
+        if now.mono_ms >= deadline { break }
+        let remaining = deadline.saturating_sub(now.mono_ms)
+        let before_wait = now.mono_ms
+        let settle_wid: u64 = if !filtered.is_empty() {
+            filtered[0].window_id
+        } else if watch_wid > 0 {
+            watch_wid
+        } else {
+            1
+        }
+        Accessibility.wait_settled(settle_wid, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+        if Ticker.now().mono_ms <= before_wait && remaining > 0 { break }
+    }
+
+    let end = Ticker.now()
+    let b = ResponseBase {
+        duration_ms: end.mono_ms.saturating_sub(start.mono_ms), ..base_refuse.clone()
+    }
+    make_unverifiable(
+        b,
+        Evidence {
+            kind: .WindowGeometry
+            trustworthy: false
+            changed: false
+            checked_at_ms: .Some(end.wall_ms)
+            stable_samples: .Some(stable_count)
+        },
+        .None,
+        unverified_hint("The expected window state did not appear before the wait deadline.", label)
+    )
 }

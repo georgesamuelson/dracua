@@ -373,6 +373,33 @@ pub struct TargetSelector {
     @std.Json(omit_empty) pub display_id: Option<str> = .None
 }
 
+/// Result of evaluating declarative task postconditions.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VerifyResponse {
+    pub session_label: str
+    pub session_id: str
+    pub status: VerifyStatus
+    @std.Json(omit_empty) pub unknown_reason: Option<str> = .None
+    pub duration_ms: u64
+    pub evidence: Evidence
+    @std.Json(omit_empty) pub new_view_id: Option<str> = .None
+    @std.Json(omit_empty) pub escalation: Option<EscalationHint> = .None
+}
+
+/// Bounded in-process micro-script submitted to `computer.run_script`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScriptSpec {
+    pub language: str
+    pub code: str
+    @std.Json(omit_empty) pub script_sha256: Option<str> = .None
+    pub max_iterations: u64 = 10
+    pub max_calls: u64 = 100
+    pub timeout_ms: u64 = 15_000
+    pub result_max_bytes: u64 = 65_536
+}
+
 // The three types below have no definition in the schema yet. They reuse field names the schema already
 // has, and they stay out of MCP and RPC replies until the contract defines them.
 

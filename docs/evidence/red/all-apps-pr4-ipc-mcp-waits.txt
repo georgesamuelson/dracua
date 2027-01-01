@@ -1,0 +1,52 @@
+=== RED-FIRST EVIDENCE: All-Apps PR 4 (#241, U57) ===
+
+--- command: blood test ---
+query-v2 test scope=workspace
+dracua.cli.#241 CLI apps and windows commands list allowlisted apps and redacted windows (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.cli:dracua.cli.#241 CLI apps and windows commands list allowlisted apps and redacted windows (packages/cli/cli_tests.blood:1028)
+1 != 0
+
+  rerun: blood test 'dracua.cli.#241 CLI apps and windows commands list allowlisted apps and redacted windows' --engine native
+dracua.core.#241 Verify action step evaluates predicates read-only without sending input (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#241 Verify action step evaluates predicates read-only without sending input (packages/core/script_waits_tests.blood:870)
+
+  rerun: blood test 'dracua.core.#241 Verify action step evaluates predicates read-only without sending input' --engine native
+dracua.core.#241 WaitForWindow polls allowlist-filtered windows and redacts titles (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#241 WaitForWindow polls allowlist-filtered windows and redacts titles (packages/core/script_waits_tests.blood:887)
+
+  rerun: blood test 'dracua.core.#241 WaitForWindow polls allowlist-filtered windows and redacts titles' --engine native
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.#241 IPC list_apps, list_windows, wait, verify, and run_script (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#241 IPC list_apps, list_windows, wait, verify, and run_script (packages/daemon/ipc_tests.blood:1039)
+
+  rerun: blood test 'dracua.daemon.#241 IPC list_apps, list_windows, wait, verify, and run_script' --engine native
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.mcp.#241 MCP apps.list, apps.windows, computer.wait, computer.verify, and computer.run_script (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.#241 MCP apps.list, apps.windows, computer.wait, computer.verify, and computer.run_script (packages/mcp/server_tests.blood:1775)
+
+  rerun: blood test 'dracua.mcp.#241 MCP apps.list, apps.windows, computer.wait, computer.verify, and computer.run_script' --engine native
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=556 executed=556 passed=551 failed=5 skipped=0 refused=0

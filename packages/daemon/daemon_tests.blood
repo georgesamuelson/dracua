@@ -590,3 +590,153 @@ test "however the workers interleave, one of them holds the cursor" (seed: u64) 
         assert seen.2 >= 4
     }
 }
+
+priv layer MultiAppDaemonWindows: dracua.core.Windows needs { dracua.core.FakeDesktop } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> {
+        let w = dracua.core.FakeDesktop.load().window
+        let out: Vec<dracua.core.AppInfo> = []
+        if w is .Some(win) {
+            out.push(dracua.core.AppInfo {
+                pid: win.pid, app_bundle_id: win.app_bundle_id.clone(), surface_kind: win.surface_kind
+            })
+        }
+        out.push(dracua.core.AppInfo { pid: 7001, app_bundle_id: "com.apple.Notes", surface_kind: .NativeAppkit })
+        out.push(dracua.core.AppInfo { pid: 7002, app_bundle_id: "com.1password.1password", surface_kind: .NativeAppkit })
+        out.push(dracua.core.AppInfo { pid: 7003, app_bundle_id: "com.dracua.app", surface_kind: .NativeAppkit })
+        out
+    }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> {
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return [] }
+        [
+            dracua.core.WindowMeta { window_title: "Notes s3cr3t-doc-key.txt", ..win.clone() }
+            dracua.core.WindowMeta {
+                pid: 7001, window_id: 701, app_bundle_id: "com.apple.Notes", window_title: "Private Note"
+                ..win.clone()
+            }
+            dracua.core.WindowMeta {
+                pid: 7002, window_id: 702, app_bundle_id: "com.1password.1password", window_title: "Vault"
+                ..win.clone()
+            }
+        ]
+    }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return .None }
+        if win.window_id == window_id { .Some(win.clone()) } else { .None }
+    }
+    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { dracua.core.FakeDesktop.load().traits_known }
+    fn frontmost_pid() -> Option<u64> { dracua.core.FakeDesktop.load().frontmost_pid }
+    fn set_frame(_window_id: u64, _frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        dracua.core.Dispatch { route: .AxValue, delivered: .NotDelivered }
+    }
+}
+
+test "#241 daemon handle_list_apps and handle_list_windows enforce allowlist, hard-deny, filters, and redaction" {
+    let typed = dracua.core.FakeEffect.SetValue { element_id: 2, value: "s3cr3t-doc-key" }
+    provide {
+        std.sys.Clock.Test
+        dracua.core.FakeDesktop.Memory(desk([typed]))
+        dracua.core.FakePlatform
+    } {
+        provide { MultiAppDaemonWindows } {
+            let st = store()
+            let id = open(mut st, "qa", MINE)
+
+            // Wrong caller token is refused without leaking session metadata.
+            let .Err(unauth) = handle_list_apps(mut st, id, THEIRS) else { fail std.NotFound {} }
+            assert unauth.code == .UnauthorizedCaller
+            assert unauth.session_label.is_none()
+
+            // Allowlist + hard-deny filtering on list_apps.
+            let .Ok(apps) = handle_list_apps(mut st, id, MINE) else { fail std.NotFound {} }
+            assert apps.len() == 1
+            assert apps[0].app_bundle_id == "com.apple.TextEdit"
+
+            // Register a secret via handle_act so window title redaction is verified end-to-end.
+            let view = look(mut st, id, MINE)
+            let secret_step = dracua.core.ActionCall {
+                steps: [dracua.core.ActionStep {
+                    op: .SetValue, element_id: .Some(2), value: .Some("s3cr3t-doc-key"), secret: true
+                }]
+                view_id: view
+            }
+            assert handle_act(mut st, id, MINE, secret_step).is_ok()
+
+            // list_windows filters non-allowlisted & hard-denied apps, matches bundle_id case-insensitively,
+            // and redacts secrets in window_title.
+            let .Ok(wins) = handle_list_windows(
+                mut st, id, MINE, ListWindowsFilter { bundle_id: .Some("COM.APPLE.TEXTEDIT") }
+            ) else { fail std.NotFound {} }
+            assert wins.len() == 1
+            assert wins[0].window_id == dracua.core.FAKE_WINDOW
+            assert !wins[0].window_title.contains("s3cr3t-doc-key")
+            assert wins[0].window_title.contains("[redacted]")
+
+            // Explicit non-allowlisted or hard-denied bundle_id refuses with AppNotAllowlisted.
+            let .Err(ref_notes) = handle_list_windows(
+                mut st, id, MINE, ListWindowsFilter { bundle_id: .Some("com.apple.Notes") }
+            ) else { fail std.NotFound {} }
+            assert ref_notes.code == .AppNotAllowlisted
+
+            let .Err(ref_pw) = handle_list_windows(
+                mut st, id, MINE, ListWindowsFilter { bundle_id: .Some("com.1password.1password") }
+            ) else { fail std.NotFound {} }
+            assert ref_pw.code == .AppNotAllowlisted
+
+            // Idle timeout refuses both handlers.
+            std.sys.Clock.TestControl.advance(std.time.seconds(901))
+            let .Err(idle_a) = handle_list_apps(mut st, id, MINE) else { fail std.NotFound {} }
+            assert idle_a.code == .SessionIdleExpired
+            let .Err(idle_w) = handle_list_windows(mut st, id, MINE, ListWindowsFilter {}) else { fail std.NotFound {} }
+            assert idle_w.code == .SessionIdleExpired
+        }
+    }
+}
+
+test "#241 daemon handle_run_script enforces script_sha256, caps, and secret redaction" {
+    let typed = dracua.core.FakeEffect.SetValue { element_id: 2, value: "script-secret-99" }
+    provide {
+        std.sys.Clock.Test
+        dracua.core.FakeDesktop.Memory(desk([typed]))
+        dracua.core.FakePlatform
+    } {
+        let st = store()
+        let id = open(mut st, "qa", MINE)
+        let view = look(mut st, id, MINE)
+        let code = "[{\"kind\":\"step\",\"step\":{\"op\":\"set_value\",\"element_id\":2,\"value\":\"script-secret-99\",\"secret\":true}}]"
+        let sha = std.enc.hex_32(std.crypto.sha256(code))
+
+        // Mismatched sha256 fails closed without spending view.
+        let .Err(bad_sha) = handle_run_script(
+            mut st, id, MINE,
+            RunScriptRequest {
+                spec: dracua.core.ScriptSpec {
+                    language: "dracua-script", code: code.clone(), script_sha256: .Some(std.text.repeat("f", 64))
+                }
+                view_id: view.clone()
+            }
+        ) else { fail std.NotFound {} }
+        assert bad_sha.code == .UnsupportedAction
+        assert st.tokens.live_views() == 1
+
+        // Matching sha256 runs, confirms, and registers the secret on the session.
+        let .Ok(ans) = handle_run_script(
+            mut st, id, MINE,
+            RunScriptRequest {
+                spec: dracua.core.ScriptSpec {
+                    language: "dracua-script", code: code.clone(), script_sha256: .Some(sha)
+                }
+                view_id: view
+            }
+        ) else { fail std.NotFound {} }
+        assert ans.outcome == .Confirmed
+        assert ans.redacted
+        assert !std.json.encode(ans).contains("script-secret-99")
+
+        // Subsequent inspect redacts the secret that the script typed.
+        let .Ok(snap) = handle_inspect(mut st, id, MINE, window(), dracua.core.SnapshotOptions {}) else {
+            fail std.NotFound {}
+        }
+        assert !(snap.tree_text ?? "").contains("script-secret-99")
+        assert (snap.tree_text ?? "").contains("[redacted]")
+    }
+}
