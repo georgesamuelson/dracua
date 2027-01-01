@@ -470,6 +470,7 @@ priv fn dispatch_browser(
         action == "click" || action == "type" || action == "select" || action == "pointer" ||
         action == "key" || action == "scroll" || action == "back" || action == "wait" ||
         action == "new_tab" || action == "close_tab" || action == "switch_tab" ||
+        action == "console" || action == "network" || action == "dialog" || action == "download" ||
         action == "set_input_files" || action == "eval_readonly" || action == "screenshot" ||
         action == "close" || action == "handoff" || action == "handoff_status" || action == "resume"
     if !valid {
@@ -794,6 +795,17 @@ priv fn dispatch_browser(
     let .Ok(timeout_ms) = opt_u64_field(args, "timeout_ms") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "timeout_ms must be a whole number" }) }
     let .Ok(gone) = opt_bool_field(args, "gone") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "gone must be a boolean" }) }
     let .Ok(confirm_token) = opt_str_field(args, "confirm_token") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "confirm_token must be a string" }) }
+    let .Ok(level) = opt_str_field(args, "level") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "level must be a string" }) }
+    let .Ok(limit) = opt_u64_field(args, "limit") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "limit must be a whole number" }) }
+    let .Ok(dialog_action) = opt_str_field(args, "dialog_action") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "dialog_action must be a string" }) }
+    let .Ok(prompt_text) = opt_str_field(args, "prompt_text") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "prompt_text must be a string" }) }
+    let .Ok(filename) = opt_str_field(args, "filename") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "filename must be a string" }) }
+    if limit is .Some(lim) { if lim == 0 || lim > 64 { return .Err(RpcFault { code: INVALID_PARAMS, message: "limit must be between 1 and 64" }) } }
+    if level is .Some(lv) { if lv != "error" && lv != "warning" && lv != "info" && lv != "all" { return .Err(RpcFault { code: INVALID_PARAMS, message: "unknown console level" }) } }
+    if action == "dialog" {
+        let .Some(da) = dialog_action else { return .Err(RpcFault { code: INVALID_PARAMS, message: "dialog requires dialog_action" }) }
+        if da != "accept" && da != "dismiss" { return .Err(RpcFault { code: INVALID_PARAMS, message: "dialog_action must be accept or dismiss" }) }
+    }
     if action == "set_input_files" {
         let missing_target = match target_id {
             .None => true,
@@ -838,11 +850,16 @@ priv fn dispatch_browser(
             timeout_ms: timeout_ms
             gone: gone ?? false
             confirm_token: confirm_token
+            level: level
+            limit: limit
+            dialog_action: dialog_action
+            prompt_text: prompt_text
+            filename: filename
         })
     }
     let is_action_resp = action == "click" || action == "type" || action == "select"
         || action == "pointer" || action == "key" || action == "scroll" || action == "wait"
-        || action == "set_input_files"
+        || action == "dialog" || action == "set_input_files"
     .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), is_action_resp))
 }
 
@@ -1378,5 +1395,50 @@ test "#353 #340 MCP browser verbs, frame_id, and confirm_token redemption" {
         let .Some(ctok) = dec.confirm_token else { fail std.NotFound {} }
         let .Some(r_ok) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"click\",\"target_id\":\"$tid\",\"element_ref\":\"cdp_dom:604\",\"confirm_token\":\"$ctok\"}}}") else { fail std.NotFound {} }
         assert r_ok.contains("\"isError\":false") && r_ok.contains("\"confirmed\"")
+    }
+}
+
+test "#354 MCP browser console, network, dialog, isolated download, and no browser.batch" {
+    let lj = tool_list_json()
+    assert lj.len() < TOOL_LIST_BUDGET_BYTES
+    assert lj.contains("\"console\"") && lj.contains("\"network\"") && lj.contains("\"dialog\"") && lj.contains("\"download\"") && lj.contains("\"dialog_action\"") && lj.contains("\"prompt_text\"") && lj.contains("\"filename\"")
+    let tools = describe_tools(); assert !tools[1].input_schema.contains("\"batch\"")
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true }), McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        let m = dracua.core.CapabilityManifest { label: "mcp-354", mode: .Background, allow_apps: [TEST_APP], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(_) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }; let cfg = local_cfg(.Some("mcp-354"))
+        let .Some(r_open) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"open\"}}}") else { fail std.NotFound {} }
+        let tid = (std.json.decode<dracua.daemon.BrowserTargetSummary>(extract_tool_text(r_open)?)?).target_id
+        let .Some(r_batch) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"batch\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        assert r_batch.contains("-32602") && r_batch.contains("unknown browser action")
+        let .Some(r_con) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"console\",\"target_id\":\"$tid\",\"level\":\"error\",\"limit\":10}}}") else { fail std.NotFound {} }
+        assert r_con.contains("\"isError\":false") && (std.json.decode<dracua.daemon.BrowserConsoleResult>(extract_tool_text(r_con)?)?).level == "error"
+        let .Some(r_bad_lv) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"console\",\"target_id\":\"$tid\",\"level\":\"trace\"}}}") else { fail std.NotFound {} }
+        assert r_bad_lv.contains("-32602")
+        let .Some(r_net) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"network\",\"target_id\":\"$tid\",\"limit\":10}}}") else { fail std.NotFound {} }
+        assert r_net.contains("\"isError\":false") && (std.json.decode<dracua.daemon.BrowserNetworkResult>(extract_tool_text(r_net)?)?).target_id == tid
+        let .Some(r_dlg_bad) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"dialog\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        assert r_dlg_bad.contains("-32602")
+        let .Some(r_dlg_ok) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"dialog\",\"target_id\":\"$tid\",\"dialog_action\":\"accept\",\"prompt_text\":\"hello\"}}}") else { fail std.NotFound {} }
+        assert r_dlg_ok.contains("\"isError\":false") && r_dlg_ok.contains("\"confirmed\"")
+        let .Some(r_dl1) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"download\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        assert r_dl1.contains("\"isError\":false")
+        let dl1 = std.json.decode<dracua.daemon.BrowserDownloadResult>(extract_tool_text(r_dl1)?)?
+        assert dl1.isolated && dl1.configured && dl1.download_dir.contains("dracua-cdp-job-")
+        std.sys.write_text("${dl1.download_dir}/invoice.csv", "a,b\n1,2\n")?
+        std.sys.write_text("${dl1.download_dir}/api_token.txt", "blocked")?
+        let .Some(r_dl2) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"download\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        let dl2 = std.json.decode<dracua.daemon.BrowserDownloadResult>(extract_tool_text(r_dl2)?)?
+        assert dl2.files.len() == 1 && dl2.files[0].filename == "invoice.csv"
+        let .Some(r_dl_trav) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"download\",\"target_id\":\"$tid\",\"filename\":\"../escape.txt\"}}}") else { fail std.NotFound {} }
+        assert r_dl_trav.contains("\"isError\":true") && r_dl_trav.contains("unsupported_action")
+        let .Some(r_close) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"close\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        assert r_close.contains("\"isError\":false")
+        assert !(try std.sys.Fs.exists(dl1.download_dir)).unwrap_or(true)
     }
 }

@@ -832,7 +832,7 @@ pub fn cdp_call_loopback(
 
 // ---------------------------------------------------------------- Persistent Per-Target CDP Pool
 
-pub linear struct PersistentCdpEntry { pub target_id: str, pub tab_id: str, pub ws_url: str, pub poll_token: u64, pub conn: CdpWsConn }
+pub linear struct PersistentCdpEntry { pub target_id: str, pub tab_id: str, pub ws_url: str, pub poll_token: u64, pub domains_enabled: bool, pub conn: CdpWsConn }
 @derive(Eq, Show)
 priv struct ActiveTabSlot { target_id: str, tab_id: str }
 pub linear struct CdpConnPool { entries: Vec<PersistentCdpEntry>, active_tabs: Vec<ActiveTabSlot>, next_poll_token: u64, max_conns: u64 }
@@ -848,12 +848,22 @@ pub fn cdp_pool_evict_tab(mut pool: CdpConnPool, target_id: str, tab_id: str) {
     let kept: Vec<ActiveTabSlot> = []; for s in pool.active_tabs { if !(s.target_id == target_id && s.tab_id == tab_id) { kept.push(s.clone()) } }; pool.active_tabs = kept
 }
 pub fn cdp_pool_events(pool: CdpConnPool, target_id: str, tab_id: Option<str>) -> Option<CdpEventRing> {
+    let eff_tab = match tab_id { .Some(t) => .Some(t.clone()), .None => cdp_pool_active_tab(pool, target_id) }
     for i in 0..pool.entries.len_linear() {
         if pool.entries[i].target_id != target_id { continue }
-        if tab_id is .Some(w) { if pool.entries[i].tab_id != w { continue } }
+        if eff_tab is .Some(w) { if pool.entries[i].tab_id != w { continue } }
         return .Some(pool.entries[i].conn.events.clone())
     }
     .None
+}
+pub fn cdp_pool_drain_target(mut pool: CdpConnPool, target_id: str, tab_id: Option<str>) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let eff_tab = match tab_id { .Some(t) => .Some(t.clone()), .None => cdp_pool_active_tab(pool, target_id) }
+    for i in 0..pool.entries.len_linear() {
+        if pool.entries[i].conn.dead || pool.entries[i].target_id != target_id { continue }
+        if eff_tab is .Some(w) { if pool.entries[i].tab_id != w { continue } }
+        return cdp_ws_drain_nonblocking(mut pool.entries[i].conn)
+    }
+    0
 }
 priv fn cdp_pool_find_live(pool: CdpConnPool, target_id: str, tab_id: Option<str>, exact_ws_url: Option<str>) -> Option<u64> {
     for i in 0..pool.entries.len_linear() {
@@ -875,7 +885,18 @@ priv fn cdp_pool_ensure_conn(mut pool: CdpConnPool, target_id: str, ws_url: str,
     let conn = cdp_open_ws_with_deadline(page_ws_url, dl)?
     let resolved_tab = match eff_tab { .Some(t) => t, .None => match try page_ws_url.find("/devtools/page/") { .Ok(pos) => if pos + 15 < page_ws_url.len() { page_ws_url[(pos + 15)..page_ws_url.len()].clone() } else { "" }, .Err(_) => "" } }
     let idx = pool.entries.len_linear()
-    pool.entries.push_linear(PersistentCdpEntry { target_id: target_id.clone(), tab_id: resolved_tab, ws_url: page_ws_url, poll_token: 0, conn: move conn }); .Ok(idx)
+    pool.entries.push_linear(PersistentCdpEntry { target_id: target_id.clone(), tab_id: resolved_tab, ws_url: page_ws_url, poll_token: 0, domains_enabled: false, conn: move conn }); .Ok(idx)
+}
+pub fn cdp_pool_ensure_domains(mut pool: CdpConnPool, target_id: str, ws_url: str, tab_id: Option<str>, timeout_ms: u64) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    let dl = mono_ms().saturating_add(timeout_ms); let idx = cdp_pool_ensure_conn(mut pool, target_id, ws_url, tab_id, dl)?
+    if pool.entries[idx].domains_enabled { return .Ok(()) }
+    let _ = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "Page.enable", "{}", dl)
+    let _ = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "Runtime.enable", "{}", dl)
+    let _ = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "Log.enable", "{}", dl)
+    let _ = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "Network.enable", "{}", dl)
+    if !pool.entries[idx].conn.dead { pool.entries[idx].domains_enabled = true }
+    .Ok(())
 }
 pub fn cdp_pool_send_to_page(mut pool: CdpConnPool, target_id: str, ws_url: str, tab_id: Option<str>, method: str, params_json: str, timeout_ms: u64) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
@@ -1874,8 +1895,41 @@ pub fn verify_isolated_launch_dir(
     .Ok(())
 }
 
+/// Subdirectory inside an isolated `dracua-cdp-job-*` root reserved for browser downloads.
+pub const ISOLATED_DOWNLOADS_DIR: str = "downloads"
+
+/// Verifies `job_root` and ensures `<job_root>/downloads` exists as a non-symlink directory
+/// strictly contained inside `job_root`.
+pub fn ensure_isolated_downloads_dir(
+    job_root: str
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let .Ok(resolved_root) = verify_job_root_fs(job_root) else {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    let dir = join_path_for(std.os.target(), job_root, ISOLATED_DOWNLOADS_DIR)
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) => {
+            if st.kind != .Dir { return .Err(.BrowserEndpointMismatch) }
+        }
+        .Err(e) => {
+            if e.kind != .NotFound { return .Err(.BrowserEndpointMismatch) }
+            if (try std.sys.Fs.create_dir_mode(dir, 448u32)).is_err() {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            let .Ok(created) = try std.sys.Fs.lstat(dir) else {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            if created.kind != .Dir { return .Err(.BrowserEndpointMismatch) }
+        }
+    }
+    if verify_profile_inside_job_root(dir, job_root, resolved_root).is_err() {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    .Ok(dir)
+}
+
 /// OS-parameterized cleanup of an isolated browser profile directory, its job-scoped
-/// `com.google.Chrome.*` or `scoped_dir*` artifacts, its marker file, and the now-empty `job_root`.
+/// `com.google.Chrome.*`, `scoped_dir*`, and `downloads` artifacts, its marker file, and `job_root`.
 pub fn cleanup_isolated_profile_for(
     os: std.os.Os,
     profile_dir: str,
@@ -1900,7 +1954,7 @@ pub fn cleanup_isolated_profile_for(
 
     let entries = std.sys.Fs.list(job_root)?
     for entry in entries {
-        if is_chrome_temp_artifact(entry.name) {
+        if is_chrome_temp_artifact(entry.name) || entry.name == ISOLATED_DOWNLOADS_DIR {
             let full = join_path_for(os, job_root, entry.name)
             if (try std.sys.Fs.lstat(full)) is .Ok(est) {
                 if est.kind == .Symlink || est.kind == .File {
@@ -1992,6 +2046,11 @@ priv fn b3_serve_dual_drain(listener: std.os.Fd, shared: std.sync.Shared<std.syn
                                 if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
                                 std.sys.Clock.sleep(std.time.millis(25))
                                 let _ = b3_send_ws_text(cfd, "{\"method\":\"Network.responseReceived\",\"params\":{\"status\":200}}", dl)
+                            } else if cmd.method == "Page.navigate" {
+                                let _ = b3_send_ws_text(cfd, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"value\":\"Cookie: sid=ck_leak_9 Bearer auth_tok_9\"}]}}", dl)
+                                let _ = b3_send_ws_text(cfd, "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"r1\",\"type\":\"Fetch\",\"request\":{\"url\":\"https://example.com/api?page=1&token=q_tok_9\",\"method\":\"POST\",\"headers\":{\"Cookie\":\"sid=net_ck_9\",\"Authorization\":\"Bearer net_auth_9\"},\"postData\":\"raw_post_9\"}}}", dl)
+                                let _ = b3_send_ws_text(cfd, "{\"method\":\"Network.responseReceived\",\"params\":{\"requestId\":\"r1\",\"type\":\"Fetch\",\"response\":{\"url\":\"https://example.com/api\",\"status\":200,\"headers\":{\"Set-Cookie\":\"sid=resp_ck_9\"},\"body\":\"raw_body_9\"}}}", dl)
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{\"frameId\":\"f1\"}}", dl) { break }
                             } else { if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break } }
                         }
                         .Err(.Incomplete) => {
@@ -2035,5 +2094,50 @@ test "#353 persistent CdpConnPool survives >256 frames, avoids mid-click dialog 
         assert ok_burst && ok_dialog && ok_handle && accepted == 1
         let .Some(ring) = ring_after_poll else { fail std.NotFound {} }
         assert ring.console.len() == CDP_EVENT_RING_CAP && ring.dropped >= 206 && ring.dialogs.len() == 2 && !ring.dialog_open && ring.network.len() == 1
+    }
+}
+
+priv layer B4PoolLauncher(page_url: str): BrowserLauncher needs { std.sys.Fs } {
+    fn launch(_b: str, _a: Vec<str>, dir: str, _h: str, _t: u64) -> Result<SpawnedBrowser, dracua.core.RefusalCode> { let _ = try std.sys.Fs.make_dir_all(dir); .Ok(SpawnedBrowser { pid: 78_354, ws_url: page_url.clone() }) }
+    fn terminate(_pid: u64, _g: u64) -> bool { true }
+    fn cdp_list_targets(_u: str, _t: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> { .Ok([CdpPageTarget { id: "tab1", kind: "page", title: "App", url: "https://example.com/", ws_url: .Some(page_url.clone()) }]) }
+    fn cdp_send(_u: str, _tid: Option<str>, _m: str, _p: str, _t: u64) -> Result<str, dracua.core.RefusalCode> { .Ok("{}") }
+    fn cdp_resolve_selector(_u: str, _tid: Option<str>, _s: str, _t: u64) -> Result<u64, dracua.core.RefusalCode> { .Ok(1) }
+    fn cdp_fetch_boxes(_u: str, _tid: Option<str>, _ids: Vec<u64>, _t: u64) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> { .Ok([]) }
+}
+
+test "#354 pooled console/network redact cookies and auth headers, and dialog accept/dismiss avoids deadlock" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }, std.sys.ListenOptions {}) { .Ok(l) => move l, .Err(e) => { let _ = close_poller_quiet(mut poller); fail e } }
+        let port = match try std.sys.Net.local_port(listener) { .Ok(p) => p, .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e } }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab1"
+        let shared = std.sync.Shared.new_mutex(DualDrainSrvState {}); let dl = mono_ms().saturating_add(4_000)
+        let con_json = ""; let net_json = ""; let acc_ok = false; let dis_ok = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { b3_serve_dual_drain(listener, shared, dl) }
+            provide { std.sys.MemFs, B4PoolLauncher(page_url.clone()) } {
+                std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+                let st = SessionStore.new(std.crypto.SipKey { k0: 31, k1: 42 })
+                let m = dracua.core.CapabilityManifest { label: "b4-pool", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+                let .Ok(sess) = st.create_session(m, "tok-b4") else { fail std.NotFound {} }; let sid = sess.session_id.clone()
+                let .Ok(t) = st.open_browser(sid, "tok-b4", BrowserOpenConfig { base_temp_dir: "/tmp/b4p", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }; let tid = t.target_id.clone()
+                let .Ok(_) = handle_browser_navigate_pooled(mut st, mut pool, sid, "tok-b4", BrowserNavigateParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), url: "https://example.com/" }) else { fail std.NotFound {} }
+                let .Ok(cj) = handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "console", level: .Some("error"), limit: .Some(5) }) else { fail std.NotFound {} }; con_json = cj
+                let .Ok(nj) = handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "network", limit: .Some(5) }) else { fail std.NotFound {} }; net_json = nj
+                let _ = cdp_pool_send_to_page(mut pool, tid, page_url, .Some("tab1"), "Input.dispatchMouseEvent", "{}", 2_000)
+                if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "dialog", dialog_action: .Some("accept"), prompt_text: .Some("ok") }) is .Ok(aj) { if (try std.json.decode<dracua.core.ActionResponse>(aj)) is .Ok(ar) { acc_ok = ar.outcome == .Confirmed } }
+                let _ = cdp_pool_send_to_page(mut pool, tid, page_url, .Some("tab1"), "Input.dispatchMouseEvent", "{}", 2_000)
+                if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "dialog", dialog_action: .Some("dismiss") }) is .Ok(dj) { if (try std.json.decode<dracua.core.ActionResponse>(dj)) is .Ok(dr) { dis_ok = dr.outcome == .Confirmed } }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }; cdp_pool_close_all_with_poller(mut poller, move pool); std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller); std.sys.Net.close_quiet(move listener); std.sync.Shared.release_mutex(move shared)
+        assert acc_ok && dis_ok
+        assert con_json.contains("[redacted]") && !con_json.contains("ck_leak_9") && !con_json.contains("auth_tok_9")
+        assert net_json.contains("\"status\":200") && net_json.contains("page=1") && net_json.contains("[redacted]")
+        assert !net_json.contains("q_tok_9") && !net_json.contains("net_ck_9") && !net_json.contains("net_auth_9") && !net_json.contains("resp_ck_9") && !net_json.contains("raw_post_9") && !net_json.contains("raw_body_9") && !net_json.contains("Authorization") && !net_json.contains("Cookie")
     }
 }

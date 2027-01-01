@@ -1,0 +1,19 @@
+# Red-First Evidence: PR-B4 Redacted Browser Diagnostics, Dialog, and Isolated Download (Closes #354)
+# Date: 2027-01-01 | Base commit: 48095b0b1d44620bada915649c656a5bafc280f6
+# Environment: Cloud Linux worker (schema, MCP budget, keyscan, and hygiene gates run here; Blood 0.0.26 runs on the local orchestrator)
+
+## Pre-fix defects at base commit 48095b0b
+1. No browser diagnostic readback actions (`contract/schema.json`, `packages/mcp/catalog.blood`, `packages/mcp/server.blood`, `packages/daemon/browser_live.blood`):
+   - `BrowserToolRequest.action` lacked `console`, `network`, `dialog`, and `download`, leaving PR-B3's bounded `CdpEventRing` (`console`, `network`, and `dialogs`) unread by MCP callers.
+   - No in-memory diagnostic redaction existed for console logs or network URLs (userinfo, sensitive query parameters, fragments, cookies, and Authorization headers).
+2. No browser dialog action (`packages/daemon/browser_live.blood`, `packages/daemon/browser_cdp_client.blood`):
+   - Callers had no `browser.dialog` action to `accept` or `dismiss` active JavaScript alerts, confirms, or prompts with optional `prompt_text` and honest closure verification.
+3. No isolated browser download action or downloads cleanup (`packages/daemon/browser_cdp_client.blood`, `packages/daemon/browser_live.blood`):
+   - Isolated `dracua-cdp-job-*` roots had no verified `downloads` folder, filename sensitivity validation, or automatic download cleanup on session close.
+4. Scope guard: `browser.batch` was intentionally excluded to keep the MCP `tools/list` payload well below 18,000 bytes.
+
+## Red-first tests added for pinned Blood 0.0.26 verification
+- `packages/daemon/browser_cdp_client.blood`: `#354 pooled console/network redact cookies and auth headers, and dialog accept/dismiss avoids deadlock`
+- `packages/daemon/browser_live.blood`: `#354 console and network redaction strips cookies, auth headers, query secrets, and bodies`
+- `packages/daemon/browser_live.blood`: `#354 isolated download validates filenames, refuses symlinks and persistent profiles, and cleans up on session close`
+- `packages/mcp/server.blood`: `#354 MCP browser console, network, dialog, isolated download, and no browser.batch`

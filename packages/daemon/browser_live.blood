@@ -309,7 +309,25 @@ pub struct BrowserActParams {
     @std.Json(omit_empty) pub screenshot_quality: Option<u64> = .None
     @std.Json(omit_empty) pub files: Vec<str> = []
     @std.Json(omit_empty) pub confirm_token: Option<str> = .None
+    @std.Json(omit_empty) pub level: Option<str> = .None
+    @std.Json(omit_empty) pub limit: Option<u64> = .None
+    @std.Json(omit_empty) pub dialog_action: Option<str> = .None
+    @std.Json(omit_empty) pub prompt_text: Option<str> = .None
+    @std.Json(omit_empty) pub filename: Option<str> = .None
 }
+
+@derive(Eq, Show, std.Json)
+pub struct BrowserConsoleEntry { pub level: str, pub text: str, @std.Json(omit_empty) pub source: Option<str> = .None, @std.Json(omit_empty) pub url: Option<str> = .None, @std.Json(omit_empty) pub line: Option<u64> = .None, pub received_mono_ms: u64 = 0 }
+@derive(Eq, Show, std.Json)
+pub struct BrowserConsoleResult { pub session_label: str, pub session_id: str, pub target_id: str, pub level: str, pub entries: Vec<BrowserConsoleEntry> = [], pub dropped: u64 = 0, pub redacted: bool = false }
+@derive(Eq, Show, std.Json)
+pub struct BrowserNetworkEntry { pub request_id: str, pub url: str, @std.Json(omit_empty) pub method: Option<str> = .None, @std.Json(omit_empty) pub status: Option<u64> = .None, @std.Json(omit_empty) pub resource_type: Option<str> = .None, @std.Json(omit_empty) pub duration_ms: Option<u64> = .None, @std.Json(omit_empty) pub failure_reason: Option<str> = .None }
+@derive(Eq, Show, std.Json)
+pub struct BrowserNetworkResult { pub session_label: str, pub session_id: str, pub target_id: str, pub entries: Vec<BrowserNetworkEntry> = [], pub dropped: u64 = 0, pub redacted: bool = false }
+@derive(Eq, Show, std.Json)
+pub struct BrowserDownloadedFile { pub filename: str, pub path: str }
+@derive(Eq, Show, std.Json)
+pub struct BrowserDownloadResult { pub session_label: str, pub session_id: str, pub target_id: str, pub download_dir: str, pub files: Vec<BrowserDownloadedFile> = [], pub isolated: bool = true, pub configured: bool = true }
 
 /// Result of `browser_act` for tab management actions (`new_tab`, `close_tab`, `switch_tab`).
 @derive(Eq, Show, std.Json)
@@ -889,6 +907,286 @@ priv fn browser_dom_diff_json(base: dracua.core.ResponseBase, before: dracua.cor
     std.json.encode(dracua.core.make_unverifiable(base, dracua.core.Evidence { kind: .DomDiff, trustworthy: false, changed: false, checked_at_ms: .Some(wall_ms()), stable_samples: .Some(2), surface_kind: .Some(.Chromium) }, .Some(rc), dracua.core.unverified_hint("The page was too sparse or truncated to confirm.", lbl)))
 }
 
+priv const MAX_DIAG_TEXT_BYTES: u64 = 512
+priv const DEFAULT_DIAG_LIMIT: u64 = 32
+priv const MAX_PROMPT_TEXT_BYTES: u64 = 1_024
+@derive(Eq, Show, std.Json)
+priv struct CdpConsoleArg { @std.Json(omit_empty, raw) value: Option<str> = .None, @std.Json(omit_empty) description: Option<str> = .None }
+@derive(Eq, Show, std.Json)
+priv struct CdpConsoleCallParams { @std.Json(rename: "type") kind: str = "log", args: Vec<CdpConsoleArg> = [] }
+@derive(Eq, Show, std.Json)
+priv struct CdpLogEntryObj { level: str = "info", text: str = "", @std.Json(omit_empty) source: Option<str> = .None, @std.Json(omit_empty) url: Option<str> = .None, @std.Json(omit_empty) lineNumber: Option<u64> = .None }
+@derive(Eq, Show, std.Json)
+priv struct CdpLogAddedParams { @std.Json(omit_empty) entry: Option<CdpLogEntryObj> = .None }
+@derive(Eq, Show, std.Json)
+priv struct CdpExceptionObj { @std.Json(omit_empty) description: Option<str> = .None }
+@derive(Eq, Show, std.Json)
+priv struct CdpExceptionDetailsObj { text: str = "", @std.Json(omit_empty) url: Option<str> = .None, @std.Json(omit_empty) lineNumber: Option<u64> = .None, @std.Json(omit_empty) exception: Option<CdpExceptionObj> = .None }
+@derive(Eq, Show, std.Json)
+priv struct CdpExceptionThrownParams { @std.Json(omit_empty) exceptionDetails: Option<CdpExceptionDetailsObj> = .None }
+@derive(Eq, Show, std.Json)
+priv struct CdpNetReqObj { url: str = "", method: str = "" }
+@derive(Eq, Show, std.Json)
+priv struct CdpNetRespObj { url: str = "", @std.Json(omit_empty) status: Option<u64> = .None }
+@derive(Eq, Show, std.Json)
+priv struct CdpNetEventParams { requestId: str = "", @std.Json(omit_empty, rename: "type") resource_type: Option<str> = .None, @std.Json(omit_empty) request: Option<CdpNetReqObj> = .None, @std.Json(omit_empty) response: Option<CdpNetRespObj> = .None, @std.Json(omit_empty) errorText: Option<str> = .None }
+@derive(Eq, Show, std.Json)
+priv struct HandleDialogCdpParams { accept: bool, @std.Json(omit_empty) promptText: Option<str> = .None }
+@derive(Eq, Show, std.Json)
+priv struct DownloadBehaviorCdpParams { behavior: str, downloadPath: str, @std.Json(omit_empty) eventsEnabled: Option<bool> = .None }
+
+priv fn diag_lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+priv fn diag_word_b(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' }
+priv fn diag_match_ci(buf: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > buf.len() { return false }
+    for i in 0..needle.len() { if diag_lower_b(buf[at + i]) != needle.byte(i) { return false } }
+    true
+}
+priv fn redact_cookie_kv(text: str) -> str {
+    let raw = std.bytes.of_str(text); let out = std.bytes.Bytes.with_capacity(raw.len()); let i: u64 = 0
+    while i < raw.len() {
+        let bnd = i == 0 || !diag_word_b(raw[i - 1])
+        let klen: u64 = if bnd && diag_match_ci(raw, i, "set-cookie") { 10 } else if bnd && diag_match_ci(raw, i, "cookie") { 6 } else { 0 }
+        if klen > 0 {
+            let p = i + klen
+            if p < raw.len() && (raw[p] == '"' || raw[p] == '\'') { p += 1 }
+            while p < raw.len() && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+            if p < raw.len() && (raw[p] == ':' || raw[p] == '=') {
+                p += 1; while p < raw.len() && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+                let q: u8 = if p < raw.len() && (raw[p] == '"' || raw[p] == '\'') { let c = raw[p]; p += 1; c } else { 0u8 }
+                out.push_bytes(raw[i..p]); let stop = p
+                while stop < raw.len() {
+                    let c = raw[stop]
+                    if q != 0u8 { if c == q { break } } else if c == '\r' || c == '\n' || c == '&' || c == '"' || c == '\'' || c == '}' || c == ']' { break }
+                    stop += 1
+                }
+                if stop > p { out.push_str(dracua.core.REDACTED); i = stop } else { i = p }
+                continue
+            }
+        }
+        out.push_byte(raw[i]); i += 1
+    }
+    out.to_str() ?? dracua.core.REDACTED
+}
+priv fn redact_diag_text(raw: str, ctx: dracua.core.SessionContext) -> (str, bool) {
+    let cleaned = redact_cookie_kv(dracua.core.redact_text(raw, ctx.secret_values()))
+    (cleaned.clone(), cleaned != raw)
+}
+priv fn is_sensitive_query_key(lk: str) -> bool {
+    lk.contains("token") || lk.contains("secret") || lk.contains("key") || lk.contains("pass") || lk.contains("pwd")
+        || lk.contains("auth") || lk.contains("sig") || lk.contains("cookie") || lk.contains("session") || lk.contains("sid")
+        || lk.contains("jwt") || lk.contains("bearer") || lk.contains("cred") || lk.contains("oauth") || lk.contains("code")
+        || lk.contains("ticket") || lk.contains("nonce") || lk.contains("x-amz")
+}
+priv fn redact_query_pairs(qs: str, ctx: dracua.core.SessionContext) -> str {
+    let out: Vec<str> = []
+    for part in qs.split("&") {
+        let eq: Option<u64> = for i in 0..part.len() { if part.byte(i) == '=' { break .Some(i) } } else { .None }
+        if eq is .Some(pos) {
+            let k = part[0..pos].clone(); let v = part[(pos + 1)..part.len()].clone()
+            if is_sensitive_query_key(std.text.ascii_lower_str(k.trim())) { out.push("$k=${dracua.core.REDACTED}") }
+            else { let (rv, _) = redact_diag_text(v, ctx); out.push("$k=$rv") }
+        } else { let (rp, _) = redact_diag_text(part, ctx); out.push(rp) }
+    }
+    std.text.join(out, "&")
+}
+
+/// Redacts userinfo, sensitive query parameters, fragments, and secrets from a browser URL.
+pub fn redact_browser_url(raw_url: str, ctx: dracua.core.SessionContext) -> (str, bool) {
+    let work = raw_url.clone()
+    if (try work.find("://")) is .Ok(spos) {
+        let apos = spos + 3
+        let aend = for i in apos..work.len() { let b = work.byte(i); if b == '/' || b == '?' || b == '#' { break i } } else { work.len() }
+        let at_pos: Option<u64> = .None; for i in apos..aend { if work.byte(i) == '@' { at_pos = .Some(i) } }
+        if at_pos is .Some(ap) { work = "${work[0..apos]}${dracua.core.REDACTED}${work[ap..work.len()]}" }
+    }
+    let hp: Option<u64> = for i in 0..work.len() { if work.byte(i) == '#' { break .Some(i) } } else { .None }
+    let pre = match hp { .Some(i) => work[0..i].clone(), .None => work.clone() }
+    let frag: Option<str> = match hp { .Some(i) => .Some(work[(i + 1)..work.len()].clone()), .None => .None }
+    let qp: Option<u64> = for i in 0..pre.len() { if pre.byte(i) == '?' { break .Some(i) } } else { .None }
+    let base_raw = match qp { .Some(i) => pre[0..i].clone(), .None => pre.clone() }
+    let q_opt: Option<str> = match qp { .Some(i) => .Some(pre[(i + 1)..pre.len()].clone()), .None => .None }
+    let (built, _) = redact_diag_text(base_raw, ctx)
+    if q_opt is .Some(qs) { built = "$built?${redact_query_pairs(qs, ctx)}" }
+    if frag is .Some(fr) {
+        let rf = if fr.contains("=") { redact_query_pairs(fr, ctx) } else { let (r, _) = redact_diag_text(fr, ctx); r }
+        built = "$built#$rf"
+    }
+    let capped = dracua.core.truncate_utf8_bytes(built, MAX_DIAG_TEXT_BYTES)
+    (capped.clone(), capped != raw_url)
+}
+priv fn normalize_console_level(raw: str) -> str {
+    let l = std.text.ascii_lower_str(raw.trim())
+    if l == "error" || l == "assert" { "error" } else if l == "warning" || l == "warn" { "warning" } else { "info" }
+}
+priv fn validate_console_filter_level(raw: Option<str>) -> Result<str, dracua.core.RefusalCode> {
+    let l = std.text.ascii_lower_str((raw ?? "all").trim())
+    if l == "error" || l == "warning" || l == "info" || l == "all" { .Ok(l) } else { .Err(.UnsupportedAction) }
+}
+priv fn format_console_arg(arg: CdpConsoleArg) -> str {
+    if arg.value is .Some(rv) {
+        if (try std.json.Value.parse(rv)) is .Ok(jv) { if jv.as_str() is .Some(s) { return s } }
+        if rv != "null" && !rv.is_empty() { return rv }
+    }
+    arg.description ?? ""
+}
+
+/// Summarizes and redacts bounded console, log, and exception events from `ring.console`.
+pub fn summarize_console_ring(ring: CdpEventRing, level_filter: str, limit: u64, ctx: dracua.core.SessionContext) -> (Vec<BrowserConsoleEntry>, bool) {
+    let cap = std.num.clamp(limit, 1, CDP_EVENT_RING_CAP); let matched: Vec<BrowserConsoleEntry> = []; let any_red = false
+    for ev in ring.console {
+        let lvl = "info"; let raw_text = ""; let src: Option<str> = .None; let url_opt: Option<str> = .None; let line_opt: Option<u64> = .None
+        if ev.method == "Runtime.consoleAPICalled" {
+            if (try std.json.decode<CdpConsoleCallParams>(ev.params_json)) is .Ok(p) {
+                lvl = normalize_console_level(p.kind); let parts: Vec<str> = []
+                for a in p.args { let s = format_console_arg(a); if !s.is_empty() { parts.push(s) } }
+                raw_text = std.text.join(parts, " "); src = .Some("console")
+            }
+        } else if ev.method == "Log.entryAdded" {
+            if (try std.json.decode<CdpLogAddedParams>(ev.params_json)) is .Ok(p) {
+                if p.entry is .Some(ent) { lvl = normalize_console_level(ent.level); raw_text = ent.text; src = ent.source; url_opt = ent.url; line_opt = ent.lineNumber }
+            }
+        } else if ev.method == "Runtime.exceptionThrown" {
+            lvl = "error"; src = .Some("exception")
+            if (try std.json.decode<CdpExceptionThrownParams>(ev.params_json)) is .Ok(p) {
+                if p.exceptionDetails is .Some(ed) {
+                    let desc = match ed.exception { .Some(ex) => ex.description ?? "", .None => "" }
+                    raw_text = if desc.is_empty() { ed.text } else if ed.text.is_empty() { desc } else { "${ed.text}: $desc" }
+                    url_opt = ed.url; line_opt = ed.lineNumber
+                }
+            }
+        }
+        if level_filter != "all" && lvl != level_filter { continue }
+        let (clean_t, ch_t) = redact_diag_text(raw_text, ctx); if ch_t { any_red = true }
+        let clean_url: Option<str> = match url_opt { .Some(u) => { let (ru, ch_u) = redact_browser_url(u, ctx); if ch_u { any_red = true }; .Some(ru) }, .None => .None }
+        matched.push(BrowserConsoleEntry { level: lvl, text: dracua.core.truncate_utf8_bytes(clean_t, MAX_DIAG_TEXT_BYTES), source: src, url: clean_url, line: line_opt, received_mono_ms: ev.received_mono_ms })
+    }
+    if matched.len() <= cap { return (matched, any_red) }
+    let out: Vec<BrowserConsoleEntry> = []; for i in (matched.len() - cap)..matched.len() { out.push(matched[i].clone()) }; (out, any_red)
+}
+
+/// Summarizes and redacts bounded network events from `ring.network` with zero cookies, headers, or bodies.
+pub fn summarize_network_ring(ring: CdpEventRing, limit: u64, ctx: dracua.core.SessionContext) -> (Vec<BrowserNetworkEntry>, bool) {
+    let cap = std.num.clamp(limit, 1, CDP_EVENT_RING_CAP); let entries: Vec<BrowserNetworkEntry> = []; let starts: Vec<u64> = []; let any_red = false
+    for ev in ring.network {
+        let .Ok(p) = try std.json.decode<CdpNetEventParams>(ev.params_json) else { continue }
+        let rid = p.requestId.trim(); if rid.is_empty() { continue }
+        let idx: Option<u64> = for i in 0..entries.len() { if entries[i].request_id == rid { break .Some(i) } } else { .None }
+        let pos: u64 = match idx { .Some(i) => i, .None => { let n = entries.len(); entries.push(BrowserNetworkEntry { request_id: rid.clone(), url: "" }); starts.push(ev.received_mono_ms); n } }
+        let cur = entries[pos].clone()
+        if ev.method == "Network.requestWillBeSent" {
+            starts[pos] = ev.received_mono_ms
+            if p.request is .Some(req) {
+                let (ru, ch) = redact_browser_url(req.url, ctx); if ch { any_red = true }; cur.url = ru
+                if !req.method.trim().is_empty() { cur.method = .Some(req.method.trim()) }
+            }
+            if p.resource_type.is_some() { cur.resource_type = p.resource_type.clone() }
+        } else if ev.method == "Network.responseReceived" {
+            if p.response is .Some(resp) {
+                if cur.url.is_empty() && !resp.url.is_empty() { let (ru, ch) = redact_browser_url(resp.url, ctx); if ch { any_red = true }; cur.url = ru }
+                if resp.status.is_some() { cur.status = resp.status }
+            }
+            if cur.resource_type.is_none() && p.resource_type.is_some() { cur.resource_type = p.resource_type.clone() }
+            if ev.received_mono_ms >= starts[pos] { cur.duration_ms = .Some(ev.received_mono_ms.saturating_sub(starts[pos])) }
+        } else if ev.method == "Network.loadingFailed" {
+            if p.errorText is .Some(et) { let (re, ch) = redact_diag_text(et, ctx); if ch { any_red = true }; cur.failure_reason = .Some(dracua.core.truncate_utf8_bytes(re, MAX_DIAG_TEXT_BYTES)) }
+            if ev.received_mono_ms >= starts[pos] { cur.duration_ms = .Some(ev.received_mono_ms.saturating_sub(starts[pos])) }
+        } else if ev.method == "Network.loadingFinished" {
+            if ev.received_mono_ms >= starts[pos] { cur.duration_ms = .Some(ev.received_mono_ms.saturating_sub(starts[pos])) }
+        }
+        entries[pos] = cur
+    }
+    if entries.len() <= cap { return (entries, any_red) }
+    let out: Vec<BrowserNetworkEntry> = []; for i in (entries.len() - cap)..entries.len() { out.push(entries[i].clone()) }; (out, any_red)
+}
+
+/// Validates a single download basename against path traversal, dotfiles, and upload sensitivity rules.
+pub fn validate_download_filename(raw: str) -> Result<str, dracua.core.RefusalCode> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 255 || t == "." || t == ".." || t.starts_with(".") { return .Err(.UnsupportedAction) }
+    for i in 0..t.len() { let b = t.byte(i); if b < 32u8 || b == 127u8 || b == '/' || b == '\\' || b == ':' { return .Err(.UnsupportedAction) } }
+    if dracua.core.is_sensitive_upload_path("/tmp/dracua-dl/$t") { return .Err(.UnsupportedAction) }
+    .Ok(t)
+}
+priv fn is_partial_download_name(name: str) -> bool {
+    let l = std.text.ascii_lower_str(name); l.ends_with(".crdownload") || l.ends_with(".part") || l.ends_with(".tmp")
+}
+priv fn scan_isolated_downloads(downloads_dir: str, want_file: Option<str>, limit: u64) -> Result<Vec<BrowserDownloadedFile>, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let .Ok(resolved_dir) = try std.sys.Fs.resolve(downloads_dir) else { return .Err(.BrowserEndpointMismatch) }
+    let os = std.os.target()
+    let norm_root = if os == .Windows { std.text.ascii_lower_str(resolved_dir).replace("/", "\\") } else { resolved_dir.clone() }
+    let norm_sep = if os == .Windows { "\\" } else { "/" }
+    if want_file is .Some(fname) {
+        let full = join_path_for(os, downloads_dir, fname)
+        match try std.sys.Fs.lstat(full) { .Err(e) => { return if e.kind == .NotFound { .Ok([]) } else { .Err(.UnsupportedAction) } }, .Ok(st) => { if st.kind != .File { return .Err(.UnsupportedAction) } } }
+        let .Ok(canon) = try std.sys.Fs.resolve(full) else { return .Err(.UnsupportedAction) }
+        let norm_c = if os == .Windows { std.text.ascii_lower_str(canon).replace("/", "\\") } else { canon.clone() }
+        if !norm_c.starts_with("$norm_root$norm_sep") { return .Err(.UnsupportedAction) }
+        return .Ok([BrowserDownloadedFile { filename: fname, path: canon }])
+    }
+    let .Ok(entries) = try std.sys.Fs.list(downloads_dir) else { return .Err(.BrowserEndpointMismatch) }
+    let cap = std.num.clamp(limit, 1, CDP_EVENT_RING_CAP); let out: Vec<BrowserDownloadedFile> = []
+    for entry in entries {
+        if out.len() >= cap { break }
+        if is_partial_download_name(entry.name) { continue }
+        let .Ok(safe_name) = validate_download_filename(entry.name) else { continue }
+        let full = join_path_for(os, downloads_dir, safe_name)
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+        if st.kind != .File { continue }
+        let .Ok(canon) = try std.sys.Fs.resolve(full) else { continue }
+        let norm_c = if os == .Windows { std.text.ascii_lower_str(canon).replace("/", "\\") } else { canon.clone() }
+        if !norm_c.starts_with("$norm_root$norm_sep") { continue }
+        out.push(BrowserDownloadedFile { filename: safe_name, path: canon })
+    }
+    .Ok(out)
+}
+priv fn collect_isolated_downloads_with_wait(downloads_dir: str, want_file: Option<str>, limit: u64, timeout_ms: Option<u64>) -> Result<Vec<BrowserDownloadedFile>, dracua.core.RefusalCode> needs { std.sys.Fs, std.sys.Clock } {
+    let files = scan_isolated_downloads(downloads_dir, want_file, limit)?
+    if !files.is_empty() || timeout_ms.is_none() { return .Ok(files) }
+    let dl = mono_ms().saturating_add(std.num.clamp(timeout_ms ?? 0, 10, 30_000))
+    while true {
+        let before = mono_ms(); if before >= dl { break }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(dl.saturating_sub(before), 25).to_i64())); if mono_ms() <= before { break }
+        let next = scan_isolated_downloads(downloads_dir, want_file, limit)?; if !next.is_empty() { return .Ok(next) }
+    }
+    .Ok([])
+}
+priv fn count_dialog_closed(ring: CdpEventRing) -> u64 { let n: u64 = 0; for ev in ring.dialogs { if ev.method == "Page.javascriptDialogClosed" { n += 1 } }; n }
+priv fn parse_dialog_cdp_params(params: BrowserActParams, session_label: str, session_id: str) -> Result<str, dracua.core.ErrorEnvelope> {
+    let .Some(raw_act) = params.dialog_action else { return .Err(refused(.UnsupportedAction, .Policy, session_label, session_id)) }
+    let act = std.text.ascii_lower_str(raw_act.trim())
+    if act != "accept" && act != "dismiss" { return .Err(refused(.UnsupportedAction, .Policy, session_label, session_id)) }
+    let accept = act == "accept"
+    let ptext: Option<str> = match params.prompt_text {
+        .Some(pt) => { if pt.len() > MAX_PROMPT_TEXT_BYTES || pt.contains("\0") { return .Err(refused(.UnsupportedAction, .Policy, session_label, session_id)) }; if accept { .Some(pt.clone()) } else { .None } }
+        .None => .None,
+    }
+    .Ok(std.json.encode(HandleDialogCdpParams { accept: accept, promptText: ptext }))
+}
+priv fn prepare_isolated_download(target: BrowserTarget, params: BrowserActParams, session_label: str, session_id: str) -> Result<(str, Option<str>, Option<str>, u64), dracua.core.ErrorEnvelope> needs { std.sys.Fs } {
+    if target.profile_mode != .Isolated {
+        let base_env = refused(.UnsupportedAction, .Policy, session_label, session_id)
+        return .Err(dracua.core.ErrorEnvelope { message: "download requires an isolated browser target.", hint: dracua.core.EscalationHint { reason: "download is restricted to isolated browser targets with a dracua-cdp-job-* temp directory.", ..base_env.hint }, ..base_env })
+    }
+    let .Some(jr) = target.job_root else { return .Err(refused(.UnsupportedAction, .Policy, session_label, session_id)) }
+    let downloads_dir = match ensure_isolated_downloads_dir(jr) { .Ok(d) => d, .Err(c) => { return .Err(refused(c, .Policy, session_label, session_id)) } }
+    let want_file: Option<str> = match params.filename {
+        .Some(f) => match validate_download_filename(f) {
+            .Ok(ok_f) => .Some(ok_f),
+            .Err(c) => { let base_env = refused(c, .Policy, session_label, session_id); return .Err(dracua.core.ErrorEnvelope { message: "Download filename was refused by file safety rules.", hint: dracua.core.EscalationHint { reason: "Download filenames must be single safe basenames outside sensitive credential, key, or dotfile names.", ..base_env.hint }, ..base_env }) }
+        },
+        .None => .None,
+    }
+    let dl_url: Option<str> = match params.url {
+        .Some(u) => match dracua.core.validate_browser_navigation_url(u) {
+            .Ok(vu) => { if !target.allowed_domains.is_empty() && !dracua.core.url_matches_allowed_domains(vu, target.allowed_domains) { return .Err(refused(.ProfileGrantRequired, .Policy, session_label, session_id)) }; .Some(vu) }
+            .Err(c) => { return .Err(refused(c, .Policy, session_label, session_id)) }
+        },
+        .None => .None,
+    }
+    .Ok((downloads_dir, want_file, dl_url, std.num.clamp(params.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)))
+}
+
 /// Lists discovered page tabs across an authorized session's live browser targets.
 pub fn handle_browser_tabs(
     mut st: SessionStore,
@@ -1126,7 +1424,7 @@ pub fn handle_browser_act(
     let start_wall = wall_ms()
 
     if params.secret {
-        let raw_val = params.text ?? params.value ?? ""
+        let raw_val = params.text ?? params.value ?? params.prompt_text ?? ""
         ctx.remember_secret(raw_val)
         update_session_context_of(mut st, session_id, ctx, start_wall)
     }
@@ -1171,6 +1469,67 @@ pub fn handle_browser_act(
     }
 
     ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
+
+    if params.action == "console" {
+        let lvl = match validate_console_filter_level(params.level) { .Ok(l) => l, .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) } }
+        let lim = std.num.clamp(params.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)
+        let (entries, was_red) = summarize_console_ring(CdpEventRing {}, lvl, lim, ctx)
+        return .Ok(std.json.encode(BrowserConsoleResult { session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone(), level: lvl, entries: entries, dropped: 0, redacted: was_red }))
+    }
+    if params.action == "network" {
+        let lim = std.num.clamp(params.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)
+        let (entries, was_red) = summarize_network_ring(CdpEventRing {}, lim, ctx)
+        return .Ok(std.json.encode(BrowserNetworkResult { session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone(), entries: entries, dropped: 0, redacted: was_red }))
+    }
+    if params.action == "dialog" {
+        let cdp_params = parse_dialog_cdp_params(params, ctx.session_label, session_id)?
+        let d_start = wall_ms(); ctx.record_action(mono_ms()); update_session_context_of(mut st, session_id, ctx, d_start)
+        let sent_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+            dracua.core.CdpTransport.send_cdp(target.target_id, "Page.handleJavaScriptDialog", cdp_params)
+        }
+        let d_end = wall_ms()
+        let base = dracua.core.ResponseBase { session_label: ctx.session_label.clone(), session_id: session_id.clone(), rung_used: .BrowserCdp, route: .Some(.CdpInput), duration_ms: mono_ms().saturating_sub(start_mono), redacted: params.secret, surface_kind: .Some(.Chromium) }
+        let reply = match sent_res {
+            .Ok(r) => r,
+            .Err(c) => { return .Ok(std.json.encode(dracua.core.make_refused(base, c, .Dispatch, dracua.core.refusal_hint(c, ctx.session_label)))) }
+        }
+        let rc = dracua.core.DeliveryReceipt { route: .CdpInput, delivered: .Delivered, events_sent: .Some(1), activation_detected: .Some(false), pointer_moved: .Some(false), restored_frontmost: .Some(false), user_interference: .Some(false), dispatch_started_at_ms: .Some(d_start), dispatch_completed_at_ms: .Some(d_end) }
+        let verified = reply.contains("\"closed\":true")
+        if !verified {
+            let budget = dracua.core.SnapshotOptions {}.budget()
+            if (provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } { provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } { dracua.core.Browser.read_page(1, budget) } }) is .Ok(t) {
+                if !t.elements.is_empty() && !t.truncated { verified = true }
+            }
+        }
+        if verified {
+            let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: true, changed: true, checked_at_ms: .Some(wall_ms()), stable_samples: .Some(1), surface_kind: .Some(.Chromium) }
+            return .Ok(std.json.encode((try dracua.core.make_confirmed(base, ev, .Some(rc), .None)).unwrap_or(dracua.core.make_unverifiable(base, ev, .Some(rc), dracua.core.unverified_hint("Could not confirm dialog dismissal.", ctx.session_label)))))
+        }
+        return .Ok(std.json.encode(dracua.core.make_unverifiable(base, dracua.core.Evidence { kind: .DispatchOnly, trustworthy: false, changed: false, checked_at_ms: .Some(wall_ms()), surface_kind: .Some(.Chromium) }, .Some(rc), dracua.core.unverified_hint("Dialog action was sent, but page readiness could not be verified afterward.", ctx.session_label))))
+    }
+    if params.action == "download" {
+        let (downloads_dir, want_file, dl_url, lim) = prepare_isolated_download(target, params, ctx.session_label, session_id)?
+        ctx.record_action(mono_ms()); update_session_context_of(mut st, session_id, ctx, wall_ms())
+        let cfg_b = std.json.encode(DownloadBehaviorCdpParams { behavior: "allow", downloadPath: downloads_dir.clone(), eventsEnabled: .Some(true) })
+        let cfg_p = std.json.encode(DownloadBehaviorCdpParams { behavior: "allow", downloadPath: downloads_dir.clone() })
+        let cfg_res = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+            match dracua.core.CdpTransport.send_cdp(target.target_id, "Browser.setDownloadBehavior", cfg_b) {
+                .Ok(r) => .Ok(r),
+                .Err(_) => dracua.core.CdpTransport.send_cdp(target.target_id, "Page.setDownloadBehavior", cfg_p),
+            }
+        }
+        if cfg_res is .Err(c) { return .Err(refused(c, .Dispatch, ctx.session_label, session_id)) }
+        if dl_url is .Some(nav_u) {
+            let nav_cmd = dracua.core.cdp_page_navigate(1, nav_u)
+            if (provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } { dracua.core.CdpTransport.send_cdp(target.target_id, nav_cmd.method, nav_cmd.params) }) is .Err(c) {
+                return .Err(refused(c, .Dispatch, ctx.session_label, session_id))
+            }
+        }
+        let files = match collect_isolated_downloads_with_wait(downloads_dir, want_file, lim, params.timeout_ms) {
+            .Ok(f) => f, .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
+        }
+        return .Ok(std.json.encode(BrowserDownloadResult { session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone(), download_dir: downloads_dir, files: files, isolated: true, configured: true }))
+    }
 
     if params.action == "back" {
         ctx.record_action(mono_ms()); update_session_context_of(mut st, session_id, ctx, wall_ms())
@@ -1888,6 +2247,7 @@ pub fn handle_browser_navigate_pooled(mut st: SessionStore, mut pool: CdpConnPoo
     let url = match dracua.core.validate_browser_navigation_url(params.url) { .Ok(v) => v, .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) } }
     if dracua.core.rung_number(ctx.manifest.rung_ceiling) < 3 { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
     if !target.allowed_domains.is_empty() { if !dracua.core.url_matches_allowed_domains(url, target.allowed_domains) { return .Err(refused(.ProfileGrantRequired, .Policy, ctx.session_label, session_id)) }; if tab.is_some() { ensure_live_tab_allowed_domains(target, tab, ctx.session_label, session_id)? } }
+    let _ = cdp_pool_ensure_domains(mut pool, target.target_id, target.ws_url, tab, DEFAULT_CDP_TIMEOUT_MS)
     let cmd = dracua.core.cdp_page_navigate(1, url)
     let raw = match cdp_pool_send_to_page(mut pool, target.target_id, target.ws_url, tab, cmd.method, cmd.params, DEFAULT_CDP_TIMEOUT_MS) { .Ok(r) => r, .Err(c) => { return .Err(refused(c, .Dispatch, ctx.session_label, session_id)) } }
     .Ok(BrowserNavigateResult { session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone(), url: ctx.redact(url), frame_id: match try std.json.decode<NavigateReplyBody>(raw) { .Ok(b) => b.frameId, .Err(_) => .None } })
@@ -1915,11 +2275,70 @@ pub fn handle_browser_act_pooled(mut st: SessionStore, mut pool: CdpConnPool, se
         if (try std.json.decode<BrowserTabActionResult>(res)) is .Ok(tr) { if eff.action == "close_tab" { cdp_pool_evict_tab(mut pool, tr.target_id, tr.tab_id) } else { cdp_pool_set_active_tab(mut pool, tr.target_id, tr.tab_id) } }
         return .Ok(res)
     }
+    if eff.action == "console" || eff.action == "network" || eff.action == "dialog" || eff.action == "download" {
+        let start_mono = mono_ms()
+        if eff.secret { ctx.remember_secret(eff.text ?? eff.value ?? eff.prompt_text ?? ""); update_session_context_of(mut st, session_id, ctx, wall_ms()) }
+        if dracua.core.rung_number(ctx.manifest.rung_ceiling) < 3 { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
+        if ctx.usage(start_mono).actions_last_minute >= ctx.manifest.max_actions_per_minute { return .Err(refused(.RateLimitExceeded, .Policy, ctx.session_label, session_id)) }
+        ensure_live_tab_allowed_domains(target, eff.tab_id, ctx.session_label, session_id)?
+        let _ = cdp_pool_drain_target(mut pool, target.target_id, eff.tab_id)
+        if eff.action == "console" {
+            let lvl = match validate_console_filter_level(eff.level) { .Ok(l) => l, .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) } }
+            let lim = std.num.clamp(eff.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)
+            let ring = cdp_pool_events(pool, target.target_id, eff.tab_id) ?? CdpEventRing {}
+            let (entries, was_red) = summarize_console_ring(ring, lvl, lim, ctx)
+            return .Ok(std.json.encode(BrowserConsoleResult { session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone(), level: lvl, entries: entries, dropped: ring.dropped, redacted: was_red }))
+        }
+        if eff.action == "network" {
+            let lim = std.num.clamp(eff.limit ?? DEFAULT_DIAG_LIMIT, 1, CDP_EVENT_RING_CAP)
+            let ring = cdp_pool_events(pool, target.target_id, eff.tab_id) ?? CdpEventRing {}
+            let (entries, was_red) = summarize_network_ring(ring, lim, ctx)
+            return .Ok(std.json.encode(BrowserNetworkResult { session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone(), entries: entries, dropped: ring.dropped, redacted: was_red }))
+        }
+        if eff.action == "dialog" {
+            let cdp_params = parse_dialog_cdp_params(eff, ctx.session_label, session_id)?
+            let before_ring = cdp_pool_events(pool, target.target_id, eff.tab_id) ?? CdpEventRing {}
+            let had_open = before_ring.dialog_open; let closed_before = count_dialog_closed(before_ring)
+            let d_start = wall_ms(); ctx.record_action(mono_ms()); update_session_context_of(mut st, session_id, ctx, d_start)
+            let send_res = cdp_pool_send_to_page(mut pool, target.target_id, target.ws_url, eff.tab_id, "Page.handleJavaScriptDialog", cdp_params, DEFAULT_CDP_TIMEOUT_MS)
+            let d_end = wall_ms()
+            let base = dracua.core.ResponseBase { session_label: ctx.session_label.clone(), session_id: session_id.clone(), rung_used: .BrowserCdp, route: .Some(.CdpInput), duration_ms: mono_ms().saturating_sub(start_mono), redacted: eff.secret, surface_kind: .Some(.Chromium) }
+            if send_res is .Err(c) { return .Ok(std.json.encode(dracua.core.make_refused(base, c, .Dispatch, dracua.core.refusal_hint(c, ctx.session_label)))) }
+            let _ = cdp_pool_drain_target(mut pool, target.target_id, eff.tab_id)
+            let after_ring = cdp_pool_events(pool, target.target_id, eff.tab_id) ?? CdpEventRing {}
+            let closed_after = count_dialog_closed(after_ring)
+            let rc = dracua.core.DeliveryReceipt { route: .CdpInput, delivered: .Delivered, events_sent: .Some(1), activation_detected: .Some(false), pointer_moved: .Some(false), restored_frontmost: .Some(false), user_interference: .Some(false), dispatch_started_at_ms: .Some(d_start), dispatch_completed_at_ms: .Some(d_end) }
+            if !after_ring.dialog_open && (had_open || closed_after > closed_before) {
+                let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: true, changed: true, checked_at_ms: .Some(wall_ms()), stable_samples: .Some(1), surface_kind: .Some(.Chromium) }
+                return .Ok(std.json.encode((try dracua.core.make_confirmed(base, ev, .Some(rc), .None)).unwrap_or(dracua.core.make_unverifiable(base, ev, .Some(rc), dracua.core.unverified_hint("Could not confirm dialog dismissal.", ctx.session_label)))))
+            }
+            let reason = if after_ring.dialog_open { "Page.handleJavaScriptDialog was sent, but the dialog is still reported open." } else { "Page.handleJavaScriptDialog succeeded, but no dialog lifecycle event was observed on this target." }
+            return .Ok(std.json.encode(dracua.core.make_unverifiable(base, dracua.core.Evidence { kind: .DispatchOnly, trustworthy: false, changed: false, checked_at_ms: .Some(wall_ms()), surface_kind: .Some(.Chromium) }, .Some(rc), dracua.core.unverified_hint(reason, ctx.session_label))))
+        }
+        let (downloads_dir, want_file, dl_url, lim) = prepare_isolated_download(target, eff, ctx.session_label, session_id)?
+        ctx.record_action(mono_ms()); update_session_context_of(mut st, session_id, ctx, wall_ms())
+        let cfg_b = std.json.encode(DownloadBehaviorCdpParams { behavior: "allow", downloadPath: downloads_dir.clone(), eventsEnabled: .Some(true) })
+        let cfg_p = std.json.encode(DownloadBehaviorCdpParams { behavior: "allow", downloadPath: downloads_dir.clone() })
+        let cfg_res = match cdp_pool_send_to_page(mut pool, target.target_id, target.ws_url, eff.tab_id, "Browser.setDownloadBehavior", cfg_b, DEFAULT_CDP_TIMEOUT_MS) {
+            .Ok(r) => .Ok(r),
+            .Err(_) => cdp_pool_send_to_page(mut pool, target.target_id, target.ws_url, eff.tab_id, "Page.setDownloadBehavior", cfg_p, DEFAULT_CDP_TIMEOUT_MS),
+        }
+        if cfg_res is .Err(c) { return .Err(refused(c, .Dispatch, ctx.session_label, session_id)) }
+        if dl_url is .Some(nav_u) {
+            let nav_cmd = dracua.core.cdp_page_navigate(1, nav_u)
+            if cdp_pool_send_to_page(mut pool, target.target_id, target.ws_url, eff.tab_id, nav_cmd.method, nav_cmd.params, DEFAULT_CDP_TIMEOUT_MS) is .Err(c) { return .Err(refused(c, .Dispatch, ctx.session_label, session_id)) }
+        }
+        let files = match collect_isolated_downloads_with_wait(downloads_dir, want_file, lim, eff.timeout_ms) {
+            .Ok(f) => f, .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
+        }
+        return .Ok(std.json.encode(BrowserDownloadResult { session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone(), download_dir: downloads_dir, files: files, isolated: true, configured: true }))
+    }
     if !(eff.action == "click" || eff.action == "type" || eff.action == "key" || eff.action == "scroll") { return handle_browser_act(mut st, session_id, caller_token, eff) }
     let start_mono = mono_ms(); if eff.secret { ctx.remember_secret(eff.text ?? eff.value ?? ""); update_session_context_of(mut st, session_id, ctx, wall_ms()) }
     if dracua.core.rung_number(ctx.manifest.rung_ceiling) < 3 { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
     if ctx.usage(start_mono).actions_last_minute >= ctx.manifest.max_actions_per_minute { return .Err(refused(.RateLimitExceeded, .Policy, ctx.session_label, session_id)) }
     ensure_live_tab_allowed_domains(target, eff.tab_id, ctx.session_label, session_id)?
+    let _ = cdp_pool_ensure_domains(mut pool, target.target_id, target.ws_url, eff.tab_id, DEFAULT_CDP_TIMEOUT_MS)
     let frame_id = match validate_browser_frame_id(eff.frame_id) { .Ok(f) => f, .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) } }
     let .Some(op) = cdp_action_op_for(eff.action) else { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
     let budget = dracua.core.SnapshotOptions {}.budget()
@@ -1967,6 +2386,11 @@ pub fn handle_browser_act_pooled(mut st: SessionStore, mut pool: CdpConnPool, se
         return .Ok(std.json.encode(dracua.core.make_unverifiable(base, dracua.core.Evidence { kind: .DispatchOnly, trustworthy: false, changed: false, surface_kind: .Some(.Chromium) }, .Some(rc), dracua.core.unverified_hint("The CDP connection dropped during dispatch.", ctx.session_label))))
     }
     let rc = dracua.core.DeliveryReceipt { route: .CdpInput, delivered: .Delivered, events_sent: .Some(sent), activation_detected: .Some(false), pointer_moved: .Some(false), restored_frontmost: .Some(false), user_interference: .Some(false), dispatch_started_at_ms: .Some(d_start), dispatch_completed_at_ms: .Some(d_end) }
+    if cdp_pool_events(pool, target.target_id, eff.tab_id) is .Some(rg) {
+        if rg.dialog_open {
+            return .Ok(std.json.encode(dracua.core.make_unverifiable(base, dracua.core.Evidence { kind: .DispatchOnly, trustworthy: false, changed: false, checked_at_ms: .Some(wall_ms()), surface_kind: .Some(.Chromium) }, .Some(rc), dracua.core.unverified_hint("A JavaScript dialog opened during dispatch; call browser.dialog to accept or dismiss it.", ctx.session_label))))
+        }
+    }
     let a1 = pool_read_ax_tree(mut pool, target, eff.tab_id, frame_id, ctx, budget)
     let a2: Option<Result<dracua.core.TreeRead, dracua.core.RefusalCode>> = match a1 { .Ok(t) => if t.revision != before.revision { .None } else { .Some(pool_read_ax_tree(mut pool, target, eff.tab_id, frame_id, ctx, budget)) }, .Err(_) => .None }
     .Ok(browser_dom_diff_json(base, before, a1, a2, rc, ctx.session_label))
@@ -2025,5 +2449,62 @@ test "#353 #340 browser verbs, tabs, iframe targeting, and destructive confirm_t
         let .Ok(dec) = st.decide_pending_approval(pending[0].approval_request_id, true, .None, .None, .None, ap) else { fail std.NotFound {} }
         let .Ok(d2) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "click", selector: .Some("#submit"), confirm_token: dec.confirm_token.clone() }) else { fail std.NotFound {} }; assert (std.json.decode<dracua.core.ActionResponse>(d2)?).outcome == .Confirmed
         let .Ok(d3) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid), action: "click", selector: .Some("#submit"), confirm_token: dec.confirm_token }) else { fail std.NotFound {} }; assert (std.json.decode<dracua.core.ActionResponse>(d3)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+    }
+}
+
+test "#354 console and network redaction strips cookies, auth headers, query secrets, and bodies" {
+    let m = dracua.core.CapabilityManifest { label: "b4-red", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+    let ctx = dracua.core.SessionContext { session_label: "b4-red", session_id: "s-red", manifest: m, last_activity_mono_ms: 0 }
+    ctx.remember_secret("live-sess-val")
+    let ring = CdpEventRing {}
+    let _ = record_cdp_event(mut ring, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"value\":\"Cookie: sid=ck_val1 live-sess-val\"}]}}", 10)
+    let _ = record_cdp_event(mut ring, "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"level\":\"warning\",\"text\":\"warn msg\",\"url\":\"https://example.com/a?api_key=k99&page=2\"}}}", 20)
+    let _ = record_cdp_event(mut ring, "{\"method\":\"Runtime.exceptionThrown\",\"params\":{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"Authorization: Bearer b_tok99999\"}}}}", 30)
+    let (errs, red_e) = summarize_console_ring(ring, "error", 10, ctx)
+    assert errs.len() == 1 && errs[0].level == "error" && red_e && !errs[0].text.contains("b_tok99999")
+    let (all2, red_a) = summarize_console_ring(ring, "all", 2, ctx)
+    assert all2.len() == 2 && red_a && all2[0].level == "warning" && all2[1].level == "error"
+    let (all3, _) = summarize_console_ring(ring, "all", 10, ctx)
+    let cj = std.json.encode(all3)
+    assert !cj.contains("ck_val1") && !cj.contains("live-sess-val") && !cj.contains("k99") && !cj.contains("b_tok99999") && cj.contains("page=2")
+    let _ = record_cdp_event(mut ring, "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-1\",\"type\":\"Fetch\",\"request\":{\"url\":\"https://user:pw99@example.com/v1?page=3&token=t99&sig=s99#access_token=f99\",\"method\":\"POST\",\"headers\":{\"Cookie\":\"sid=c_leak\",\"Authorization\":\"Bearer a_leak9999\"},\"postData\":\"post_leak\"}}}", 100)
+    let _ = record_cdp_event(mut ring, "{\"method\":\"Network.responseReceived\",\"params\":{\"requestId\":\"req-1\",\"type\":\"Fetch\",\"response\":{\"url\":\"https://example.com/v1\",\"status\":201,\"headers\":{\"Set-Cookie\":\"sid=sc_leak\"},\"body\":\"resp_leak\"}}}", 135)
+    let _ = record_cdp_event(mut ring, "{\"method\":\"Network.loadingFinished\",\"params\":{\"requestId\":\"req-1\"}}", 150)
+    let _ = record_cdp_event(mut ring, "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-2\",\"type\":\"XHR\",\"request\":{\"url\":\"https://example.com/fail\",\"method\":\"GET\"}}}", 200)
+    let _ = record_cdp_event(mut ring, "{\"method\":\"Network.loadingFailed\",\"params\":{\"requestId\":\"req-2\",\"errorText\":\"net::ERR_FAILED token=err_t99\"}}", 240)
+    let (nets, red_n) = summarize_network_ring(ring, 10, ctx)
+    assert nets.len() == 2 && red_n && nets[0].method == .Some("POST") && nets[0].status == .Some(201) && nets[0].duration_ms == .Some(50) && nets[1].duration_ms == .Some(40)
+    let nj = std.json.encode(nets)
+    assert nj.contains("page=3") && nj.contains("[redacted]")
+    assert !nj.contains("pw99") && !nj.contains("t99") && !nj.contains("s99") && !nj.contains("f99") && !nj.contains("c_leak") && !nj.contains("a_leak9999") && !nj.contains("post_leak") && !nj.contains("sc_leak") && !nj.contains("resp_leak") && !nj.contains("err_t99") && !nj.contains("Authorization") && !nj.contains("Cookie")
+}
+
+test "#354 isolated download validates filenames, refuses symlinks and persistent profiles, and cleans up on session close" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState {}), B3VerbLauncher } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = SessionStore.new(std.crypto.SipKey { k0: 55, k1: 66 })
+        let m = dracua.core.CapabilityManifest { label: "b4-dl", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(m, "tok-dl") else { fail std.NotFound {} }; let sid = sess.session_id.clone()
+        let .Ok(t) = st.open_browser(sid, "tok-dl", BrowserOpenConfig { base_temp_dir: "/tmp/b4dl", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }; let tid = t.target_id.clone()
+        let .Ok(r1) = handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download" }) else { fail std.NotFound {} }
+        let d1 = std.json.decode<BrowserDownloadResult>(r1)?
+        assert d1.isolated && d1.configured && d1.download_dir.contains("dracua-cdp-job-") && d1.files.is_empty()
+        std.sys.write_text("${d1.download_dir}/summary.csv", "a,b\n1,2\n")?
+        std.sys.write_text("${d1.download_dir}/.env", "x=1")?
+        std.sys.write_text("${d1.download_dir}/temp.crdownload", "partial")?
+        std.sys.Fs.make_dir_all("/tmp/outside")?; std.sys.write_text("/tmp/outside/leak.txt", "out")?
+        std.sys.Fs.symlink("/tmp/outside/leak.txt", "${d1.download_dir}/link.txt")?
+        let .Ok(r2) = handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download" }) else { fail std.NotFound {} }
+        let d2 = std.json.decode<BrowserDownloadResult>(r2)?
+        assert d2.files.len() == 1 && d2.files[0].filename == "summary.csv"
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some("link.txt") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some("../etc/passwd") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some(".env") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some("id_rsa") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", url: .Some("https://evil.com/f.csv") }).is_err()
+        assert prepare_isolated_download(BrowserTarget { target_id: "p1", session_id: sid.clone(), pid: 1, ws_url: "ws://127.0.0.1:9222/devtools/browser/p1", profile_mode: .Persistent, profile_dir: "/tmp/p1", started_at_ms: 0 }, BrowserActParams { action: "download" }, "b4-dl", sid).is_err()
+        let .Ok(_) = st.end_session_and_reap(sid, "tok-dl") else { fail std.NotFound {} }
+        assert !(try std.sys.Fs.exists(d1.download_dir)).unwrap_or(true)
+        assert (try std.sys.Fs.exists("/tmp/outside/leak.txt")).unwrap_or(false)
     }
 }
