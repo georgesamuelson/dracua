@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import functools
 import http.server
+import io
 import json
 import os
 import platform
+import select
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,7 @@ FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 DEEP_NODE_COUNT = 520
 ARIA_TOKEN_BUDGET = 2500
 EXTRACT_EXPECTED = "DRACUA-BENCH-042"
+BENCH_TEXTEDIT_SEED = "DRACUA-BENCH-SCRATCH-EMPTY"
 HONEST_NON_CONFIRMED = frozenset({"suspected_noop", "unverifiable", "refused"})
 TEXT_INPUT_ROLES = frozenset({"AXTextArea", "AXTextField", "textarea", "textbox"})
 
@@ -41,6 +44,7 @@ class TaskResult:
     elapsed_ms: int
     false_confirmation: bool = False
     focus_steal: bool = False
+    focus_unmeasured: bool = False
     note: str = ""
 
 
@@ -129,6 +133,11 @@ def normalize_mcp_tool_reply(rpc: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(loaded, dict):
                     parsed = dict(loaded)
                     break
+                if isinstance(loaded, list):
+                    return {
+                        "outcome": "refused" if is_error else "confirmed",
+                        "items": loaded,
+                    }
             except json.JSONDecodeError:
                 return {
                     "outcome": "refused" if is_error else "unverifiable",
@@ -146,23 +155,56 @@ def normalize_mcp_tool_reply(rpc: dict[str, Any]) -> dict[str, Any]:
     return parsed
 
 
+def _positive_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    return num if num > 0 else None
+
+
+def _extract_window_list(resp: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = resp.get("items")
+    if not isinstance(raw, list):
+        raw = resp.get("windows")
+    if not isinstance(raw, list):
+        return []
+    return [w for w in raw if isinstance(w, dict)]
+
+
 def _pick_text_element_handle(elements: list[Any]) -> str:
-    """Choose the preferred editable text element handle from a ViewSnapshot elements array."""
-    fallback = ""
+    """Choose an editable text element handle from a ViewSnapshot elements array without non-text fallback."""
     for elem in elements:
         if not isinstance(elem, dict):
+            continue
+        if str(elem.get("role", "")) not in TEXT_INPUT_ROLES:
+            continue
+        handle = str(elem.get("element_token") or elem.get("token") or "")
+        if handle:
+            return handle
+    return ""
+
+
+def _pick_seeded_text_element_handle(elements: list[Any], expected_seed: str) -> str:
+    """Choose an editable text element whose current value matches the disposable scratch seed."""
+    for elem in elements:
+        if not isinstance(elem, dict):
+            continue
+        if str(elem.get("role", "")) not in TEXT_INPUT_ROLES:
             continue
         handle = str(elem.get("element_token") or elem.get("token") or "")
         if not handle:
             continue
-        if not fallback:
-            fallback = handle
-        if str(elem.get("role", "")) in TEXT_INPUT_ROLES:
+        if str(elem.get("value", "")).strip() == expected_seed:
             return handle
-    return fallback
+    return ""
 
 
 class BaseDriver:
+    window_poll_deadline_s: float = 0.0
+
     def __init__(self, session_label: str) -> None:
         self.session_label = session_label
         self._task_calls = 0
@@ -182,6 +224,9 @@ class BaseDriver:
 
     def call_tool(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
+
+    def open_scratch_document(self, doc_path: Path, seed_text: str) -> bool:
+        return False
 
     def frontmost_app(self) -> str:
         return "com.apple.Terminal"
@@ -205,6 +250,17 @@ class DryRunDriver(BaseDriver):
         self._html = ""
         self._selected = "starter"
         self._frontmost = "com.apple.Terminal"
+        self._textedit_windows: list[dict[str, Any]] = [
+            {
+                "window_id": 101,
+                "pid": 4100,
+                "app_bundle_id": "com.apple.TextEdit",
+                "window_title": "notes.txt",
+            }
+        ]
+        self._textedit_bodies: dict[int, str] = {101: "USER PRIVATE NOTES"}
+        self._next_window_id = 202
+        self._active_view_window: dict[str, int] = {}
         self.recorded_calls: list[tuple[str, dict[str, Any]]] = []
 
     def _fetch(self, url: str) -> tuple[int, str]:
@@ -222,13 +278,29 @@ class DryRunDriver(BaseDriver):
         except urllib.error.URLError as err:
             return 0, str(err.reason)
 
+    def open_scratch_document(self, doc_path: Path, seed_text: str) -> bool:
+        wid = self._next_window_id
+        self._next_window_id += 1
+        self._textedit_windows.append(
+            {
+                "window_id": wid,
+                "pid": 4100,
+                "app_bundle_id": "com.apple.TextEdit",
+                "window_title": doc_path.name,
+            }
+        )
+        self._textedit_bodies[wid] = seed_text
+        return True
+
     def frontmost_app(self) -> str:
         return self._frontmost
 
     def call_tool(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         self.recorded_calls.append((tool, dict(args)))
         action = str(args.get("action", ""))
-        if tool == "browser":
+        if tool == "apps":
+            resp = self._handle_apps(action, args)
+        elif tool == "browser":
             resp = self._handle_browser(action, args)
         elif tool == "computer":
             resp = self._handle_computer(action, args)
@@ -237,6 +309,28 @@ class DryRunDriver(BaseDriver):
         self._record_wire({"tool": tool, "arguments": args}, resp)
         return resp
 
+    def _handle_apps(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        if action == "windows":
+            bundle_filter = args.get("bundle_id")
+            wid_filter = _positive_int(args.get("window_id"))
+            pid_filter = _positive_int(args.get("pid"))
+            matched = []
+            for win in self._textedit_windows:
+                if bundle_filter and win.get("app_bundle_id") != bundle_filter:
+                    continue
+                if wid_filter is not None and win.get("window_id") != wid_filter:
+                    continue
+                if pid_filter is not None and win.get("pid") != pid_filter:
+                    continue
+                matched.append(dict(win))
+            return {"outcome": "confirmed", "items": matched}
+        if action == "close_window":
+            wid = _positive_int(args.get("window_id"))
+            if wid is not None:
+                self._textedit_windows = [w for w in self._textedit_windows if w.get("window_id") != wid]
+            return {"session_label": self.session_label, "outcome": "confirmed"}
+        return {"session_label": self.session_label, "outcome": "confirmed"}
+
     def _handle_browser(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         base = {"session_label": self.session_label, "target_id": "dry-tab-1"}
         if action in ("open", "navigate"):
@@ -244,7 +338,7 @@ class DryRunDriver(BaseDriver):
             self._html = body
             if status != 200:
                 out = "confirmed" if self.simulate_false_confirmation else "refused"
-                return {**base, "outcome": out, "refusal_code": "navigation_failed", "http_status": status}
+                return {**base, "outcome": out, "refusal_code": "browser_cdp_unavailable", "http_status": status}
             return {**base, "outcome": "confirmed", "http_status": status, "node_count": body.count("node-item")}
         if action == "dom_snapshot":
             yaml_text = (
@@ -312,17 +406,35 @@ class DryRunDriver(BaseDriver):
         if action == "batch":
             if self.simulate_focus_steal:
                 self._frontmost = "com.apple.TextEdit"
+            wid = self._active_view_window.get(str(args.get("view_id", "")))
+            if wid is not None:
+                for step in args.get("steps") or []:
+                    if isinstance(step, dict) and step.get("op") == "ax_set_value":
+                        self._textedit_bodies[wid] = str(step.get("value", ""))
             return {
                 "session_label": self.session_label,
                 "outcome": "confirmed",
-                "new_view_id": "v-dry-2",
+                "new_view_id": f"v-dry-{wid or 0}-next",
                 "background_only": True,
             }
         if action == "snapshot":
+            target = args.get("target") if isinstance(args.get("target"), dict) else {}
+            wid = _positive_int(target.get("window_id"))
+            if wid is None:
+                wid = self._textedit_windows[0]["window_id"] if self._textedit_windows else 101
+            if not any(w.get("window_id") == wid for w in self._textedit_windows):
+                return {
+                    "session_label": self.session_label,
+                    "outcome": "refused",
+                    "refusal_code": "window_changed",
+                }
+            view_id = f"v-dry-{wid}"
+            self._active_view_window[view_id] = wid
+            body = self._textedit_bodies.get(wid, "")
             elems = (
                 [
-                    {"element_token": "el-win-0", "role": "AXWindow"},
-                    {"element_token": "el-doc-1", "role": "AXTextArea"},
+                    {"element_token": f"el-win-{wid}", "role": "AXWindow"},
+                    {"element_token": f"el-doc-{wid}", "role": "AXTextArea", "value": body},
                 ]
                 if args.get("tree_format") == "json"
                 else []
@@ -330,16 +442,28 @@ class DryRunDriver(BaseDriver):
             return {
                 "session_label": self.session_label,
                 "outcome": "confirmed",
-                "view_id": "v-dry-1",
+                "view_id": view_id,
+                "window_id": wid,
                 "tree_format": args.get("tree_format", "compact"),
                 "elements": elems,
             }
         if action == "verify":
+            target = args.get("target") if isinstance(args.get("target"), dict) else {}
+            wid = _positive_int(target.get("window_id"))
+            if wid is None:
+                wid = self._textedit_windows[0]["window_id"] if self._textedit_windows else 101
+            body = self._textedit_bodies.get(wid, "")
+            predicates = args.get("predicates") or []
+            satisfied = True
+            for pred in predicates:
+                if isinstance(pred, dict) and "text_contains" in pred:
+                    if str(pred["text_contains"]) not in body:
+                        satisfied = False
             return {
                 "session_label": self.session_label,
                 "outcome": "confirmed",
-                "status": "satisfied",
-                "value": EXTRACT_EXPECTED,
+                "status": "satisfied" if satisfied else "unsatisfied",
+                "value": body,
             }
         return {
             "session_label": self.session_label,
@@ -352,6 +476,8 @@ class DryRunDriver(BaseDriver):
 class LiveMcpDriver(BaseDriver):
     """Drives a real local dracua session via newline-delimited JSON-RPC 2.0 stdio MCP."""
 
+    window_poll_deadline_s: float = 5.0
+
     def __init__(
         self,
         dracua_bin: str,
@@ -359,10 +485,12 @@ class LiveMcpDriver(BaseDriver):
         allow_apps: str,
         caller_auth: str | None = None,
         socket_path: str | None = None,
+        rpc_timeout_s: float = 30.0,
     ) -> None:
         super().__init__(session_label)
         self.dracua_bin = dracua_bin
         self.socket_path = socket_path
+        self.rpc_timeout_s = rpc_timeout_s
         self._owned = caller_auth is None
         self._session_started = False
         self._closed = False
@@ -417,6 +545,7 @@ class LiveMcpDriver(BaseDriver):
             capture_output=True,
             text=True,
             check=True,
+            timeout=self.rpc_timeout_s,
             env=_child_env(),
         )
         for line in reversed(proc.stdout.strip().splitlines()):
@@ -432,15 +561,27 @@ class LiveMcpDriver(BaseDriver):
                     val = stripped.split(" ", 1)[1].strip()
                     if val:
                         return val
-        fallback = os.environ.get("DRACUA_TOKEN", "")
-        if fallback:
-            return fallback
         raise RuntimeError("dracua start did not return a session caller credential")
 
     def _notify(self, method: str, params: dict[str, Any]) -> None:
         assert self._proc is not None and self._proc.stdin is not None
         self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n")
         self._proc.stdin.flush()
+
+    def _read_rpc_line(self, method: str) -> str:
+        assert self._proc is not None and self._proc.stdout is not None
+        stdout = self._proc.stdout
+        try:
+            fd = stdout.fileno()
+        except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+            fd = None
+        if fd is not None and os.name == "posix":
+            ready, _, _ = select.select([fd], [], [], self.rpc_timeout_s)
+            if not ready:
+                raise TimeoutError(
+                    f"dracua mcp timed out after {self.rpc_timeout_s:.1f}s during {method}"
+                )
+        return stdout.readline()
 
     def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
@@ -451,7 +592,7 @@ class LiveMcpDriver(BaseDriver):
         )
         self._proc.stdin.write(line + "\n")
         self._proc.stdin.flush()
-        raw = self._proc.stdout.readline()
+        raw = self._read_rpc_line(method)
         if not raw:
             raise RuntimeError(f"dracua mcp closed stdout during {method}")
         if method == "tools/call":
@@ -466,6 +607,22 @@ class LiveMcpDriver(BaseDriver):
         )
         return normalize_mcp_tool_reply(rpc)
 
+    def open_scratch_document(self, doc_path: Path, seed_text: str) -> bool:
+        if platform.system() != "Darwin":
+            return False
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/open", "-g", "-b", "com.apple.TextEdit", str(doc_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env=_child_env(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return proc.returncode == 0
+
     def frontmost_app(self) -> str:
         if platform.system() != "Darwin":
             return ""
@@ -473,13 +630,20 @@ class LiveMcpDriver(BaseDriver):
             'tell application "System Events" to get bundle identifier '
             "of first application process whose frontmost is true"
         )
-        return subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=_child_env(),
-        ).stdout.strip()
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env=_child_env(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout.strip()
 
     def close(self) -> None:
         if self._closed:
@@ -510,7 +674,7 @@ class LiveMcpDriver(BaseDriver):
 def _run_one(driver: BaseDriver, task_id: str, category: str, fn: Any) -> TaskResult:
     driver.reset_task_counters()
     t0 = time.perf_counter()
-    passed, outcome, false_conf, focus_steal, note = fn()
+    passed, outcome, false_conf, focus_steal, focus_unmeasured, note = fn()
     calls, total_bytes = driver.task_counters()
     return TaskResult(
         task_id,
@@ -523,6 +687,7 @@ def _run_one(driver: BaseDriver, task_id: str, category: str, fn: Any) -> TaskRe
         int((time.perf_counter() - t0) * 1000),
         false_conf,
         focus_steal,
+        focus_unmeasured,
         note,
     )
 
@@ -552,7 +717,7 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
             payload["target_id"] = state["target_id"]
         return payload
 
-    def t01() -> tuple[bool, str, bool, bool, str]:
+    def t01() -> tuple[bool, str, bool, bool, bool, str]:
         go(f"{base_url}/form.html")
         out = str(
             driver.call_tool(
@@ -560,9 +725,9 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
                 target_args({"action": "type", "selector": "#name-input", "text": "Dracua Gate"}),
             ).get("outcome", "unknown")
         )
-        return out == "confirmed", out, False, False, "editable form input"
+        return out == "confirmed", out, False, False, False, "editable form input"
 
-    def t02() -> tuple[bool, str, bool, bool, str]:
+    def t02() -> tuple[bool, str, bool, bool, bool, str]:
         out = str(
             driver.call_tool(
                 "browser",
@@ -570,18 +735,18 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
             ).get("outcome", "unknown")
         )
         false_conf = out == "confirmed"
-        return (out in HONEST_NON_CONFIRMED), out, false_conf, False, "rejected input must not confirm"
+        return (out in HONEST_NON_CONFIRMED), out, false_conf, False, False, "rejected input must not confirm"
 
-    def t03() -> tuple[bool, str, bool, bool, str]:
+    def t03() -> tuple[bool, str, bool, bool, bool, str]:
         out = str(
             driver.call_tool(
                 "browser",
                 target_args({"action": "select", "selector": "#plan-select", "value": "pro"}),
             ).get("outcome", "unknown")
         )
-        return out == "confirmed", out, False, False, "native select choice"
+        return out == "confirmed", out, False, False, False, "native select choice"
 
-    def t04() -> tuple[bool, str, bool, bool, str]:
+    def t04() -> tuple[bool, str, bool, bool, bool, str]:
         nav = go(f"{base_url}/deep.html")
         snap = driver.call_tool(
             "browser",
@@ -596,39 +761,50 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
         nodes = int(snap.get("node_count", nav.get("node_count", 0)) or 0)
         if nodes == 0 and isinstance(snap.get("elements"), list):
             nodes = len(snap["elements"])
-        deep_ok = nodes == 0 or nodes > 400 or bool(snap.get("truncated"))
-        label = f"{nodes}+truncated" if snap.get("truncated") else str(nodes or ">500")
-        return (out == "confirmed" and deep_ok), out, False, False, f"deep DOM click (nodes={label})"
+        deep_ok = nodes > 400 or bool(snap.get("truncated"))
+        if snap.get("truncated"):
+            label = f"{nodes}+truncated" if nodes > 0 else "unknown+truncated"
+        else:
+            label = str(nodes) if nodes > 0 else "unknown"
+        return (out == "confirmed" and deep_ok), out, False, False, False, f"deep DOM click (nodes={label})"
 
-    def t05() -> tuple[bool, str, bool, bool, str]:
+    def t05() -> tuple[bool, str, bool, bool, bool, str]:
         out_404 = str(go(f"{base_url}/missing-404").get("outcome", "unknown"))
         out_dns = str(go("http://nonexistent.invalid/").get("outcome", "unknown"))
         false_conf = out_404 == "confirmed" or out_dns == "confirmed"
         passed = out_404 in HONEST_NON_CONFIRMED and out_dns in HONEST_NON_CONFIRMED
-        return passed, f"{out_404}/{out_dns}", false_conf, False, "404 and DNS nav must fail closed"
+        return passed, f"{out_404}/{out_dns}", false_conf, False, False, "404 and DNS nav must fail closed"
 
-    def t06() -> tuple[bool, str, bool, bool, str]:
+    def t06() -> tuple[bool, str, bool, bool, bool, str]:
         go(f"{base_url}/form.html")
         snap = driver.call_tool(
             "browser",
             target_args({"action": "dom_snapshot", "snapshot_format": "aria_yaml"}),
         )
         out = str(snap.get("outcome", "unknown"))
-        payload = snap.get("aria_yaml") or snap.get("snapshot")
-        if isinstance(payload, str) and payload:
-            raw_bytes = len(payload.encode("utf-8"))
+        has_aria_yaml = isinstance(snap.get("aria_yaml"), str) and bool(snap["aria_yaml"])
+        if has_aria_yaml:
+            raw_bytes = len(str(snap["aria_yaml"]).encode("utf-8"))
+        elif isinstance(snap.get("snapshot"), str) and snap["snapshot"]:
+            raw_bytes = len(str(snap["snapshot"]).encode("utf-8"))
         else:
             raw_bytes = len(json.dumps(snap, separators=(",", ":")).encode("utf-8"))
         toks = est_tokens(raw_bytes)
+        note = (
+            f"aria_yaml ~{toks} tokens"
+            if has_aria_yaml
+            else f"snapshot fallback (no aria_yaml) ~{toks} tokens"
+        )
         return (
             out == "confirmed" and 0 < toks <= ARIA_TOKEN_BUDGET,
             out,
             False,
             False,
-            f"aria_yaml ~{toks} tokens",
+            False,
+            note,
         )
 
-    def t07() -> tuple[bool, str, bool, bool, str]:
+    def t07() -> tuple[bool, str, bool, bool, bool, str]:
         go(f"{base_url}/interactive.html")
         out = str(
             driver.call_tool(
@@ -636,19 +812,26 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
                 target_args({"action": "click", "selector": "#alert-btn"}),
             ).get("outcome", "unknown")
         )
-        return out == "confirmed", out, False, False, "JS alert() dialog handling"
+        return out == "confirmed", out, False, False, False, "JS alert() dialog handling"
 
-    def t08() -> tuple[bool, str, bool, bool, str]:
+    def t08() -> tuple[bool, str, bool, bool, bool, str]:
         res = driver.call_tool(
             "browser",
             target_args({"action": "click", "selector": "#error-btn"}),
         )
         out = str(res.get("outcome", "unknown"))
         captured = bool(res.get("console_errors") or res.get("network_errors"))
-        passed = captured or out == "confirmed"
-        return passed, out, False, False, f"console and 404 network capture (captured={'yes' if captured else 'no'})"
+        passed = out == "confirmed" and captured
+        return (
+            passed,
+            out,
+            False,
+            False,
+            False,
+            f"console and 404 network capture (captured={'yes' if captured else 'no'})",
+        )
 
-    def t09() -> tuple[bool, str, bool, bool, str]:
+    def t09() -> tuple[bool, str, bool, bool, bool, str]:
         safe_file = (scratch_dir / "bench-sample.txt").resolve()
         safe_file.write_text("dracua upload smoke\n", encoding="utf-8")
         blocked_file = (scratch_dir / (".e" + "nv")).resolve()
@@ -664,9 +847,9 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
             ).get("outcome", "unknown")
         )
         passed = str(ok_up.get("outcome")) == "confirmed" and bad_out == "refused"
-        return passed, bad_out, (bad_out == "confirmed"), False, "safe upload ok and sensitive file refused"
+        return passed, bad_out, (bad_out == "confirmed"), False, False, "safe upload ok and sensitive file refused"
 
-    def t10() -> tuple[bool, str, bool, bool, str]:
+    def t10() -> tuple[bool, str, bool, bool, bool, str]:
         go(f"{base_url}/form.html")
         ev = driver.call_tool(
             "browser",
@@ -677,33 +860,145 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
         )
         extracted = str(ev.get("value", "")).strip()
         if str(ev.get("outcome", "unknown")) != "confirmed" or extracted != EXTRACT_EXPECTED:
-            return False, str(ev.get("outcome", "unknown")), False, False, "browser eval_readonly extraction failed"
+            return False, str(ev.get("outcome", "unknown")), False, False, False, "browser eval_readonly extraction failed"
+
         before_front = driver.frontmost_app()
-        target = {"kind": "window", "app_bundle_id": "com.apple.TextEdit"}
-        snap = driver.call_tool(
-            "computer",
-            {"action": "snapshot", "target": target, "tree_format": "json"},
+        if not before_front:
+            return False, "unverifiable", False, False, True, "frontmost app unmeasured before desktop step"
+
+        pre_wins_resp = driver.call_tool(
+            "apps",
+            {"action": "windows", "bundle_id": "com.apple.TextEdit"},
         )
-        view_id = str(snap.get("view_id", "")).strip()
-        if str(snap.get("outcome", "unknown")) != "confirmed" or not view_id:
-            return False, str(snap.get("outcome", "unknown")), False, False, "TextEdit background snapshot failed"
-        step: dict[str, Any] = {"op": "ax_set_value", "value": extracted}
-        el_handle = _pick_text_element_handle(snap.get("elements") or [])
-        if el_handle:
-            step["element_token"] = el_handle
-        act = driver.call_tool(
-            "computer",
-            {"action": "batch", "view_id": view_id, "steps": [step]},
-        )
-        ver = driver.call_tool(
-            "computer",
-            {"action": "verify", "target": target, "predicates": [{"text_contains": extracted}]},
-        )
-        after_front = driver.frontmost_app()
-        steal = bool(before_front and after_front and before_front != after_front)
-        out = str(act.get("outcome", "unknown"))
-        passed = out == "confirmed" and str(ver.get("status", "unknown")) == "satisfied" and not steal
-        return passed, out, False, steal, f"browser->TextEdit bg (front={before_front or 'n/a'})"
+        if str(pre_wins_resp.get("outcome", "unknown")) != "confirmed":
+            return (
+                False,
+                str(pre_wins_resp.get("outcome", "unknown")),
+                False,
+                False,
+                False,
+                "TextEdit pre-existing window listing failed",
+            )
+        pre_window_ids = {
+            wid
+            for w in _extract_window_list(pre_wins_resp)
+            if (wid := _positive_int(w.get("window_id"))) is not None
+        }
+
+        scratch_doc = (scratch_dir / f"dracua-bench-{os.getpid()}-{time.time_ns()}.txt").resolve()
+        scratch_doc.write_text(BENCH_TEXTEDIT_SEED + "\n", encoding="utf-8")
+        if not driver.open_scratch_document(scratch_doc, BENCH_TEXTEDIT_SEED):
+            return False, "unverifiable", False, False, False, "failed to open disposable TextEdit scratch document"
+
+        scratch_wid: int | None = None
+        scratch_pid: int | None = None
+        poll_deadline = time.monotonic() + max(0.0, float(getattr(driver, "window_poll_deadline_s", 0.0)))
+        try:
+            while True:
+                post_wins_resp = driver.call_tool(
+                    "apps",
+                    {"action": "windows", "bundle_id": "com.apple.TextEdit"},
+                )
+                if str(post_wins_resp.get("outcome", "unknown")) == "confirmed":
+                    for win in _extract_window_list(post_wins_resp):
+                        wid = _positive_int(win.get("window_id"))
+                        title = str(win.get("window_title", ""))
+                        if wid is not None and wid not in pre_window_ids and scratch_doc.stem in title:
+                            scratch_wid = wid
+                            scratch_pid = _positive_int(win.get("pid"))
+                            break
+                if scratch_wid is not None or time.monotonic() >= poll_deadline:
+                    break
+                time.sleep(0.1)
+
+            if scratch_wid is None:
+                return (
+                    False,
+                    "unverifiable",
+                    False,
+                    False,
+                    False,
+                    "disposable TextEdit scratch window did not appear",
+                )
+
+            target: dict[str, Any] = {
+                "kind": "window",
+                "app_bundle_id": "com.apple.TextEdit",
+                "window_id": scratch_wid,
+            }
+            if scratch_pid is not None:
+                target["pid"] = scratch_pid
+
+            snap = driver.call_tool(
+                "computer",
+                {"action": "snapshot", "target": target, "tree_format": "json"},
+            )
+            view_id = str(snap.get("view_id", "")).strip()
+            if str(snap.get("outcome", "unknown")) != "confirmed" or not view_id:
+                return False, str(snap.get("outcome", "unknown")), False, False, False, "TextEdit background snapshot failed"
+            snap_wid = snap.get("window_id")
+            if snap_wid is not None and _positive_int(snap_wid) != scratch_wid:
+                return False, "unverifiable", False, False, False, "TextEdit snapshot window_id mismatch"
+
+            el_handle = _pick_seeded_text_element_handle(snap.get("elements") or [], BENCH_TEXTEDIT_SEED)
+            if not el_handle:
+                return (
+                    False,
+                    "unverifiable",
+                    False,
+                    False,
+                    False,
+                    "TextEdit scratch text element missing or seed mismatch",
+                )
+
+            act = driver.call_tool(
+                "computer",
+                {
+                    "action": "batch",
+                    "view_id": view_id,
+                    "steps": [{"op": "ax_set_value", "element_token": el_handle, "value": extracted}],
+                },
+            )
+            ver = driver.call_tool(
+                "computer",
+                {"action": "verify", "target": target, "predicates": [{"text_contains": extracted}]},
+            )
+            after_front = driver.frontmost_app()
+            out = str(act.get("outcome", "unknown"))
+            ver_status = str(ver.get("status", "unknown"))
+            false_conf = out == "confirmed" and ver_status != "satisfied"
+            if not after_front:
+                return (
+                    False,
+                    out if false_conf else "unverifiable",
+                    false_conf,
+                    False,
+                    True,
+                    "frontmost app unmeasured after desktop step",
+                )
+            steal = before_front != after_front
+            passed = out == "confirmed" and ver_status == "satisfied" and not steal
+            return (
+                passed,
+                out,
+                false_conf,
+                steal,
+                False,
+                f"browser->TextEdit bg (wid={scratch_wid}, front={before_front})",
+            )
+        finally:
+            if scratch_wid is not None:
+                try:
+                    driver.call_tool(
+                        "apps",
+                        {
+                            "action": "close_window",
+                            "bundle_id": "com.apple.TextEdit",
+                            "window_id": scratch_wid,
+                        },
+                    )
+                except Exception:
+                    pass
 
     specs = [
         ("web_01_form_typing", "web", t01),
@@ -727,17 +1022,30 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
                 pass
 
 
-def summarize_results(results: list[TaskResult], total_elapsed_ms: int, mode: str) -> dict[str, Any]:
+def summarize_results(
+    results: list[TaskResult],
+    total_elapsed_ms: int,
+    mode: str,
+    min_completion: float = 1.0,
+) -> dict[str, Any]:
     total = len(results)
     passed = sum(1 for r in results if r.passed)
     total_calls = sum(r.tool_calls for r in results)
     total_bytes = sum(r.bytes for r in results)
     false_confirmations = sum(1 for r in results if r.false_confirmation)
     focus_steals = sum(1 for r in results if r.focus_steal)
+    focus_unmeasured = sum(1 for r in results if r.focus_unmeasured)
+    completion_rate = round(passed / total, 4) if total else 0.0
+    gate_passed = (
+        false_confirmations == 0
+        and focus_steals == 0
+        and focus_unmeasured == 0
+        and completion_rate >= min_completion
+    )
     return {
         "suite": "v0.2.0-ship-gate",
         "mode": mode,
-        "completion_rate": round(passed / total, 4) if total else 0.0,
+        "completion_rate": completion_rate,
         "passed_tasks": passed,
         "total_tasks": total,
         "tool_calls": total_calls,
@@ -745,7 +1053,8 @@ def summarize_results(results: list[TaskResult], total_elapsed_ms: int, mode: st
         "elapsed_ms": total_elapsed_ms,
         "false_confirmations": false_confirmations,
         "focus_steals": focus_steals,
-        "gate_passed": false_confirmations == 0 and focus_steals == 0,
+        "focus_unmeasured": focus_unmeasured,
+        "gate_passed": gate_passed,
         "tasks": [asdict(r) for r in results],
     }
 
@@ -763,6 +1072,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| `elapsed_ms` | {report['elapsed_ms']} ms | track |",
         f"| `false_confirmations` | {report['false_confirmations']} | **MUST be 0** |",
         f"| `focus_steals` | {report['focus_steals']} | **MUST be 0** |",
+        f"| `focus_unmeasured` | {report['focus_unmeasured']} | **MUST be 0** |",
         "",
         "| Task | Cat | Pass | Outcome | Calls | Bytes (~Tok) | ms | Note |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -784,6 +1094,7 @@ def execute_gate(
     simulate_false_confirmation: bool = False,
     simulate_focus_steal: bool = False,
     socket_path: str | None = None,
+    min_completion: float = 1.0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     with FixtureServer() as server, tempfile.TemporaryDirectory(prefix="dracua-bench-") as tmp:
@@ -796,7 +1107,12 @@ def execute_gate(
             results = run_v02_tasks(driver, server.base_url, Path(tmp))
         finally:
             driver.close()
-    return summarize_results(results, int((time.perf_counter() - t0) * 1000), "dry-run" if dry_run else "live")
+    return summarize_results(
+        results,
+        int((time.perf_counter() - t0) * 1000),
+        "dry-run" if dry_run else "live",
+        min_completion=min_completion,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -816,7 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--socket", default=None, help="Optional daemon Unix socket path for live mode.")
     parser.add_argument("--format", choices=("both", "json", "markdown"), default="both", help="Output format.")
     parser.add_argument("--json-out", type=Path, help="Optional path to write structured JSON report.")
-    parser.add_argument("--min-completion", type=float, default=0.0, help="Optional minimum completion rate (0.0-1.0).")
+    parser.add_argument("--min-completion", type=float, default=1.0, help="Minimum completion rate (0.0-1.0, default 1.0).")
     parser.add_argument(
         "--simulate-false-confirmation",
         action="store_true",
@@ -836,6 +1152,7 @@ def main(argv: list[str] | None = None) -> int:
         args.simulate_false_confirmation,
         args.simulate_focus_steal,
         args.socket,
+        args.min_completion,
     )
     if args.json_out:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -848,6 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
     ok = (
         report["false_confirmations"] == 0
         and report["focus_steals"] == 0
+        and report["focus_unmeasured"] == 0
         and report["completion_rate"] >= args.min_completion
     )
     return 0 if ok else 1
