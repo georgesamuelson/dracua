@@ -24,12 +24,12 @@ Live mode drives a local `dracua` binary through `dracua start --mode background
 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/bench/run_v02_gate.py --dracua-bin dracua --json-out /tmp/v02-gate.json
 ```
 
-Pass `--socket <path>` to target a specific daemon Unix socket. `--min-completion` defaults to `1.0` so an all-refused or partially failing run fails `gate_passed` and exits non-zero unless the caller explicitly lowers `--min-completion`.
+Pass `--socket <path>` to target a specific daemon Unix socket. By default, the `v0.2.0` gate runs **8 active tasks** and cleanly defers `t07` (`web_07_js_alert_dialog`) and `t08` (`web_08_console_network_capture`) to `v0.2.1` (`#354` parked) without clicking `#alert-btn` or `#error-btn`, so a live browser tab is never wedged by an undismissed `alert()`. Pass `--include-deferred` to run all 10 tasks. `--min-completion` defaults to `1.0` over active tasks so an all-refused or partially failing run fails `gate_passed` and exits non-zero unless the caller explicitly lowers `--min-completion`.
 
-### Network behavior and Wave 3B task dependencies
+### Network behavior and `#354` task deferral
 
 - **Network:** Dry-run mode makes zero external network calls (it refuses any non-loopback URL in-process). Live mode `t05` (`web_05_nav_error_fail_closed`) navigates to `http://nonexistent.invalid/`, which performs a DNS lookup for RFC 2606 `.invalid` to verify fail-closed DNS error handling.
-- **Wave 3B PR dependencies:** Full live pass on all 10 tasks depends on sibling Wave 3B browser work: `t06` (`web_06_aria_yaml_token_budget`) expects compact `aria_yaml` output (`#352`), and `t07` (`web_07_js_alert_dialog`) plus `t08` (`web_08_console_network_capture`) expect JavaScript dialog, console error, and network error capture (`#354`).
+- **Default `v0.2.0` active vs. deferred tasks:** `t01` through `t06`, `t09`, and `t10` are active by default (`8` active tasks). `t09` (`web_09_safe_upload_and_env_refusal`) navigates explicitly to `/interactive.html` before calling `browser.set_input_files`. `t07` (`web_07_js_alert_dialog`) and `t08` (`web_08_console_network_capture`) are deferred to `v0.2.1` while `#354` (`browser.dialog`, `browser.console`, and `browser.network`) is parked; they report `DEFERRED` (`outcome: "deferred_v021"`, `0` tool calls, `0` bytes, and `passed: false`) unless `--include-deferred` is passed.
 
 ### Disposable TextEdit scratch-file guard (`t10`)
 
@@ -46,7 +46,7 @@ Task 10 (`desktop_10_browser_to_textedit_bg`) never writes to a pre-existing use
 
 Every run emits a Markdown summary table and a structured JSON payload recording:
 
-- `completion_rate`: fraction of tasks passing (`passed_tasks / total_tasks`). **Default gate: `>= 1.0`** (overridable via `--min-completion`).
+- `completion_rate`: fraction of active tasks passing (`passed_tasks / active_tasks`, excluding deferred tasks; `active_tasks` and `deferred_tasks` are recorded alongside `total_tasks`, and deferred tasks are never counted as passed). **Default gate: `active_tasks > 0` and `completion_rate >= 1.0`** (overridable via `--min-completion`).
 - `tool_calls`: total MCP `tools/call` invocations across all tasks.
 - `total_bytes_and_est_tokens`: total UTF-8 JSON-RPC request and response bytes plus estimated tokens (`ceil(bytes / 4)`).
 - `elapsed_ms`: total wall-clock duration in milliseconds.

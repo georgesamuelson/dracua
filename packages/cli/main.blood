@@ -4,7 +4,7 @@ namespace dracua.cli
 // no policy: it never opens a session or builds an allowlist from its own flags, because then a flag would
 // grant itself permission.
 
-pub const VERSION: str = "0.1.3"
+pub const VERSION: str = "0.2.0"
 
 /// The command itself failed. Every other status is `dracua.core.outcome_exit_code` or 0.
 const EXIT_ERROR: u8 = 1

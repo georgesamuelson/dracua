@@ -60,12 +60,16 @@ class BenchHarnessTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            self.assertIn("| `completion_rate` | 8/8 active (100.0%; 2 deferred to v0.2.1) | track |", proc.stdout)
             self.assertIn("| `false_confirmations` | 0 |", proc.stdout)
             self.assertIn("| `focus_steals` | 0 |", proc.stdout)
             self.assertIn("| `focus_unmeasured` | 0 |", proc.stdout)
+            self.assertIn("| DEFERRED | `deferred_v021` |", proc.stdout)
             report = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(report["total_tasks"], 10)
-            self.assertEqual(report["passed_tasks"], 10)
+            self.assertEqual(report["active_tasks"], 8)
+            self.assertEqual(report["deferred_tasks"], 2)
+            self.assertEqual(report["passed_tasks"], 8)
             self.assertEqual(report["completion_rate"], 1.0)
             self.assertGreater(report["tool_calls"], 10)
             self.assertGreater(report["total_bytes_and_est_tokens"]["bytes"], 0)
@@ -74,13 +78,85 @@ class BenchHarnessTests(unittest.TestCase):
             self.assertEqual(report["focus_steals"], 0)
             self.assertEqual(report["focus_unmeasured"], 0)
             self.assertTrue(report["gate_passed"])
+            by_id = {t["id"]: t for t in report["tasks"]}
+            for deferred_id in ("web_07_js_alert_dialog", "web_08_console_network_capture"):
+                self.assertTrue(by_id[deferred_id]["deferred"])
+                self.assertFalse(by_id[deferred_id]["passed"])
+                self.assertEqual(by_id[deferred_id]["outcome"], "deferred_v021")
+                self.assertEqual(by_id[deferred_id]["tool_calls"], 0)
+                self.assertEqual(by_id[deferred_id]["bytes"], 0)
+                self.assertEqual(by_id[deferred_id]["est_tokens"], 0)
+                self.assertEqual(by_id[deferred_id]["elapsed_ms"], 0)
+
+    def test_dry_run_include_deferred_runs_all_ten_tasks(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_PATH), "--dry-run", "--include-deferred", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["total_tasks"], 10)
+        self.assertEqual(report["active_tasks"], 10)
+        self.assertEqual(report["deferred_tasks"], 0)
+        self.assertEqual(report["passed_tasks"], 10)
+        self.assertEqual(report["completion_rate"], 1.0)
+        self.assertEqual(report["false_confirmations"], 0)
+        self.assertEqual(report["focus_steals"], 0)
+        self.assertEqual(report["focus_unmeasured"], 0)
+        self.assertTrue(report["gate_passed"])
+
+        with gate.FixtureServer() as srv, tempfile.TemporaryDirectory(prefix="dracua-test-") as tmp:
+            driver = gate.DryRunDriver("bench-include-deferred")
+            results = gate.run_v02_tasks(driver, srv.base_url, Path(tmp), include_deferred=True)
+            self.assertEqual(len(results), 10)
+            self.assertTrue(all(r.passed and not r.deferred for r in results))
+            clicked = [
+                args.get("selector")
+                for tool, args in driver.recorded_calls
+                if tool == "browser" and args.get("action") == "click"
+            ]
+            self.assertIn("#alert-btn", clicked)
+            self.assertIn("#error-btn", clicked)
 
     def test_contract_calls_use_batch_queryselector_and_loopback_only(self) -> None:
         with gate.FixtureServer() as srv, tempfile.TemporaryDirectory(prefix="dracua-test-") as tmp:
             driver = gate.DryRunDriver("bench-contract")
             results = gate.run_v02_tasks(driver, srv.base_url, Path(tmp))
             self.assertEqual(len(results), 10)
-            self.assertTrue(all(r.passed for r in results))
+            active = [r for r in results if not r.deferred]
+            deferred = [r for r in results if r.deferred]
+            self.assertEqual(len(active), 8)
+            self.assertEqual(len(deferred), 2)
+            self.assertTrue(all(r.passed for r in active))
+            self.assertTrue(all(not r.passed for r in deferred))
+
+            # Deferred t07 and t08 must never click #alert-btn or #error-btn by default.
+            clicked = [
+                args.get("selector")
+                for tool, args in driver.recorded_calls
+                if tool == "browser" and args.get("action") == "click"
+            ]
+            self.assertNotIn("#alert-btn", clicked)
+            self.assertNotIn("#error-btn", clicked)
+
+            # t09 must explicitly navigate to /interactive.html before set_input_files.
+            nav_interactive_indices = [
+                idx
+                for idx, (tool, args) in enumerate(driver.recorded_calls)
+                if tool == "browser"
+                and args.get("action") in ("open", "navigate")
+                and str(args.get("url", "")).endswith("/interactive.html")
+            ]
+            upload_indices = [
+                idx
+                for idx, (tool, args) in enumerate(driver.recorded_calls)
+                if tool == "browser" and args.get("action") == "set_input_files"
+            ]
+            self.assertTrue(nav_interactive_indices, msg="t09 must navigate to /interactive.html")
+            self.assertTrue(upload_indices)
+            self.assertLess(nav_interactive_indices[0], upload_indices[0])
 
             apps_calls = [args for tool, args in driver.recorded_calls if tool == "apps"]
             windows_calls = [a for a in apps_calls if a.get("action") == "windows"]
@@ -261,8 +337,13 @@ class BenchHarnessTests(unittest.TestCase):
             gate.TaskResult("t2", "web", False, "confirmed", 1, 204, 51, 8, false_confirmation=True, focus_steal=False, note="bad"),
             gate.TaskResult("t3", "desktop", False, "confirmed", 3, 600, 150, 15, false_confirmation=False, focus_steal=True, note="steal"),
             gate.TaskResult("t4", "web", True, "refused", 1, 100, 25, 5, false_confirmation=False, focus_steal=False, note="refused"),
+            gate.TaskResult("t5", "web", True, "deferred_v021", 0, 0, 0, 0, note="deferred", deferred=True),
         ]
         summary = gate.summarize_results(sample, 40, "unit")
+        self.assertEqual(summary["total_tasks"], 5)
+        self.assertEqual(summary["active_tasks"], 4)
+        self.assertEqual(summary["deferred_tasks"], 1)
+        self.assertEqual(summary["passed_tasks"], 2)
         self.assertEqual(summary["completion_rate"], 0.5)
         self.assertEqual(summary["tool_calls"], 7)
         self.assertEqual(summary["total_bytes_and_est_tokens"], {"bytes": 1304, "est_tokens": 326})
@@ -271,6 +352,15 @@ class BenchHarnessTests(unittest.TestCase):
         self.assertEqual(summary["focus_steals"], 1)
         self.assertEqual(summary["focus_unmeasured"], 0)
         self.assertFalse(summary["gate_passed"])
+
+        all_deferred = [
+            gate.TaskResult("t7", "web", False, "deferred_v021", 0, 0, 0, 0, note="deferred", deferred=True),
+        ]
+        empty_active_summary = gate.summarize_results(all_deferred, 1, "unit")
+        self.assertEqual(empty_active_summary["active_tasks"], 0)
+        self.assertEqual(empty_active_summary["deferred_tasks"], 1)
+        self.assertEqual(empty_active_summary["completion_rate"], 0.0)
+        self.assertFalse(empty_active_summary["gate_passed"])
 
     def test_b1_t10_aborts_without_batch_when_no_new_scratch_window_appears(self) -> None:
         class ExistingUserDocOnlyDriver(gate.DryRunDriver):
@@ -511,7 +601,7 @@ class BenchHarnessTests(unittest.TestCase):
 
         with gate.FixtureServer() as srv, tempfile.TemporaryDirectory(prefix="dracua-test-") as tmp:
             driver = FollowupEdgeDriver("bench-followups")
-            results = gate.run_v02_tasks(driver, srv.base_url, Path(tmp))
+            results = gate.run_v02_tasks(driver, srv.base_url, Path(tmp), include_deferred=True)
             by_id = {r.id: r for r in results}
             self.assertFalse(by_id["web_04_deep_node_click"].passed)
             self.assertIn("nodes=unknown", by_id["web_04_deep_node_click"].note)

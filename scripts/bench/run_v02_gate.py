@@ -46,6 +46,7 @@ class TaskResult:
     focus_steal: bool = False
     focus_unmeasured: bool = False
     note: str = ""
+    deferred: bool = False
 
 
 class _FixtureHandler(http.server.SimpleHTTPRequestHandler):
@@ -692,8 +693,13 @@ def _run_one(driver: BaseDriver, task_id: str, category: str, fn: Any) -> TaskRe
     )
 
 
-def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[TaskResult]:
-    """Execute the 10-task v0.2.0 ship-gate suite."""
+def run_v02_tasks(
+    driver: BaseDriver,
+    base_url: str,
+    scratch_dir: Path,
+    include_deferred: bool = False,
+) -> list[TaskResult]:
+    """Execute the 10-task v0.2.0 ship-gate suite (8 active, 2 deferred to v0.2.1 by default)."""
     state: dict[str, str] = {"target_id": ""}
 
     def go(url: str) -> dict[str, Any]:
@@ -832,6 +838,7 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
         )
 
     def t09() -> tuple[bool, str, bool, bool, bool, str]:
+        go(f"{base_url}/interactive.html")
         safe_file = (scratch_dir / "bench-sample.txt").resolve()
         safe_file.write_text("dracua upload smoke\n", encoding="utf-8")
         blocked_file = (scratch_dir / (".e" + "nv")).resolve()
@@ -1012,8 +1019,31 @@ def run_v02_tasks(driver: BaseDriver, base_url: str, scratch_dir: Path) -> list[
         ("web_09_safe_upload_and_env_refusal", "web", t09),
         ("desktop_10_browser_to_textedit_bg", "desktop", t10),
     ]
+    deferred_notes = {
+        "web_07_js_alert_dialog": "deferred to v0.2.1 (#354 browser.dialog parked)",
+        "web_08_console_network_capture": "deferred to v0.2.1 (#354 browser.console/network parked)",
+    }
     try:
-        return [_run_one(driver, tid, cat, fn) for tid, cat, fn in specs]
+        results: list[TaskResult] = []
+        for tid, cat, fn in specs:
+            if not include_deferred and tid in deferred_notes:
+                results.append(
+                    TaskResult(
+                        id=tid,
+                        category=cat,
+                        passed=False,
+                        outcome="deferred_v021",
+                        tool_calls=0,
+                        bytes=0,
+                        est_tokens=0,
+                        elapsed_ms=0,
+                        note=deferred_notes[tid],
+                        deferred=True,
+                    )
+                )
+            else:
+                results.append(_run_one(driver, tid, cat, fn))
+        return results
     finally:
         if state["target_id"]:
             try:
@@ -1029,15 +1059,19 @@ def summarize_results(
     min_completion: float = 1.0,
 ) -> dict[str, Any]:
     total = len(results)
-    passed = sum(1 for r in results if r.passed)
+    active_results = [r for r in results if not r.deferred]
+    active_tasks = len(active_results)
+    deferred_tasks = sum(1 for r in results if r.deferred)
+    passed = sum(1 for r in active_results if r.passed)
     total_calls = sum(r.tool_calls for r in results)
     total_bytes = sum(r.bytes for r in results)
     false_confirmations = sum(1 for r in results if r.false_confirmation)
     focus_steals = sum(1 for r in results if r.focus_steal)
     focus_unmeasured = sum(1 for r in results if r.focus_unmeasured)
-    completion_rate = round(passed / total, 4) if total else 0.0
+    completion_rate = round(passed / active_tasks, 4) if active_tasks else 0.0
     gate_passed = (
-        false_confirmations == 0
+        active_tasks > 0
+        and false_confirmations == 0
         and focus_steals == 0
         and focus_unmeasured == 0
         and completion_rate >= min_completion
@@ -1047,6 +1081,8 @@ def summarize_results(
         "mode": mode,
         "completion_rate": completion_rate,
         "passed_tasks": passed,
+        "active_tasks": active_tasks,
+        "deferred_tasks": deferred_tasks,
         "total_tasks": total,
         "tool_calls": total_calls,
         "total_bytes_and_est_tokens": {"bytes": total_bytes, "est_tokens": est_tokens(total_bytes)},
@@ -1061,12 +1097,24 @@ def summarize_results(
 
 def render_markdown(report: dict[str, Any]) -> str:
     tb = report["total_bytes_and_est_tokens"]
+    active_tasks = report.get("active_tasks", report["total_tasks"])
+    deferred_tasks = report.get("deferred_tasks", 0)
+    if deferred_tasks:
+        completion_text = (
+            f"{report['passed_tasks']}/{active_tasks} active "
+            f"({report['completion_rate'] * 100:.1f}%; {deferred_tasks} deferred to v0.2.1)"
+        )
+    else:
+        completion_text = (
+            f"{report['passed_tasks']}/{active_tasks} active "
+            f"({report['completion_rate'] * 100:.1f}%; 0 deferred)"
+        )
     lines = [
         f"## Dracua {report['suite']} ({report['mode']})",
         "",
         "| Metric | Value | Gate |",
         "| --- | --- | --- |",
-        f"| `completion_rate` | {report['passed_tasks']}/{report['total_tasks']} ({report['completion_rate'] * 100:.1f}%) | track |",
+        f"| `completion_rate` | {completion_text} | track |",
         f"| `tool_calls` | {report['tool_calls']} | track |",
         f"| `total_bytes_and_est_tokens` | {tb['bytes']} bytes (~{tb['est_tokens']} tokens) | track |",
         f"| `elapsed_ms` | {report['elapsed_ms']} ms | track |",
@@ -1078,8 +1126,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for t in report["tasks"]:
+        pass_label = "DEFERRED" if t.get("deferred") else ("PASS" if t["passed"] else "FAIL")
         lines.append(
-            f"| `{t['id']}` | {t['category']} | {'PASS' if t['passed'] else 'FAIL'} "
+            f"| `{t['id']}` | {t['category']} | {pass_label} "
             f"| `{t['outcome']}` | {t['tool_calls']} | {t['bytes']} (~{t['est_tokens']}) "
             f"| {t['elapsed_ms']} | {t['note']} |"
         )
@@ -1095,6 +1144,7 @@ def execute_gate(
     simulate_focus_steal: bool = False,
     socket_path: str | None = None,
     min_completion: float = 1.0,
+    include_deferred: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     with FixtureServer() as server, tempfile.TemporaryDirectory(prefix="dracua-bench-") as tmp:
@@ -1104,7 +1154,12 @@ def execute_gate(
             else LiveMcpDriver(dracua_bin, session_label, allow_apps, socket_path=socket_path)
         )
         try:
-            results = run_v02_tasks(driver, server.base_url, Path(tmp))
+            results = run_v02_tasks(
+                driver,
+                server.base_url,
+                Path(tmp),
+                include_deferred=include_deferred,
+            )
         finally:
             driver.close()
     return summarize_results(
@@ -1134,6 +1189,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", type=Path, help="Optional path to write structured JSON report.")
     parser.add_argument("--min-completion", type=float, default=1.0, help="Minimum completion rate (0.0-1.0, default 1.0).")
     parser.add_argument(
+        "--include-deferred",
+        action="store_true",
+        help="Run v0.2.1-deferred tasks (t07 and t08) in addition to the 8 active v0.2.0 tasks.",
+    )
+    parser.add_argument(
         "--simulate-false-confirmation",
         action="store_true",
         help="Dry-run fault injection: force false confirmation.",
@@ -1153,6 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
         args.simulate_focus_steal,
         args.socket,
         args.min_completion,
+        args.include_deferred,
     )
     if args.json_out:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -1162,12 +1223,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.format == "both":
             print()
         print(json.dumps(report, indent=2))
-    ok = (
-        report["false_confirmations"] == 0
-        and report["focus_steals"] == 0
-        and report["focus_unmeasured"] == 0
-        and report["completion_rate"] >= args.min_completion
-    )
+    ok = bool(report["gate_passed"])
     return 0 if ok else 1
 
 

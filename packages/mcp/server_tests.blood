@@ -46,6 +46,7 @@ test "initialize, notifications/initialized, ping, tools/list, and resources/lis
         let init = std.json.Value.parse(replies[0])?
         assert init.encode().contains("\"protocolVersion\":\"2024-11-05\"")
         assert init.encode().contains("\"name\":\"dracua\"")
+        assert init.encode().contains("\"version\":\"0.2.0\"")
         assert init.encode().contains("\"tools\":{}")
         assert init.encode().contains("\"resources\":{}")
 

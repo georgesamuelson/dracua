@@ -72,7 +72,7 @@ test "version has two spellings and one answer" {
         let st = test_store()
         for verb in ["version", "--version"] {
             assert run([verb.clone()], mut st, MINE)? == 0
-            assert printed() == "dracua 0.1.3 protocol=1 macos_abi=${dracua.macos.EXPECTED_ABI_VERSION}\n"
+            assert printed() == "dracua 0.2.0 protocol=1 macos_abi=${dracua.macos.EXPECTED_ABI_VERSION}\n"
             std.sys.Stdio.Capture.clear_stdout()
         }
         assert complained().is_empty()
@@ -1073,11 +1073,11 @@ test "version_line_for and platform_abi_version dispatch cleanly across macOS, W
         assert platform_abi_version(.Windows) == dracua.windows.EXPECTED_ABI_VERSION
         assert platform_abi_version(.Linux) == dracua.linux.EXPECTED_ABI_VERSION
         assert version_line_for(.MacOs, platform_abi_version(.MacOs))
-            == "dracua 0.1.3 protocol=1 macos_abi=${dracua.macos.EXPECTED_ABI_VERSION}\n"
+            == "dracua 0.2.0 protocol=1 macos_abi=${dracua.macos.EXPECTED_ABI_VERSION}\n"
         assert version_line_for(.Windows, platform_abi_version(.Windows))
-            == "dracua 0.1.3 protocol=1 windows_abi=${dracua.windows.EXPECTED_ABI_VERSION}\n"
+            == "dracua 0.2.0 protocol=1 windows_abi=${dracua.windows.EXPECTED_ABI_VERSION}\n"
         assert version_line_for(.Linux, platform_abi_version(.Linux))
-            == "dracua 0.1.3 protocol=1 linux_abi=${dracua.linux.EXPECTED_ABI_VERSION}\n"
+            == "dracua 0.2.0 protocol=1 linux_abi=${dracua.linux.EXPECTED_ABI_VERSION}\n"
     }
 }
 
