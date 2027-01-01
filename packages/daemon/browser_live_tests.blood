@@ -4004,6 +4004,13 @@ priv struct B3VerbState {
     wait_polls: u64 = 0
     cdp_ax_err: bool = false
     cdp_sel_err: bool = false
+    focus_err: bool = false
+    frame_owner_err: bool = false
+    frame_describe_err: bool = false
+    over_400_nodes: bool = false
+    key_events_sent: u64 = 0
+    delete_label: str = "Delete Item"
+    iframe_delete_label: str = "FrameBtn"
     redirect_tab1_after_poll: u64 = 0
     tab1_url: str = "https://example.com/a"
     tab2_url: str = "https://example.com/b"
@@ -4015,6 +4022,15 @@ priv layer B3VerbBus.Memory(move init: B3VerbState): B3VerbBus {
     let slot: std.sync.Mutex<B3VerbState> = std.sync.Mutex.new(move init)
     fn load() -> B3VerbState { slot.with { mut s => s.clone() } }
     fn store(st: B3VerbState) { slot.with { mut s => s = st.clone() } }
+}
+priv fn build_b3_over_400_ax(delete_label: str, rev: u64) -> str {
+    let parts: Vec<str> = ["{\"nodes\":["]
+    for i in 0..410 {
+        let comma = if i > 0 { "," } else { "" }
+        parts.push("$comma{\"nodeId\":\"g$i\",\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"name\":{\"type\":\"string\",\"value\":\"Row-$i-$rev\"},\"backendDOMNodeId\":${2_000 + i}}")
+    }
+    parts.push(",{\"nodeId\":\"f103\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":${std.json.encode(delete_label)}},\"properties\":[{\"name\":\"focused\",\"value\":{\"type\":\"boolean\",\"value\":true}}],\"backendDOMNodeId\":103}]}")
+    std.text.join(parts, "")
 }
 priv layer B3VerbLauncher: BrowserLauncher needs { B3VerbBus, std.sys.Fs } {
     fn launch(_b: str, _a: Vec<str>, dir: str, _h: str, _t: u64) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
@@ -4041,21 +4057,60 @@ priv layer B3VerbLauncher: BrowserLauncher needs { B3VerbBus, std.sys.Fs } {
             let ready = if s.wait_polls >= 2 { "Loaded" } else { "Pending" }
             let rv = s.rev
             let banner = s.masked_banner.clone()
+            let del_lbl = s.delete_label.clone()
+            let iframe_lbl = s.iframe_delete_label.clone()
+            let over400 = s.over_400_nodes
             B3VerbBus.store(s)
+            if over400 { return .Ok(build_b3_over_400_ax(del_lbl, rv)) }
             if params_json.contains("\"frameId\":\"iframe-1\"") {
-                return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"FrameBtn-$rv\"},\"backendDOMNodeId\":501}]}")
+                return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"$iframe_lbl-$rv\"},\"backendDOMNodeId\":501},{\"nodeId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":${std.json.encode(del_lbl)}},\"backendDOMNodeId\":103}]}")
             }
-            return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Submit\"},\"backendDOMNodeId\":101},{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"string\",\"value\":\"$ready-$rv $banner\"},\"backendDOMNodeId\":102},{\"nodeId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Delete Item\"},\"backendDOMNodeId\":103}]}")
+            return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Submit\"},\"backendDOMNodeId\":101},{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"string\",\"value\":\"$ready-$rv $banner\"},\"backendDOMNodeId\":102},{\"nodeId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":${std.json.encode(del_lbl)}},\"backendDOMNodeId\":103}]}")
         }
-        if method == "Input.dispatchKeyEvent" || method == "Input.dispatchMouseEvent" {
+        if method == "DOM.focus" {
+            if s.focus_err { return .Err(.BrowserCdpUnavailable) }
+            return .Ok("{}")
+        }
+        if method == "Input.dispatchKeyEvent" {
+            s.key_events_sent += 1
+            s.rev += 1
+            B3VerbBus.store(s)
+            return .Ok("{}")
+        }
+        if method == "Input.dispatchMouseEvent" {
             s.rev += 1
             B3VerbBus.store(s)
             return .Ok("{}")
         }
         if method == "DOM.getBoxModel" { return .Ok("{\"model\":{\"content\":[10,10,90,10,90,40,10,40]}}") }
-        if method == "DOM.getFrameOwner" { return .Ok("{\"backendNodeId\":400}") }
+        if method == "DOM.getFrameOwner" {
+            if s.frame_owner_err { return .Err(.BrowserCdpUnavailable) }
+            return .Ok("{\"backendNodeId\":400}")
+        }
         if method == "DOM.describeNode" {
-            return .Ok(if params_json.contains("400") { "{\"node\":{\"contentDocument\":{\"nodeId\":410}}}" } else { "{\"node\":{\"backendNodeId\":501}}" })
+            if s.frame_describe_err { return .Err(.BrowserCdpUnavailable) }
+            if params_json.contains("400") {
+                return .Ok("{\"node\":{\"contentDocument\":{\"nodeId\":0,\"backendNodeId\":410}}}")
+            }
+            if params_json.contains("el-oid-501") {
+                return .Ok("{\"node\":{\"backendNodeId\":501}}")
+            }
+            return .Ok("{\"node\":{\"backendNodeId\":501}}")
+        }
+        if method == "DOM.resolveNode" {
+            if params_json.contains("410") {
+                return .Ok("{\"object\":{\"type\":\"object\",\"objectId\":\"doc-oid-410\"}}")
+            }
+            return .Ok("{}")
+        }
+        if method == "Runtime.callFunctionOn" {
+            if params_json.contains("doc-oid-410") && params_json.contains("querySelector") {
+                if params_json.contains("\"#gone\"") {
+                    return .Ok("{\"result\":{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}}")
+                }
+                return .Ok("{\"result\":{\"type\":\"object\",\"objectId\":\"el-oid-501\"}}")
+            }
+            return .Ok("{}")
         }
         if method == "DOM.querySelector" { return .Ok("{\"nodeId\":411}") }
         if method == "Page.getNavigationHistory" {
@@ -4193,5 +4248,852 @@ test "#353 wait fails closed on off-list redirect, transport errors on gone, and
         let _ = handle_browser_act(mut st, sess.session_id, "tok-w3", BrowserActParams { target_id: .Some(t.target_id.clone()), action: "type", selector: .Some("#submit"), text: .Some("masked-banner-phrase"), secret: true })
         let .Ok(ws) = handle_browser_act(mut st, sess.session_id, "tok-w3", BrowserActParams { target_id: .Some(t.target_id), action: "wait", text: .Some("masked-banner-phrase"), timeout_ms: .Some(60) }) else { fail std.NotFound {} }
         assert (std.json.decode<dracua.core.ActionResponse>(ws)?).outcome == .Unverifiable
+    }
+}
+
+// ---------------------------------------------------------------- Round 1 Red-First Regression Tests (PR-B3 R1)
+
+@derive(Eq, Show)
+priv struct R1PooledSrvState {
+    port: u64 = 0
+    rev: u64 = 1
+    cdp_ax_err: bool = false
+    focus_err: bool = false
+    frame_owner_err: bool = false
+    frame_describe_err: bool = false
+    over_400_nodes: bool = false
+    delete_label: str = "Delete Item"
+    masked_banner: str = ""
+    tab1_url: str = "https://example.com/a"
+    tab2_url: str = "https://example.com/b"
+    key_events_sent: u64 = 0
+    key_up_sent: u64 = 0
+    mouse_released_sent: u64 = 0
+    dialog_on_click: bool = false
+    dialog_on_key: bool = false
+    dialog_on_select: bool = false
+    dialog_on_type: bool = false
+    done: bool = false
+}
+
+priv linear struct R1ClientConn {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    upgraded: bool
+}
+
+priv fn r1_handle_pooled_cmd(
+    shared: std.sync.Shared<std.sync.Mutex<R1PooledSrvState>>,
+    cmd: dracua.core.CdpCommand
+) -> str {
+    std.sync.Shared.with_mutex(shared) { mut s =>
+        if cmd.method == "Accessibility.getFullAXTree" {
+            if s.cdp_ax_err {
+                "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"ax unavailable\"}}"
+            } else if s.over_400_nodes {
+                "{\"id\":${cmd.id},\"result\":${build_b3_over_400_ax(s.delete_label, s.rev)}}"
+            } else if cmd.params.contains("\"frameId\":\"iframe-1\"") {
+                "{\"id\":${cmd.id},\"result\":{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"FrameBtn-${s.rev}\"},\"backendDOMNodeId\":501},{\"nodeId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":${std.json.encode(s.delete_label)}},\"backendDOMNodeId\":103}]}}"
+            } else {
+                "{\"id\":${cmd.id},\"result\":{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Continue-${s.rev}\"},\"backendDOMNodeId\":101},{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"string\",\"value\":\"Name ${s.masked_banner}\"},\"value\":{\"type\":\"string\",\"value\":\"v-${s.rev}\"},\"backendDOMNodeId\":102},{\"nodeId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":${std.json.encode(s.delete_label)}},\"backendDOMNodeId\":103},{\"nodeId\":\"4\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"string\",\"value\":\"Choice\"},\"value\":{\"type\":\"string\",\"value\":\"opt-a\"},\"backendDOMNodeId\":104}]}}"
+            }
+        } else if cmd.method == "DOM.getDocument" {
+            "{\"id\":${cmd.id},\"result\":{\"root\":{\"nodeId\":1,\"backendNodeId\":100}}}"
+        } else if cmd.method == "DOM.querySelector" {
+            if cmd.params.contains("\"#continue\"") { "{\"id\":${cmd.id},\"result\":{\"nodeId\":21}}" }
+            else if cmd.params.contains("\"#name\"") { "{\"id\":${cmd.id},\"result\":{\"nodeId\":22}}" }
+            else if cmd.params.contains("\"#delete\"") { "{\"id\":${cmd.id},\"result\":{\"nodeId\":23}}" }
+            else if cmd.params.contains("\"#choice\"") { "{\"id\":${cmd.id},\"result\":{\"nodeId\":24}}" }
+            else { "{\"id\":${cmd.id},\"result\":{\"nodeId\":0}}" }
+        } else if cmd.method == "DOM.getFrameOwner" {
+            if s.frame_owner_err {
+                "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"frame owner protocol error\"}}"
+            } else {
+                "{\"id\":${cmd.id},\"result\":{\"backendNodeId\":400}}"
+            }
+        } else if cmd.method == "DOM.describeNode" {
+            if s.frame_describe_err {
+                "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"describe node protocol error\"}}"
+            } else if cmd.params.contains("400") {
+                "{\"id\":${cmd.id},\"result\":{\"node\":{\"contentDocument\":{\"nodeId\":0,\"backendNodeId\":410}}}}"
+            } else if cmd.params.contains("el-oid-501") {
+                "{\"id\":${cmd.id},\"result\":{\"node\":{\"backendNodeId\":501}}}"
+            } else if cmd.params.contains("\"nodeId\":21") {
+                "{\"id\":${cmd.id},\"result\":{\"node\":{\"backendNodeId\":101}}}"
+            } else if cmd.params.contains("\"nodeId\":22") {
+                "{\"id\":${cmd.id},\"result\":{\"node\":{\"backendNodeId\":102}}}"
+            } else if cmd.params.contains("\"nodeId\":23") {
+                "{\"id\":${cmd.id},\"result\":{\"node\":{\"backendNodeId\":103}}}"
+            } else if cmd.params.contains("\"nodeId\":24") {
+                "{\"id\":${cmd.id},\"result\":{\"node\":{\"backendNodeId\":104}}}"
+            } else {
+                "{\"id\":${cmd.id},\"result\":{\"node\":{\"backendNodeId\":501}}}"
+            }
+        } else if cmd.method == "DOM.resolveNode" {
+            if cmd.params.contains("410") {
+                "{\"id\":${cmd.id},\"result\":{\"object\":{\"type\":\"object\",\"objectId\":\"doc-oid-410\"}}}"
+            } else if cmd.params.contains("104") {
+                "{\"id\":${cmd.id},\"result\":{\"object\":{\"type\":\"object\",\"objectId\":\"sel-oid-104\"}}}"
+            } else {
+                "{\"id\":${cmd.id},\"result\":{\"object\":{\"type\":\"object\",\"objectId\":\"el-oid-gen\"}}}"
+            }
+        } else if cmd.method == "Runtime.callFunctionOn" {
+            if cmd.params.contains("doc-oid-410") && cmd.params.contains("querySelector") {
+                if cmd.params.contains("\"#gone\"") {
+                    "{\"id\":${cmd.id},\"result\":{\"result\":{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}}}"
+                } else {
+                    "{\"id\":${cmd.id},\"result\":{\"result\":{\"type\":\"object\",\"objectId\":\"el-oid-501\"}}}"
+                }
+            } else if cmd.params.contains("dispatchEvent") && s.dialog_on_select {
+                "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"confirm\",\"message\":\"Select dialog\"}}"
+            } else {
+                "{\"id\":${cmd.id},\"result\":{}}"
+            }
+        } else if cmd.method == "DOM.focus" {
+            if s.focus_err {
+                "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"focus failed\"}}"
+            } else {
+                "{\"id\":${cmd.id},\"result\":{}}"
+            }
+        } else if cmd.method == "DOM.getBoxModel" {
+            "{\"id\":${cmd.id},\"result\":{\"model\":{\"content\":[10,10,90,10,90,40,10,40]}}}"
+        } else if cmd.method == "Input.dispatchMouseEvent" {
+            if cmd.params.contains("\"mousePressed\"") && s.dialog_on_click {
+                "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"Click dialog\"}}"
+            } else {
+                if cmd.params.contains("\"mouseReleased\"") { s.mouse_released_sent += 1 }
+                s.rev += 1
+                "{\"id\":${cmd.id},\"result\":{}}"
+            }
+        } else if cmd.method == "Input.dispatchKeyEvent" {
+            if cmd.params.contains("\"keyDown\"") && s.dialog_on_key {
+                "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"Key dialog\"}}"
+            } else {
+                if cmd.params.contains("\"keyUp\"") { s.key_up_sent += 1 }
+                s.key_events_sent += 1
+                s.rev += 1
+                "{\"id\":${cmd.id},\"result\":{}}"
+            }
+        } else if cmd.method == "Input.insertText" {
+            if s.dialog_on_type {
+                "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"Type dialog\"}}"
+            } else {
+                s.rev += 1
+                "{\"id\":${cmd.id},\"result\":{}}"
+            }
+        } else {
+            "{\"id\":${cmd.id},\"result\":{}}"
+        }
+    }
+}
+
+priv fn r1_serve_pooled_cdp(
+    listener: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<R1PooledSrvState>>,
+    dl: u64
+) needs { std.sys.Net, std.sys.Clock } {
+    let clients = Vec.new_linear<R1ClientConn>()
+    while mono_ms() < dl {
+        let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+        if is_done { break }
+        let progressed = false
+        while true {
+            match try std.sys.Net.accept(listener) {
+                .Ok(cfd) => {
+                    progressed = true
+                    if (try std.sys.Net.set_nonblocking(cfd, true)).is_ok() {
+                        clients.push_linear(R1ClientConn { fd: move cfd, rx: std.bytes.Bytes.new(), upgraded: false })
+                    } else {
+                        std.sys.Net.close_quiet(move cfd)
+                    }
+                }
+                .Err(_) => { break }
+            }
+        }
+        let idx = clients.len_linear()
+        while idx > 0 {
+            idx -= 1
+            let drop_conn = false
+            let ch = std.bytes.Bytes.new()
+            match try std.sys.Net.recv(clients[idx].fd, mut ch) {
+                .Ok(n) => {
+                    if n == 0 { drop_conn = true } else { clients[idx].rx.push_bytes(ch.view_of()); progressed = true }
+                }
+                .Err(e) => { if e.kind != .WouldBlock { drop_conn = true } }
+            }
+            if !drop_conn && !clients[idx].upgraded {
+                if find_header_end(clients[idx].rx.view_of()) is .Some(he) {
+                    progressed = true
+                    let hb = std.bytes.Bytes.with_capacity(he)
+                    hb.push_bytes(clients[idx].rx.view_of()[0..he])
+                    let .Ok(req) = try hb.to_str() else { drop_conn = true; continue }
+                    if req.starts_with("GET /json/list ") {
+                        let body = std.sync.Shared.with_mutex(shared) { mut s =>
+                            "[{\"id\":\"tab-1\",\"type\":\"page\",\"title\":\"Home\",\"url\":${std.json.encode(s.tab1_url)},\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${s.port}/devtools/page/tab-1\"},{\"id\":\"tab-2\",\"type\":\"page\",\"title\":\"Docs\",\"url\":${std.json.encode(s.tab2_url)},\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${s.port}/devtools/page/tab-2\"}]"
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                        let _ = net_send_with_deadline(clients[idx].fd, std.bytes.of_str(resp).view_of(), dl)
+                        drop_conn = true
+                    } else {
+                        let key: Option<str> = for ln in req.split("\r\n") {
+                            if std.text.ascii_lower_str(ln).starts_with("sec-websocket-key:") {
+                                break .Some(ln[18..ln.len()].trim())
+                            }
+                        } else { .None }
+                        match key {
+                            .Some(k) => {
+                                let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_compute_accept_key(k)}\r\n\r\n"
+                                if net_send_with_deadline(clients[idx].fd, std.bytes.of_str(hs).view_of(), dl).is_err() {
+                                    drop_conn = true
+                                } else {
+                                    let rest = std.bytes.Bytes.with_capacity(clients[idx].rx.len() - he)
+                                    rest.push_bytes(clients[idx].rx.view_of()[he..clients[idx].rx.len()])
+                                    clients[idx].rx = rest
+                                    clients[idx].upgraded = true
+                                }
+                            }
+                            .None => { drop_conn = true }
+                        }
+                    }
+                }
+            }
+            if !drop_conn && clients[idx].upgraded {
+                while mono_ms() < dl {
+                    match decode_ws_frame(clients[idx].rx.view_of()) {
+                        .Ok(dec) => {
+                            progressed = true
+                            let tail = std.bytes.Bytes.with_capacity(clients[idx].rx.len() - dec.consumed)
+                            tail.push_bytes(clients[idx].rx.view_of()[dec.consumed..clients[idx].rx.len()])
+                            clients[idx].rx = tail
+                            if dec.frame.opcode == .Close { drop_conn = true; break }
+                            if dec.frame.opcode != .Text { continue }
+                            let .Ok(txt) = try std.text.from_utf8(dec.frame.payload) else { drop_conn = true; break }
+                            let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(txt) else { drop_conn = true; break }
+                            let reply_text = r1_handle_pooled_cmd(shared, cmd)
+                            if !b3_send_ws_text(clients[idx].fd, reply_text, dl) { drop_conn = true; break }
+                        }
+                        .Err(.Incomplete) => { break }
+                        .Err(_) => { drop_conn = true; break }
+                    }
+                }
+            }
+            if drop_conn {
+                if (try clients.swap_remove(idx)) is .Ok(c) {
+                    let R1ClientConn { fd, .. } = move c
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        }
+        if !progressed { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    std.Vec.drain_with(move clients) { move c =>
+        let R1ClientConn { fd, .. } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv layer R1PooledLauncher(
+    shared: std.sync.Shared<std.sync.Mutex<R1PooledSrvState>>
+): BrowserLauncher needs { std.sys.Fs } {
+    fn launch(_b: str, _a: Vec<str>, dir: str, _h: str, _t: u64) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Err(.BrowserCdpUnavailable) }
+        let port = std.sync.Shared.with_mutex(shared) { mut s => s.port }
+        .Ok(SpawnedBrowser { pid: 78_001, ws_url: "ws://127.0.0.1:$port/devtools/browser/r1" })
+    }
+    fn terminate(_pid: u64, _g: u64) -> bool { true }
+    fn cdp_list_targets(_u: str, _t: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        let (port, u1, u2) = std.sync.Shared.with_mutex(shared) { mut s => (s.port, s.tab1_url.clone(), s.tab2_url.clone()) }
+        .Ok([
+            CdpPageTarget { id: "tab-1", kind: "page", title: "Home", url: u1, ws_url: .Some("ws://127.0.0.1:$port/devtools/page/tab-1") }
+            CdpPageTarget { id: "tab-2", kind: "page", title: "Docs", url: u2, ws_url: .Some("ws://127.0.0.1:$port/devtools/page/tab-2") }
+        ])
+    }
+    fn cdp_send(_u: str, _tid: Option<str>, _m: str, _p: str, _t: u64) -> Result<str, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+    fn cdp_resolve_selector(_u: str, _tid: Option<str>, _sel: str, _t: u64) -> Result<u64, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+    fn cdp_fetch_boxes(_u: str, _tid: Option<str>, _ids: Vec<u64>, _t: u64) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> {
+        .Ok([])
+    }
+}
+
+priv fn r1_open_b3_session(
+    mut st: SessionStore,
+    label: str,
+    tok: str,
+    dir: str,
+    allow_destructive: bool
+) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher } {
+    if (try std.sys.Fs.make_dir_all("/usr/bin")).is_err() { return .None }
+    if (try std.sys.write_text("/usr/bin/chromium", "bin")).is_err() { return .None }
+    let m = dracua.core.CapabilityManifest {
+        label: label.clone()
+        mode: .Background
+        allow_apps: ["com.google.Chrome"]
+        background_only: true
+        rung_ceiling: .BrowserCdp
+        allow_destructive: allow_destructive
+    }
+    let .Ok(sess) = st.create_session(m, tok) else { return .None }
+    let .Ok(t) = st.open_browser(sess.session_id, tok, BrowserOpenConfig {
+        base_temp_dir: dir.clone()
+        allowed_domains: ["example.com"]
+    }) else { return .None }
+    .Some((sess.session_id, t.target_id))
+}
+
+test "PR-B3 R1 B1a NumpadEnter and KP_Enter on destructive control refuse with DestructiveConfirmationRequired" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState {}), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b1a", "tok-b1a", "/tmp/r1-b1a", true) else { fail std.NotFound {} }
+        let .Ok(r1) = handle_browser_act(mut st, sid, "tok-b1a", BrowserActParams {
+            target_id: .Some(tid.clone()), action: "key", element_ref: .Some("e103"), key: .Some("NumpadEnter")
+        }) else { fail std.NotFound {} }
+        let a1: dracua.core.ActionResponse = std.json.decode(r1)?
+        assert a1.outcome == .Refused && a1.refusal_code == .Some(.DestructiveConfirmationRequired)
+
+        let .Ok(r2) = handle_browser_act(mut st, sid, "tok-b1a", BrowserActParams {
+            target_id: .Some(tid), action: "key", element_ref: .Some("e103"), key: .Some("KP_Enter")
+        }) else { fail std.NotFound {} }
+        let a2: dracua.core.ActionResponse = std.json.decode(r2)?
+        assert a2.outcome == .Refused && a2.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert B3VerbBus.load().key_events_sent == 0
+    }
+}
+
+test "PR-B3 R1 B1b untargeted Enter refuses with AxTreeUnavailable on truncated, unreadable, or iframe target" {
+    // 1. Truncated >400-node tree with focused "Delete Item" past node 400.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { over_400_nodes: true }), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b1b-tr", "tok-b1b1", "/tmp/r1-b1b1", true) else { fail std.NotFound {} }
+        let .Ok(r) = handle_browser_act(mut st, sid, "tok-b1b1", BrowserActParams {
+            target_id: .Some(tid), action: "key", key: .Some("Enter")
+        }) else { fail std.NotFound {} }
+        let ans: dracua.core.ActionResponse = std.json.decode(r)?
+        assert ans.outcome == .Refused && ans.refusal_code == .Some(.AxTreeUnavailable)
+        assert B3VerbBus.load().key_events_sent == 0
+    }
+
+    // 2. Unreadable AX tree.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { cdp_ax_err: true }), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b1b-ur", "tok-b1b2", "/tmp/r1-b1b2", true) else { fail std.NotFound {} }
+        let .Ok(r) = handle_browser_act(mut st, sid, "tok-b1b2", BrowserActParams {
+            target_id: .Some(tid), action: "key", key: .Some("Enter")
+        }) else { fail std.NotFound {} }
+        let ans: dracua.core.ActionResponse = std.json.decode(r)?
+        assert ans.outcome == .Refused && ans.refusal_code == .Some(.AxTreeUnavailable)
+        assert B3VerbBus.load().key_events_sent == 0
+    }
+
+    // 3. Untargeted Enter inside an iframe (frame_id set).
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState {}), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b1b-if", "tok-b1b3", "/tmp/r1-b1b3", true) else { fail std.NotFound {} }
+        let .Ok(r) = handle_browser_act(mut st, sid, "tok-b1b3", BrowserActParams {
+            target_id: .Some(tid), frame_id: .Some("iframe-1"), action: "key", key: .Some("Enter")
+        }) else { fail std.NotFound {} }
+        let ans: dracua.core.ActionResponse = std.json.decode(r)?
+        assert ans.outcome == .Refused && ans.refusal_code == .Some(.AxTreeUnavailable)
+        assert B3VerbBus.load().key_events_sent == 0
+    }
+}
+
+test "PR-B3 R1 B1c key with target fails closed when DOM.focus fails without sending key events" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { focus_err: true }), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b1c", "tok-b1c", "/tmp/r1-b1c", true) else { fail std.NotFound {} }
+        let .Ok(r1) = handle_browser_act(mut st, sid, "tok-b1c", BrowserActParams {
+            target_id: .Some(tid.clone()), action: "key", element_ref: .Some("e102"), key: .Some("a")
+        }) else { fail std.NotFound {} }
+        let a1: dracua.core.ActionResponse = std.json.decode(r1)?
+        assert a1.outcome == .Refused
+        let .Ok(r2) = handle_browser_act(mut st, sid, "tok-b1c", BrowserActParams {
+            target_id: .Some(tid), action: "key", selector: .Some("#name"), key: .Some("a")
+        }) else { fail std.NotFound {} }
+        let a2: dracua.core.ActionResponse = std.json.decode(r2)?
+        assert a2.outcome == .Refused
+        assert B3VerbBus.load().key_events_sent == 0
+    }
+}
+
+test "PR-B3 R1 B2a wait text gone on truncated >400-node tree returns Unverifiable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { over_400_nodes: true }), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b2a", "tok-b2a", "/tmp/r1-b2a", false) else { fail std.NotFound {} }
+        let .Ok(r) = handle_browser_act(mut st, sid, "tok-b2a", BrowserActParams {
+            target_id: .Some(tid), action: "wait", text: .Some("Delete Item"), gone: true, timeout_ms: .Some(60)
+        }) else { fail std.NotFound {} }
+        let ans: dracua.core.ActionResponse = std.json.decode(r)?
+        assert ans.outcome == .Unverifiable
+    }
+}
+
+test "PR-B3 R1 B2b wait text gone on registered session secret returns Unverifiable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { masked_banner: "masked-banner-phrase" }), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b2b", "tok-b2b", "/tmp/r1-b2b", false) else { fail std.NotFound {} }
+        let _ = handle_browser_act(mut st, sid, "tok-b2b", BrowserActParams {
+            target_id: .Some(tid.clone()), action: "type", selector: .Some("#name"), text: .Some("masked-banner-phrase"), secret: true
+        })
+        let .Ok(r1) = handle_browser_act(mut st, sid, "tok-b2b", BrowserActParams {
+            target_id: .Some(tid.clone()), action: "wait", text: .Some("masked-banner-phrase"), gone: true, timeout_ms: .Some(60)
+        }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(r1)?).outcome == .Unverifiable
+
+        let .Ok(r2) = handle_browser_act(mut st, sid, "tok-b2b", BrowserActParams {
+            target_id: .Some(tid), action: "wait", text: .Some("banner-phrase"), gone: true, timeout_ms: .Some(60)
+        }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(r2)?).outcome == .Unverifiable
+    }
+}
+
+test "PR-B3 R1 B3a realistic Chromium contentDocument nodeId 0 backendNodeId 410 resolves iframe click and wait gone honestly" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState {}), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b3a", "tok-b3a", "/tmp/r1-b3a", false) else { fail std.NotFound {} }
+
+        // 1. Iframe click by selector must resolve through backendNodeId 410 -> DOM.resolveNode -> Runtime.callFunctionOn -> DOM.describeNode(objectId).
+        let .Ok(clk) = handle_browser_act(mut st, sid, "tok-b3a", BrowserActParams {
+            target_id: .Some(tid.clone()), frame_id: .Some("iframe-1"), action: "click", selector: .Some("#fbtn")
+        }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(clk)?).outcome == .Confirmed
+
+        // 2. wait(frame_id, selector, gone: true) must NOT confirm while #fbtn exists.
+        let .Ok(w_present) = handle_browser_act(mut st, sid, "tok-b3a", BrowserActParams {
+            target_id: .Some(tid.clone()), frame_id: .Some("iframe-1"), action: "wait", selector: .Some("#fbtn"), gone: true, timeout_ms: .Some(60)
+        }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(w_present)?).outcome == .Unverifiable
+
+        // 3. wait(frame_id, selector, gone: true) confirms when Runtime.callFunctionOn returns subtype: "null".
+        let .Ok(w_gone) = handle_browser_act(mut st, sid, "tok-b3a", BrowserActParams {
+            target_id: .Some(tid), frame_id: .Some("iframe-1"), action: "wait", selector: .Some("#gone"), gone: true, timeout_ms: .Some(60)
+        }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(w_gone)?).outcome == .Confirmed
+    }
+}
+
+test "PR-B3 R1 B3b iframe DOM.getFrameOwner and DOM.describeNode errors return Unverifiable on wait gone" {
+    // 1. Non-pooled DOM.getFrameOwner error.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { frame_owner_err: true }), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b3b-1", "tok-b3b1", "/tmp/r1-b3b1", false) else { fail std.NotFound {} }
+        let .Ok(r) = handle_browser_act(mut st, sid, "tok-b3b1", BrowserActParams {
+            target_id: .Some(tid), frame_id: .Some("iframe-1"), action: "wait", selector: .Some("#fbtn"), gone: true, timeout_ms: .Some(60)
+        }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(r)?).outcome == .Unverifiable
+    }
+
+    // 2. Non-pooled DOM.describeNode error.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { frame_describe_err: true }), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b3b-2", "tok-b3b2", "/tmp/r1-b3b2", false) else { fail std.NotFound {} }
+        let .Ok(r) = handle_browser_act(mut st, sid, "tok-b3b2", BrowserActParams {
+            target_id: .Some(tid), frame_id: .Some("iframe-1"), action: "wait", selector: .Some("#fbtn"), gone: true, timeout_ms: .Some(60)
+        }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(r)?).outcome == .Unverifiable
+    }
+
+    // 3. Pooled DOM.getFrameOwner and DOM.describeNode CDP protocol errors over loopback WebSocket.
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R1PooledSrvState { port: port.to_u64(), frame_owner_err: true })
+        let dl = mono_ms().saturating_add(6_000)
+        let owner_unverif = false
+        let desc_unverif = false
+        let present_unverif = false
+        let gone_confirmed = false
+        let clk_confirmed = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r1_serve_pooled_cdp(listener, shared, dl) }
+            provide { R1PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r1-b3b-p", "tok-b3bp", "/tmp/r1-b3bp", false) is .Some((sid, tid)) {
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b3bp", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), frame_id: .Some("iframe-1")
+                        action: "wait", selector: .Some("#fbtn"), gone: true, timeout_ms: .Some(40)
+                    }) is .Ok(r1) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r1)) is .Ok(a1) {
+                            owner_unverif = a1.outcome == .Unverifiable
+                        }
+                    }
+
+                    std.sync.Shared.with_mutex(shared) { mut s => s.frame_owner_err = false; s.frame_describe_err = true }
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b3bp", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), frame_id: .Some("iframe-1")
+                        action: "wait", selector: .Some("#fbtn"), gone: true, timeout_ms: .Some(40)
+                    }) is .Ok(r2) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r2)) is .Ok(a2) {
+                            desc_unverif = a2.outcome == .Unverifiable
+                        }
+                    }
+
+                    // Pooled realistic Chromium iframe click + wait(gone) verification.
+                    std.sync.Shared.with_mutex(shared) { mut s => s.frame_describe_err = false }
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b3bp", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), frame_id: .Some("iframe-1")
+                        action: "click", selector: .Some("#fbtn")
+                    }) is .Ok(r3) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r3)) is .Ok(a3) {
+                            clk_confirmed = a3.outcome == .Confirmed
+                        }
+                    }
+
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b3bp", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), frame_id: .Some("iframe-1")
+                        action: "wait", selector: .Some("#fbtn"), gone: true, timeout_ms: .Some(40)
+                    }) is .Ok(r4) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r4)) is .Ok(a4) {
+                            present_unverif = a4.outcome == .Unverifiable
+                        }
+                    }
+
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b3bp", BrowserActParams {
+                        target_id: .Some(tid), tab_id: .Some("tab-1"), frame_id: .Some("iframe-1")
+                        action: "wait", selector: .Some("#gone"), gone: true, timeout_ms: .Some(40)
+                    }) is .Ok(r5) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r5)) is .Ok(a5) {
+                            gone_confirmed = a5.outcome == .Confirmed
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        assert owner_unverif && desc_unverif && clk_confirmed && present_unverif && gone_confirmed
+    }
+}
+
+test "PR-B3 R1 B4 destructive approval scope binds tab_id, URL, label, and frame_id for confirm_token and tokenless redemption" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState {}), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r1-b4", "tok-b4", "/tmp/r1-b4", true) else { fail std.NotFound {} }
+
+        // Test both confirm_token (pass 0) and tokenless (pass 1) redemption.
+        for mode in 0..2 {
+            let s0 = B3VerbBus.load()
+            s0.tab1_url = "https://example.com/a"
+            s0.delete_label = "Delete Item"
+            B3VerbBus.store(s0)
+
+            // Request approval for e103 ("Delete Item") on tab-1 (https://example.com/a, top frame).
+            let .Ok(req_r) = handle_browser_act(mut st, sid, "tok-b4", BrowserActParams {
+                target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e103")
+            }) else { fail std.NotFound {} }
+            assert (std.json.decode<dracua.core.ActionResponse>(req_r)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+            let pending = st.list_pending_approvals()
+            assert !pending.is_empty()
+            let aid = pending[pending.len() - 1].approval_request_id.clone()
+            let .Some(ap) = HumanApproval.record(.MenuBar, "george", wall_ms()) else { fail std.NotFound {} }
+            let .Ok(dec) = st.decide_pending_approval(aid, true, .None, .None, .None, ap) else { fail std.NotFound {} }
+            let tok_opt: Option<str> = if mode == 0 { dec.confirm_token.clone() } else { .None }
+
+            // 1. Cross-tab reuse (tab-2, https://example.com/b, same e103) MUST refuse.
+            let .Ok(xtab) = handle_browser_act(mut st, sid, "tok-b4", BrowserActParams {
+                target_id: .Some(tid.clone()), tab_id: .Some("tab-2"), action: "click", element_ref: .Some("e103"), confirm_token: tok_opt.clone()
+            }) else { fail std.NotFound {} }
+            assert (std.json.decode<dracua.core.ActionResponse>(xtab)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+
+            // 2. Post-navigation URL change on tab-1 MUST refuse.
+            let s1 = B3VerbBus.load(); s1.tab1_url = "https://example.com/other"; B3VerbBus.store(s1)
+            let .Ok(xurl) = handle_browser_act(mut st, sid, "tok-b4", BrowserActParams {
+                target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e103"), confirm_token: tok_opt.clone()
+            }) else { fail std.NotFound {} }
+            assert (std.json.decode<dracua.core.ActionResponse>(xurl)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+            let s2 = B3VerbBus.load(); s2.tab1_url = "https://example.com/a"; B3VerbBus.store(s2)
+
+            // 3. Button label change on tab-1 MUST refuse.
+            let s3 = B3VerbBus.load(); s3.delete_label = "Delete Account"; B3VerbBus.store(s3)
+            let .Ok(xlbl) = handle_browser_act(mut st, sid, "tok-b4", BrowserActParams {
+                target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e103"), confirm_token: tok_opt.clone()
+            }) else { fail std.NotFound {} }
+            assert (std.json.decode<dracua.core.ActionResponse>(xlbl)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+            let s4 = B3VerbBus.load(); s4.delete_label = "Delete Item"; B3VerbBus.store(s4)
+
+            // 4. Cross-frame reuse (same tab-1, same URL, same e103, same label, different frame_id) MUST refuse.
+            let .Ok(xfrm) = handle_browser_act(mut st, sid, "tok-b4", BrowserActParams {
+                target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), frame_id: .Some("iframe-1")
+                action: "click", element_ref: .Some("e103"), confirm_token: tok_opt.clone()
+            }) else { fail std.NotFound {} }
+            assert (std.json.decode<dracua.core.ActionResponse>(xfrm)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+
+            // 5. Exact original (tab-1, https://example.com/a, top frame, e103, "Delete Item") redeems and confirms!
+            let .Ok(ok_r) = handle_browser_act(mut st, sid, "tok-b4", BrowserActParams {
+                target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e103"), confirm_token: tok_opt
+            }) else { fail std.NotFound {} }
+            assert (std.json.decode<dracua.core.ActionResponse>(ok_r)?).outcome == .Confirmed
+        }
+    }
+}
+
+test "PR-B3 R1 B5 handle_browser_act_pooled returns honest Unverifiable on mid-action Page.javascriptDialogOpening without deadlock" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R1PooledSrvState { port: port.to_u64(), dialog_on_click: true })
+        let dl = mono_ms().saturating_add(6_000)
+        let click_ok = false
+        let key_ok = false
+        let sel_ok = false
+        let type_ok = false
+        let no_followup_mouse = false
+        let no_followup_key = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r1_serve_pooled_cdp(listener, shared, dl) }
+            provide { R1PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r1-b5-dlg", "tok-b5d", "/tmp/r1-b5d", false) is .Some((sid, tid)) {
+                    // 1. Click opens JS dialog on mousePressed -> Unverifiable with dialog hint, mouseReleased NOT sent.
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b5d", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e101")
+                    }) is .Ok(rc) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rc)) is .Ok(ac) {
+                            let c_hint = match ac.escalation { .Some(h) => std.text.ascii_lower_str(h.reason), .None => "" }
+                            click_ok = ac.outcome == .Unverifiable && c_hint.contains("dialog")
+                        }
+                    }
+                    no_followup_mouse = std.sync.Shared.with_mutex(shared) { mut s => s.mouse_released_sent == 0 }
+
+                    // 2. Key opens JS dialog on keyDown -> Unverifiable with dialog hint, keyUp NOT sent.
+                    cdp_pool_evict_tab(mut pool, tid, "tab-1")
+                    std.sync.Shared.with_mutex(shared) { mut s => s.dialog_on_click = false; s.dialog_on_key = true }
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b5d", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "key", element_ref: .Some("e102"), key: .Some("a")
+                    }) is .Ok(rk) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rk)) is .Ok(ak) {
+                            let k_hint = match ak.escalation { .Some(h) => std.text.ascii_lower_str(h.reason), .None => "" }
+                            key_ok = ak.outcome == .Unverifiable && k_hint.contains("dialog")
+                        }
+                    }
+                    no_followup_key = std.sync.Shared.with_mutex(shared) { mut s => s.key_up_sent == 0 }
+
+                    // 3. Select opens JS dialog on Runtime.callFunctionOn -> Unverifiable with dialog hint.
+                    cdp_pool_evict_tab(mut pool, tid, "tab-1")
+                    std.sync.Shared.with_mutex(shared) { mut s => s.dialog_on_key = false; s.dialog_on_select = true }
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b5d", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "select", element_ref: .Some("e104"), value: .Some("opt-b")
+                    }) is .Ok(rs) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rs)) is .Ok(a_sel) {
+                            let s_hint = match a_sel.escalation { .Some(h) => std.text.ascii_lower_str(h.reason), .None => "" }
+                            sel_ok = a_sel.outcome == .Unverifiable && s_hint.contains("dialog")
+                        }
+                    }
+
+                    // 4. Type opens JS dialog on Input.insertText -> Unverifiable with dialog hint.
+                    cdp_pool_evict_tab(mut pool, tid, "tab-1")
+                    std.sync.Shared.with_mutex(shared) { mut s => s.dialog_on_select = false; s.dialog_on_type = true }
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b5d", BrowserActParams {
+                        target_id: .Some(tid), tab_id: .Some("tab-1"), action: "type", element_ref: .Some("e102"), text: .Some("hi")
+                    }) is .Ok(rt) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rt)) is .Ok(at) {
+                            let t_hint = match at.escalation { .Some(h) => std.text.ascii_lower_str(h.reason), .None => "" }
+                            type_ok = at.outcome == .Unverifiable && t_hint.contains("dialog")
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        assert click_ok && no_followup_mouse && key_ok && no_followup_key && sel_ok && type_ok
+    }
+}
+
+test "PR-B3 R1 pooled parity enforces B1a, B1b, B1c, B2a, B2b, and B4 on handle_browser_act_pooled" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R1PooledSrvState { port: port.to_u64(), masked_banner: "masked-banner-phrase" })
+        let dl = mono_ms().saturating_add(8_000)
+        let b1a_ok = false
+        let b1b_ok = false
+        let b1c_ok = false
+        let b2a_ok = false
+        let b2b_ok = false
+        let b4_ok = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r1_serve_pooled_cdp(listener, shared, dl) }
+            provide { R1PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r1-pool", "tok-r1p", "/tmp/r1-pool", true) is .Some((sid, tid)) {
+                    // B1a pooled: NumpadEnter and KP_Enter on e103 refuse with DestructiveConfirmationRequired.
+                    let ne_ref = false
+                    let kp_ref = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "key", element_ref: .Some("e103"), key: .Some("NumpadEnter")
+                    }) is .Ok(r_ne) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_ne)) is .Ok(a) { ne_ref = a.refusal_code == .Some(.DestructiveConfirmationRequired) }
+                    }
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "key", element_ref: .Some("e103"), key: .Some("KP_Enter")
+                    }) is .Ok(r_kp) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_kp)) is .Ok(a) { kp_ref = a.refusal_code == .Some(.DestructiveConfirmationRequired) }
+                    }
+                    b1a_ok = ne_ref && kp_ref
+
+                    // B1b pooled: untargeted Enter on truncated tree, unreadable tree, and iframe refuses with AxTreeUnavailable.
+                    std.sync.Shared.with_mutex(shared) { mut s => s.over_400_nodes = true }
+                    let tr_ref = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "key", key: .Some("Enter")
+                    }) is .Ok(r_tr) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_tr)) is .Ok(a) { tr_ref = a.refusal_code == .Some(.AxTreeUnavailable) }
+                    }
+                    // B2a pooled: wait(text: "Delete Item", gone: true) on truncated tree returns Unverifiable.
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "wait", text: .Some("Delete Item"), gone: true, timeout_ms: .Some(30)
+                    }) is .Ok(r_wtr) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_wtr)) is .Ok(a) { b2a_ok = a.outcome == .Unverifiable }
+                    }
+
+                    std.sync.Shared.with_mutex(shared) { mut s => s.over_400_nodes = false; s.cdp_ax_err = true }
+                    let ur_ref = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "key", key: .Some("Enter")
+                    }) is .Ok(r_ur) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_ur)) is .Ok(a) { ur_ref = a.refusal_code == .Some(.AxTreeUnavailable) }
+                    }
+                    std.sync.Shared.with_mutex(shared) { mut s => s.cdp_ax_err = false }
+                    let if_ref = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), frame_id: .Some("iframe-1"), action: "key", key: .Some("Enter")
+                    }) is .Ok(r_if) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_if)) is .Ok(a) { if_ref = a.refusal_code == .Some(.AxTreeUnavailable) }
+                    }
+                    let keys_after_b1b = std.sync.Shared.with_mutex(shared) { mut s => s.key_events_sent }
+                    b1b_ok = tr_ref && ur_ref && if_ref && keys_after_b1b == 0
+
+                    // B1c pooled: DOM.focus failure refuses key without dispatching key events.
+                    std.sync.Shared.with_mutex(shared) { mut s => s.focus_err = true }
+                    let fc_ref = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "key", element_ref: .Some("e102"), key: .Some("a")
+                    }) is .Ok(r_fc) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_fc)) is .Ok(a) { fc_ref = a.outcome == .Refused }
+                    }
+                    let keys_after_b1c = std.sync.Shared.with_mutex(shared) { mut s => s.key_events_sent }
+                    b1c_ok = fc_ref && keys_after_b1c == 0
+                    std.sync.Shared.with_mutex(shared) { mut s => s.focus_err = false }
+
+                    // B2b pooled: wait(text: secret, gone: true) returns Unverifiable.
+                    let _ = handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "type", element_ref: .Some("e102"), text: .Some("masked-banner-phrase"), secret: true
+                    })
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "wait", text: .Some("masked-banner-phrase"), gone: true, timeout_ms: .Some(30)
+                    }) is .Ok(r_wsec) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_wsec)) is .Ok(a) { b2b_ok = a.outcome == .Unverifiable }
+                    }
+
+                    // B4 pooled: approval for e103 on tab-1 cannot be spent on tab-2, different URL, changed label, or iframe.
+                    let req_refused = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e103")
+                    }) is .Ok(r_req) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r_req)) is .Ok(a) { req_refused = a.refusal_code == .Some(.DestructiveConfirmationRequired) }
+                    }
+                    let pend = st.list_pending_approvals()
+                    if !pend.is_empty() {
+                        let aid = pend[pend.len() - 1].approval_request_id.clone()
+                        if HumanApproval.record(.MenuBar, "george", wall_ms()) is .Some(ap) {
+                            if st.decide_pending_approval(aid, true, .None, .None, .None, ap) is .Ok(dec) {
+                                if dec.confirm_token is .Some(ctok) {
+                                    let xt_ok = false
+                                    let xu_ok = false
+                                    let xl_ok = false
+                                    let xf_ok = false
+                                    let ok_conf = false
+                                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                                        target_id: .Some(tid.clone()), tab_id: .Some("tab-2"), action: "click", element_ref: .Some("e103"), confirm_token: .Some(ctok.clone())
+                                    }) is .Ok(r_xt) {
+                                        if (try std.json.decode<dracua.core.ActionResponse>(r_xt)) is .Ok(a) { xt_ok = a.refusal_code == .Some(.DestructiveConfirmationRequired) }
+                                    }
+                                    std.sync.Shared.with_mutex(shared) { mut s => s.tab1_url = "https://example.com/other" }
+                                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e103"), confirm_token: .Some(ctok.clone())
+                                    }) is .Ok(r_xu) {
+                                        if (try std.json.decode<dracua.core.ActionResponse>(r_xu)) is .Ok(a) { xu_ok = a.refusal_code == .Some(.DestructiveConfirmationRequired) }
+                                    }
+                                    std.sync.Shared.with_mutex(shared) { mut s => s.tab1_url = "https://example.com/a"; s.delete_label = "Delete Account" }
+                                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e103"), confirm_token: .Some(ctok.clone())
+                                    }) is .Ok(r_xl) {
+                                        if (try std.json.decode<dracua.core.ActionResponse>(r_xl)) is .Ok(a) { xl_ok = a.refusal_code == .Some(.DestructiveConfirmationRequired) }
+                                    }
+                                    std.sync.Shared.with_mutex(shared) { mut s => s.delete_label = "Delete Item" }
+                                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), frame_id: .Some("iframe-1")
+                                        action: "click", element_ref: .Some("e103"), confirm_token: .Some(ctok.clone())
+                                    }) is .Ok(r_xf) {
+                                        if (try std.json.decode<dracua.core.ActionResponse>(r_xf)) is .Ok(a) { xf_ok = a.refusal_code == .Some(.DestructiveConfirmationRequired) }
+                                    }
+                                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r1p", BrowserActParams {
+                                        target_id: .Some(tid), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e103"), confirm_token: .Some(ctok)
+                                    }) is .Ok(r_ok) {
+                                        if (try std.json.decode<dracua.core.ActionResponse>(r_ok)) is .Ok(a) { ok_conf = a.outcome == .Confirmed }
+                                    }
+                                    b4_ok = req_refused && xt_ok && xu_ok && xl_ok && xf_ok && ok_conf
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        assert b1a_ok && b1b_ok && b1c_ok && b2a_ok && b2b_ok && b4_ok
     }
 }

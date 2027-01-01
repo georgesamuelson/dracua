@@ -1062,6 +1062,18 @@ priv fn cdp_pool_find_live(
     .None
 }
 
+priv fn cdp_enable_pool_domains(
+    mut conn: CdpWsConn,
+    dl: u64
+) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let page_reply = cdp_ws_call_with_deadline(mut conn, "Page.enable", "{}", dl)?
+    if page_reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+    let _ = cdp_ws_call_with_deadline(mut conn, "Runtime.enable", "{}", dl)?
+    let _ = cdp_ws_call_with_deadline(mut conn, "Network.enable", "{}", dl)?
+    let _ = cdp_ws_call_with_deadline(mut conn, "Log.enable", "{}", dl)?
+    .Ok(())
+}
+
 priv fn cdp_pool_ensure_conn(
     mut pool: CdpConnPool,
     target_id: str,
@@ -1103,6 +1115,10 @@ priv fn cdp_pool_ensure_conn(
     }
     let conn = cdp_open_ws_with_deadline(page_ws_url, dl)?
     conn.secrets = secrets.clone()
+    if cdp_enable_pool_domains(mut conn, dl) is .Err(code) {
+        cdp_close_ws(move conn, mono_ms().saturating_add(50))
+        return .Err(code)
+    }
     let resolved_tab = match eff_tab {
         .Some(t) => t,
         .None => match try page_ws_url.find("/devtools/page/") {
@@ -1166,24 +1182,62 @@ pub fn cdp_pool_send_to_page(
     cdp_pool_send_to_page_with_secrets(mut pool, target_id, ws_url, tab_id, [], method, params_json, timeout_ms)
 }
 
+@derive(Eq, Show, std.Json)
+priv struct FrameQueryArg { value: str }
+
+@derive(Eq, Show, std.Json)
+priv struct FrameQueryCallParams {
+    objectId: str
+    functionDeclaration: str
+    arguments: Vec<FrameQueryArg>
+    returnByValue: bool = false
+}
+
+pub fn encode_frame_query_selector_params(doc_object_id: str, selector: str) -> str {
+    std.json.encode(FrameQueryCallParams {
+        objectId: doc_object_id.clone()
+        functionDeclaration: "function(sel) { return this.querySelector(sel); }"
+        arguments: [FrameQueryArg { value: selector.clone() }]
+        returnByValue: false
+    })
+}
+
 pub fn parse_dom_frame_owner_backend_id(result_json: str) -> Result<u64, dracua.core.RefusalCode> {
     let .Ok(v) = try std.json.Value.parse(result_json) else { return .Err(.BrowserCdpUnavailable) }
-    let .Ok(b) = try v.get("backendNodeId") else { return .Err(.StaleElementToken) }
+    let .Ok(b) = try v.get("backendNodeId") else { return .Err(.BrowserCdpUnavailable) }
     match b.as_u64() {
-        .Some(id) => if id == 0 { .Err(.StaleElementToken) } else { .Ok(id) },
-        .None => .Err(.StaleElementToken),
+        .Some(id) => if id == 0 { .Err(.BrowserCdpUnavailable) } else { .Ok(id) },
+        .None => .Err(.BrowserCdpUnavailable),
     }
 }
 
-pub fn parse_dom_frame_content_doc_node_id(result_json: str) -> Result<u64, dracua.core.RefusalCode> {
+pub fn parse_dom_frame_content_doc_backend_id(result_json: str) -> Result<u64, dracua.core.RefusalCode> {
     let .Ok(v) = try std.json.Value.parse(result_json) else { return .Err(.BrowserCdpUnavailable) }
-    let .Ok(n) = try v.get("node") else { return .Err(.StaleElementToken) }
-    let .Ok(d) = try n.get("contentDocument") else { return .Err(.StaleElementToken) }
-    let .Ok(nid) = try d.get("nodeId") else { return .Err(.StaleElementToken) }
-    match nid.as_u64() {
-        .Some(id) => if id == 0 { .Err(.StaleElementToken) } else { .Ok(id) },
-        .None => .Err(.StaleElementToken),
+    let .Ok(n) = try v.get("node") else { return .Err(.BrowserCdpUnavailable) }
+    let .Ok(d) = try n.get("contentDocument") else { return .Err(.BrowserCdpUnavailable) }
+    let .Ok(bid) = try d.get("backendNodeId") else { return .Err(.BrowserCdpUnavailable) }
+    match bid.as_u64() {
+        .Some(id) => if id == 0 { .Err(.BrowserCdpUnavailable) } else { .Ok(id) },
+        .None => .Err(.BrowserCdpUnavailable),
     }
+}
+
+pub fn parse_runtime_query_selector_result(result_json: str) -> Result<str, dracua.core.RefusalCode> {
+    let .Ok(v) = try std.json.Value.parse(result_json) else { return .Err(.BrowserCdpUnavailable) }
+    if (try v.get("exceptionDetails")) is .Ok(ex) {
+        if !ex.is_null() { return .Err(.BrowserCdpUnavailable) }
+    }
+    let .Ok(res) = try v.get("result") else { return .Err(.BrowserCdpUnavailable) }
+    if (try res.get("objectId")) is .Ok(oid_v) {
+        if oid_v.as_str() is .Some(oid) {
+            let trimmed = oid.trim()
+            if !trimmed.is_empty() { return .Ok(trimmed) }
+        }
+    }
+    if (try res.get("subtype")) is .Ok(sub_v) {
+        if sub_v.as_str() == .Some("null") { return .Err(.StaleElementToken) }
+    }
+    .Err(.BrowserCdpUnavailable)
 }
 
 pub fn cdp_pool_resolve_selector(
@@ -1202,17 +1256,23 @@ pub fn cdp_pool_resolve_selector(
     let idx = cdp_pool_ensure_conn(mut pool, target_id, ws_url, tab_id, secrets, dl)?
     if frame_id is .Some(fid) {
         let r1 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "DOM.getFrameOwner", "{\"frameId\":${std.json.encode(fid)}}", dl)?
-        if r1.error.is_some() { return .Err(.StaleElementToken) }
+        if r1.error.is_some() { return .Err(.BrowserCdpUnavailable) }
         let obid = parse_dom_frame_owner_backend_id(r1.result)?
         let r2 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "DOM.describeNode", "{\"backendNodeId\":$obid,\"depth\":0,\"pierce\":true}", dl)?
-        if r2.error.is_some() { return .Err(.StaleElementToken) }
-        let qc = dracua.core.cdp_dom_query_selector(2, parse_dom_frame_content_doc_node_id(r2.result)?, trimmed)
-        let r3 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, qc.method, qc.params, dl)?
+        if r2.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+        let doc_bid = parse_dom_frame_content_doc_backend_id(r2.result)?
+        let r3 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "DOM.resolveNode", "{\"backendNodeId\":$doc_bid}", dl)?
         if r3.error.is_some() { return .Err(.BrowserCdpUnavailable) }
-        let dc = dracua.core.cdp_dom_describe_node(3, dracua.core.parse_dom_query_selector_node_id(r3.result)?)
-        let r4 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, dc.method, dc.params, dl)?
+        let .Ok(doc_oid) = dracua.core.parse_dom_resolve_node_object_id(r3.result) else { return .Err(.BrowserCdpUnavailable) }
+        let r4 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "Runtime.callFunctionOn", encode_frame_query_selector_params(doc_oid, trimmed), dl)?
         if r4.error.is_some() { return .Err(.BrowserCdpUnavailable) }
-        return dracua.core.parse_dom_describe_backend_node_id(r4.result)
+        let el_oid = parse_runtime_query_selector_result(r4.result)?
+        let r5 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "DOM.describeNode", "{\"objectId\":${std.json.encode(el_oid)},\"depth\":0}", dl)?
+        if r5.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+        return match dracua.core.parse_dom_describe_backend_node_id(r5.result) {
+            .Ok(bid) => .Ok(bid),
+            .Err(_) => .Err(.BrowserCdpUnavailable),
+        }
     }
     resolve_selector_over_conn(mut pool.entries[idx].conn, trimmed, dl)
 }
@@ -1780,6 +1840,7 @@ priv fn call_function_on_backend_over_conn(
         if is_stale_cdp_error_msg(err.message) { return .Err(.StaleElementToken) }
         return .Err(.BrowserCdpUnavailable)
     }
+    if res_reply.result.contains("\"dialog_opening\"") { return .Ok(res_reply.result) }
     let object_id = dracua.core.parse_dom_resolve_node_object_id(res_reply.result)?
     let call_params = std.json.encode(ResolvedCallFunctionParams {
         objectId: object_id, functionDeclaration: req.functionDeclaration.clone(), arguments: req.arguments.clone()
@@ -2369,7 +2430,7 @@ pub fn cleanup_isolated_job_root(
 }
 
 @derive(Copy, Eq, Show)
-priv struct DualDrainSrvState { accepted: u64 = 0, done: bool = false }
+priv struct DualDrainSrvState { accepted: u64 = 0, burst_sent: bool = false, done: bool = false }
 
 priv fn b3_send_ws_text(fd: std.os.Fd, text: str, dl: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     net_send_with_deadline(
@@ -2428,13 +2489,18 @@ priv fn b3_serve_dual_drain(
                             let .Ok(txt) = try std.text.from_utf8(dec.frame.payload) else { break }
                             let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(txt) else { break }
                             if cmd.method == "Runtime.enable" {
-                                for n in 0..270 {
-                                    let msg = if n == 269 {
-                                        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"n\":$n,\"leak\":\"sample-private-phrase\"}}"
-                                    } else {
-                                        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"n\":$n}}"
+                                let should_burst = std.sync.Shared.with_mutex(shared) { mut s =>
+                                    if !s.burst_sent { s.burst_sent = true; true } else { false }
+                                }
+                                if should_burst {
+                                    for n in 0..270 {
+                                        let msg = if n == 269 {
+                                            "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"n\":$n,\"leak\":\"sample-private-phrase\"}}"
+                                        } else {
+                                            "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"n\":$n}}"
+                                        }
+                                        if !b3_send_ws_text(cfd, msg, dl) { break }
                                     }
-                                    if !b3_send_ws_text(cfd, msg, dl) { break }
                                 }
                                 if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
                             } else if cmd.method == "Input.dispatchMouseEvent" {
@@ -2546,5 +2612,150 @@ test "#353 persistent CdpConnPool survives >256 frames, redacts secrets, avoids 
         for ev in ring.console { assert !ev.params_json.contains("sample-private-phrase") }
         for ev in ring.dialogs { assert !ev.params_json.contains("sample-private-phrase") }
         for ev in ring.network { assert !ev.params_json.contains("sid=abc") && ev.params_json.contains("sensitive_headers") }
+    }
+}
+
+@derive(Eq, Show)
+priv struct R1DomainSrvState {
+    methods: Vec<str> = []
+    fail_page_enable: bool = false
+    done: bool = false
+}
+
+priv fn r1_serve_domain_enable(
+    listener: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<R1DomainSrvState>>,
+    dl: u64
+) needs { std.sys.Net, std.sys.Clock } {
+    while mono_ms() < dl {
+        match try std.sys.Net.accept(listener) {
+            .Ok(cfd) => {
+                if (try std.sys.Net.set_nonblocking(cfd, true)).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let rx = std.bytes.Bytes.new()
+                let hend: Option<u64> = .None
+                while hend.is_none() && mono_ms() < dl {
+                    let ch = std.bytes.Bytes.new()
+                    let .Ok(n) = net_recv_with_deadline(cfd, mut ch, dl) else { break }
+                    if n == 0 { break }
+                    rx.push_bytes(ch.view_of())
+                    hend = find_header_end(rx.view_of())
+                }
+                let .Some(he) = hend else { std.sys.Net.close_quiet(move cfd); continue }
+                let hb = std.bytes.Bytes.with_capacity(he)
+                hb.push_bytes(rx.view_of()[0..he])
+                let .Ok(req) = try hb.to_str() else { std.sys.Net.close_quiet(move cfd); continue }
+                let key: Option<str> = for ln in req.split("\r\n") {
+                    if std.text.ascii_lower_str(ln).starts_with("sec-websocket-key:") {
+                        break .Some(ln[18..ln.len()].trim())
+                    }
+                } else { .None }
+                let .Some(k) = key else { std.sys.Net.close_quiet(move cfd); continue }
+                let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_compute_accept_key(k)}\r\n\r\n"
+                if net_send_with_deadline(cfd, std.bytes.of_str(hs).view_of(), dl).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let rest = std.bytes.Bytes.with_capacity(rx.len() - he)
+                rest.push_bytes(rx.view_of()[he..rx.len()])
+                rx = rest
+                while mono_ms() < dl {
+                    match decode_ws_frame(rx.view_of()) {
+                        .Ok(dec) => {
+                            let tail = std.bytes.Bytes.with_capacity(rx.len() - dec.consumed)
+                            tail.push_bytes(rx.view_of()[dec.consumed..rx.len()])
+                            rx = tail
+                            if dec.frame.opcode == .Close { break }
+                            if dec.frame.opcode != .Text { continue }
+                            let .Ok(txt) = try std.text.from_utf8(dec.frame.payload) else { break }
+                            let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(txt) else { break }
+                            let should_fail = std.sync.Shared.with_mutex(shared) { mut s =>
+                                s.methods.push(cmd.method.clone())
+                                s.fail_page_enable && cmd.method == "Page.enable"
+                            }
+                            if should_fail {
+                                let _ = b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"page enable refused\"}}", dl)
+                                break
+                            }
+                            if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                        }
+                        .Err(.Incomplete) => {
+                            let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+                            if is_done { break }
+                            let ch = std.bytes.Bytes.new()
+                            match try std.sys.Net.recv(cfd, mut ch) {
+                                .Ok(n) => { if n == 0 { break }; rx.push_bytes(ch.view_of()) }
+                                .Err(e) => {
+                                    if e.kind == .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)) } else { break }
+                                }
+                            }
+                        }
+                        .Err(_) => { break }
+                    }
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+                    if is_done { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else { break }
+            }
+        }
+    }
+}
+
+test "PR-B3 R1 B5 cdp_pool_ensure_conn automatically enables Page, Runtime, Network, and Log domains before first user command" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab-en"
+        let shared = std.sync.Shared.new_mutex(R1DomainSrvState {})
+        let dl = mono_ms().saturating_add(4_000)
+        let first_ok = false
+        let fail_res: Result<str, dracua.core.RefusalCode> = .Ok("")
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r1_serve_domain_enable(listener, shared, dl) }
+            first_ok = cdp_pool_send_to_page_with_secrets(
+                mut pool, "b-en", page_url, .Some("tab-en"), [], "Page.getFrameTree", "{}", 2_000
+            ).is_ok()
+            cdp_pool_sync_poller(mut poller, mut pool, [])
+            std.sync.Shared.with_mutex(shared) { mut s => s.fail_page_enable = true }
+            let fail_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab-fail"
+            fail_res = cdp_pool_send_to_page_with_secrets(
+                mut pool, "b-fail", fail_url, .Some("tab-fail"), [], "Page.getFrameTree", "{}", 2_000
+            )
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        let methods = std.sync.Shared.with_mutex(shared) { mut s => s.methods.clone() }
+        std.sync.Shared.release_mutex(move shared)
+        assert first_ok
+        assert methods.len() >= 5
+        assert methods[0] == "Page.enable"
+        assert methods[1] == "Runtime.enable"
+        assert methods[2] == "Network.enable"
+        assert methods[3] == "Log.enable"
+        assert methods[4] == "Page.getFrameTree"
+        assert fail_res == .Err(.BrowserCdpUnavailable)
+        assert methods.len() == 6 && methods[5] == "Page.enable"
     }
 }
