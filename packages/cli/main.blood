@@ -338,6 +338,7 @@ priv fn doctor_text(f: dracua.macos.DoctorFacts) -> str {
     out.push("accessibility:        ${plain(f.accessibility_scope)}\n")
     out.push("screen recording:     ${plain(f.screen_recording)}\n")
     out.push("direct capture:       ${plain(f.direct_capture)}\n")
+    out.push("post event access:    ${plain(f.post_event_access)}\n")
     out.push("code signing:         ${plain(f.codesign_kind)}\n")
     out.push("bundle or signing id: ${std.json.encode(f.bundle_id.clone())}\n")
     out.push("private event call:   ${yes_no(f.skylight_event_post)}\n")

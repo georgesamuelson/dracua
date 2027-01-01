@@ -276,8 +276,11 @@ test "the shim is never asked for input it cannot send" {
         let quit = dracua.core.InputAction { op: .KeyCombo, text: "Q", modifiers: held.clone() }
         assert plan_event(quit, w) == .Err(.UnsupportedAction)
     }
-    assert plan_event(dracua.core.InputAction { op: .Drag, at: at }, w) == .Err(.UnsupportedAction)
-    assert plan_event(dracua.core.InputAction { op: .Scroll, at: at }, w) == .Err(.UnsupportedAction)
+    assert plan_event(dracua.core.InputAction { op: .Hover }, w) == .Err(.InvalidCoordinates)
+    assert plan_event(dracua.core.InputAction { op: .Drag, at: at }, w) == .Err(.InvalidCoordinates)
+    assert plan_event(dracua.core.InputAction { op: .Scroll, at: at, delta_y: std.f64.NAN }, w)
+        == .Err(.InvalidCoordinates)
+    assert plan_event(dracua.core.InputAction { op: .SetWindowFrame }, w) == .Err(.UnsupportedAction)
     assert plan_event(dracua.core.InputAction { op: .Key, text: "no such key" }, w) == .Err(.UnsupportedAction)
     let .Ok(key) = plan_event(dracua.core.InputAction { op: .Key, text: "Return" }, w) else { fail std.NotFound {} }
     assert key == ShimEvent { kind: EVENT_KEY_CODE, button: 36 }
@@ -294,7 +297,7 @@ test "a letter or digit goes to the shim by name, never as a guessed key code" {
     // Without Command, Q is only a letter.
     let .Ok(plain) = plan_event(dracua.core.InputAction { op: .Key, text: "q" }, w) else { fail std.NotFound {} }
     assert plain == ShimEvent { kind: EVENT_KEY_NAME, text: "q" }
-    for odd in ["", "ab", "abc", "-", "é", " "] {
+    for odd in ["", "ab", "abc", "@", "é", " "] {
         assert plan_event(dracua.core.InputAction { op: .Key, text: odd.clone() }, w) == .Err(.UnsupportedAction)
     }
 }
@@ -389,15 +392,22 @@ test "the browser channel refuses until it exists" {
 test "the doctor's facts carry the probe's meaning, not its numbers" {
     let probe = Doctor {
         accessibility_scope: 1, screen_recording: 0, direct_capture: 0, codesign_kind: 2
-        skylight_event_post: 1, cg_event_post_fallback: 1, virtual_display_avail: 0, reserved: 0
+        skylight_event_post: 1, cg_event_post_fallback: 1, virtual_display_avail: 0, post_event_access: 1
     }
     let facts = doctor_facts(EXPECTED_ABI_VERSION, DoctorReport { probe: probe, bundle_id: "dracua" }, [])
     assert facts.abi_version == EXPECTED_ABI_VERSION
     assert facts.accessibility_scope == .PerApp
     assert facts.screen_recording == .NotDetermined
+    assert facts.post_event_access == .Granted
     assert facts.codesign_kind == .Cdhash
     assert facts.skylight_event_post
     assert !facts.virtual_display_avail
+
+    let perms = permission_report(DoctorReport { probe: probe, bundle_id: "dracua" })
+    assert perms.post_event_access == .Some(.Granted)
+    let no_post = Doctor { post_event_access: 0, ..probe }
+    assert permission_report(DoctorReport { probe: no_post, bundle_id: "dracua" }).post_event_access
+        == .Some(.NotDetermined)
 }
 
 priv struct CannedMacState {
@@ -1093,5 +1103,35 @@ test "#249 MacWindowsOnShim caches bg_event_caps across traits_of calls while ke
                 assert CapsProbeCounter.probe_count() == 1
             }
         }
+    }
+}
+
+test "#240 macOS shim upgrades to ABI v5 with Hover, Scroll, Drag, punctuation symbols, and F-keys" {
+    assert EXPECTED_ABI_VERSION == 5
+    let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
+    let at: Option<(f64, f64)> = .Some((-1270.0, 60.5))
+    let to: Option<(f64, f64)> = .Some((-1200.0, 90.5))
+    assert plan_event(dracua.core.InputAction { op: .Hover, at: at, modifiers: [.Shift] }, w)
+        == .Ok(ShimEvent { kind: EVENT_MOUSE_HOVER, x: 10.0, y: 20.0, modifiers: MODIFIER_SHIFT })
+    assert plan_event(dracua.core.InputAction { op: .Scroll, at: at, delta_x: 5.0, delta_y: -20.0 }, w)
+        == .Ok(ShimEvent { kind: EVENT_MOUSE_SCROLL, x: 10.0, y: 20.0, extra_x: 5.0, extra_y: -20.0 })
+    assert plan_event(dracua.core.InputAction { op: .Drag, at: at, to: to, button: .Left }, w)
+        == .Ok(ShimEvent { kind: EVENT_MOUSE_DRAG, x: 10.0, y: 20.0, extra_x: 80.0, extra_y: 50.0, button: 0 })
+    for kind in [EVENT_MOUSE_HOVER, EVENT_MOUSE_SCROLL, EVENT_MOUSE_DRAG] {
+        assert input_dispatch(.ForegroundHid, .Ok(()), kind, true).pointer_moved
+        assert !input_dispatch(.MacosPidEvent, .Ok(()), kind, false).pointer_moved
+    }
+    for sym in [",", ".", "/", ";", "'", "[", "]", "\\", "-", "=", "`"] {
+        assert plan_event(dracua.core.InputAction { op: .KeyCombo, text: sym.clone(), modifiers: [.Cmd] }, w)
+            == .Ok(ShimEvent { kind: EVENT_KEY_NAME, text: sym.clone(), modifiers: MODIFIER_COMMAND })
+    }
+    let expected_codes: Vec<(str, u32)> = [
+        ("F1", 122), ("F2", 120), ("F3", 99), ("F4", 118), ("F5", 96), ("F6", 97),
+        ("F7", 98), ("F8", 100), ("F9", 101), ("F10", 109), ("F11", 103), ("F12", 111),
+        ("Home", 115), ("End", 119), ("PageUp", 116), ("PageDown", 121), ("ForwardDelete", 117),
+    ]
+    for pair in expected_codes {
+        assert plan_event(dracua.core.InputAction { op: .Key, text: pair.0.clone() }, w)
+            == .Ok(ShimEvent { kind: EVENT_KEY_CODE, button: pair.1 })
     }
 }

@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_MACOS_ABI_VERSION 4
+#define DRACUA_MACOS_ABI_VERSION 5
 
 /* Status codes. */
 #define DRACUA_MACOS_OK 0
@@ -65,6 +65,9 @@ extern "C" {
 #define DRACUA_MACOS_EVENT_TEXT_UNICODE 2
 #define DRACUA_MACOS_EVENT_KEY_CODE 3
 #define DRACUA_MACOS_EVENT_KEY_NAME 4
+#define DRACUA_MACOS_EVENT_MOUSE_HOVER 5
+#define DRACUA_MACOS_EVENT_MOUSE_SCROLL 6
+#define DRACUA_MACOS_EVENT_MOUSE_DRAG 7
 
 /* The user data on every event dracua sends: "dracua" in ASCII. An event tap can tell by it. */
 #define DRACUA_EVENT_USER_DATA 0x647261637561
@@ -83,7 +86,7 @@ typedef struct dracua_macos_doctor {
     int32_t skylight_event_post;    /* 1 if the private per-process event call resolves */
     int32_t cg_event_post_fallback; /* 1 if the public per-process event call resolves */
     int32_t virtual_display_avail;  /* 1 if the virtual display class exists */
-    int32_t reserved;               /* 0 */
+    int32_t post_event_access;      /* 1 if event posting permission is granted */
 } dracua_macos_doctor_t;
 
 typedef struct dracua_macos_display {
@@ -196,36 +199,44 @@ int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *
  * DRACUA_MACOS_ERR_WINDOW_NOT_FOUND. modifiers is a set of DRACUA_MACOS_MODIFIER_* flags.
  * They are marked on each event, no modifier key is pressed, and a key the user is holding
  * is never added. An unknown flag is DRACUA_MACOS_ERR_INVALID_ARG.
- * mouse_click: local_x and local_y are points from the window's top-left corner. button is
- *   0 left, 1 right, or 2 middle. click_count is 1 to 3; 0 means 1. The window must be on
- *   screen, on the normal layer, and contain the point, or the call returns
- *   DRACUA_MACOS_ERR_WINDOW_NOT_FOUND.
+ * mouse_click: local_x and local_y are points from the window's top-left corner (0 <= x <= width,
+ *   0 <= y <= height). button is 0 left, 1 right, or 2 middle. click_count is 1 to 3; 0 means 1.
+ *   extra_x and extra_y are 0. The window must be on screen, on the normal layer, and contain the
+ *   point, or the call returns DRACUA_MACOS_ERR_WINDOW_NOT_FOUND.
+ * mouse_hover: moves the pointer to local_x, local_y within the window. extra_x and extra_y are 0.
+ * mouse_scroll: scrolls at local_x, local_y using pixel deltas extra_x (horizontal) and extra_y
+ *   (vertical).
+ * mouse_drag: drags from (local_x, local_y) to (extra_x, extra_y) in window-local points using
+ *   button (0 left, 1 right, or 2 middle). Both endpoints must lie within the window.
  * text_unicode: types text_utf8. modifiers must be 0. The other input arguments are ignored.
  * key_code: button is the virtual key code, and click_count is the number of presses; 0
  *   means 1. Text must be empty.
- * key_name: text_utf8 is one lowercase ASCII letter or digit, and click_count is as for
- *   key_code. The key is looked up on the keyboard layout in use, as it is while Command is held
- *   if modifiers has Command. A character that has no key of its own there, or a layout that
- *   cannot be read for sure, is DRACUA_MACOS_ERR_UNSUPPORTED.
+ * key_name: text_utf8 is one lowercase ASCII letter, digit, or unshifted punctuation symbol
+ *   (, . / ; ' [ ] \ - = `), and click_count is as for key_code. The key is looked up on the
+ *   keyboard layout in use, as it is while Command is held if modifiers has Command. A character
+ *   that has no key of its own there, or a layout that cannot be read for sure, is
+ *   DRACUA_MACOS_ERR_UNSUPPORTED.
  * Keys go to the process, which hands them to its own key window. window_id does not aim
  * them.
  */
 int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x,
-                              double local_y, uint32_t button, uint32_t click_count,
-                              uint32_t modifiers, const uint8_t *text_utf8, size_t text_len);
+                              double local_y, double extra_x, double extra_y, uint32_t button,
+                              uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
+                              size_t text_len);
 
 /*
  * Brings one window to the front and sends real input there, as if from the keyboard or mouse. A
- * click moves the pointer. The arguments are those of dracua_macos_bg_event. This call checks no
- * grant: only a caller that holds a one-shot foreground grant may use it.
+ * pointer event moves the pointer. The arguments are those of dracua_macos_bg_event. This call
+ * checks no grant: only a caller that holds a one-shot foreground grant may use it.
  * Any error means that no input was sent, but the window may have come forward.
  * DRACUA_MACOS_ERR_NOT_IN_FRONT means that it did not get there within 2 seconds, or that something
  * covers the point. DRACUA_MACOS_ERR_USER_INTERFERENCE means that a person pressed something first.
  * Nothing is tried twice, and the app that was in front before is never brought back.
  */
 int32_t dracua_macos_fg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x,
-                              double local_y, uint32_t button, uint32_t click_count,
-                              uint32_t modifiers, const uint8_t *text_utf8, size_t text_len);
+                              double local_y, double extra_x, double extra_y, uint32_t button,
+                              uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
+                              size_t text_len);
 
 /*
  * Moves and resizes one window without bringing it forward. x and y are where its top-left corner

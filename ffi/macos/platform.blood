@@ -551,6 +551,7 @@ priv fn permission_report(r: DoctorReport) -> dracua.core.PermissionReport {
         screen_recording: if p.screen_recording == 1 { .Granted } else if p.screen_recording == 2 { .Denied } else { .NotDetermined }
         // The probe never asks, so it cannot know. Only a real capture can tell.
         direct_capture: .NotDetermined
+        post_event_access: .Some(if p.post_event_access == 1 { .Granted } else { .NotDetermined })
         codesign_requirement_kind: .Some(codesign_kind(p.codesign_kind))
         responsible_bundle_id: if r.bundle_id.is_empty() { .None } else { .Some(r.bundle_id.clone()) }
     }
@@ -626,6 +627,8 @@ priv struct ShimEvent {
     kind: u32
     x: f64 = 0.0
     y: f64 = 0.0
+    extra_x: f64 = 0.0
+    extra_y: f64 = 0.0
     button: u32 = 0
     count: u32 = 1
     modifiers: u32 = 0
@@ -639,12 +642,24 @@ priv fn key_code(name: str) -> Option<u32> {
     if key == "tab" { return .Some(48) }
     if key == "space" { return .Some(49) }
     if key == "delete" || key == "backspace" { return .Some(51) }
-    if key == "escape" { return .Some(53) }
+    if key == "escape" || key == "esc" { return .Some(53) }
+    if key == "f5" { return .Some(96) }
+    if key == "f6" { return .Some(97) }
+    if key == "f7" { return .Some(98) }
+    if key == "f3" { return .Some(99) }
+    if key == "f8" { return .Some(100) }
+    if key == "f9" { return .Some(101) }
+    if key == "f11" { return .Some(103) }
+    if key == "f10" { return .Some(109) }
+    if key == "f12" { return .Some(111) }
     if key == "home" { return .Some(115) }
-    if key == "page_up" { return .Some(116) }
-    if key == "forward_delete" { return .Some(117) }
+    if key == "page_up" || key == "pageup" { return .Some(116) }
+    if key == "forward_delete" || key == "forwarddelete" { return .Some(117) }
+    if key == "f4" { return .Some(118) }
     if key == "end" { return .Some(119) }
-    if key == "page_down" { return .Some(121) }
+    if key == "f2" { return .Some(120) }
+    if key == "page_down" || key == "pagedown" { return .Some(121) }
+    if key == "f1" { return .Some(122) }
     if key == "left" { return .Some(123) }
     if key == "right" { return .Some(124) }
     if key == "down" { return .Some(125) }
@@ -652,11 +667,12 @@ priv fn key_code(name: str) -> Option<u32> {
     .None
 }
 
-/// The key's name if it is one letter or digit. Where that key sits depends on the keyboard layout: the key
-/// that is A on one layout is Q on another. So the shim looks it up on the layout in use, at the last moment.
+/// The key's name if it is one letter, digit, or unshifted punctuation symbol. Where that key sits
+/// depends on the keyboard layout: the key that is A on one layout is Q on another. So the shim
+/// looks it up on the layout in use, at the last moment.
 priv fn letter_or_digit(name: str) -> Option<str> {
     let key = std.text.ascii_lower_str(name)
-    if key.len() == 1 && "abcdefghijklmnopqrstuvwxyz0123456789".contains(key) { return .Some(key) }
+    if key.len() == 1 && "abcdefghijklmnopqrstuvwxyz0123456789,./;'[]\\-=`".contains(key) { return .Some(key) }
     .None
 }
 
@@ -674,9 +690,9 @@ priv fn modifier_mask(held: Vec<dracua.core.Modifier>) -> u32 {
     mask
 }
 
-/// Turns an action into one shim event, or says why the shim cannot send it. It cannot drag, scroll, or
-/// hover. Command-Q is refused, with or without other modifiers: it quits the app or logs the person out, and
-/// the core cannot yet ask for a confirmation by shortcut.
+/// Turns an action into one shim event, or says why the shim cannot send it. Command-Q is refused,
+/// with or without other modifiers: it quits the app or logs the person out, and the core cannot yet
+/// ask for a confirmation by shortcut.
 priv fn plan_event(
     a: dracua.core.InputAction,
     window: dracua.core.NormalizedRect
@@ -693,6 +709,29 @@ priv fn plan_event(
                 button: if a.op == .RightClick { 1 } else { button_code(a.button) }
                 count: if a.op == .DoubleClick { 2 } else { std.num.clamp(a.count, 1, 3).to_u32() }
                 modifiers: mask
+            })
+        }
+        .Hover => {
+            let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
+            let (x, y) = dracua.core.logical_screen_to_window_local(at.0, at.1, window)
+            .Ok(ShimEvent { kind: EVENT_MOUSE_HOVER, x: x, y: y, modifiers: mask })
+        }
+        .Scroll => {
+            let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
+            if !a.delta_x.is_finite() || !a.delta_y.is_finite() { return .Err(.InvalidCoordinates) }
+            let (x, y) = dracua.core.logical_screen_to_window_local(at.0, at.1, window)
+            .Ok(ShimEvent {
+                kind: EVENT_MOUSE_SCROLL, x: x, y: y, extra_x: a.delta_x, extra_y: a.delta_y, modifiers: mask
+            })
+        }
+        .Drag => {
+            let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
+            let .Some(to) = a.to else { return .Err(.InvalidCoordinates) }
+            let (x, y) = dracua.core.logical_screen_to_window_local(at.0, at.1, window)
+            let (tx, ty) = dracua.core.logical_screen_to_window_local(to.0, to.1, window)
+            .Ok(ShimEvent {
+                kind: EVENT_MOUSE_DRAG, x: x, y: y, extra_x: tx, extra_y: ty
+                button: button_code(a.button), modifiers: mask
             })
         }
         .Type => {
@@ -712,6 +751,11 @@ priv fn plan_event(
     }
 }
 
+priv fn is_pointer_event_kind(kind: u32) -> bool {
+    kind == EVENT_MOUSE_CLICK || kind == EVENT_MOUSE_HOVER
+        || kind == EVENT_MOUSE_SCROLL || kind == EVENT_MOUSE_DRAG
+}
+
 /// What one send did. The shim builds every event, and for real input brings the window forward, before it
 /// sends the first one. So an error means that no input went out.
 priv fn input_dispatch(
@@ -727,7 +771,7 @@ priv fn input_dispatch(
             delivered: .Delivered
             events_sent: 1
             activation_detected: activated
-            pointer_moved: route == .ForegroundHid && kind == EVENT_MOUSE_CLICK
+            pointer_moved: route == .ForegroundHid && is_pointer_event_kind(kind)
         },
         .Err(status) => dracua.core.Dispatch {
             activation_detected: activated
@@ -752,9 +796,13 @@ priv fn send_input(
             let to = pid.to_i32()
             let sent: Result<(), i32> = try {
                 if route == .ForegroundHid {
-                    send_fg_event(to, window_id, e.kind, e.x, e.y, e.button, e.count, e.modifiers, e.text)?
+                    send_fg_event(
+                        to, window_id, e.kind, e.x, e.y, e.extra_x, e.extra_y, e.button, e.count, e.modifiers, e.text
+                    )?
                 } else {
-                    send_bg_event(to, window_id, e.kind, e.x, e.y, e.button, e.count, e.modifiers, e.text)?
+                    send_bg_event(
+                        to, window_id, e.kind, e.x, e.y, e.extra_x, e.extra_y, e.button, e.count, e.modifiers, e.text
+                    )?
                 }
                 .Ok(())
             } catch {
@@ -833,6 +881,7 @@ pub struct DoctorFacts {
     pub accessibility_scope: dracua.core.TrustScope
     pub screen_recording: dracua.core.PermissionState
     pub direct_capture: dracua.core.DirectCaptureState
+    pub post_event_access: dracua.core.PermissionState = .NotDetermined
     pub codesign_kind: dracua.core.CodesignKind
     pub bundle_id: str
     pub skylight_event_post: bool
@@ -853,6 +902,7 @@ priv fn doctor_facts(
         accessibility_scope: seen.accessibility_scope
         screen_recording: seen.screen_recording
         direct_capture: seen.direct_capture
+        post_event_access: seen.post_event_access ?? .NotDetermined
         codesign_kind: codesign_kind(r.probe.codesign_kind)
         bundle_id: r.bundle_id.clone()
         skylight_event_post: r.probe.skylight_event_post == 1

@@ -35,6 +35,7 @@ priv fn sample_facts() -> dracua.macos.DoctorFacts {
         accessibility_scope: .PerApp
         screen_recording: .NotDetermined
         direct_capture: .NotDetermined
+        post_event_access: .Granted
         codesign_kind: .Cdhash
         bundle_id: "dracua"
         skylight_event_post: true
@@ -262,6 +263,7 @@ test "doctor text shows points and pixels apart" {
         let text = printed()
         assert text.contains("accessibility:        per_app\n")
         assert text.contains("screen recording:     not_determined\n")
+        assert text.contains("post event access:    granted\n")
         assert text.contains("code signing:         cdhash\n")
         assert text.contains("virtual display:      not available\n")
         assert text.contains("  7 (main): 1440x900 points at 0,0, 2880x1800 pixels, scale 2\n")
@@ -273,8 +275,8 @@ test "doctor JSON has the documented keys and reads back the same" {
         assert print_doctor(.Ok(sample_facts()), true)? == 0
         let text = printed()
         let keys = [
-            "abi_version", "protocol", "accessibility_scope", "screen_recording", "direct_capture", "codesign_kind"
-            "bundle_id", "skylight_event_post", "cg_event_post_fallback", "virtual_display_avail", "displays"
+            "abi_version", "protocol", "accessibility_scope", "screen_recording", "direct_capture", "post_event_access"
+            "codesign_kind", "bundle_id", "skylight_event_post", "cg_event_post_fallback", "virtual_display_avail", "displays"
         ]
         for key in keys { assert text.contains("\"$key\":") }
         assert text.contains("\"accessibility_scope\":\"per_app\"")

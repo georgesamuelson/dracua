@@ -15,6 +15,9 @@ pub struct ElementIdentity {
     pub role: str
     pub parent_id: Option<u64> = .None
     pub ax_identifier: Option<str> = .None
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub bounds: Option<NormalizedRect> = .None
 }
 
 /// The live state a view was taken from.
@@ -29,6 +32,8 @@ pub struct ViewBinding {
     /// The walk limits the view was read with, so a later read sees the same part of the tree.
     pub budget: SnapshotBudget
     pub elements: Vec<ElementIdentity> = []
+    pub focus_element_id: Option<u64> = .None
+    pub focus_element: Option<ElementIdentity> = .None
 }
 
 /// The image a capture id stands for.
@@ -129,6 +134,9 @@ pub fn identify(view_id: str, e: UIElement) -> ElementIdentity {
         role: e.role.clone()
         parent_id: e.parent_id
         ax_identifier: e.ax_identifier.clone()
+        title: e.title.clone()
+        description: e.description.clone()
+        bounds: if e.bounds_known { e.bounds.clone() } else { .None }
     }
 }
 
@@ -151,7 +159,14 @@ pub fn TokenRegistry.issue_view(
     r.views.retain { _, v => v.session_id != session_id || v.window.window_id != window.window_id }
     let view_id = "v1.$session_id.${next_serial(mut r)}.${window.pid}"
     let known: Vec<ElementIdentity> = []
-    for e in tree.elements { known.push(identify(view_id, e)) }
+    let focus_elem: Option<ElementIdentity> = .None
+    for e in tree.elements {
+        let ident = identify(view_id, e)
+        if tree.focus_element_id == .Some(ident.element_id) && focus_elem.is_none() {
+            focus_elem = .Some(ident.clone())
+        }
+        known.push(ident)
+    }
     let binding = ViewBinding {
         view_id: view_id.clone()
         session_id: session_id.clone()
@@ -161,6 +176,8 @@ pub fn TokenRegistry.issue_view(
         expires_at_ms: now_ms.saturating_add(VIEW_TTL_MS)
         budget: tree.budget
         elements: known
+        focus_element_id: tree.focus_element_id
+        focus_element: focus_elem
     }
     r.views.insert(view_id.clone(), binding.clone())
     binding

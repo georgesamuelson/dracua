@@ -597,6 +597,15 @@
             "not_applicable"
           ]
         },
+        "post_event_access": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "denied",
+            "not_determined",
+            "not_applicable"
+          ]
+        },
         "remote_desktop": {
           "type": "string",
           "enum": [

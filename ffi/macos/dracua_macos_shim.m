@@ -40,6 +40,8 @@
 #define UNRESPONSIVE_LIMIT 3
 #define WINDOW_DEADLINE_MS 2000 // for finding, moving, or raising one window
 #define FRONT_POLL_US 5000      // between two looks at whether a window has come to the front
+#define EVENT_PACE_US 5000      // 5 ms between successive live events (4-8 ms range)
+#define DRAG_STEPS 8            // interpolated drag motion steps between mouse down and up
 #define OWN_PRESS_WAIT_MS 500   // how late macOS may count a press that dracua sent
 #define MANUAL_AX_PIDS_CAP 32   // cached PIDs that already received AXManualAccessibility
 
@@ -48,11 +50,13 @@
 typedef void (*post_to_pid_fn)(pid_t, CGEventRef);
 typedef void (*set_window_location_fn)(CGEventRef, CGPoint);
 typedef CGPoint (*get_window_location_fn)(CGEventRef);
+typedef AXError (*ax_get_window_fn)(AXUIElementRef, CGWindowID *);
 
 static struct {
     post_to_pid_fn skylight_post;
     post_to_pid_fn public_post;
     set_window_location_fn set_window_location; // set only if the round trip below passed
+    ax_get_window_fn ax_get_window;             // private _AXUIElementGetWindow if resolved
     CFStringRef ax_target_option;               // macOS 27.3 and later
     CFStringRef ax_target_all_apps;             // macOS 27.3 and later
     dispatch_queue_t ax_queue;
@@ -88,6 +92,7 @@ static void shim_init_once(void *unused) {
     if (skylight) g_shim.skylight_post = (post_to_pid_fn)dlsym(skylight, "SLEventPostToPid");
     g_shim.public_post = (post_to_pid_fn)dlsym(RTLD_DEFAULT, "CGEventPostToPid");
     g_shim.set_window_location = probe_window_location();
+    g_shim.ax_get_window = (ax_get_window_fn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
     g_shim.ax_target_option = string_symbol("kAXTrustedCheckOptionTargetBundleIdentifier");
     g_shim.ax_target_all_apps = string_symbol("kAXTrustedCheckTargetAllApplications");
     g_shim.ax_queue = dispatch_queue_create("com.dracua.macos.accessibility", DISPATCH_QUEUE_SERIAL);
@@ -270,6 +275,7 @@ int32_t dracua_macos_doctor_probe(dracua_macos_doctor_t *out, uint8_t *bundle_bu
         out->skylight_event_post = g_shim.skylight_post != NULL;
         out->cg_event_post_fallback = g_shim.public_post != NULL;
         out->virtual_display_avail = NSClassFromString(@"CGVirtualDisplay") != nil;
+        out->post_event_access = CGPreflightPostEventAccess() ? 1 : 0;
 
         NSString *name = NSBundle.mainBundle.bundleIdentifier ?: signing_identifier ?: @"";
         NSData *utf8 = [name dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
@@ -685,8 +691,39 @@ static bool as_rect(id position, id size, CGRect *out) {
            AXValueGetValue((__bridge AXValueRef)size, kAXValueTypeCGSize, &out->size);
 }
 
-// Accessibility windows carry no public window number. Match by frame, then by title, and
-// refuse a tie: acting on the wrong window is worse than not acting.
+// Matches an accessibility window by exact CGWindowID using `_AXUIElementGetWindow` when available.
+// Returns 1 on exact match (*found set), -1 if every candidate resolved cleanly to a different ID,
+// or 0 when `get_window` is unavailable or failed on at least one candidate (caller falls back to
+// frame matching while skipping any candidate recorded in `mismatched`).
+static int match_ax_window_id(NSArray *windows, uint64_t window_id, uint64_t deadline, ax_get_window_fn get_window,
+                              bool set_ax_timeout, id *found, NSMutableSet *mismatched) {
+    if (!get_window || window_id == 0 || window_id > UINT32_MAX) return 0;
+    bool any_failed = false;
+    for (id window in windows) {
+        if (set_ax_timeout && !is_type(window, AXUIElementGetTypeID())) continue;
+        if (deadline != 0 && now_ms() >= deadline) {
+            any_failed = true;
+            break;
+        }
+        AXUIElementRef element = (__bridge AXUIElementRef)window;
+        if (set_ax_timeout) set_timeout(element, deadline);
+        CGWindowID wid = 0;
+        AXError err = get_window(element, &wid);
+        if (err == kAXErrorSuccess && wid != 0) {
+            if (wid == (CGWindowID)window_id) {
+                *found = window;
+                return 1;
+            }
+            if (mismatched) [mismatched addObject:window];
+        } else {
+            any_failed = true;
+        }
+    }
+    return any_failed ? 0 : -1;
+}
+
+// Match an accessibility window by exact CGWindowID via `_AXUIElementGetWindow` first, falling
+// back to 1 pt frame tolerance plus title tie-breaker only when unavailable or failing.
 static int32_t find_ax_window(AXUIElementRef app, int32_t pid, uint64_t window_id, uint64_t deadline, id *found) {
     NSDictionary *target = window_of(pid, window_id);
     if (!target) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
@@ -701,6 +738,12 @@ static int32_t find_ax_window(AXUIElementRef app, int32_t pid, uint64_t window_i
     if (error != kAXErrorSuccess) return ax_status(error);
     if (!is_type(windows, CFArrayGetTypeID())) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
 
+    NSMutableSet *mismatched = [NSMutableSet set];
+    int id_match = match_ax_window_id((NSArray *)windows, window_id, deadline, g_shim.ax_get_window, true, found,
+                                      mismatched);
+    if (id_match == 1) return DRACUA_MACOS_OK;
+    if (id_match == -1) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+
     NSArray *names = @[
         (__bridge NSString *)kAXPositionAttribute, (__bridge NSString *)kAXSizeAttribute,
         (__bridge NSString *)kAXTitleAttribute
@@ -708,6 +751,7 @@ static int32_t find_ax_window(AXUIElementRef app, int32_t pid, uint64_t window_i
     NSMutableArray *same_frame = [NSMutableArray array], *same_title = [NSMutableArray array];
     for (id window in (NSArray *)windows) {
         if (!is_type(window, AXUIElementGetTypeID())) continue;
+        if ([mismatched containsObject:window]) continue;
         if (now_ms() >= deadline) return DRACUA_MACOS_ERR_AX_UNRESPONSIVE;
         AXUIElementRef element = (__bridge AXUIElementRef)window;
         NSArray *values = nil;
@@ -813,13 +857,20 @@ enum {
     ATTR_SELECTED, ATTR_POSITION, ATTR_SIZE, ATTR_CHARACTERS, ATTR_PLACEHOLDER, ATTR_CHILDREN
 };
 
+// Only collapse an AXGroup when AXUIElementCopyActionNames succeeded or cleanly reported no actions.
+// Any transient or authorization error prevents collapsing so descendant IDs cannot flip between reads (#262).
+static bool actions_error_allows_collapse(AXError err) {
+    return err == kAXErrorSuccess || err == kAXErrorNoValue || err == kAXErrorAttributeUnsupported;
+}
+
 // Pure layout-only AXGroup wrappers add depth and burn node_budget without carrying identity,
 // text, actions, state, or root status. Collapse them so their children attach directly to the
 // wrapper's parent at the same depth.
 static bool should_collapse_layout_group(uint32_t depth, NSString *role, NSString *subrole, NSString *title,
                                          NSString *description, NSString *help, NSString *placeholder,
-                                         NSString *identifier, NSString *value, NSArray *actions, bool focused,
-                                         bool selected, bool checked, NSArray *children) {
+                                         NSString *identifier, NSString *value, NSArray *actions, AXError actions_error,
+                                         bool focused, bool selected, bool checked, NSArray *children) {
+    if (!actions_error_allows_collapse(actions_error)) return false;
     if (depth == 0) return false;
     if (!role || ![role isEqualToString:@"AXGroup"]) return false;
     if (subrole.length > 0) return false;
@@ -930,10 +981,11 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             bool selected = false, has_selected = as_bool(v[ATTR_SELECTED], &selected);
 
             NSMutableArray<NSString *> *action_names = nil;
+            AXError actions_error = kAXErrorSuccess;
             if (![role isEqualToString:(__bridge NSString *)kAXStaticTextRole]) {
                 CFArrayRef raw_actions = NULL;
                 set_timeout(element, deadline);
-                AXUIElementCopyActionNames(element, &raw_actions);
+                actions_error = AXUIElementCopyActionNames(element, &raw_actions);
                 NSArray *actions = raw_actions ? CFBridgingRelease(raw_actions) : nil;
                 for (id action in actions) {
                     NSString *name = as_text(action);
@@ -953,7 +1005,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             NSArray *child_array = is_type(children, CFArrayGetTypeID()) ? (NSArray *)children : nil;
 
             if (should_collapse_layout_group(depth, role, subrole, title, description, help, placeholder, identifier,
-                                             nil, action_names, focused, selected, false, child_array)) {
+                                             nil, action_names, actions_error, focused, selected, false, child_array)) {
                 enqueue_collapsed_children(queue, seen, child_array, parent, depth, lazy, true);
                 continue;
             }
@@ -1473,9 +1525,9 @@ static int32_t bring_forward(const window_job *job, AXUIElementRef app, AXUIElem
     return DRACUA_MACOS_ERR_NOT_IN_FRONT;
 }
 
-// ---------------------------------------------------------------- letters and digits as keys
+// ---------------------------------------------------------------- letters, digits, and punctuation as keys
 
-#define KEY_NAMES "abcdefghijklmnopqrstuvwxyz0123456789"
+#define KEY_NAMES "abcdefghijklmnopqrstuvwxyz0123456789,./;'[]\\-=`"
 #define KEY_NAME_COUNT (sizeof KEY_NAMES - 1)
 #define NO_KEY 0xFF
 
@@ -1570,7 +1622,9 @@ static void post_all(bool to_front, int32_t pid, CFArrayRef events) {
     read_human_total();
     owe_presses(to_front ? SENT_TO_FRONT : SENT_TO_PROCESS, presses, now_ms());
     os_unfair_lock_unlock(&g_human.lock);
-    for (CFIndex i = 0; i < CFArrayGetCount(events); i++) {
+    CFIndex count = CFArrayGetCount(events);
+    for (CFIndex i = 0; i < count; i++) {
+        if (i > 0) usleep(EVENT_PACE_US);
         CGEventRef event = (CGEventRef)CFArrayGetValueAtIndex(events, i);
         if (to_front) CGEventPost(kCGHIDEventTap, event);
         else post(pid, event);
@@ -1613,14 +1667,47 @@ static bool add_event(CFMutableArrayRef events, CGEventRef event, CGEventFlags f
     return true;
 }
 
-// Whether a click at a window-local point can go to this window, and where that is on screen.
+// Whether a pointer event at a window-local point can go to this window, and where that is on screen.
+// Accepts 0 <= local.x <= width and 0 <= local.y <= height, clamping right/bottom edges cleanly
+// inside the half-open window bounds so edge clicks hit the window.
 static bool window_takes_click(NSDictionary *window, CGPoint local, CGPoint *global) {
     CGRect bounds = window_bounds(window);
-    *global = CGPointMake(bounds.origin.x + local.x, bounds.origin.y + local.y);
-    return [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] &&
-           [window[(__bridge NSString *)kCGWindowLayer] intValue] == 0 &&
-           [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] > 0 && local.x < bounds.size.width &&
-           local.y < bounds.size.height;
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0 || !isfinite(local.x) || !isfinite(local.y) ||
+        local.x < 0.0 || local.y < 0.0 || local.x > bounds.size.width || local.y > bounds.size.height) {
+        return false;
+    }
+    if (![window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] ||
+        [window[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
+        [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) {
+        return false;
+    }
+    double max_gx = bounds.origin.x + bounds.size.width;
+    double max_gy = bounds.origin.y + bounds.size.height;
+    double gx = bounds.origin.x + local.x;
+    double gy = bounds.origin.y + local.y;
+    if (gx >= max_gx) {
+        gx = fmax(bounds.origin.x, max_gx - fmin(0.5, bounds.size.width * 0.5));
+        if (gx >= max_gx) gx = nextafter(max_gx, bounds.origin.x);
+    }
+    if (gy >= max_gy) {
+        gy = fmax(bounds.origin.y, max_gy - fmin(0.5, bounds.size.height * 0.5));
+        if (gy >= max_gy) gy = nextafter(max_gy, bounds.origin.y);
+    }
+    *global = CGPointMake(gx, gy);
+    return true;
+}
+
+static void mark_bg_window(CGEventRef event, uint32_t window_id, CGRect bounds, CGPoint global) {
+    CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, window_id);
+    CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, window_id);
+    g_shim.set_window_location(event, CGPointMake(global.x - bounds.origin.x, global.y - bounds.origin.y));
+}
+
+static int32_t clamp_scroll_i32(double delta) {
+    double rounded = round(delta);
+    if (rounded >= (double)INT32_MAX) return INT32_MAX;
+    if (rounded <= (double)INT32_MIN) return INT32_MIN;
+    return (int32_t)rounded;
 }
 
 static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, NSDictionary *window, CGPoint local,
@@ -1636,6 +1723,7 @@ static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, NS
     CGPoint global;
     if (!window_takes_click(window, local, &global)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
     uint32_t window_id = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+    CGRect bounds = window_bounds(window);
 
     for (uint32_t click = 1; click <= clicks; click++) {
         for (int release = 0; release < 2; release++) {
@@ -1644,15 +1732,92 @@ static int32_t build_click(CGEventSourceRef source, CFMutableArrayRef events, NS
             if (!event) return DRACUA_MACOS_ERR_INTERNAL;
             CGEventSetIntegerValueField(event, kCGMouseEventClickState, click);
             // macOS itself finds the window for a click that goes to the front.
-            if (!to_front) {
-                CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, window_id);
-                CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent,
-                                            window_id);
-                g_shim.set_window_location(event, local);
-            }
+            if (!to_front) mark_bg_window(event, window_id, bounds, global);
             add_event(events, event, flags);
         }
     }
+    return DRACUA_MACOS_OK;
+}
+
+static int32_t build_hover(CGEventSourceRef source, CFMutableArrayRef events, NSDictionary *window, CGPoint local,
+                           CGEventFlags flags, bool to_front) {
+    if (!isfinite(local.x) || !isfinite(local.y) || local.x < 0 || local.y < 0) return DRACUA_MACOS_ERR_INVALID_ARG;
+    if (!to_front && !g_shim.set_window_location) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
+
+    CGPoint global;
+    if (!window_takes_click(window, local, &global)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    uint32_t window_id = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+    CGRect bounds = window_bounds(window);
+
+    CGEventRef event = CGEventCreateMouseEvent(source, kCGEventMouseMoved, global, kCGMouseButtonLeft);
+    if (!event) return DRACUA_MACOS_ERR_INTERNAL;
+    if (!to_front) mark_bg_window(event, window_id, bounds, global);
+    add_event(events, event, flags);
+    return DRACUA_MACOS_OK;
+}
+
+static int32_t build_scroll(CGEventSourceRef source, CFMutableArrayRef events, NSDictionary *window, CGPoint local,
+                            CGPoint delta, CGEventFlags flags, bool to_front) {
+    if (!isfinite(local.x) || !isfinite(local.y) || local.x < 0 || local.y < 0 || !isfinite(delta.x) ||
+        !isfinite(delta.y)) {
+        return DRACUA_MACOS_ERR_INVALID_ARG;
+    }
+    if (!to_front && !g_shim.set_window_location) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
+
+    CGPoint global;
+    if (!window_takes_click(window, local, &global)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    uint32_t window_id = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+    CGRect bounds = window_bounds(window);
+
+    int32_t dy = clamp_scroll_i32(delta.y);
+    int32_t dx = clamp_scroll_i32(delta.x);
+    CGEventRef event = CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitPixel, 2, dy, dx, 0);
+    if (!event) return DRACUA_MACOS_ERR_INTERNAL;
+    CGEventSetLocation(event, global);
+    if (!to_front) mark_bg_window(event, window_id, bounds, global);
+    add_event(events, event, flags);
+    return DRACUA_MACOS_OK;
+}
+
+static int32_t build_drag(CGEventSourceRef source, CFMutableArrayRef events, NSDictionary *window, CGPoint start,
+                          CGPoint end, uint32_t button, CGEventFlags flags, bool to_front) {
+    static const CGEventType down[] = {kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown};
+    static const CGEventType dragged[] = {kCGEventLeftMouseDragged, kCGEventRightMouseDragged,
+                                          kCGEventOtherMouseDragged};
+    static const CGEventType up[] = {kCGEventLeftMouseUp, kCGEventRightMouseUp, kCGEventOtherMouseUp};
+    if (button > 2 || !isfinite(start.x) || !isfinite(start.y) || start.x < 0 || start.y < 0 || !isfinite(end.x) ||
+        !isfinite(end.y) || end.x < 0 || end.y < 0) {
+        return DRACUA_MACOS_ERR_INVALID_ARG;
+    }
+    if (!to_front && !g_shim.set_window_location) return DRACUA_MACOS_ERR_BACKGROUND_UNAVAILABLE;
+
+    CGPoint start_g, end_g;
+    if (!window_takes_click(window, start, &start_g) || !window_takes_click(window, end, &end_g)) {
+        return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    }
+    uint32_t window_id = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+    CGRect bounds = window_bounds(window);
+
+    CGEventRef press = CGEventCreateMouseEvent(source, down[button], start_g, (CGMouseButton)button);
+    if (!press) return DRACUA_MACOS_ERR_INTERNAL;
+    CGEventSetIntegerValueField(press, kCGMouseEventClickState, 1);
+    if (!to_front) mark_bg_window(press, window_id, bounds, start_g);
+    add_event(events, press, flags);
+
+    for (int step = 1; step <= DRAG_STEPS; step++) {
+        double t = (double)step / (double)DRAG_STEPS;
+        CGPoint p = CGPointMake(start_g.x + (end_g.x - start_g.x) * t, start_g.y + (end_g.y - start_g.y) * t);
+        CGEventRef move = CGEventCreateMouseEvent(source, dragged[button], p, (CGMouseButton)button);
+        if (!move) return DRACUA_MACOS_ERR_INTERNAL;
+        if (!to_front) mark_bg_window(move, window_id, bounds, p);
+        add_event(events, move, flags);
+    }
+
+    CGEventRef release = CGEventCreateMouseEvent(source, up[button], end_g, (CGMouseButton)button);
+    if (!release) return DRACUA_MACOS_ERR_INTERNAL;
+    CGEventSetIntegerValueField(release, kCGMouseEventClickState, 1);
+    if (!to_front) mark_bg_window(release, window_id, bounds, end_g);
+    add_event(events, release, flags);
     return DRACUA_MACOS_OK;
 }
 
@@ -1702,12 +1867,18 @@ typedef struct {
     uint64_t window_id;
     uint32_t kind;
     CGPoint local;
+    CGPoint extra;
     uint32_t button;
     uint32_t count;
     uint32_t modifiers;
     const uint8_t *text;
     size_t text_len;
 } input_request;
+
+static bool is_pointer_kind(uint32_t kind) {
+    return kind == DRACUA_MACOS_EVENT_MOUSE_CLICK || kind == DRACUA_MACOS_EVENT_MOUSE_HOVER ||
+           kind == DRACUA_MACOS_EVENT_MOUSE_SCROLL || kind == DRACUA_MACOS_EVENT_MOUSE_DRAG;
+}
 
 static int32_t build_events(const input_request *r, bool to_front, CGEventFlags flags, NSString *text,
                             NSDictionary *window, CFMutableArrayRef events) {
@@ -1717,6 +1888,15 @@ static int32_t build_events(const input_request *r, bool to_front, CGEventFlags 
     switch (r->kind) {
         case DRACUA_MACOS_EVENT_MOUSE_CLICK:
             status = build_click(source, events, window, r->local, r->button, r->count, flags, to_front);
+            break;
+        case DRACUA_MACOS_EVENT_MOUSE_HOVER:
+            status = build_hover(source, events, window, r->local, flags, to_front);
+            break;
+        case DRACUA_MACOS_EVENT_MOUSE_SCROLL:
+            status = build_scroll(source, events, window, r->local, r->extra, flags, to_front);
+            break;
+        case DRACUA_MACOS_EVENT_MOUSE_DRAG:
+            status = build_drag(source, events, window, r->local, r->extra, r->button, flags, to_front);
             break;
         case DRACUA_MACOS_EVENT_TEXT_UNICODE: status = build_text(source, events, text); break;
         case DRACUA_MACOS_EVENT_KEY_NAME: status = build_named_key(source, events, text, r->count, flags); break;
@@ -1729,10 +1909,14 @@ static int32_t build_events(const input_request *r, bool to_front, CGEventFlags 
 // Makes the window the one that real input reaches, and checks that it is still where it was.
 static int32_t prepare_front(const input_request *r, NSDictionary *window) {
     CGPoint global = CGPointZero;
-    bool click = r->kind == DRACUA_MACOS_EVENT_MOUSE_CLICK;
-    if (click && !window_takes_click(window, r->local, &global)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    CGPoint end_global = CGPointZero;
+    bool pointer = is_pointer_kind(r->kind);
+    if (pointer && !window_takes_click(window, r->local, &global)) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    if (r->kind == DRACUA_MACOS_EVENT_MOUSE_DRAG && !window_takes_click(window, r->extra, &end_global)) {
+        return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    }
     int32_t status = wait_for_window_job((window_job){
-        .work = bring_forward, .pid = r->pid, .window_id = r->window_id, .point = click ? &global : NULL});
+        .work = bring_forward, .pid = r->pid, .window_id = r->window_id, .point = pointer ? &global : NULL});
     if (status != DRACUA_MACOS_OK) return status;
     NSDictionary *now = window_of(r->pid, r->window_id);
     return now && CGRectEqualToRect(window_bounds(now), window_bounds(window)) ? DRACUA_MACOS_OK
@@ -1743,7 +1927,7 @@ static int32_t send_input(const input_request *r, bool to_front) {
     CGEventFlags flags;
     bool takes_text = r->kind == DRACUA_MACOS_EVENT_TEXT_UNICODE || r->kind == DRACUA_MACOS_EVENT_KEY_NAME;
     if (!process_exists(r->pid) || r->window_id == 0 || !modifier_flags(r->modifiers, &flags) ||
-        r->kind < DRACUA_MACOS_EVENT_MOUSE_CLICK || r->kind > DRACUA_MACOS_EVENT_KEY_NAME ||
+        r->kind < DRACUA_MACOS_EVENT_MOUSE_CLICK || r->kind > DRACUA_MACOS_EVENT_MOUSE_DRAG ||
         takes_text != (r->text_len > 0)) {
         return DRACUA_MACOS_ERR_INVALID_ARG;
     }
@@ -1768,18 +1952,20 @@ static int32_t send_input(const input_request *r, bool to_front) {
 }
 
 int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x, double local_y,
-                              uint32_t button, uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
-                              size_t text_len) {
-    input_request request = {pid,       window_id, kind,      CGPointMake(local_x, local_y), button, click_count,
-                             modifiers, text_utf8, text_len};
+                              double extra_x, double extra_y, uint32_t button, uint32_t click_count, uint32_t modifiers,
+                              const uint8_t *text_utf8, size_t text_len) {
+    input_request request = {pid,       window_id, kind,      CGPointMake(local_x, local_y),
+                             CGPointMake(extra_x, extra_y),   button,
+                             click_count, modifiers, text_utf8, text_len};
     return send_input(&request, false);
 }
 
 int32_t dracua_macos_fg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x, double local_y,
-                              uint32_t button, uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
-                              size_t text_len) {
-    input_request request = {pid,       window_id, kind,      CGPointMake(local_x, local_y), button, click_count,
-                             modifiers, text_utf8, text_len};
+                              double extra_x, double extra_y, uint32_t button, uint32_t click_count, uint32_t modifiers,
+                              const uint8_t *text_utf8, size_t text_len) {
+    input_request request = {pid,       window_id, kind,      CGPointMake(local_x, local_y),
+                             CGPointMake(extra_x, extra_y),   button,
+                             click_count, modifiers, text_utf8, text_len};
     return send_input(&request, true);
 }
 

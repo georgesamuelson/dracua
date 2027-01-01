@@ -43,6 +43,7 @@ pub struct PermissionReport {
     @std.Json(omit_empty) pub authorized_targets_missing: Vec<str> = []
     pub screen_recording: PermissionState
     pub direct_capture: DirectCaptureState
+    @std.Json(omit_empty) pub post_event_access: Option<PermissionState> = .None
     @std.Json(omit_empty) pub remote_desktop: Option<PermissionState> = .None
     @std.Json(omit_empty) pub portal_grant: Option<PortalGrantState> = .None
     @std.Json(omit_empty) pub codesign_requirement_kind: Option<CodesignKind> = .None
