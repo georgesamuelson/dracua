@@ -24,7 +24,7 @@ failure. At most 3 review-and-fix rounds. The final check allows no fixes.
 | # | Decision | Why |
 |---|---|---|
 | D1 | Pin Blood 0.0.26 in `workspace.blood`, mirrored in `.blood-version` | Pre-alpha releases break each other; the compiler enforces the first and directories read the second |
-| D2 | `contract/schema.json` (`0.2.0-draft`, protocol 1) drives daemon RPC, MCP tools, the C ABI, and SDKs | One contract, verified with valid and invalid fixtures and zero-dependency validation |
+| D2 | `contract/schema.json` (`0.2.0`, protocol 1) drives daemon RPC, MCP tools, the C ABI, and SDKs | One contract, verified with valid and invalid fixtures and zero-dependency validation |
 | D3 | `background_only: true` is the default, and Rung 4 needs a one-shot grant | Dracua never takes the user's focus by surprise |
 | D4 | Five outcomes, and `confirmed` needs trustworthy evidence | An agent can act on a result without guessing |
 | D5 | `ffi/macos` is its own workspace member behind a pure C11 header | Blood refuses paths outside a package, and OS types stay in one place |

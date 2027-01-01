@@ -14,7 +14,7 @@ The main thread must say "main is ready to push." That means all of these are tr
 
 - `./scripts/check.sh` prints `FAILS: 0`, and `bash scripts/gate/selftest.sh` passes every case.
 - `LICENSE`, `.blood-version` (`0.0.26`), `workspace.blood` (`toolchain: "0.0.26"`), `.gitignore` (with
-  its secret-file section), and `contract/schema.json` (`0.2.0-draft`) are committed.
+  its secret-file section), and `contract/schema.json` (`0.2.0`) are committed.
 - George has read `ORIGIN.md` and `AGENTS.md`. They become public, and a push cannot be taken back.
 
 ## 1. Create the public repo (done)

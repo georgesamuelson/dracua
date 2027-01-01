@@ -176,8 +176,12 @@ catches "invalid fixture failing for wrong reason" "failed for unexpected reason
 # G3-MCP-SCHEMA
 fresh; sed_i 's/"session_status"/"session_status","drifted_action"/' packages/mcp/catalog.blood
 catches "drifted enum in MCP catalog" "length mismatch" $MCP_SCHEMA
-fresh; node -e 'const fs = require("node:fs"); const f = "packages/mcp/catalog.blood"; const s = fs.readFileSync(f, "utf8"); fs.writeFileSync(f, s.replace("List, launch, and inspect", "x".repeat(2000) + " List, launch, and inspect"));'
-catches "over-budget description in MCP catalog" "exceeds description budget" $MCP_SCHEMA
+fresh
+if node -e 'const fs = require("node:fs"); const f = "packages/mcp/catalog.blood"; const s = fs.readFileSync(f, "utf8"); const next = s.replace("List, launch, inspect, and capture", "x".repeat(2000) + " List, launch, inspect, and capture"); if (next === s) { console.error("selftest mutation did not match catalog.blood"); process.exit(2); } fs.writeFileSync(f, next);'; then
+  catches "over-budget description in MCP catalog" "exceeds description budget" $MCP_SCHEMA
+else
+  COUNT=$((COUNT + 1)); BAD=$((BAD + 1)); echo "WRONG selftest mutation did not match: over-budget description in MCP catalog"
+fi
 
 # G4-CABI
 if [ -n "$BLOOD_BIN" ]; then

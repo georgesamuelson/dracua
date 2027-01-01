@@ -1,6 +1,6 @@
 {
   "meta": {
-    "schema_version": "0.2.0-draft",
+    "schema_version": "0.2.0",
     "protocol": 1,
     "disclosure": "Simulated from static contract fixtures. No live desktop is being controlled.",
     "source": "Canonical payloads match contract/fixtures/valid/ActionResponse.*.json; additional scenarios are illustrative schema-valid ActionResponse payloads.",
