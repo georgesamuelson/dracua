@@ -1,0 +1,47 @@
+=== RED EVIDENCE: Cloud Intake #2 Round 2 Structural Re-Plan (Closes #296, #276, #291, #257; Refs #292, #277; U67) ===
+
+Captured verbatim on pinned Blood 0.0.26 against commit 86b4fe1ee7d962fd49277d2a8579ab978b380921
+after adding failing Tier 1 tests and BEFORE editing production code.
+
+Cases proved red pre-fix:
+1. Round 2 Blocker (#291, packages/core/waits.blood:1955):
+   App-only target (no `window_id`) where front `"Export Dialog"` (`ranked[0]`) lacks `element_id: 5`
+   and main window (`ranked[1]`) still displays `element_id: 5` with `WaitForElement` (`element_id: 5`,
+   `gone: true`) falsely returned `Confirmed` instead of `Unverifiable`.
+2. Mixed `element_id` positive plus label absence (#291, packages/core/waits.blood:2026):
+   App-only mixed wait (`element_id: 5` `value_equals: "new"` plus `label_contains: "Loading"`,
+   `gone: true`) falsely returned `Confirmed` when window 1 had `5:"new"` and window 2 still showed
+   `"Loading"`.
+3. Uninspected-window absence guard (Follow-up #2, packages/core/waits.blood:2068):
+   App-only `gone: true` wait with 9 allowlisted windows (`ranked.len() == 9 > 8`), where the first 8
+   windows lack `"Loading"` and the 9th window still displays `"Loading"`, falsely returned `Confirmed`
+   instead of failing closed with `Unverifiable`.
+4. Strongbox Mac builds (Follow-up #1, packages/core/policy.blood:261):
+   `is_hard_denied_app` returned `false` for `com.markmcguill.strongbox.mac` and
+   `com.markmcguill.strongbox.mac.pro`.
+
+Command:
+blood test -k "#257" ; echo "---" ; blood test -k "#291 R2"
+
+Verbatim output:
+query-v2 test scope=workspace
+dracua.core.#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password managers and auth agents (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password managers and auth agents (packages/core/policy.blood:261)
+
+  rerun: blood test 'dracua.core.#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password managers and auth agents' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+---
+query-v2 test scope=workspace
+dracua.core.#291 R2 element_id absence wait checks non-preferred windows and confirms only when all lack element_id (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#291 R2 element_id absence wait checks non-preferred windows and confirms only when all lack element_id (packages/core/waits.blood:1955)
+
+  rerun: blood test 'dracua.core.#291 R2 element_id absence wait checks non-preferred windows and confirms only when all lack element_id' --engine native
+dracua.core.#291 R2 mixed element_id positive and absence wait scopes positive to window 1 and absence across all windows (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#291 R2 mixed element_id positive and absence wait scopes positive to window 1 and absence across all windows (packages/core/waits.blood:2026)
+
+  rerun: blood test 'dracua.core.#291 R2 mixed element_id positive and absence wait scopes positive to window 1 and absence across all windows' --engine native
+dracua.core.#291 R2 uninspected windows beyond MAX_WAIT_WINDOWS fail closed for absence waits (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#291 R2 uninspected windows beyond MAX_WAIT_WINDOWS fail closed for absence waits (packages/core/waits.blood:2068)
+
+  rerun: blood test 'dracua.core.#291 R2 uninspected windows beyond MAX_WAIT_WINDOWS fail closed for absence waits' --engine native
+listed=0 picked=3 executed=3 passed=0 failed=3 skipped=0 refused=0

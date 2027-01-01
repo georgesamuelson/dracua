@@ -260,6 +260,67 @@ priv fn window_area(w: WindowMeta) -> f64 {
     }
 }
 
+priv const DIALOG_TITLE_WORDS: [str; 22] = [
+    "dialog", "sheet", "alert", "modal", "prompt", "confirm", "confirmation"
+    "warning", "error", "save", "open", "export", "import", "print", "replace"
+    "overwrite", "rename", "delete", "discard", "preferences", "settings", "choose"
+]
+
+priv fn is_dialog_window_title(title: str) -> bool {
+    let lower = std.text.ascii_lower_str(title.trim())
+    if lower.is_empty() { return false }
+    if lower.contains("sign in") || lower.contains("log in") { return true }
+    let i: u64 = 0
+    while i < lower.len() {
+        while i < lower.len() && !(lower.byte(i) >= 'a' && lower.byte(i) <= 'z') { i += 1 }
+        let start = i
+        while i < lower.len() && (lower.byte(i) >= 'a' && lower.byte(i) <= 'z') { i += 1 }
+        if i > start {
+            let word = lower[start..i].clone()
+            for kw in DIALOG_TITLE_WORDS {
+                if word == kw { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_front_sheet_or_modal_over(front: WindowMeta, bg: WindowMeta) -> bool {
+    if front.pid != bg.pid || front.display_id != bg.display_id { return false }
+    if front.window_title.trim().is_empty() || bg.window_title.trim().is_empty() { return false }
+    let fx = front.window_bounds.x
+    let fy = front.window_bounds.y
+    let fw = front.window_bounds.width
+    let fh = front.window_bounds.height
+    let bx = bg.window_bounds.x
+    let by = bg.window_bounds.y
+    let bw = bg.window_bounds.width
+    let bh = bg.window_bounds.height
+    if !fx.is_finite() || !fy.is_finite() || !fw.is_finite() || !fh.is_finite() { return false }
+    if !bx.is_finite() || !by.is_finite() || !bw.is_finite() || !bh.is_finite() { return false }
+    if fw < 220.0 || fh < 80.0 || fw * fh >= bw * bh { return false }
+    fx > bx && fx + fw < bx + bw && fy >= by && fy + fh <= by + bh
+}
+
+priv fn window_is_front_dialog(candidates: [WindowMeta], idx: u64, front_flags: [bool]) -> bool {
+    let w = candidates[idx]
+    if w.window_title.trim().is_empty() { return false }
+    for j in 0..idx {
+        if !candidates[j].window_title.trim().is_empty() && !front_flags[j] {
+            return false
+        }
+    }
+    if is_dialog_window_title(w.window_title)
+        && w.window_bounds.width >= 160.0 && w.window_bounds.height >= 60.0 {
+        return true
+    }
+    let next = idx + 1
+    for k in next..candidates.len() {
+        if is_front_sheet_or_modal_over(w, candidates[k]) { return true }
+    }
+    false
+}
+
 priv fn window_rank_better(candidate: WindowMeta, current: WindowMeta) -> bool {
     let cand_titled = !candidate.window_title.trim().is_empty()
     let cur_titled = !current.window_title.trim().is_empty()
@@ -272,19 +333,51 @@ priv fn window_rank_better(candidate: WindowMeta, current: WindowMeta) -> bool {
     false
 }
 
-/// Picks the best default window from front-to-back candidates when `window_id` is omitted:
-/// 1. Non-empty trimmed `window_title` over blank titles,
-/// 2. Larger window area (`width * height`) over smaller helper strips,
-/// 3. Earlier front-to-back z-order on ties.
-pub fn pick_preferred_window(candidates: [WindowMeta]) -> Option<WindowMeta> {
-    let best: Option<WindowMeta> = .None
-    for w in candidates {
-        best = match best {
-            .None => .Some(w.clone()),
-            .Some(cur) => if window_rank_better(w, cur) { .Some(w.clone()) } else { .Some(cur) },
-        }
+priv fn ranked_candidate_better(a: WindowMeta, a_front: bool, b: WindowMeta, b_front: bool) -> bool {
+    if a_front != b_front { return a_front }
+    if a_front && b_front { return false }
+    window_rank_better(a, b)
+}
+
+/// Orders front-to-back window candidates by preference when `window_id` is omitted:
+/// 1. Frontmost dialog or attached sheet windows ahead of larger background windows (in z-order),
+/// 2. Non-empty trimmed `window_title` over blank titles,
+/// 3. Larger window area (`width * height`) over smaller non-dialog helper strips or palettes,
+/// 4. Earlier front-to-back z-order on ties.
+pub fn rank_preferred_windows(candidates: [WindowMeta]) -> Vec<WindowMeta> {
+    let n = candidates.len()
+    let front_flags: Vec<bool> = []
+    for i in 0..n {
+        front_flags.push(window_is_front_dialog(candidates, i, front_flags))
     }
-    best
+    let out: Vec<WindowMeta> = []
+    let taken: Set<u64> = Set.new()
+    for _ in 0..n {
+        let best_i: Option<u64> = .None
+        for i in 0..n {
+            if taken.contains(i) { continue }
+            best_i = match best_i {
+                .None => .Some(i),
+                .Some(cur) => {
+                    if ranked_candidate_better(candidates[i], front_flags[i], candidates[cur], front_flags[cur]) {
+                        .Some(i)
+                    } else {
+                        .Some(cur)
+                    }
+                }
+            }
+        }
+        let .Some(chosen) = best_i else { break }
+        taken.insert(chosen)
+        out.push(candidates[chosen].clone())
+    }
+    out
+}
+
+/// Picks the best default window from front-to-back candidates when `window_id` is omitted.
+pub fn pick_preferred_window(candidates: [WindowMeta]) -> Option<WindowMeta> {
+    let ranked = rank_preferred_windows(candidates)
+    if ranked.is_empty() { .None } else { .Some(ranked[0].clone()) }
 }
 
 /// Finds the window a request means. The allowlist is checked before anything else, so a refusal never
@@ -455,3 +548,27 @@ pub fn take_window_capture(
     let w = resolve_target(ctx.manifest, target)?
     take_window_capture_for_window(mut r, ctx, w, max_edge)
 }
+
+priv fn snap_test_rect(x: f64, y: f64, w: f64, h: f64) -> NormalizedRect {
+    NormalizedRect { x: x, y: y, width: w, height: h, coord_space: .LogicalScreen, display_id: "main" }
+}
+
+test "#291 pick_preferred_window ranks front dialogs and inset sheets ahead of larger background windows" {
+    let main_win = WindowMeta {
+        pid: 4821, window_id: 100, app_bundle_id: "com.apple.TextEdit", window_title: "Untitled.txt"
+        window_bounds: snap_test_rect(100.0, 80.0, 1200.0, 800.0), display_id: "main", surface_kind: .NativeAppkit
+    }
+    let save_dialog = WindowMeta { window_id: 101, window_title: "Save As", window_bounds: snap_test_rect(20.0, 20.0, 420.0, 240.0), ..main_win.clone() }
+    let nested_alert = WindowMeta { window_id: 102, window_title: "Replace File?", window_bounds: snap_test_rect(60.0, 60.0, 320.0, 150.0), ..main_win.clone() }
+    let inset_sheet = WindowMeta { window_id: 103, window_title: "Unsaved Changes", window_bounds: snap_test_rect(480.0, 80.0, 440.0, 220.0), ..main_win.clone() }
+    let blank_strip = WindowMeta { window_id: 104, window_title: "", window_bounds: snap_test_rect(100.0, 80.0, 1200.0, 24.0), ..main_win.clone() }
+    let palette = WindowMeta { window_id: 105, window_title: "Palette", window_bounds: snap_test_rect(100.0, 80.0, 200.0, 100.0), ..main_win.clone() }
+
+    let ranked = rank_preferred_windows([blank_strip.clone(), nested_alert.clone(), save_dialog.clone(), main_win.clone()])
+    assert ranked.len() == 4 && ranked[0].window_id == 102 && ranked[1].window_id == 101 && ranked[2].window_id == 100 && ranked[3].window_id == 104
+    assert pick_preferred_window([save_dialog.clone(), main_win.clone()]) == .Some(save_dialog.clone())
+    assert pick_preferred_window([inset_sheet.clone(), main_win.clone()]) == .Some(inset_sheet)
+    assert pick_preferred_window([main_win.clone(), save_dialog]) == .Some(main_win.clone())
+    assert pick_preferred_window([blank_strip, palette, main_win.clone()]) == .Some(main_win)
+}
+

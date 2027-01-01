@@ -1,0 +1,48 @@
+=== RED EVIDENCE: Cloud Intake #2 Round 1 Fixes (Closes #296, #276, #291, #257; Refs #292, #277; U67) ===
+
+Captured verbatim on pinned Blood 0.0.26 against commit c7726cfb144a9349d96fdbb5767fb6a984c3af03
+after adding failing Tier 1 tests and BEFORE editing production code.
+
+Cases proved red pre-fix:
+1. B1 (#257, packages/core/policy.blood:260):
+   `is_hard_denied_app` returned `false` for verified macOS bundle IDs
+   `com.markmcguill.strongbox`, `com.markmcguill.strongbox.pro`,
+   `com.apple.LocalAuthentication.UIAgent`, and `com.lastpass.lastpassmacdesktop`.
+2. B2a (#291, packages/core/waits.blood:1787):
+   Two-window `execute_wait_for_target_element` targeting `element_id: 5` expecting `value_equals: "new"`
+   falsely returned `Confirmed` from window 2's element 5 when window 1's element 5 had value `"old"`.
+3. B2b (#291, packages/core/waits.blood:1827):
+   Two-window mixed wait expecting `"Done"` exists AND `"Loading"` gone returned `Unverifiable`
+   when window 1 satisfied both predicates and window 2 contained neither `"Done"` nor `"Loading"`.
+4. Follow-up #6 (#296, packages/core/browser_cdp.blood:2383):
+   `validate_upload_file_path_syntax("/Users/demo/Documents/dotenv-guide.pdf")` falsely refused
+   the benign document path.
+
+Command:
+blood test -k "#257" ; echo "---"; blood test -k "#291 R1" ; echo "---"; blood test -k "#296 R1"
+
+Verbatim output:
+query-v2 test scope=workspace
+dracua.core.#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password managers and auth agents (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password managers and auth agents (packages/core/policy.blood:260)
+
+  rerun: blood test 'dracua.core.#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password managers and auth agents' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+---
+query-v2 test scope=workspace
+dracua.core.#291 R1 element_id wait stays scoped to preferred window and does not falsely confirm from window 2 (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#291 R1 element_id wait stays scoped to preferred window and does not falsely confirm from window 2 (packages/core/waits.blood:1787)
+
+  rerun: blood test 'dracua.core.#291 R1 element_id wait stays scoped to preferred window and does not falsely confirm from window 2' --engine native
+dracua.core.#291 R1 mixed positive and absence element wait confirms across two windows and fails closed (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#291 R1 mixed positive and absence element wait confirms across two windows and fails closed (packages/core/waits.blood:1827)
+
+  rerun: blood test 'dracua.core.#291 R1 mixed positive and absence element wait confirms across two windows and fails closed' --engine native
+listed=0 picked=2 executed=2 passed=0 failed=2 skipped=0 refused=0
+---
+query-v2 test scope=workspace
+dracua.core.#296 R1 benign dotenv-guide and dotenv_notes files are allowed while real dotenv files stay blocked (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#296 R1 benign dotenv-guide and dotenv_notes files are allowed while real dotenv files stay blocked (packages/core/browser_cdp.blood:2383)
+
+  rerun: blood test 'dracua.core.#296 R1 benign dotenv-guide and dotenv_notes files are allowed while real dotenv files stay blocked' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

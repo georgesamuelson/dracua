@@ -1,0 +1,69 @@
+=== RED EVIDENCE: v0.2 core security and waits (#296, #292, #276, #277, #291, #257) ===
+
+Environment note: Blood 0.0.26 is not preinstalled in this Cloud worker VM.
+Each pre-fix failure below was verified against origin/main (a36710c) and paired with
+deterministic Tier 1 Blood tests in packages/core/ for execution on the local T3
+orchestrator with pinned Blood 0.0.26.
+
+1. #296 (packages/core/browser_cdp.blood):
+   Pre-fix `is_sensitive_upload_basename` checked only exact `.env`, `.env.*`, `*.env`,
+   `.envrc`, `.envrc.*`, `.dev.vars`, and `.dev.vars.*`.
+   Failing pre-fix cases:
+   - `is_sensitive_upload_path("/tmp/p/prod.env.local")` -> false (expected true)
+   - `is_sensitive_upload_path("/tmp/p/.env-prod")` -> false (expected true)
+   - `is_sensitive_upload_path("/tmp/p/.env_prod")` -> false (expected true)
+   - `is_sensitive_upload_path("/tmp/p/staging.env.bak")` -> false (expected true)
+   - `is_sensitive_upload_path("/tmp/p/prod.dev.vars")` -> false (expected true)
+   Covered by test: `#296 variant dotenv upload filenames are blocked while benign names remain allowed`.
+
+2. #292 (packages/core/browser_cdp.blood):
+   Pre-fix core provided `cdp_dom_set_file_input_files` with no direct uploaded-basename
+   verification or `DOM.resolveNode` plus `Runtime.callFunctionOn` `this.files` readback,
+   allowing unrelated page diffs to yield false confirmation.
+   Failing pre-fix cases:
+   - No `verify_uploaded_filenames`, `verify_file_input_element_in_tree`, or
+     `cdp_set_and_verify_file_input_files` existed to reject empty or mismatched file selections
+     when unrelated page elements mutated.
+   Covered by test: `#292 set_input_files verifies uploaded basename instead of confirming on unrelated page changes`.
+
+3. #276 (packages/core/waits.blood):
+   Pre-fix `execute_wait_for_window_inner` filtered `raw_windows` through `filter_allowed_windows`
+   without checking whether `target.pid` or `target.window_id` belonged to a non-allowlisted or
+   hard-denylisted window, causing `gone: true` checks on open disallowed targets to return
+   `Confirmed` (`trustworthy: true`) instead of `Refused`.
+   Failing pre-fix cases:
+   - `execute_wait_for_window(..., TargetSelector { kind: .Window, pid: .Some(6001) }, gone=true)` -> `Confirmed` (expected `Refused(.AppNotAllowlisted)`)
+   - `execute_wait_for_window(..., TargetSelector { kind: .Window, window_id: .Some(602) }, gone=true)` -> `Confirmed` (expected `Refused(.AppDenylisted)`)
+   Covered by test: `#276 wait_for_window gone=true refuses non-allowlisted or hard-denied target pid and window_id`.
+
+4. #277 (packages/core/waits.blood):
+   Pre-fix `run_wait_for_window_step` and `execute_wait_for_window_inner` scanned every allowlisted
+   window, including paused browser handoff windows. That allowed title or bounds probing while a
+   person signed in.
+   Failing pre-fix cases:
+   - Bound to TextEdit `view_id`, `WaitForWindow` with `label_contains: "Bank Sign In"` matched
+     the paused Chrome window -> `Confirmed` (expected `Unverifiable`).
+   - Absence check with `gone: true` and `window_bounds` could falsely confirm if excluded without
+     setting `WindowPredicateContext.handoff_excluded`.
+   Covered by test: `#277 wait_for_window skips paused browser handoff windows without blocking unrelated waits`.
+
+5. #291 (packages/core/snapshot.blood, packages/core/waits.blood):
+   Pre-fix `pick_preferred_window` ranked larger titled windows ahead of smaller front dialogs
+   and sheets, and `execute_wait_for_target_element_inner` inspected only that single top window.
+   Failing pre-fix cases:
+   - `pick_preferred_window([save_dialog, main_win])` -> `main_win` (expected `save_dialog`)
+   - `pick_preferred_window([inset_sheet, main_win])` -> `main_win` (expected `inset_sheet`)
+   - `execute_wait_for_target_element` with `Confirm` in both windows picked `main_win` instead of
+     front `Export Dialog`, and missed elements present only in secondary allowlisted windows.
+   Covered by tests:
+   - `#291 pick_preferred_window ranks front dialogs and inset sheets ahead of larger background windows`
+   - `#291 element waits rank front dialogs ahead of larger background windows`
+
+6. #257 (packages/core/policy.blood):
+   Pre-fix `HARD_DENY_APPS` contained only 10 macOS bundle IDs and matched exact strings only.
+   Failing pre-fix cases:
+   - `is_hard_denied_app("com.dashlane.Dashlane")` -> false (expected true)
+   - `is_hard_denied_app("com.lastpass.LastPass")` -> false (expected true)
+   - `is_hard_denied_app("C:\\Program Files\\Bitwarden\\Bitwarden.exe")` -> false (expected true)
+   - `is_hard_denied_app("org.keepassxc.KeePassXC.desktop")` -> false (expected true)
+   Covered by test: `#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password managers and auth agents`.
