@@ -6,15 +6,22 @@ namespace dracua.daemon
 
 @derive(Eq, Show)
 priv struct LiveBrowserTestState {
-    next_pid: u64 = 61_000
-    many_nodes: bool = false
-    clicked_go: bool = false
-    typed_name: str = ""
-    hovered: bool = false
-    selected: bool = false
-    box_queries: u64 = 0
-    cdp_calls: Vec<str> = []
-    custom_tabs: Vec<CdpPageTarget> = []
+    next_pid: u64 = 61_000, many_nodes: bool = false, over_400_nodes: bool = false
+    clicked_go: bool = false, clicked_deep: bool = false, typed_name: str = "", name_focused: bool = false
+    reject_type: bool = false, mangle_type_to: Option<str> = .None, ax_tick: u64 = 0
+    hovered: bool = false, selected: bool = false, select_value: str = "opt-a"
+    select_revert_on_change: bool = false, select_events_dispatched: u64 = 0
+    nav_error_text: Option<str> = .None, nav_history_url: Option<str> = .None
+    box_queries: u64 = 0, cdp_calls: Vec<str> = [], custom_tabs: Vec<CdpPageTarget> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TestCallFnArg { value: str = "" }
+
+@derive(Eq, Show, std.Json)
+priv struct TestCallFnReq {
+    @std.Json(omit_empty) backendNodeId: Option<u64> = .None
+    functionDeclaration: str = "", arguments: Vec<TestCallFnArg> = []
 }
 
 priv shareable service LiveBrowserTestBus {
@@ -46,26 +53,56 @@ priv fn build_many_nodes_ax() -> str {
     std.text.join(parts, "")
 }
 
+priv fn build_over_400_nodes_ax(clicked_deep: bool) -> str {
+    let parts: Vec<str> = ["{\"nodes\":["]
+    for i in 0..420 {
+        let comma = if i > 0 { "," } else { "" }
+        parts.push("$comma{\"nodeId\":\"d$i\",\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"name\":{\"type\":\"computedString\",\"value\":\"Item $i\"},\"backendDOMNodeId\":${1_000 + i}}")
+    }
+    let dl = if clicked_deep { "Loaded" } else { "Load More" }
+    parts.push(",{\"nodeId\":\"deep1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$dl\"},\"backendDOMNodeId\":5001}")
+    parts.push(",{\"nodeId\":\"deep2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete Forever\"},\"backendDOMNodeId\":5002}]}")
+    std.text.join(parts, "")
+}
+
+priv fn probe_reply_json(tag: str, label: str, val: str, text: str, sv: str, stxt: str) -> str {
+    "{\"result\":{\"type\":\"object\",\"value\":{\"exists\":true,\"tag\":${std.json.encode(tag)},\"label\":${std.json.encode(label)},\"value\":${std.json.encode(val)},\"text\":${std.json.encode(text)},\"selected_value\":${std.json.encode(sv)},\"selected_text\":${std.json.encode(stxt)},\"disabled\":false,\"checked\":false,\"pressed\":\"\",\"expanded\":\"\"}}}"
+}
+
 priv fn live_test_cdp_send(
     method: str,
     params_json: str
 ) -> Result<str, dracua.core.RefusalCode> needs { LiveBrowserTestBus } {
     let st = LiveBrowserTestBus.load()
     st.cdp_calls.push("$method $params_json")
+    if method == "Page.navigate" {
+        let err_opt = st.nav_error_text.clone(); LiveBrowserTestBus.store(st)
+        if err_opt is .Some(e) { return .Ok("{\"frameId\":\"f-1\",\"errorText\":${std.json.encode(e)}}") }
+        return .Ok("{\"frameId\":\"f-1\"}")
+    }
+    if method == "Page.getNavigationHistory" {
+        let hist_opt = st.nav_history_url.clone(); LiveBrowserTestBus.store(st)
+        if hist_opt is .Some(u) { return .Ok("{\"currentIndex\":0,\"entries\":[{\"url\":${std.json.encode(u)}}]}") }
+        return .Ok("{}")
+    }
     if method == "Accessibility.getFullAXTree" {
-        let many = st.many_nodes
+        let many = st.many_nodes; let over_400 = st.over_400_nodes; let clicked_deep = st.clicked_deep
+        if st.reject_type { st.ax_tick += 1 }
+        let tick = st.ax_tick
         let go_label = if st.clicked_go { "Done" } else { "Continue" }
         let hover_label = if st.hovered { "Hovered" } else { "Hover Target" }
-        let sel_label = if st.selected { "Option B" } else { "Option A" }
-        let name_val = st.typed_name.clone()
+        let sel_label = if st.select_value == "opt-b" { "Option B" } else { "Option A" }
+        let sel_val = st.select_value.clone(); let name_val = st.typed_name.clone()
+        let fprop = if st.name_focused { ",\"properties\":[{\"name\":\"focused\",\"value\":{\"type\":\"boolean\",\"value\":true}}]" } else { "" }
         LiveBrowserTestBus.store(st)
+        if over_400 { return .Ok(build_over_400_nodes_ax(clicked_deep)) }
         if many { return .Ok(build_many_nodes_ax()) }
         return .Ok(std.text.join([
             "{\"nodes\":["
-            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Live Form\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"],\"backendDOMNodeId\":700},"
-            "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":\"$name_val\"},\"backendDOMNodeId\":701},"
+            "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Live Form $tick\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"],\"backendDOMNodeId\":700},"
+            "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":\"$name_val\"}$fprop,\"backendDOMNodeId\":701},"
             "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$go_label\"},\"backendDOMNodeId\":702},"
-            "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$sel_label\"},\"backendDOMNodeId\":703},"
+            "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$sel_label\"},\"value\":{\"type\":\"string\",\"value\":\"$sel_val\"},\"backendDOMNodeId\":703},"
             "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"name\":{\"type\":\"computedString\",\"value\":\"$hover_label\"},\"backendDOMNodeId\":704},"
             "{\"nodeId\":\"6\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Submit Form\"},\"backendDOMNodeId\":705},"
             "{\"nodeId\":\"7\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Hidden\"},\"backendDOMNodeId\":706}"
@@ -83,6 +120,8 @@ priv fn live_test_cdp_send(
         if params_json.contains("\"#choice\"") { return .Ok("{\"nodeId\":23}") }
         if params_json.contains("\"#tip\"") { return .Ok("{\"nodeId\":24}") }
         if params_json.contains("\"#submit\"") { return .Ok("{\"nodeId\":25}") }
+        if params_json.contains("\"#deep-btn\"") { return .Ok("{\"nodeId\":26}") }
+        if params_json.contains("\"#deep-delete\"") { return .Ok("{\"nodeId\":27}") }
         return .Ok("{\"nodeId\":0}")
     }
     if method == "DOM.describeNode" {
@@ -92,7 +131,13 @@ priv fn live_test_cdp_send(
         if params_json.contains("\"nodeId\":23") { return .Ok("{\"node\":{\"backendNodeId\":703}}") }
         if params_json.contains("\"nodeId\":24") { return .Ok("{\"node\":{\"backendNodeId\":704}}") }
         if params_json.contains("\"nodeId\":25") { return .Ok("{\"node\":{\"backendNodeId\":705}}") }
+        if params_json.contains("\"nodeId\":26") { return .Ok("{\"node\":{\"backendNodeId\":5001}}") }
+        if params_json.contains("\"nodeId\":27") { return .Ok("{\"node\":{\"backendNodeId\":5002}}") }
         return .Err(.BrowserCdpUnavailable)
+    }
+    if method == "DOM.focus" {
+        if params_json.contains("701") { st.name_focused = true }
+        LiveBrowserTestBus.store(st); return .Ok("{}")
     }
     if method == "DOM.getBoxModel" {
         st.box_queries += 1
@@ -105,6 +150,8 @@ priv fn live_test_cdp_send(
         if params_json.contains("704") {
             return .Ok("{\"model\":{\"content\":[10,170,110,170,110,190,10,190]}}")
         }
+        if params_json.contains("5001") { return .Ok("{\"model\":{\"content\":[10,220,110,220,110,250,10,250]}}") }
+        if params_json.contains("5002") { return .Ok("{\"model\":{\"content\":[10,270,110,270,110,300,10,300]}}") }
         return .Ok("{\"model\":{\"content\":[10,20,110,20,110,50,10,50]}}")
     }
     if method == "DOM.getContentQuads" {
@@ -119,18 +166,48 @@ priv fn live_test_cdp_send(
         if params_json.contains("\"mouseReleased\"") {
             if params_json.contains("\"y\":88") { st.clicked_go = true }
             if params_json.contains("\"y\":135") { st.selected = true }
+            if params_json.contains("\"y\":235") { st.clicked_deep = true }
         }
         LiveBrowserTestBus.store(st)
         return .Ok("{}")
     }
     if method == "Input.insertText" {
-        if (try std.json.Value.parse(params_json)) is .Ok(v) {
-            if (try v.get("text")) is .Ok(tv) {
-                if tv.as_str() is .Some(t) { st.typed_name = t }
+        if !st.reject_type {
+            if st.mangle_type_to is .Some(mangled) { st.typed_name = mangled.clone() } else if (try std.json.Value.parse(params_json)) is .Ok(v) {
+                if (try v.get("text")) is .Ok(tv) { if tv.as_str() is .Some(t) { st.typed_name = t } }
             }
         }
         LiveBrowserTestBus.store(st)
         return .Ok("{}")
+    }
+    if method == "Runtime.callFunctionOn" {
+        let .Ok(req) = try std.json.decode<TestCallFnReq>(params_json) else { LiveBrowserTestBus.store(st); return .Ok("{}") }
+        let .Some(bid) = req.backendNodeId else { LiveBrowserTestBus.store(st); return .Ok("{}") }
+        if req.functionDeclaration.contains("dispatchEvent") {
+            if bid != 703 { LiveBrowserTestBus.store(st); return .Ok("{\"result\":{\"type\":\"object\",\"value\":{\"ok\":false,\"reason\":\"not_a_select\"}}}") }
+            let want = if !req.arguments.is_empty() { req.arguments[0].value.clone() } else { "" }
+            if want == "opt-a" || want == "Option A" || want == "opt-b" || want == "Option B" {
+                let is_b = want == "opt-b" || want == "Option B"
+                let val = if is_b { "opt-b" } else { "opt-a" }; let lbl = if is_b { "Option B" } else { "Option A" }
+                st.select_events_dispatched += 1
+                if !st.select_revert_on_change { st.select_value = val.clone(); st.selected = is_b }
+                LiveBrowserTestBus.store(st)
+                return .Ok("{\"result\":{\"type\":\"object\",\"value\":{\"ok\":true,\"matched_value\":\"$val\",\"selected_value\":\"$val\",\"selected_text\":\"$lbl\"}}}")
+            }
+            LiveBrowserTestBus.store(st); return .Ok("{\"result\":{\"type\":\"object\",\"value\":{\"ok\":false,\"reason\":\"option_not_found\"}}}")
+        }
+        let gl = if st.clicked_go { "Done" } else { "Continue" }; let hl = if st.hovered { "Hovered" } else { "Hover Target" }
+        let sl = if st.select_value == "opt-b" { "Option B" } else { "Option A" }; let dl = if st.clicked_deep { "Loaded" } else { "Load More" }
+        let nv = st.typed_name.clone(); let sv = st.select_value.clone(); let o4 = st.over_400_nodes
+        LiveBrowserTestBus.store(st)
+        if bid == 701 { return .Ok(probe_reply_json("INPUT", "Name", nv, "", "", "")) }
+        if bid == 702 { return .Ok(probe_reply_json("BUTTON", gl, "", gl, "", "")) }
+        if bid == 703 { return .Ok(probe_reply_json("SELECT", sl, sv, sl, sv, sl)) }
+        if bid == 704 { return .Ok(probe_reply_json("A", hl, "", hl, "", "")) }
+        if bid == 705 { return .Ok(probe_reply_json("BUTTON", "Submit Form", "", "Submit Form", "", "")) }
+        if o4 && bid == 5_001 { return .Ok(probe_reply_json("BUTTON", dl, "", dl, "", "")) }
+        if o4 && bid == 5_002 { return .Ok(probe_reply_json("BUTTON", "Delete Forever", "", "Delete Forever", "", "")) }
+        return .Err(.StaleElementToken)
     }
     if method == "Page.captureScreenshot" {
         LiveBrowserTestBus.store(st)
@@ -337,10 +414,11 @@ test "handle_browser_act resolves CSS selector for click, type, select, and poin
 
         let .Ok(sel_json) = handle_browser_act(
             mut st, sess.session_id, "tok-sel"
-            BrowserActParams { action: "select", selector: .Some("#choice") }
+            BrowserActParams { action: "select", selector: .Some("#choice"), value: .Some("opt-b") }
         ) else { fail std.NotFound {} }
         let sel_resp: dracua.core.ActionResponse = std.json.decode(sel_json)?
         assert sel_resp.outcome == .Confirmed
+        assert LiveBrowserTestBus.load().select_value == "opt-b"
 
         let .Ok(ptr_json) = handle_browser_act(
             mut st, sess.session_id, "tok-sel"
@@ -2566,5 +2644,168 @@ test "#192 R1 B2 create_isolated_job_root_for and verify_profile_inside_job_root
         assert cleaned.removed_job_root
         // POSIX /tmp base_temp_dir is refused on .Windows.
         assert create_isolated_job_root_for(.Windows, "/tmp", "winjob02").is_err()
+    }
+}
+
+priv fn open_honesty_session(
+    mut st: SessionStore, label: str, tok: str, tmp: str
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, BrowserLauncher } {
+    if (try std.sys.Fs.make_dir_all("/usr/bin")) is .Err(_) { return .None }
+    if (try std.sys.write_text("/usr/bin/chromium", "bin")) is .Err(_) { return .None }
+    let .Ok(sess) = st.create_session(live_browser_manifest(label), tok) else { return .None }
+    if st.open_browser(sess.session_id, tok, BrowserOpenConfig { base_temp_dir: tmp }).is_err() { return .None }
+    .Some(sess.session_id)
+}
+
+priv fn act_ok_resp(
+    mut st: SessionStore, sid: str, tok: str, params: BrowserActParams
+) -> Option<dracua.core.ActionResponse> needs { std.sys.Fs, std.sys.Clock, BrowserLauncher } {
+    let .Ok(raw) = handle_browser_act(mut st, sid, tok, params) else { return .None }
+    if (try std.json.decode<dracua.core.ActionResponse>(raw)) is .Ok(r) { .Some(r) } else { .None }
+}
+
+test "#351 browser type never confirms on focus or unrelated revision changes when target rejects text" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { reject_type: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "type-honest", "tok-th", "/tmp/type-honest") else { fail std.NotFound {} }
+
+        // 1. Target rejects text while focus and unrelated page title tick mutate AX revision -> MUST NOT confirm.
+        let t0 = mono_ms()
+        let .Some(rej) = act_ok_resp(mut st, sid, "tok-th", BrowserActParams { action: "type", selector: .Some("#name"), text: .Some("Ada") }) else { fail std.NotFound {} }
+        assert rej.outcome == .SuspectedNoop && !rej.evidence.changed && rej.evidence.trustworthy
+        assert (rej.evidence.stable_samples ?? 0) >= 2
+        assert mono_ms().saturating_sub(t0) >= BROWSER_VERIFY_SETTLE_MS
+
+        // 2. Target mangles typed text to unrelated characters -> Unverifiable, NEVER Confirmed.
+        let b1 = LiveBrowserTestBus.load()
+        b1.reject_type = false; b1.mangle_type_to = .Some("999")
+        LiveBrowserTestBus.store(b1)
+        let .Some(mangled) = act_ok_resp(mut st, sid, "tok-th", BrowserActParams { action: "type", selector: .Some("#name"), text: .Some("abc") }) else { fail std.NotFound {} }
+        assert mangled.outcome == .Unverifiable && !mangled.evidence.changed
+
+        // 3. Normal field reflecting the typed text confirms honestly.
+        let b2 = LiveBrowserTestBus.load()
+        b2.mangle_type_to = .None; b2.typed_name = ""
+        LiveBrowserTestBus.store(b2)
+        let .Some(ok) = act_ok_resp(mut st, sid, "tok-th", BrowserActParams { action: "type", selector: .Some("#name"), text: .Some("Ada") }) else { fail std.NotFound {} }
+        assert ok.outcome == .Confirmed && ok.evidence.changed && ok.evidence.trustworthy
+    }
+}
+
+test "#351 browser select sets option value, dispatches input and change events, verifies post-read, and rejects missing options" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {})
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "sel-honest", "tok-sh", "/tmp/sel-honest") else { fail std.NotFound {} }
+
+        // 1. Omitted value is refused cleanly at Policy before CDP dispatch.
+        let .Err(mv_env) = handle_browser_act(mut st, sid, "tok-sh", BrowserActParams { action: "select", selector: .Some("#choice") }) else { fail std.NotFound {} }
+        assert mv_env.code == .UnsupportedAction
+
+        // 2. Valid option value sets <select>, dispatches input and change events, and confirms on fresh post-read.
+        let .Some(ok) = act_ok_resp(mut st, sid, "tok-sh", BrowserActParams { action: "select", selector: .Some("#choice"), value: .Some("opt-b") }) else { fail std.NotFound {} }
+        assert ok.outcome == .Confirmed && ok.evidence.changed && ok.evidence.trustworthy
+        let after_ok = LiveBrowserTestBus.load()
+        assert after_ok.select_value == "opt-b" && after_ok.select_events_dispatched == 1
+
+        // 3. Missing option value is refused (NOT confirmed) without mutating selection or firing events.
+        let .Some(miss) = act_ok_resp(mut st, sid, "tok-sh", BrowserActParams { action: "select", selector: .Some("#choice"), value: .Some("missing-opt") }) else { fail std.NotFound {} }
+        assert miss.outcome == .Refused && miss.refusal_code == .Some(.UnsupportedAction)
+        let after_miss = LiveBrowserTestBus.load()
+        assert after_miss.select_value == "opt-b" && after_miss.select_events_dispatched == 1
+
+        // 4. When page handler reverts selection on change, fresh post-read refuses false confirmation.
+        let b_rev = LiveBrowserTestBus.load()
+        b_rev.select_revert_on_change = true
+        LiveBrowserTestBus.store(b_rev)
+        let .Some(rev) = act_ok_resp(mut st, sid, "tok-sh", BrowserActParams { action: "select", selector: .Some("#choice"), value: .Some("opt-a") }) else { fail std.NotFound {} }
+        assert rev.outcome == .SuspectedNoop && !rev.evidence.changed
+    }
+}
+
+test "#67 handle_browser_navigate fails closed on Page.navigate errorText and chrome-error URLs" {
+    assert is_browser_error_page_url("chrome-error://chromewebdata/")
+    assert is_browser_error_page_url("edge-error://chromewebdata/")
+    assert is_browser_error_page_url("chrome://network-error/-105")
+    assert is_browser_error_page_url("about:neterror?e=dnsNotFound")
+    assert !is_browser_error_page_url("https://example.com/")
+
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { nav_error_text: .Some("net::ERR_NAME_NOT_RESOLVED") })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "nav-err", "tok-ne", "/tmp/nav-err") else { fail std.NotFound {} }
+
+        // 1. DNS failure in Page.navigate errorText fails closed with clear message.
+        let .Err(dns_env) = handle_browser_navigate(mut st, sid, "tok-ne", BrowserNavigateParams { url: "https://nonexistent.invalid/" }) else { fail std.NotFound {} }
+        assert dns_env.code == .BrowserCdpUnavailable && dns_env.failure_stage == .Dispatch && dns_env.message.contains("ERR_NAME_NOT_RESOLVED")
+
+        // 2. HTTP failure errorText fails closed.
+        let b2 = LiveBrowserTestBus.load(); b2.nav_error_text = .Some("net::ERR_HTTP_RESPONSE_CODE_FAILURE"); LiveBrowserTestBus.store(b2)
+        let .Err(http_env) = handle_browser_navigate(mut st, sid, "tok-ne", BrowserNavigateParams { url: "https://example.com/missing" }) else { fail std.NotFound {} }
+        assert http_env.message.contains("ERR_HTTP_RESPONSE_CODE_FAILURE")
+
+        // 3. History landing on chrome-error:// fails closed even without errorText.
+        let b3 = LiveBrowserTestBus.load(); b3.nav_error_text = .None; b3.nav_history_url = .Some("chrome-error://chromewebdata/"); LiveBrowserTestBus.store(b3)
+        let .Err(hist_env) = handle_browser_navigate(mut st, sid, "tok-ne", BrowserNavigateParams { url: "https://broken.invalid/" }) else { fail std.NotFound {} }
+        assert hist_env.message.contains("chrome-error://")
+
+        // 4. Active tab URL landing on chrome-error:// fails closed.
+        let b4 = LiveBrowserTestBus.load(); b4.nav_history_url = .None
+        b4.custom_tabs = [CdpPageTarget {
+            id: "tab-err", kind: "page", title: "Error", url: "chrome-error://chromewebdata/"
+            ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-err")
+        }]
+        LiveBrowserTestBus.store(b4)
+        let .Err(tab_env) = handle_browser_navigate(mut st, sid, "tok-ne", BrowserNavigateParams { url: "https://broken2.invalid/" }) else { fail std.NotFound {} }
+        assert tab_env.message.contains("chrome-error://")
+
+        // 5. Healthy navigation still succeeds cleanly.
+        let b5 = LiveBrowserTestBus.load(); b5.custom_tabs = []; LiveBrowserTestBus.store(b5)
+        assert handle_browser_navigate(mut st, sid, "tok-ne", BrowserNavigateParams { url: "https://example.com/ok" }).is_ok()
+    }
+}
+
+test "#351 browser actions resolve and confirm elements past node 400 by CSS selector and element_ref" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { over_400_nodes: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "deep-400", "tok-400", "/tmp/deep-400") else { fail std.NotFound {} }
+
+        // Confirm snapshot truncates at 400 nodes before node 5001 so the test proves bypassing the 400-node wall.
+        let .Ok(snap) = handle_browser_snapshot(mut st, sid, "tok-400", BrowserSnapshotParams {}) else { fail std.NotFound {} }
+        assert snap.truncated && snap.elements.len() == 400
+        for e in snap.elements { assert e.element_id != 5_001 && e.element_id != 5_002 }
+
+        // 1. Click button past node 400 by CSS selector -> Confirmed.
+        let .Some(sel) = act_ok_resp(mut st, sid, "tok-400", BrowserActParams { action: "click", selector: .Some("#deep-btn") }) else { fail std.NotFound {} }
+        assert sel.outcome == .Confirmed && LiveBrowserTestBus.load().clicked_deep
+
+        // 2. Click button past node 400 directly by element_ref -> Confirmed.
+        let b_reset = LiveBrowserTestBus.load(); b_reset.clicked_deep = false; LiveBrowserTestBus.store(b_reset)
+        let .Some(by_ref) = act_ok_resp(mut st, sid, "tok-400", BrowserActParams { action: "click", element_ref: .Some("cdp_dom:5001") }) else { fail std.NotFound {} }
+        assert by_ref.outcome == .Confirmed && LiveBrowserTestBus.load().clicked_deep
+
+        // 3. Destructive button past node 400 still refuses with destructive_confirmation_required.
+        let .Some(ds) = act_ok_resp(mut st, sid, "tok-400", BrowserActParams { action: "click", selector: .Some("#deep-delete") }) else { fail std.NotFound {} }
+        assert ds.outcome == .Refused && ds.refusal_code == .Some(.DestructiveConfirmationRequired)
+        let .Some(dr) = act_ok_resp(mut st, sid, "tok-400", BrowserActParams { action: "click", element_ref: .Some("cdp_dom:5002") }) else { fail std.NotFound {} }
+        assert dr.outcome == .Refused && dr.refusal_code == .Some(.DestructiveConfirmationRequired)
+
+        // 4. Nonexistent element_ref past node 400 still refuses with stale_element_token.
+        let .Some(miss) = act_ok_resp(mut st, sid, "tok-400", BrowserActParams { action: "click", element_ref: .Some("cdp_dom:99999") }) else { fail std.NotFound {} }
+        assert miss.outcome == .Refused && miss.refusal_code == .Some(.StaleElementToken)
     }
 }

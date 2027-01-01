@@ -1199,8 +1199,45 @@ pub fn resolve_page_ws_url_with_timeout(
     .Err(.BrowserCdpUnavailable)
 }
 
-/// Sends one CDP command against either a page-level `/devtools/page/...` URL or a browser-level
-/// `/devtools/browser/...` URL (automatically resolving and validating the page target first).
+@derive(Eq, Show, std.Json)
+priv struct BackendCallFunctionParams {
+    @std.Json(omit_empty) backendNodeId: Option<u64> = .None
+    @std.Json(omit_empty) objectId: Option<str> = .None
+    @std.Json(omit_empty, raw) arguments: str = ""
+    functionDeclaration: str = "", returnByValue: bool = true, awaitPromise: bool = false, userGesture: bool = false, silent: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ResolvedCallFunctionParams {
+    objectId: str, functionDeclaration: str
+    @std.Json(omit_empty, raw) arguments: str = ""
+    returnByValue: bool = true, awaitPromise: bool = false, userGesture: bool = false, silent: bool = true
+}
+
+priv fn call_function_on_backend_over_conn(
+    mut conn: CdpWsConn, bid: u64, req: BackendCallFunctionParams, deadline_mono_ms: u64
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let res_cmd = dracua.core.cdp_dom_resolve_node(1, bid)
+    let res_reply = cdp_ws_call_with_deadline(mut conn, res_cmd.method, res_cmd.params, deadline_mono_ms)?
+    if res_reply.error is .Some(err) {
+        let lower = std.text.ascii_lower_str(err.message)
+        if lower.contains("no node") || lower.contains("not found") || lower.contains("could not find") {
+            return .Err(.StaleElementToken)
+        }
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let object_id = dracua.core.parse_dom_resolve_node_object_id(res_reply.result)?
+    let call_params = std.json.encode(ResolvedCallFunctionParams {
+        objectId: object_id, functionDeclaration: req.functionDeclaration.clone(), arguments: req.arguments.clone()
+        returnByValue: req.returnByValue, awaitPromise: req.awaitPromise, userGesture: req.userGesture, silent: req.silent
+    })
+    let call_reply = cdp_ws_call_with_deadline(mut conn, "Runtime.callFunctionOn", call_params, deadline_mono_ms)?
+    if call_reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+    .Ok(call_reply.result)
+}
+
+/// Sends one CDP command against a page-level or browser-level DevTools URL, resolving `backendNodeId`
+/// via `DOM.resolveNode` + `Runtime.callFunctionOn` over one reusable `CdpWsConn` when needed.
 pub fn cdp_send_to_page_with_timeout(
     browser_or_page_ws_url: str,
     preferred_tab_id: Option<str>,
@@ -1209,6 +1246,21 @@ pub fn cdp_send_to_page_with_timeout(
     timeout_ms: u64
 ) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     let page_ws_url = resolve_page_ws_url_with_timeout(browser_or_page_ws_url, preferred_tab_id, timeout_ms)?
+    if method == "Runtime.callFunctionOn" {
+        if (try std.json.decode<BackendCallFunctionParams>(params_json)) is .Ok(req) {
+            if req.objectId.is_none() {
+                if req.backendNodeId is .Some(bid) {
+                    if bid == 0 || dracua.core.is_cdp_synthetic_node_id(bid) { return .Err(.UnsupportedAction) }
+                    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+                    let deadline_mono_ms = mono_ms().saturating_add(timeout_ms)
+                    let conn = cdp_open_ws_with_deadline(page_ws_url, deadline_mono_ms)?
+                    let result = call_function_on_backend_over_conn(mut conn, bid, req, deadline_mono_ms)
+                    cdp_close_ws(move conn, deadline_mono_ms)
+                    return result
+                }
+            }
+        }
+    }
     let cmd = dracua.core.CdpCommand { id: 1, method: method.clone(), params: params_json.clone() }
     let reply = cdp_call_loopback_with_timeout(page_ws_url, cmd, timeout_ms)?
     if reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
