@@ -754,6 +754,9 @@ static X11Window dracua_x11_active_window(X11Display *dpy, X11Window root) {
     return active;
 }
 
+/* Decode X11 text property bytes into valid UTF-8. Per ICCCM, STRING-typed properties
+ * (such as WM_NAME when _NET_WM_NAME is absent) use Latin-1, so mislabeled UTF-8 bytes
+ * stored inside a STRING-typed WM_NAME decode validly as Latin-1 (e.g., "cafÃ©"). */
 static size_t dracua_decode_x11_prop_bytes(X11Display *dpy, X11Atom prop_type,
                                            const unsigned char *src, size_t src_len,
                                            unsigned long bytes_after, char *out, size_t cap) {
@@ -1093,9 +1096,10 @@ static void *dracua_xi2_monitor_thread(void *arg) {
         return NULL;
     }
 
+    /* Request XInput 2.1+ so raw input events continue during active pointer/keyboard grabs. */
     int maj = 2;
-    int min = 0;
-    if (g_x11.xi_query_version(mon_dpy, &maj, &min) != 0 || maj < 2) {
+    int min = 1;
+    if (g_x11.xi_query_version(mon_dpy, &maj, &min) != 0 || maj < 2 || (maj == 2 && min < 1)) {
         g_x11.close_display(mon_dpy);
         dracua_mon_signal_start(0);
         return NULL;
@@ -1447,8 +1451,9 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_doctor_probe(dracua_linux_doctor_t *out
                 }
             }
             if (g_x11.loaded_xi) {
-                int maj = 2, min = 0;
-                if (g_x11.xi_query_version(dpy, &maj, &min) == 0) {
+                int maj = 2, min = 1;
+                if (g_x11.xi_query_version(dpy, &maj, &min) == 0 &&
+                    (maj > 2 || (maj == 2 && min >= 1))) {
                     out->xinput2_available = 1;
                 }
             }
@@ -1887,14 +1892,24 @@ static int dracua_ascii_needs_shift(uint32_t cp) {
 typedef struct dracua_resolved_key {
     unsigned int keycode;
     int needs_shift;
+    uint8_t altgr_kind; /* 0 = none, 1 = Mode_switch (cols 2..3), 2 = ISO_Level3_Shift (cols 4..5) */
 } dracua_resolved_key_t;
+
+static unsigned int dracua_x11_lookup_sym_kc(X11Display *dpy, const char *name) {
+    unsigned long ks = g_x11.string_to_keysym(name);
+    return (ks != 0ul) ? g_x11.keysym_to_keycode(dpy, ks) : 0u;
+}
 
 static int32_t dracua_resolve_unicode_keys(X11Display *dpy, const uint8_t *text_utf8,
                                            size_t text_len, dracua_resolved_key_t **out_keys,
-                                           size_t *out_count, unsigned int *out_shift_kc) {
+                                           size_t *out_count, unsigned int *out_shift_kc,
+                                           unsigned int *out_modesw_kc,
+                                           unsigned int *out_level3_kc) {
     *out_keys = NULL;
     *out_count = 0u;
     *out_shift_kc = 0u;
+    *out_modesw_kc = 0u;
+    *out_level3_kc = 0u;
 
     dracua_resolved_key_t *keys =
         (dracua_resolved_key_t *)calloc(text_len, sizeof(dracua_resolved_key_t));
@@ -1920,6 +1935,8 @@ static int32_t dracua_resolve_unicode_keys(X11Display *dpy, const uint8_t *text_
     size_t pos = 0u;
     size_t count = 0u;
     int need_any_shift = 0;
+    int need_modesw = 0;
+    int need_level3 = 0;
     int32_t rc = DRACUA_LINUX_OK;
 
     while (pos < text_len) {
@@ -1939,26 +1956,21 @@ static int32_t dracua_resolve_unicode_keys(X11Display *dpy, const uint8_t *text_
         }
         unsigned int kc = 0u;
         int shift = 0;
+        uint8_t altgr = 0u;
         if (keymap != NULL) {
             int nkc = max_kc - min_kc + 1;
-            for (int k = 0; k < nkc; k++) {
-                if (keymap[k * syms_per_kc] == ks) {
-                    kc = (unsigned int)(min_kc + k);
-                    shift = 0;
-                    break;
-                }
-            }
-            if (kc == 0u && syms_per_kc >= 2) {
+            int max_col = (syms_per_kc < 6) ? syms_per_kc : 6;
+            for (int col = 0; col < max_col && kc == 0u; col++) {
                 for (int k = 0; k < nkc; k++) {
-                    if (keymap[k * syms_per_kc + 1] == ks) {
+                    if (keymap[k * syms_per_kc + col] == ks) {
                         kc = (unsigned int)(min_kc + k);
-                        shift = 1;
+                        shift = (col & 1);
+                        altgr = (col >= 4) ? 2u : ((col >= 2) ? 1u : 0u);
                         break;
                     }
                 }
             }
-        }
-        if (kc == 0u) {
+        } else {
             kc = g_x11.keysym_to_keycode(dpy, ks);
             shift = dracua_ascii_needs_shift(cp);
         }
@@ -1968,8 +1980,14 @@ static int32_t dracua_resolve_unicode_keys(X11Display *dpy, const uint8_t *text_
         }
         keys[count].keycode = kc;
         keys[count].needs_shift = shift;
+        keys[count].altgr_kind = altgr;
         if (shift) {
             need_any_shift = 1;
+        }
+        if (altgr == 1u) {
+            need_modesw = 1;
+        } else if (altgr == 2u) {
+            need_level3 = 1;
         }
         count++;
     }
@@ -1978,12 +1996,33 @@ static int32_t dracua_resolve_unicode_keys(X11Display *dpy, const uint8_t *text_
         g_x11.free_mem(keymap);
     }
     if (rc == DRACUA_LINUX_OK && need_any_shift) {
-        unsigned long shift_ks = g_x11.string_to_keysym("Shift_L");
-        unsigned int shift_kc = (shift_ks != 0ul) ? g_x11.keysym_to_keycode(dpy, shift_ks) : 0u;
+        unsigned int shift_kc = dracua_x11_lookup_sym_kc(dpy, "Shift_L");
         if (shift_kc == 0u) {
             rc = DRACUA_LINUX_ERR_UNSUPPORTED;
         } else {
             *out_shift_kc = shift_kc;
+        }
+    }
+    if (rc == DRACUA_LINUX_OK && need_modesw) {
+        unsigned int m_kc = dracua_x11_lookup_sym_kc(dpy, "Mode_switch");
+        if (m_kc == 0u) {
+            m_kc = dracua_x11_lookup_sym_kc(dpy, "ISO_Level3_Shift");
+        }
+        if (m_kc == 0u) {
+            rc = DRACUA_LINUX_ERR_UNSUPPORTED;
+        } else {
+            *out_modesw_kc = m_kc;
+        }
+    }
+    if (rc == DRACUA_LINUX_OK && need_level3) {
+        unsigned int l3_kc = dracua_x11_lookup_sym_kc(dpy, "ISO_Level3_Shift");
+        if (l3_kc == 0u) {
+            l3_kc = dracua_x11_lookup_sym_kc(dpy, "Mode_switch");
+        }
+        if (l3_kc == 0u) {
+            rc = DRACUA_LINUX_ERR_UNSUPPORTED;
+        } else {
+            *out_level3_kc = l3_kc;
         }
     }
     if (rc != DRACUA_LINUX_OK) {
@@ -2049,15 +2088,19 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
         }
     }
 
-    /* Pre-resolve coordinates, drag targets, and keycodes BEFORE pressing any modifier keys. */
+    /* Pre-resolve coordinates, drag/scroll targets, and keycodes BEFORE pressing modifiers. */
     int root_x = 0;
     int root_y = 0;
     double drag_end_x = 0.0;
     double drag_end_y = 0.0;
+    uint32_t sec_scroll_btn = 0u;
+    uint32_t sec_scroll_notches = 0u;
     unsigned int target_kc = 0u;
     dracua_resolved_key_t *text_keys = NULL;
     size_t text_key_count = 0u;
     unsigned int text_shift_kc = 0u;
+    unsigned int text_modesw_kc = 0u;
+    unsigned int text_level3_kc = 0u;
 
     int needs_origin = (event->kind == DRACUA_LINUX_EVENT_MOUSE_CLICK ||
                         event->kind == DRACUA_LINUX_EVENT_MOUSE_MOVE ||
@@ -2077,6 +2120,13 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
                 g_x11.close_display(dpy);
                 return drc;
             }
+        } else if (event->kind == DRACUA_LINUX_EVENT_MOUSE_SCROLL && text_len > 0u) {
+            int32_t src = dracua_linux_parse_scroll_secondary(
+                text_utf8, text_len, event->button, &sec_scroll_btn, &sec_scroll_notches);
+            if (src != DRACUA_LINUX_OK) {
+                g_x11.close_display(dpy);
+                return src;
+            }
         }
     } else if (event->kind == DRACUA_LINUX_EVENT_KEY_CODE) {
         target_kc = event->button;
@@ -2092,7 +2142,8 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
         }
     } else if (event->kind == DRACUA_LINUX_EVENT_TEXT_UNICODE) {
         int32_t krc = dracua_resolve_unicode_keys(dpy, text_utf8, text_len, &text_keys,
-                                                  &text_key_count, &text_shift_kc);
+                                                  &text_key_count, &text_shift_kc, &text_modesw_kc,
+                                                  &text_level3_kc);
         if (krc != DRACUA_LINUX_OK) {
             g_x11.close_display(dpy);
             return krc;
@@ -2143,6 +2194,13 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
             g_x11.xtest_fake_button_event(dpy, xbtn, 1, 0ul);
             g_x11.xtest_fake_button_event(dpy, xbtn, 0, 0ul);
         }
+        if (sec_scroll_notches > 0u) {
+            unsigned int sec_xbtn = SCROLL_BTNS[sec_scroll_btn & 3u];
+            for (uint32_t i = 0; i < sec_scroll_notches; i++) {
+                g_x11.xtest_fake_button_event(dpy, sec_xbtn, 1, 0ul);
+                g_x11.xtest_fake_button_event(dpy, sec_xbtn, 0, 0ul);
+            }
+        }
     } else if (event->kind == DRACUA_LINUX_EVENT_MOUSE_DRAG) {
         unsigned int xbtn = (event->button == 0u) ? 1u : (event->button == 1u ? 3u : 2u);
         int start_x = root_x + (int)event->local_x;
@@ -2159,6 +2217,12 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
         g_x11.xtest_fake_button_event(dpy, xbtn, 0, 0ul);
     } else if (event->kind == DRACUA_LINUX_EVENT_TEXT_UNICODE) {
         for (size_t i = 0; i < text_key_count; i++) {
+            unsigned int ag_kc = (text_keys[i].altgr_kind == 2u)
+                                     ? text_level3_kc
+                                     : ((text_keys[i].altgr_kind == 1u) ? text_modesw_kc : 0u);
+            if (ag_kc != 0u) {
+                g_x11.xtest_fake_key_event(dpy, ag_kc, 1, 0ul);
+            }
             if (text_keys[i].needs_shift) {
                 g_x11.xtest_fake_key_event(dpy, text_shift_kc, 1, 0ul);
             }
@@ -2166,6 +2230,9 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
             g_x11.xtest_fake_key_event(dpy, text_keys[i].keycode, 0, 0ul);
             if (text_keys[i].needs_shift) {
                 g_x11.xtest_fake_key_event(dpy, text_shift_kc, 0, 0ul);
+            }
+            if (ag_kc != 0u) {
+                g_x11.xtest_fake_key_event(dpy, ag_kc, 0, 0ul);
             }
         }
     } else {

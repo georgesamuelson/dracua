@@ -136,6 +136,11 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_select_input_route(
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_parse_drag_target(const uint8_t *text_utf8,
                                                              size_t text_len, double *out_x,
                                                              double *out_y);
+DRACUA_LINUX_INTERNAL int32_t dracua_linux_parse_scroll_secondary(const uint8_t *text_utf8,
+                                                                  size_t text_len,
+                                                                  uint32_t primary_button,
+                                                                  uint32_t *out_button,
+                                                                  uint32_t *out_notches);
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_event(const dracua_linux_event_t *event,
                                                           const uint8_t *text_utf8,
                                                           size_t text_len);
