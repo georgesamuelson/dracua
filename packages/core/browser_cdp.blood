@@ -244,10 +244,47 @@ priv fn is_sensitive_upload_segment(seg: str) -> bool {
         || seg.contains("token") || seg.contains("cookie")
 }
 
+priv fn is_ascii_lower_letter(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn has_dotenv_variant(base: str) -> bool {
+    let n = base.len()
+    if n >= 4 {
+        let i: u64 = 0
+        while i + 4 <= n {
+            if base.byte(i) == '.' && base.byte(i + 1) == 'e'
+                && base.byte(i + 2) == 'n' && base.byte(i + 3) == 'v' {
+                let next = i + 4
+                if next == n || !is_ascii_lower_letter(base.byte(next)) {
+                    return true
+                }
+                if next + 2 <= n && base.byte(next) == 'r' && base.byte(next + 1) == 'c' {
+                    let after_rc = next + 2
+                    if after_rc == n || !is_ascii_lower_letter(base.byte(after_rc)) {
+                        return true
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if base == ".dev.vars" || base.ends_with(".dev.vars")
+        || base.contains(".dev.vars.") || base.contains(".dev.vars-")
+        || base.contains(".dev.vars_") {
+        return true
+    }
+    if base == "dotenv" || base == ".dotenv" || base.ends_with(".dotenv")
+        || base.contains(".dotenv.") || base.starts_with("dotenv.")
+        || base.starts_with("dotenv-") || base.starts_with("dotenv_") {
+        return true
+    }
+    base == "env.local" || base == "env.prod" || base == "env.production"
+        || base == "env.staging" || base == "env.development" || base == "env.dev"
+}
+
 priv fn is_sensitive_upload_basename(base: str) -> bool {
-    if base == ".env" || base.starts_with(".env.") || base.ends_with(".env")
-        || base == ".envrc" || base.starts_with(".envrc.")
-        || base == ".dev.vars" || base.starts_with(".dev.vars.")
+    if has_dotenv_variant(base)
         || base == ".netrc" || base == ".npmrc" || base == ".pypirc"
         || base == ".pgpass" || base == ".my.cnf" || base == ".git-credentials"
         || base == "authorized_keys" || base == "known_hosts"
@@ -2151,3 +2188,236 @@ pub layer CdpBrowserLayer(
         cdp_dispatch_error(0, .UnsupportedAction)
     }
 }
+
+// ---------------------------------------------------------------- Upload filename verification (#292)
+
+@derive(Eq, Show, std.Json)
+priv struct CallFunctionOnParams {
+    objectId: str
+    functionDeclaration: str
+    returnByValue: bool = true
+    awaitPromise: bool = false
+    userGesture: bool = false
+    silent: bool = true
+}
+
+/// Extracts the final non-empty filename segment from a POSIX, Windows, or browser `fakepath` string.
+pub fn upload_path_basename(path: str) -> Option<str> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return .None }
+    let norm = trimmed.replace("\\", "/")
+    if norm.ends_with("/") { return .None }
+    let base = ""
+    for seg in norm.split("/") { base = seg.clone() }
+    if base.is_empty() || base == "." || base == ".." { .None } else { .Some(base) }
+}
+
+/// Returns `true` only when `observed_filenames` matches `requested_paths` in count and exact basenames.
+pub fn verify_uploaded_filenames(requested_paths: [str], observed_filenames: [str]) -> bool {
+    if requested_paths.is_empty() || observed_filenames.len() != requested_paths.len() { return false }
+    for i in 0..requested_paths.len() {
+        let .Some(want) = upload_path_basename(requested_paths[i]) else { return false }
+        let .Some(got) = upload_path_basename(observed_filenames[i]) else { return false }
+        if got != want { return false }
+    }
+    true
+}
+
+/// Checks whether the target file input element `backend_node_id` in `tree` exposes the exact
+/// requested upload basename(s), ignoring unrelated mutations on other page elements.
+pub fn verify_file_input_element_in_tree(
+    tree: TreeRead,
+    backend_node_id: u64,
+    requested_paths: [str]
+) -> bool {
+    if backend_node_id == 0 || is_cdp_synthetic_node_id(backend_node_id) || requested_paths.is_empty() {
+        return false
+    }
+    let found: Option<UIElement> = .None
+    for e in tree.elements {
+        if e.element_id == backend_node_id {
+            found = .Some(e.clone())
+            break
+        }
+    }
+    let .Some(target) = found else { return false }
+    if requested_paths.len() == 1 {
+        let .Some(want) = upload_path_basename(requested_paths[0]) else { return false }
+        if target.value is .Some(raw_v) {
+            let v = raw_v.trim()
+            if !v.is_empty() { return upload_path_basename(v) == .Some(want) }
+        }
+        if target.title is .Some(raw_t) {
+            let t = raw_t.trim()
+            if t == want || t.ends_with(": $want") { return true }
+        }
+        return false
+    }
+    if target.value is .Some(raw_v) {
+        let parts: Vec<str> = []
+        for p in raw_v.split(",") { parts.push(p.trim()) }
+        return verify_uploaded_filenames(requested_paths, parts)
+    }
+    false
+}
+
+/// Builds a `DOM.resolveNode` command to obtain a Runtime `objectId` for a `backendDOMNodeId`.
+pub fn cdp_dom_resolve_node(id: u64, backend_node_id: u64) -> CdpCommand {
+    CdpCommand { id: id, method: "DOM.resolveNode", params: std.json.encode(BackendNodeParams { backendNodeId: backend_node_id }) }
+}
+
+/// Builds a side-effect-free `Runtime.callFunctionOn` command reading `this.files` basenames.
+pub fn cdp_runtime_read_file_input_names(id: u64, object_id: str) -> CdpCommand {
+    let decl = "function(){if(!this||!this.files){return [];}var out=[];for(var i=0;i<this.files.length;i++){out.push(String(this.files[i].name||''));}return out;}"
+    CdpCommand {
+        id: id, method: "Runtime.callFunctionOn"
+        params: std.json.encode(CallFunctionOnParams { objectId: object_id.clone(), functionDeclaration: decl })
+    }
+}
+
+/// Parses `object.objectId` from a CDP `DOM.resolveNode` JSON reply.
+pub fn parse_dom_resolve_node_object_id(result_json: str) -> Result<str, RefusalCode> {
+    let .Ok(val) = try std.json.Value.parse(result_json) else { return .Err(.BrowserCdpUnavailable) }
+    if !val.is_object() { return .Err(.BrowserCdpUnavailable) }
+    let .Ok(obj) = try val.get("object") else { return .Err(.StaleElementToken) }
+    if !obj.is_object() { return .Err(.StaleElementToken) }
+    let .Ok(oid_val) = try obj.get("objectId") else { return .Err(.StaleElementToken) }
+    let .Some(oid) = oid_val.as_str() else { return .Err(.StaleElementToken) }
+    if oid.trim().is_empty() { .Err(.StaleElementToken) } else { .Ok(oid) }
+}
+
+/// Parses the string array of selected file names from a `Runtime.callFunctionOn` JSON reply.
+pub fn parse_cdp_file_input_names(result_json: str) -> Result<Vec<str>, RefusalCode> {
+    let .Ok(val) = try std.json.Value.parse(result_json) else { return .Err(.BrowserCdpUnavailable) }
+    if !val.is_object() { return .Err(.BrowserCdpUnavailable) }
+    if (try val.get("exceptionDetails")) is .Ok(ex) { if !ex.is_null() { return .Err(.UnsupportedAction) } }
+    let .Ok(res_obj) = try val.get("result") else { return .Err(.BrowserCdpUnavailable) }
+    if !res_obj.is_object() { return .Err(.BrowserCdpUnavailable) }
+    let .Ok(names_val) = try res_obj.get("value") else { return .Err(.BrowserCdpUnavailable) }
+    let .List { items } = names_val else { return .Err(.BrowserCdpUnavailable) }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(name) = items[i].as_str() else { return .Err(.BrowserCdpUnavailable) }
+        out.push(name)
+    }
+    .Ok(out)
+}
+
+/// Reads the live `this.files` basenames from a DOM `<input type="file">` node over `CdpTransport`.
+pub fn cdp_read_file_input_names(target_id: str, backend_node_id: u64) -> Result<Vec<str>, RefusalCode> needs { CdpTransport } {
+    if backend_node_id == 0 || is_cdp_synthetic_node_id(backend_node_id) { return .Err(.UnsupportedAction) }
+    let resolve_json = cdp_send_cmd(target_id, cdp_dom_resolve_node(1, backend_node_id))?
+    let object_id = parse_dom_resolve_node_object_id(resolve_json)?
+    let eval_json = cdp_send_cmd(target_id, cdp_runtime_read_file_input_names(2, object_id))?
+    parse_cdp_file_input_names(eval_json)
+}
+
+/// Reads back `this.files` from `backend_node_id` and returns `true` only when basenames match `requested_paths`.
+pub fn cdp_verify_file_input_files(
+    target_id: str,
+    backend_node_id: u64,
+    requested_paths: [str]
+) -> Result<bool, RefusalCode> needs { CdpTransport } {
+    if requested_paths.is_empty() { return .Err(.UnsupportedAction) }
+    let observed = cdp_read_file_input_names(target_id, backend_node_id)?
+    .Ok(verify_uploaded_filenames(requested_paths, observed))
+}
+
+/// Validates upload paths, dispatches `DOM.setFileInputFiles`, and verifies selected basenames directly.
+pub fn cdp_set_and_verify_file_input_files(
+    target_id: str,
+    backend_node_id: u64,
+    files: Vec<str>
+) -> Result<bool, RefusalCode> needs { CdpTransport } {
+    if backend_node_id == 0 || is_cdp_synthetic_node_id(backend_node_id)
+        || files.is_empty() || files.len() > MAX_UPLOAD_FILES {
+        return .Err(.UnsupportedAction)
+    }
+    let safe_files: Vec<str> = []
+    for raw in files { safe_files.push(validate_upload_file_path_syntax(raw)?) }
+    let _ = cdp_send_cmd(target_id, cdp_dom_set_file_input_files(1, backend_node_id, safe_files))?
+    cdp_verify_file_input_files(target_id, backend_node_id, safe_files)
+}
+
+priv layer UploadVerifyFakeCdp(resolve_reply: str, names_reply: str): CdpTransport {
+    fn send_cdp(_target_id: str, method: str, _params_json: str) -> Result<str, RefusalCode> {
+        if method == "DOM.setFileInputFiles" { return .Ok("{}") }
+        if method == "DOM.resolveNode" { return .Ok(resolve_reply.clone()) }
+        if method == "Runtime.callFunctionOn" { return .Ok(names_reply.clone()) }
+        .Err(.BrowserCdpUnavailable)
+    }
+}
+
+test "#296 variant dotenv upload filenames are blocked while benign names remain allowed" {
+    let dot = "."
+    let env_seg = "${dot}env"
+    let envrc_seg = "${env_seg}rc"
+    let dev_vars_seg = "${dot}dev${dot}vars"
+    let variants: Vec<str> = [
+        "/tmp/p/prod${env_seg}.local", "/tmp/p/${env_seg}-prod", "/tmp/p/${env_seg}_prod"
+        "/tmp/p/${env_seg}.production", "/tmp/p/app${env_seg}", "/tmp/p/staging${env_seg}.bak"
+        "/tmp/p/prod${env_seg}-local", "/tmp/p/prod${env_seg}_local", "/tmp/p/${env_seg}~"
+        "/tmp/p/${envrc_seg}-local", "/tmp/p/app${envrc_seg}.prod", "/tmp/p/prod${dev_vars_seg}"
+        "/tmp/p/${dev_vars_seg}-prod", "/tmp/p/PROD${std.text.upper(env_seg)}.LOCAL"
+        "/tmp/p/${std.text.upper(env_seg)}-PROD", "/tmp/p/my.envelope${env_seg}.local"
+        "/tmp/p/env.local", "/tmp/p/env.production", "/tmp/p/${dot}dotenv", "/tmp/p/dotenv.local"
+    ]
+    for p in variants {
+        assert is_sensitive_upload_path(p)
+        assert validate_upload_file_path_syntax(p) == .Err(.UnsupportedAction)
+    }
+    for ok_path in [
+        "/tmp/u/report.pdf", "/tmp/u/envelope.pdf", "/tmp/u/environment.txt"
+        "/tmp/u/my.envelope.pdf", "/tmp/u/app.environment.json", "/tmp/u/revenues.csv"
+    ] {
+        assert !is_sensitive_upload_path(ok_path)
+        assert validate_upload_file_path_syntax(ok_path) == .Ok(ok_path.clone())
+    }
+}
+
+test "#292 set_input_files verifies uploaded basename instead of confirming on unrelated page changes" {
+    assert upload_path_basename("/tmp/u/report.pdf") == .Some("report.pdf")
+    assert upload_path_basename("C:\\fakepath\\report.pdf") == .Some("report.pdf")
+    assert upload_path_basename("/tmp/u/").is_none() && upload_path_basename("").is_none()
+    let empty_strs: Vec<str> = []
+    assert verify_uploaded_filenames(["/tmp/u/report.pdf"], ["report.pdf"])
+    assert verify_uploaded_filenames(["/tmp/u/report.pdf"], ["C:\\fakepath\\report.pdf"])
+    assert verify_uploaded_filenames(["/tmp/u/a.pdf", "/tmp/u/b.png"], ["a.pdf", "b.png"])
+    assert !verify_uploaded_filenames(["/tmp/u/report.pdf"], empty_strs)
+    assert !verify_uploaded_filenames(["/tmp/u/report.pdf"], ["other.pdf"])
+    assert !verify_uploaded_filenames(["/tmp/u/a.pdf", "/tmp/u/b.png"], ["a.pdf"])
+    assert !verify_uploaded_filenames(["/tmp/u/a.pdf", "/tmp/u/b.png"], ["b.png", "a.pdf"])
+    assert !verify_uploaded_filenames(empty_strs, empty_strs)
+
+    let budget = SnapshotOptions {}.budget()
+    let unrelated = TreeRead {
+        revision: 99, budget: budget
+        elements: [
+            UIElement { element_token: "", element_id: 601, role: "button", value: .Some(""), bounds_known: false, echo_risk: false }
+            UIElement { element_token: "", element_id: 602, role: "StaticText", value: .Some("report.pdf"), bounds_known: false, echo_risk: false }
+        ]
+    }
+    assert !verify_file_input_element_in_tree(unrelated, 601, ["/tmp/u/report.pdf"])
+    let matched = TreeRead {
+        revision: 100, budget: budget
+        elements: [UIElement { element_token: "", element_id: 601, role: "button", value: .Some("C:\\fakepath\\report.pdf"), bounds_known: false, echo_risk: false }]
+    }
+    assert verify_file_input_element_in_tree(matched, 601, ["/tmp/u/report.pdf"])
+    assert !verify_file_input_element_in_tree(matched, 601, ["/tmp/u/other.pdf"])
+
+    let resolve_ok = "{\"object\":{\"objectId\":\"obj-file-601\"}}"
+    provide { UploadVerifyFakeCdp(resolve_ok.clone(), "{\"result\":{\"value\":[\"report.pdf\"]}}") } {
+        assert cdp_set_and_verify_file_input_files("t1", 601, ["/tmp/u/report.pdf"]) == .Ok(true)
+        assert cdp_set_and_verify_file_input_files("t1", 601, ["/tmp/u/wrong.pdf"]) == .Ok(false)
+        let dot = "."
+        assert cdp_set_and_verify_file_input_files("t1", 601, ["/tmp/p/prod${dot}env.local"]) == .Err(.UnsupportedAction)
+    }
+    provide { UploadVerifyFakeCdp(resolve_ok.clone(), "{\"result\":{\"value\":[]}}") } {
+        assert cdp_set_and_verify_file_input_files("t1", 601, ["/tmp/u/report.pdf"]) == .Ok(false)
+    }
+    provide { UploadVerifyFakeCdp(resolve_ok, "{\"result\":{\"value\":[\"a.pdf\",\"b.png\"]}}") } {
+        assert cdp_set_and_verify_file_input_files("t1", 601, ["/tmp/u/a.pdf", "/tmp/u/b.png"]) == .Ok(true)
+        assert cdp_set_and_verify_file_input_files("t1", 601, ["/tmp/u/b.png", "/tmp/u/a.pdf"]) == .Ok(false)
+    }
+}
+
