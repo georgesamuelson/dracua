@@ -1546,9 +1546,24 @@ priv fn ax_str(v: Option<CdpAxValue>) -> Option<str> {
 }
 
 priv fn ax_bool(v: CdpAxValue) -> Option<bool> {
-    if v.value == "true" { return .Some(true) }
-    if v.value == "false" { return .Some(false) }
+    if v.value == "true" || v.value == "\"true\"" { return .Some(true) }
+    if v.value == "false" || v.value == "\"false\"" { return .Some(false) }
     .None
+}
+
+priv fn ax_u64(v: CdpAxValue) -> Option<u64> {
+    if v.value.is_empty() || v.value == "null" { return .None }
+    let raw = if (try std.json.decode<str>(v.value)) is .Ok(s) { s.trim() } else { v.value.trim() }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    parsed
+}
+
+priv fn ax_token_flag(v: CdpAxValue) -> Option<str> {
+    if ax_bool(v) is .Some(b) { return if b { .Some("true") } else { .None } }
+    let .Some(s) = ax_str(.Some(v.clone())) else { return .None }
+    let t = s.trim()
+    let l = std.text.ascii_lower_str(t)
+    if l.is_empty() || l == "false" || l == "none" { .None } else { .Some(t) }
 }
 
 priv fn ax_check_state(v: CdpAxValue) -> Option<CheckState> {
@@ -1593,6 +1608,19 @@ pub fn is_cdp_synthetic_node_id(id: u64) -> bool {
 /// Formats the canonical `ax_identifier` tag for a real CDP `backendDOMNodeId`.
 pub fn cdp_dom_identifier(backend_node_id: u64) -> str {
     "${CDP_DOM_ID_PREFIX}${backend_node_id}"
+}
+
+/// Parses `"e<id>"`, `"cdp_dom:<id>"`, or `"<id>"` into a valid non-synthetic CDP `backendDOMNodeId`.
+pub fn parse_browser_ref_id(ref_str: str) -> Result<u64, RefusalCode> {
+    let trimmed = ref_str.trim()
+    if trimmed.is_empty() { return .Err(.InvalidCoordinates) }
+    let digits = if trimmed.starts_with(CDP_DOM_ID_PREFIX) { trimmed[CDP_DOM_ID_PREFIX.len()..trimmed.len()].clone() }
+        else if trimmed.len() >= 2 && (trimmed.byte(0) == 'e' || trimmed.byte(0) == 'E') { trimmed[1..trimmed.len()].clone() }
+        else { trimmed.clone() }
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(id) = parsed else { return .Err(.InvalidCoordinates) }
+    if id == 0 || is_cdp_synthetic_node_id(id) { return .Err(.UnsupportedAction) }
+    .Ok(id)
 }
 
 /// Returns `true` when `e` carries the explicit `cdp_dom:<id>` tag from a real CDP `backendDOMNodeId`.
@@ -1647,11 +1675,15 @@ priv fn is_sensitive_field_node(node: CdpAxNode, role: str, title: Option<str>, 
         || lower_role == "securetextfield" {
         return true
     }
+    let placeholder_hint = ""
+    let desc_prop_hint = ""
     for prop in node.properties {
         let pname = std.text.ascii_lower_str(prop.name)
         let pval = std.text.ascii_lower_str(ax_str(.Some(prop.value.clone())) ?? "")
         if pname == "type" && pval == "password" { return true }
         if pname == "inputtype" && pval == "password" { return true }
+        if pname == "placeholder" || pname == "aria-placeholder" { placeholder_hint = pval.clone() }
+        if pname == "description" { desc_prop_hint = pval.clone() }
         if pname == "autocomplete" {
             if pval.contains("password") || pval.contains("one-time-code") || pval.contains("cc-csc")
                 || pval.contains("cc-number") {
@@ -1662,7 +1694,7 @@ priv fn is_sensitive_field_node(node: CdpAxNode, role: str, title: Option<str>, 
     let is_input_role = lower_role == "textbox" || lower_role == "searchbox" || lower_role == "spinbutton"
         || lower_role == "combobox"
     if is_input_role || node.value.is_some() {
-        let hint = std.text.ascii_lower_str("${title ?? ""} ${desc ?? ""}")
+        let hint = std.text.ascii_lower_str("${title ?? ""} ${desc ?? ""} $placeholder_hint $desc_prop_hint")
         if has_sensitive_word(hint) { return true }
     }
     false
@@ -1678,14 +1710,15 @@ priv fn fnv1a_64(bytes: [u8]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+priv fn redact_opt_cdp(raw: Option<str>, secrets: [str], within_sensitive: bool) -> Option<str> {
+    if within_sensitive { if raw.is_some() { .Some(REDACTED) } else { .None } }
+    else if raw is .Some(s) { .Some(redact_text(s, secrets)) }
+    else { .None }
+}
+
 /// Converts a CDP `Accessibility.getFullAXTree` JSON payload into a `TreeRead`:
-/// - Uses stable `backendDOMNodeId`-derived `element_id` values tagged with `cdp_dom:<id>`.
-/// - Assigns non-actionable synthetic IDs (`>= 900_000_000`, `actions: []`) to AX nodes lacking
-///   `backendDOMNodeId` so synthetic IDs are never misrouted to `DOM.*` or `Input.*`.
-/// - Automatically redacts sensitive fields (`value_redacted = true`, value replaced with `[redacted]`)
-///   and runs `redact_text` on all element text fields with the session's registered secrets.
-/// - Respects `budget.node_budget` and `budget.depth_budget`, reporting `.DepthBudget` truncation both
-///   when deeper nodes exceed `depth_budget` and when nodes at `depth_budget` have omitted `childIds`.
+/// stitches `parent_id` and depth past skipped `node.ignored` nodes, extracts semantic attributes,
+/// redacts sensitive fields and session secrets, and enforces node/depth budgets.
 pub fn parse_cdp_ax_tree(
     result_json: str,
     budget: SnapshotBudget,
@@ -1695,9 +1728,12 @@ pub fn parse_cdp_ax_tree(
         return .Err(.BrowserCdpUnavailable)
     }
     let depths = Map.new<str, u64>()
+    let raw_depths = Map.new<str, u64>()
     let id_map = Map.new<str, u64>()
     let dom_backed = Map.new<str, bool>()
+    let ignored_map = Map.new<str, bool>()
     let parent_of = Map.new<str, str>()
+    let unignored_parent = Map.new<str, str>()
     let direct_sensitive = Map.new<str, bool>()
     let next_fallback: u64 = CDP_SYNTHETIC_NODE_ID_MIN
 
@@ -1717,40 +1753,48 @@ pub fn parse_cdp_ax_tree(
         }
         id_map.insert(node.nodeId.clone(), eid)
         dom_backed.insert(node.nodeId.clone(), has_dom_id)
-        if node.parentId is .Some(pid) {
-            if !pid.is_empty() { parent_of.insert(node.nodeId.clone(), pid.clone()) }
-        }
+        ignored_map.insert(node.nodeId.clone(), node.ignored)
+        if node.parentId is .Some(pid) { if !pid.is_empty() { parent_of.insert(node.nodeId.clone(), pid.clone()) } }
         for cid in node.childIds {
-            if !cid.is_empty() && !parent_of.contains(cid) {
-                parent_of.insert(cid.clone(), node.nodeId.clone())
-            }
+            if !cid.is_empty() && !parent_of.contains(cid) { parent_of.insert(cid.clone(), node.nodeId.clone()) }
         }
-        let n_role = ax_str(node.role.clone()) ?? "unknown"
-        let n_title = ax_str(node.name.clone())
-        let n_desc = ax_str(node.description.clone())
         direct_sensitive.insert(
             node.nodeId.clone()
-            is_sensitive_field_node(node.clone(), n_role, n_title, n_desc)
+            is_sensitive_field_node(node.clone(), ax_str(node.role.clone()) ?? "unknown", ax_str(node.name.clone()), ax_str(node.description.clone()))
         )
     }
 
-    // Compute tree depth and propagate `within_sensitive` down every parent->child chain
-    // (including across ignored wrapper nodes and out-of-order node arrays) with cycle protection.
+    // Walk `parent_of` with cycle protection to compute unignored depth, nearest unignored ancestor, and sensitivity.
     let ancestor_sensitive = Map.new<str, bool>()
     let max_hops = raw.nodes.len()
     for node in raw.nodes {
         let cur = node.nodeId.clone()
-        let d: u64 = 0
+        let eff_d: u64 = 0
+        let raw_d: u64 = 0
         let inherited = false
+        let stitched: Option<str> = .None
+        let self_eid = id_map.lookup(node.nodeId) ?? 0
+        let seen: Set<str> = Set.new()
+        seen.insert(cur.clone())
         let hops: u64 = 0
         while hops < max_hops {
             let .Some(pid) = parent_of.lookup(cur) else { break }
-            d += 1
+            if seen.contains(pid) { break }
+            seen.insert(pid.clone())
+            raw_d += 1
             if (direct_sensitive.lookup(pid) ?? false) { inherited = true }
+            if !(ignored_map.lookup(pid) ?? false) {
+                if id_map.lookup(pid) is .Some(peid) {
+                    if stitched.is_none() && peid != self_eid { stitched = .Some(pid.clone()) }
+                    eff_d += 1
+                }
+            }
             cur = pid.clone()
             hops += 1
         }
-        depths.insert(node.nodeId.clone(), d)
+        depths.insert(node.nodeId.clone(), eff_d)
+        raw_depths.insert(node.nodeId.clone(), raw_d)
+        if stitched is .Some(anc) { unignored_parent.insert(node.nodeId.clone(), anc) }
         ancestor_sensitive.insert(node.nodeId.clone(), inherited)
     }
 
@@ -1761,8 +1805,20 @@ pub fn parse_cdp_ax_tree(
     let truncation_reason: Option<TruncationReason> = .None
 
     for node in raw.nodes {
-        if node.ignored { continue }
         let d = depths.lookup(node.nodeId) ?? 0
+        let raw_d = raw_depths.lookup(node.nodeId) ?? d
+        if node.ignored {
+            if (d >= budget.depth_budget || raw_d >= budget.depth_budget) && !node.childIds.is_empty() {
+                for cid in node.childIds {
+                    if !id_map.contains(cid) {
+                        truncated = true
+                        if truncation_reason.is_none() { truncation_reason = .Some(.DepthBudget) }
+                        break
+                    }
+                }
+            }
+            continue
+        }
         if d > budget.depth_budget {
             truncated = true
             if truncation_reason.is_none() { truncation_reason = .Some(.DepthBudget) }
@@ -1774,10 +1830,7 @@ pub fn parse_cdp_ax_tree(
             break
         }
         visited += 1
-
-        // Chromium's `Accessibility.getFullAXTree(depth)` omits children beyond `depth_budget`
-        // while keeping their IDs in `childIds`; detect that cap honestly.
-        if d == budget.depth_budget && !node.childIds.is_empty() {
+        if (d == budget.depth_budget || raw_d == budget.depth_budget) && !node.childIds.is_empty() {
             for cid in node.childIds {
                 if !id_map.contains(cid) {
                     truncated = true
@@ -1793,53 +1846,57 @@ pub fn parse_cdp_ax_tree(
         let raw_val = ax_str(node.value.clone())
         let eid = id_map.lookup(node.nodeId) ?? (CDP_SYNTHETIC_NODE_ID_MIN + visited)
         let has_dom_id = dom_backed.lookup(node.nodeId) ?? false
-        let parent_eid: Option<u64> = if parent_of.lookup(node.nodeId) is .Some(pid) {
-            id_map.lookup(pid)
-        } else {
-            .None
-        }
+        let parent_eid: Option<u64> = if unignored_parent.lookup(node.nodeId) is .Some(anc) { id_map.lookup(anc) } else { .None }
 
         let enabled: Option<bool> = .Some(true)
         let focused: Option<bool> = .None
         let selected: Option<bool> = .None
         let checked: Option<CheckState> = .None
         let expanded: Option<bool> = .None
+        let readonly: Option<bool> = .None
+        let required: Option<bool> = .None
+        let raw_invalid: Option<str> = .None
+        let modal: Option<bool> = .None
+        let level: Option<u64> = .None
+        let raw_haspopup: Option<str> = .None
+        let raw_url: Option<str> = .None
+        let raw_placeholder: Option<str> = .None
+        let raw_valuetext: Option<str> = .None
 
         for prop in node.properties {
             let pname = std.text.ascii_lower_str(prop.name)
-            if pname == "disabled" {
-                if ax_bool(prop.value.clone()) == .Some(true) { enabled = .Some(false) }
-            } else if pname == "focused" {
+            if pname == "disabled" { if ax_bool(prop.value.clone()) == .Some(true) { enabled = .Some(false) } }
+            else if pname == "focused" {
                 if ax_bool(prop.value.clone()) is .Some(f) {
                     focused = .Some(f)
                     if f { focus_id = .Some(eid) }
                 }
-            } else if pname == "selected" {
-                selected = ax_bool(prop.value.clone())
-            } else if pname == "checked" {
-                checked = ax_check_state(prop.value.clone())
-            } else if pname == "expanded" {
-                expanded = ax_bool(prop.value.clone())
-            }
+            } else if pname == "selected" { selected = ax_bool(prop.value.clone()) }
+            else if pname == "checked" { checked = ax_check_state(prop.value.clone()) }
+            else if pname == "expanded" { expanded = ax_bool(prop.value.clone()) }
+            else if pname == "readonly" || pname == "read_only" { if ax_bool(prop.value.clone()) == .Some(true) { readonly = .Some(true) } }
+            else if pname == "required" { if ax_bool(prop.value.clone()) == .Some(true) { required = .Some(true) } }
+            else if pname == "invalid" || pname == "aria-invalid" { raw_invalid = ax_token_flag(prop.value.clone()) }
+            else if pname == "modal" { if ax_bool(prop.value.clone()) == .Some(true) { modal = .Some(true) } }
+            else if pname == "level" || pname == "aria-level" { if ax_u64(prop.value.clone()) is .Some(lv) { if lv > 0 { level = .Some(lv) } } }
+            else if pname == "haspopup" || pname == "aria-haspopup" { raw_haspopup = ax_token_flag(prop.value.clone()) }
+            else if pname == "url" || pname == "href" { if raw_url.is_none() { raw_url = ax_str(.Some(prop.value.clone())) } }
+            else if pname == "placeholder" || pname == "aria-placeholder" { if raw_placeholder.is_none() { raw_placeholder = ax_str(.Some(prop.value.clone())) } }
+            else if pname == "description" { if raw_desc.is_none() { raw_desc = ax_str(.Some(prop.value.clone())) } }
+            else if pname == "valuetext" || pname == "aria-valuetext" { if raw_valuetext.is_none() { raw_valuetext = ax_str(.Some(prop.value.clone())) } }
         }
 
         let self_sensitive = direct_sensitive.lookup(node.nodeId) ?? false
         let within_sensitive = ancestor_sensitive.lookup(node.nodeId) ?? false
-        let final_title: Option<str> = if within_sensitive {
-            if raw_title.is_some() { .Some(REDACTED) } else { .None }
-        } else if raw_title is .Some(t) {
-            .Some(redact_text(t, secrets))
-        } else {
-            .None
-        }
-        let final_desc: Option<str> = if within_sensitive {
-            if raw_desc.is_some() { .Some(REDACTED) } else { .None }
-        } else if raw_desc is .Some(s) {
-            .Some(redact_text(s, secrets))
-        } else {
-            .None
-        }
+        let final_title = redact_opt_cdp(raw_title, secrets, within_sensitive)
+        let final_desc = redact_opt_cdp(raw_desc, secrets, within_sensitive)
+        let final_placeholder = redact_opt_cdp(raw_placeholder, secrets, within_sensitive)
+        let final_url = redact_opt_cdp(raw_url, secrets, within_sensitive)
+        let final_invalid = redact_opt_cdp(raw_invalid, secrets, within_sensitive)
+        let final_haspopup = redact_opt_cdp(raw_haspopup, secrets, within_sensitive)
+
         let final_val: Option<str> = .None
+        let val_truncated: Option<bool> = .None
         let val_redacted: Option<bool> = .None
         if self_sensitive || within_sensitive {
             final_val = .Some(REDACTED)
@@ -1849,6 +1906,16 @@ pub fn parse_cdp_ax_tree(
             if clean != v { val_redacted = .Some(true) }
             final_val = .Some(clean)
         }
+        let final_valuetext: Option<str> = if self_sensitive || within_sensitive {
+            if raw_valuetext.is_some() {
+                val_redacted = .Some(true)
+                .Some(REDACTED)
+            } else { .None }
+        } else if raw_valuetext is .Some(vt) {
+            let clean = redact_text(vt, secrets)
+            if clean != vt { val_redacted = .Some(true) }
+            .Some(clean)
+        } else { .None }
 
         elements.push(UIElement {
             element_token: ""
@@ -1858,13 +1925,23 @@ pub fn parse_cdp_ax_tree(
             role: role.clone()
             title: final_title
             description: final_desc
+            placeholder: final_placeholder
             value: final_val
+            value_truncated: val_truncated
             value_redacted: val_redacted
             enabled: enabled
             focused: focused
             selected: selected
             checked: checked
             expanded: expanded
+            readonly: readonly
+            required: required
+            invalid: final_invalid
+            modal: modal
+            level: level
+            haspopup: final_haspopup
+            url: final_url
+            valuetext: final_valuetext
             interactive: .Some(if has_dom_id { cdp_role_is_interactive(role) } else { false })
             bounds_known: false
             echo_risk: false
@@ -2442,4 +2519,40 @@ test "#292 set_input_files verifies uploaded basename instead of confirming on u
         assert cdp_set_and_verify_file_input_files("t1", 601, ["/tmp/u/b.png", "/tmp/u/a.pdf"]) == .Ok(false)
     }
 }
+
+test "#352 parse_cdp_ax_tree stitches parent_id past ignored ancestors and extracts semantic attributes" {
+    assert parse_browser_ref_id("e105") == .Ok(105) && parse_browser_ref_id("cdp_dom:105") == .Ok(105) && parse_browser_ref_id("105") == .Ok(105)
+    assert parse_browser_ref_id("e0") == .Err(.UnsupportedAction) && parse_browser_ref_id("e900000001") == .Err(.UnsupportedAction) && parse_browser_ref_id("bad") == .Err(.InvalidCoordinates)
+    let raw = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Users\"},\"backendDOMNodeId\":100},"
+        "{\"nodeId\":\"n2\",\"parentId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"table\"},\"name\":{\"type\":\"computedString\",\"value\":\"Accounts\"},\"backendDOMNodeId\":101},"
+        "{\"nodeId\":\"n3\",\"parentId\":\"n2\",\"role\":{\"type\":\"role\",\"value\":\"row\"},\"name\":{\"type\":\"computedString\",\"value\":\"Alice\"},\"backendDOMNodeId\":102},"
+        "{\"nodeId\":\"ig1\",\"parentId\":\"n3\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":103},"
+        "{\"nodeId\":\"ig2\",\"parentId\":\"ig1\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":104},"
+        "{\"nodeId\":\"n4\",\"parentId\":\"ig2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Edit\"},\"backendDOMNodeId\":105},"
+        "{\"nodeId\":\"n5\",\"parentId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"heading\"},\"name\":{\"type\":\"computedString\",\"value\":\"Profile\"},\"properties\":[{\"name\":\"level\",\"value\":{\"type\":\"integer\",\"value\":2}}],\"backendDOMNodeId\":106},"
+        "{\"nodeId\":\"n6\",\"parentId\":\"n1\",\"role\":{\"type\":\"role\",\"value\":\"dialog\"},\"name\":{\"type\":\"computedString\",\"value\":\"Confirm\"},\"properties\":[{\"name\":\"modal\",\"value\":{\"type\":\"boolean\",\"value\":true}}],\"backendDOMNodeId\":107},"
+        "{\"nodeId\":\"n7\",\"parentId\":\"n6\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Email\"},\"description\":{\"type\":\"computedString\",\"value\":\"Work email\"},\"value\":{\"type\":\"string\",\"value\":\"bad@\"},\"properties\":[{\"name\":\"readonly\",\"value\":{\"type\":\"boolean\",\"value\":true}},{\"name\":\"required\",\"value\":{\"type\":\"boolean\",\"value\":true}},{\"name\":\"invalid\",\"value\":{\"type\":\"token\",\"value\":\"grammar\"}},{\"name\":\"placeholder\",\"value\":{\"type\":\"string\",\"value\":\"you@example.com\"}}],\"backendDOMNodeId\":108},"
+        "{\"nodeId\":\"n8\",\"parentId\":\"n6\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Menu\"},\"properties\":[{\"name\":\"hasPopup\",\"value\":{\"type\":\"token\",\"value\":\"menu\"}},{\"name\":\"expanded\",\"value\":{\"type\":\"boolean\",\"value\":false}},{\"name\":\"disabled\",\"value\":{\"type\":\"boolean\",\"value\":true}}],\"backendDOMNodeId\":109},"
+        "{\"nodeId\":\"n9\",\"parentId\":\"n6\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"name\":{\"type\":\"computedString\",\"value\":\"Docs\"},\"properties\":[{\"name\":\"url\",\"value\":{\"type\":\"string\",\"value\":\"https://example.com/docs?q=mask-val-77\"}}],\"backendDOMNodeId\":110},"
+        "{\"nodeId\":\"n10\",\"parentId\":\"n6\",\"role\":{\"type\":\"role\",\"value\":\"slider\"},\"name\":{\"type\":\"computedString\",\"value\":\"Volume\"},\"value\":{\"type\":\"string\",\"value\":\"50\"},\"properties\":[{\"name\":\"valuetext\",\"value\":{\"type\":\"string\",\"value\":\"50 percent\"}}],\"backendDOMNodeId\":111}"
+        "]}"
+    ], "")
+    let .Ok(tree) = parse_cdp_ax_tree(raw, SnapshotOptions {}.budget(), ["mask-val-77"]) else { fail std.NotFound {} }
+    let hits: u64 = 0
+    for e in tree.elements {
+        assert e.element_id != 103 && e.element_id != 104
+        if e.element_id == 105 { assert e.parent_id == .Some(102) && e.depth == .Some(3) }
+        if e.element_id == 106 { assert e.level == .Some(2) }
+        if e.element_id == 107 { assert e.modal == .Some(true) }
+        if e.element_id == 108 { assert e.readonly == .Some(true) && e.required == .Some(true) && e.invalid == .Some("grammar") && e.placeholder == .Some("you@example.com") && e.description == .Some("Work email") }
+        if e.element_id == 109 { assert e.haspopup == .Some("menu") && e.expanded == .Some(false) && e.enabled == .Some(false) }
+        if e.element_id == 110 { assert !(e.url ?? "").contains("mask-val-77") && (e.url ?? "").contains("[redacted]") }
+        if e.element_id == 111 { assert e.valuetext == .Some("50 percent") }
+        if e.element_id == 105 || e.element_id == 108 || e.element_id == 110 || e.element_id == 111 { hits += 1 }
+    }
+    assert hits == 4
+}
+
 

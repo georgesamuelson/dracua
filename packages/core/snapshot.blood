@@ -97,6 +97,9 @@ priv fn char_count(s: str) -> u64 {
     n
 }
 
+/// Counts Unicode scalar values in `s` (matching JSON Schema `maxLength` semantics).
+pub fn utf8_char_count(s: str) -> u64 { char_count(s) }
+
 /// The first `limit` characters of a text, never half of one.
 priv fn clip(s: str, limit: u64) -> str {
     if s.len() <= limit { return s.clone() }
@@ -158,12 +161,25 @@ pub fn project_element(ctx: SessionContext, view_id: str, e: UIElement, include_
         if short.len() < safe.len() { clipped = true }
         value = .Some(short)
     }
+    let safe_valuetext: Option<str> = if is_secure_field(e) {
+        if e.valuetext.is_some() { .Some(REDACTED.clone()) } else { .None }
+    } else if e.valuetext is .Some(vt) {
+        let safe_vt = ctx.redact(vt)
+        if safe_vt != vt { hidden = true }
+        .Some(clip(safe_vt, MAX_VALUE_CHARS))
+    } else {
+        .None
+    }
     UIElement {
         element_token: element_token_for(view_id, e.element_id)
         title: hide(ctx, e.title)
         description: hide(ctx, e.description)
         help: hide(ctx, e.help)
         placeholder: hide(ctx, e.placeholder)
+        invalid: hide(ctx, e.invalid)
+        haspopup: hide(ctx, e.haspopup)
+        url: hide(ctx, e.url)
+        valuetext: safe_valuetext
         value: value
         value_truncated: if e.value.is_some() { .Some(clipped) } else { .None }
         value_chars: if is_secure_field(e) || hidden { .None } else { e.value_chars }
@@ -181,6 +197,7 @@ priv fn opt_contains_lower(field: Option<str>, needle_lower: str) -> bool {
 /// Case-insensitive substring match against an already-projected (redacted) `UIElement`.
 /// Never inspects unredacted secrets or password values because callers always project first.
 priv fn element_matches_query(safe: UIElement, needle_lower: str) -> bool {
+    let secure = is_secure_field(safe)
     std.text.lower(safe.role).contains(needle_lower)
         || std.text.lower(short_role(safe.role)).contains(needle_lower)
         || opt_contains_lower(safe.subrole, needle_lower)
@@ -188,8 +205,10 @@ priv fn element_matches_query(safe: UIElement, needle_lower: str) -> bool {
         || opt_contains_lower(safe.description, needle_lower)
         || opt_contains_lower(safe.help, needle_lower)
         || opt_contains_lower(safe.placeholder, needle_lower)
+        || opt_contains_lower(safe.url, needle_lower)
+        || (!secure && opt_contains_lower(safe.valuetext, needle_lower))
         || opt_contains_lower(safe.ax_identifier, needle_lower)
-        || opt_contains_lower(safe.value, needle_lower)
+        || (!secure && opt_contains_lower(safe.value, needle_lower))
 }
 
 /// Filters already-projected elements by a case-insensitive substring `query`, keeping every
@@ -591,6 +610,351 @@ pub fn take_window_capture(
     take_window_capture_for_window(mut r, ctx, w, max_edge)
 }
 
+// ---------------------------------------------------------------- Compact Browser Outlines, Scoping, Find & Diffs (#352)
+pub const MAX_FIND_MATCHES: u64 = 50
+pub const DEFAULT_ACTION_DIFF_MAX_CHARS: u64 = 4_000
+@derive(Copy, Eq, Show)
+pub struct BrowserOutlineOptions {
+    pub semantic_v2: bool = false
+    pub include_bounds: bool = false
+    pub max_chars: u64 = DEFAULT_MAX_CHARS
+}
+@derive(Eq, Show)
+pub struct BrowserOutlineResult {
+    pub text: str
+    pub chars: u64
+    pub truncated: bool
+    pub truncation_reason: Option<TruncationReason> = .None
+    pub iframe_count: u64 = 0
+}
+@derive(Eq, Show, std.Json)
+pub struct BrowserFindMatch {
+    @std.Json(omit_empty) pub element_ref: Option<str> = .None
+    pub actionable: bool
+    pub role: str
+    @std.Json(omit_empty) pub title: Option<str> = .None
+    @std.Json(omit_empty) pub value: Option<str> = .None
+    @std.Json(omit_empty) pub parent_context: Option<str> = .None
+    pub line: str
+}
+@derive(Eq, Show)
+pub struct BrowserFindOutcome {
+    pub matches: Vec<BrowserFindMatch>
+    pub total_matches: u64
+    pub truncated: bool
+}
+@derive(Eq, Show, std.Json)
+pub struct BrowserActionDiffPayload {
+    pub format: str
+    pub mode: str
+    pub revision: u64
+    pub added_count: u64
+    pub changed_count: u64
+    pub removed_count: u64
+    pub text: str
+    pub truncated: bool
+}
+priv fn round_coord(v: f64) -> i64 { if !v.is_finite() { 0 } else if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() } }
+priv fn browser_display_role(role: str) -> str { if role.starts_with("AX") { short_role(role) } else { role.clone() } }
+priv fn opt_nonempty(v: Option<str>) -> bool { match v { .Some(s) => !s.is_empty(), .None => false } }
+priv fn build_element_id_index(elements: [UIElement]) -> Map<u64, u64> {
+    let idx: Map<u64, u64> = Map.new()
+    for i in 0..elements.len() { if !idx.contains(elements[i].element_id) { idx.insert(elements[i].element_id, i) } }
+    idx
+}
+
+priv fn is_collapsible_browser_node(e: UIElement, semantic_v2: bool, parent_title: str, is_leaf: bool) -> bool {
+    if e.interactive == .Some(true) || e.enabled == .Some(false) || e.focused == .Some(true) || e.selected == .Some(true)
+        || e.checked.is_some() || e.expanded.is_some() || e.readonly == .Some(true) || e.required == .Some(true)
+        || e.invalid.is_some() || e.modal == .Some(true) || e.haspopup.is_some() || e.level.is_some() { return false }
+    let has_text = opt_nonempty(e.title) || opt_nonempty(e.description) || opt_nonempty(e.placeholder)
+        || opt_nonempty(e.value) || opt_nonempty(e.valuetext) || opt_nonempty(e.url) || e.value_redacted == .Some(true)
+    let lr = std.text.ascii_lower_str(e.role)
+    if (lr == "generic" || lr == "none" || lr == "presentation" || lr == "inlinetextbox") && !has_text { return true }
+    if is_leaf && (lr == "statictext" || lr == "inlinetextbox") && !parent_title.is_empty()
+        && e.title == .Some(parent_title.clone()) && e.description.is_none() && e.value.is_none()
+        && e.url.is_none() && e.value_redacted != .Some(true) { return true }
+    semantic_v2 && is_leaf && (lr == "image" || lr == "img") && !has_text
+}
+
+/// Formats one redacted browser `UIElement` into a compact `aria_yaml` line with JSON-quoted text.
+pub fn browser_element_line(e: UIElement, include_bounds: bool) -> str {
+    let line = browser_display_role(e.role)
+    if e.title is .Some(t) { if !t.is_empty() { line.push(" ${std.json.encode(t)}") } }
+    let tags: Vec<str> = [if is_cdp_actionable_dom_element(e) { "ref=e${e.element_id}" } else { "non-actionable" }]
+    if e.level is .Some(lv) { tags.push("level=$lv") }
+    if e.enabled == .Some(false) { tags.push("disabled") }
+    if e.focused == .Some(true) { tags.push("focused") }
+    if e.selected == .Some(true) { tags.push("selected") }
+    if e.checked is .Some(st) { tags.push(check_state_name(st)) }
+    if e.expanded is .Some(open) { tags.push(if open { "expanded" } else { "collapsed" }) }
+    if e.readonly == .Some(true) { tags.push("readonly") }
+    if e.required == .Some(true) { tags.push("required") }
+    if e.invalid is .Some(inv) { tags.push(if inv == "true" { "invalid" } else { "invalid=${std.json.encode(inv)}" }) }
+    if e.modal == .Some(true) { tags.push("modal") }
+    if e.haspopup is .Some(hp) { tags.push("haspopup=${std.json.encode(hp)}") }
+    if e.description is .Some(d) { if !d.is_empty() && e.description != e.title { tags.push("desc=${std.json.encode(d)}") } }
+    if e.placeholder is .Some(p) { if !p.is_empty() && e.placeholder != e.title { tags.push("placeholder=${std.json.encode(p)}") } }
+    if e.url is .Some(u) { if !u.is_empty() { tags.push("href=${std.json.encode(u)}") } }
+    line.push(" [${std.text.join(tags, " ")}]")
+    let hidden = e.value_redacted == .Some(true) || is_secure_field(e)
+    if hidden { line.push(" val=\"[redacted]\" [redacted]") }
+    else if e.value is .Some(v) {
+        if !v.is_empty() {
+            let short = clip(v, MAX_VALUE_CHARS)
+            line.push(" val=${std.json.encode(short)}")
+            if (e.value_truncated ?? false) || short.len() < v.len() { line.push(" [truncated]") }
+        }
+    }
+    if !hidden { if e.valuetext is .Some(vt) { if !vt.is_empty() && e.valuetext != e.value { line.push(" valuetext=${std.json.encode(clip(vt, MAX_VALUE_CHARS))}") } } }
+    if include_bounds && e.bounds_known { if e.bounds is .Some(b) { line.push(" [${round_coord(b.x)},${round_coord(b.y)},${round_coord(b.width)},${round_coord(b.height)}]") } }
+    line
+}
+
+/// Clips `value` and `valuetext` to `MAX_VALUE_CHARS` at wire output boundaries without losing
+/// full in-memory values during revision hashing or post-action verification.
+pub fn clip_ui_element_values(e: UIElement) -> UIElement {
+    let val_out: Option<str> = .None
+    let val_trunc: Option<bool> = e.value_truncated
+    if e.value is .Some(v) {
+        let short = clip(v, MAX_VALUE_CHARS)
+        if short.len() < v.len() { val_trunc = .Some(true) }
+        val_out = .Some(short)
+    }
+    let vt_out: Option<str> = match e.valuetext {
+        .Some(vt) => .Some(clip(vt, MAX_VALUE_CHARS)),
+        .None => .None,
+    }
+    UIElement { value: val_out, value_truncated: val_trunc, valuetext: vt_out, ..e.clone() }
+}
+
+/// Scopes redacted browser elements to an optional `root_ref` subtree and/or case-insensitive `query`.
+pub fn scope_browser_elements(elements: Vec<UIElement>, root_ref: Option<str>, query: Option<str>) -> Result<Vec<UIElement>, RefusalCode> {
+    let scoped = elements.clone()
+    let trimmed = (root_ref ?? "").trim()
+    if !trimmed.is_empty() {
+        let root_id = parse_browser_ref_id(trimmed)?
+        let parents: Map<u64, u64> = Map.new()
+        let found_root = false
+        for e in scoped {
+            if e.element_id == root_id { found_root = true }
+            if e.parent_id is .Some(pid) { parents.insert(e.element_id, pid) }
+        }
+        if !found_root { return .Err(.StaleElementToken) }
+        let sub: Vec<UIElement> = []
+        for e in scoped {
+            let keep = e.element_id == root_id
+            let cur = e.parent_id
+            let hops: u64 = 0
+            while !keep && cur is .Some(pid) && hops < scoped.len() {
+                if pid == root_id {
+                    keep = true
+                } else {
+                    let np: Option<u64> = try parents.get(pid)
+                    cur = np
+                }
+                hops += 1
+            }
+            if keep { sub.push(e.clone()) }
+        }
+        scoped = sub
+    }
+    if query is .Some(raw_q) {
+        if char_count(raw_q) > MAX_QUERY_LEN { return .Err(.UnsupportedAction) }
+        scoped = filter_projected_by_query(move scoped, .Some(raw_q.clone()))
+    }
+    .Ok(scoped)
+}
+
+priv fn walk_browser_outline(elements: [UIElement], first_child: [i64], next_sibling: [i64], idx: u64, depth: u64, parent_title: str, semantic_v2: bool, include_bounds: bool, mut visited: Set<u64>, mut lines: Vec<str>) {
+    if depth > MAX_DEPTH_BUDGET || visited.contains(idx) { return }
+    visited.insert(idx)
+    let e = elements[idx]
+    let collapsed = is_collapsible_browser_node(e, semantic_v2, parent_title, first_child[idx] < 0)
+    if !collapsed {
+        let ind = ""
+        for _ in 0..std.num.min(depth, 32) { ind.push("  ") }
+        lines.push("${ind}- ${browser_element_line(e, include_bounds)}")
+    }
+    let next_title = if collapsed {
+        parent_title.clone()
+    } else {
+        match e.title { .Some(t) => t.clone(), .None => "" }
+    }
+    let child = first_child[idx]
+    while child >= 0 {
+        let cidx = child.to_u64()
+        walk_browser_outline(elements, first_child, next_sibling, cidx, if collapsed { depth } else { depth + 1 }, next_title, semantic_v2, include_bounds, mut visited, mut lines)
+        child = next_sibling[cidx]
+    }
+}
+
+priv fn join_lines_capped(lines: [str], body_limit: u64) -> (str, u64, u64) {
+    let text = ""
+    let used: u64 = 0
+    let omitted: u64 = 0
+    for line in lines {
+        let cost = char_count(line) + (if used == 0 { 0 } else { 1 })
+        if omitted > 0 || used + cost > body_limit { omitted += 1 } else {
+            if used > 0 { text.push("\n") }
+            text.push(line)
+            used += cost
+        }
+    }
+    (text, used, omitted)
+}
+
+/// Renders redacted browser elements as an indented `aria_yaml` (or `semantic_v2`) outline within `options.max_chars`.
+pub fn format_browser_outline(tree: TreeRead, elements: Vec<UIElement>, options: BrowserOutlineOptions) -> BrowserOutlineResult {
+    let n = elements.len()
+    let id_to_idx = build_element_id_index(elements)
+    let first_child: Vec<i64> = []
+    let last_child: Vec<i64> = []
+    let next_sibling: Vec<i64> = []
+    let iframe_count: u64 = 0
+    for i in 0..n {
+        first_child.push(-1)
+        last_child.push(-1)
+        next_sibling.push(-1)
+        let lr = std.text.ascii_lower_str(elements[i].role)
+        if lr == "iframe" || lr == "iframepresentational" || (lr == "webarea" && i > 0) { iframe_count += 1 }
+    }
+    let roots: Vec<u64> = []
+    for i in 0..n {
+        let attached = false
+        if elements[i].parent_id is .Some(pid) {
+            let maybe_pidx: Option<u64> = try id_to_idx.get(pid)
+            if maybe_pidx is .Some(pidx) {
+                if pidx != i {
+                    let ci = i.to_i64()
+                    let prev = last_child[pidx]
+                    if prev < 0 { first_child[pidx] = ci } else { next_sibling[prev.to_u64()] = ci }
+                    last_child[pidx] = ci
+                    attached = true
+                }
+            }
+        }
+        if !attached { roots.push(i) }
+    }
+    let visited: Set<u64> = Set.new()
+    let all_lines: Vec<str> = []
+    for r in roots { walk_browser_outline(elements, first_child, next_sibling, r, 0, "", options.semantic_v2, options.include_bounds, mut visited, mut all_lines) }
+    let limit = std.num.clamp(options.max_chars, MIN_MAX_CHARS, MAX_MAX_CHARS)
+    let (text, used, omitted) = join_lines_capped(all_lines, limit.saturating_sub(if limit > 200 { 160 } else { 0 }))
+    let any_trunc = tree.truncated || omitted > 0
+    let footer_parts: Vec<str> = []
+    if any_trunc {
+        let reason_str = if omitted > 0 { "max_chars" } else if tree.truncation_reason is .Some(tr) { truncation_reason_name(tr) } else { "budget" }
+        let om = if omitted > 0 { " omitted=$omitted" } else { "" }
+        footer_parts.push("truncated=${reason_str}${om} (use root_ref or query to scope)")
+    }
+    if iframe_count > 0 { footer_parts.push("iframes=$iframe_count detected") }
+    if !footer_parts.is_empty() {
+        let footer = "# ${std.text.join(footer_parts, "; ")}"
+        let fcost = char_count(footer) + (if used == 0 { 0 } else { 1 })
+        if used + fcost <= limit {
+            if used > 0 { text.push("\n") }
+            text.push(footer)
+            used += fcost
+        }
+    }
+    BrowserOutlineResult { text: text, chars: used, truncated: any_trunc, truncation_reason: tree.truncation_reason, iframe_count: iframe_count }
+}
+
+priv fn nearest_parent_context(elements: [UIElement], id_to_idx: Map<u64, u64>, e: UIElement) -> Option<str> {
+    let cur = e.parent_id
+    let hops: u64 = 0
+    while cur is .Some(pid) && hops < std.num.min(elements.len(), MAX_DEPTH_BUDGET) {
+        let maybe_idx: Option<u64> = try id_to_idx.get(pid)
+        let .Some(pidx) = maybe_idx else { break }
+        let anc = elements[pidx]
+        if anc.title is .Some(t) { if !t.is_empty() { return .Some("${browser_display_role(anc.role)} ${std.json.encode(t)}") } }
+        cur = anc.parent_id
+        hops += 1
+    }
+    .None
+}
+
+/// Finds redacted browser elements matching optional `query` and/or `role`, returning actionable `e<id>` refs.
+pub fn find_browser_elements(elements: Vec<UIElement>, query: Option<str>, role: Option<str>, max_matches: u64) -> BrowserFindOutcome {
+    let text_needle = std.text.lower((query ?? "").trim())
+    let role_needle = std.text.lower((role ?? "").trim())
+    let id_to_idx = build_element_id_index(elements)
+    let cap = if max_matches == 0 { MAX_FIND_MATCHES } else { std.num.min(max_matches, MAX_FIND_MATCHES) }
+    let matches: Vec<BrowserFindMatch> = []
+    let total: u64 = 0
+    for e in elements {
+        let role_ok = role_needle.is_empty() || std.text.lower(e.role) == role_needle || std.text.lower(short_role(e.role)) == role_needle
+        if !role_ok || (!text_needle.is_empty() && !element_matches_query(e, text_needle)) { continue }
+        total += 1
+        if matches.len() < cap {
+            let actionable = is_cdp_actionable_dom_element(e)
+            let safe_val: Option<str> = if e.value_redacted == .Some(true) || is_secure_field(e) {
+                .Some(REDACTED)
+            } else if e.value is .Some(v) {
+                .Some(clip(v, MAX_VALUE_CHARS))
+            } else {
+                .None
+            }
+            matches.push(BrowserFindMatch {
+                element_ref: if actionable { .Some("e${e.element_id}") } else { .None }, actionable: actionable, role: e.role.clone()
+                title: e.title.clone(), value: safe_val, parent_context: nearest_parent_context(elements, id_to_idx, e), line: browser_element_line(e, false)
+            })
+        }
+    }
+    BrowserFindOutcome { matches: matches, total_matches: total, truncated: total > cap }
+}
+
+/// Computes a concise, redacted JSON diff object for `Evidence.diff` after a browser action.
+/// Returns `""` whenever either tree is truncated so truncated prefixes never claim a false diff.
+pub fn build_browser_action_diff(before: TreeRead, after: TreeRead, format: str, max_chars: u64) -> str {
+    if before.truncated || after.truncated { return "" }
+    let limit = std.num.clamp(max_chars, MIN_MAX_CHARS, MAX_MAX_CHARS)
+    let before_idx = build_element_id_index(before.elements)
+    let after_idx = build_element_id_index(after.elements)
+    let delta_lines: Vec<str> = []
+    let added: u64 = 0
+    let changed: u64 = 0
+    let removed: u64 = 0
+    for e in after.elements {
+        let maybe_bi: Option<u64> = try before_idx.get(e.element_id)
+        let tag = match nearest_parent_context(after.elements, after_idx, e) { .Some(c) => " [in $c]", .None => "" }
+        if maybe_bi is .Some(bi) {
+            let new_line = browser_element_line(e, false)
+            if new_line != browser_element_line(before.elements[bi], false)
+                || e.value != before.elements[bi].value
+                || e.valuetext != before.elements[bi].valuetext {
+                changed += 1
+                delta_lines.push("~ $new_line$tag")
+            }
+        } else if !is_collapsible_browser_node(e, false, "", false) {
+            added += 1
+            delta_lines.push("+ ${browser_element_line(e, false)}$tag")
+        }
+    }
+    for e in before.elements {
+        if !after_idx.contains(e.element_id) && !is_collapsible_browser_node(e, false, "", false) {
+            removed += 1
+            delta_lines.push("- ${browser_element_line(e, false)}")
+        }
+    }
+    let payload = BrowserActionDiffPayload { format: format.clone(), mode: "unchanged", revision: after.revision, added_count: added, changed_count: changed, removed_count: removed, text: "", truncated: false }
+    if added == 0 && changed == 0 && removed == 0 { return std.json.encode(payload) }
+    if after.elements.len() > 0 && after.elements.len() <= 80 && (added + removed) * 2 > after.elements.len() {
+        let outline = format_browser_outline(
+            after, after.elements
+            BrowserOutlineOptions { semantic_v2: format == "semantic_v2", include_bounds: false, max_chars: limit }
+        )
+        return std.json.encode(BrowserActionDiffPayload { mode: "snapshot", text: outline.text, truncated: outline.truncated, ..payload })
+    }
+    let (text, used, omitted) = join_lines_capped(delta_lines, limit.saturating_sub(64))
+    if omitted > 0 && used + 32 <= limit {
+        if used > 0 { text.push("\n") }
+        text.push("# truncated: omitted=$omitted")
+    }
+    std.json.encode(BrowserActionDiffPayload { mode: "diff", text: text, truncated: omitted > 0, ..payload })
+}
+
 priv fn snap_test_rect(x: f64, y: f64, w: f64, h: f64) -> NormalizedRect {
     NormalizedRect { x: x, y: y, width: w, height: h, coord_space: .LogicalScreen, display_id: "main" }
 }
@@ -619,6 +983,62 @@ test "#264 validate_snapshot_params counts Unicode characters instead of UTF-8 b
     assert validate_snapshot_params(.None, .None, .None, .None, .Some(std.text.repeat("é", 257))).is_err()
     assert validate_snapshot_params(.None, .None, .None, .None, .Some(std.text.repeat("😀", 256))).is_ok()
     assert validate_snapshot_params(.None, .None, .None, .None, .Some(std.text.repeat("😀", 257))).is_err()
+}
+
+priv fn b2_el(id: u64, pid: Option<u64>, role: str, title: Option<str>) -> UIElement {
+    UIElement { element_token: "", element_id: id, parent_id: pid, role: role.clone(), title: title.clone(), bounds_known: false, echo_risk: false }
+}
+
+test "#352 format_browser_outline, scoping, find, and build_browser_action_diff" {
+    let b103 = NormalizedRect { x: 10.0, y: 20.0, width: 80.0, height: 30.0, coord_space: .ViewportCss, display_id: "viewport" }
+    let elems: Vec<UIElement> = [
+        b2_el(100, .None, "RootWebArea", .Some("Users")), b2_el(101, .Some(100), "table", .Some("Accounts"))
+        b2_el(102, .Some(101), "row", .Some("Alice")), UIElement { interactive: .Some(true), bounds_known: true, bounds: .Some(b103), ..b2_el(103, .Some(102), "button", .Some("Edit")) }
+        b2_el(104, .Some(101), "row", .Some("Bob")), UIElement { interactive: .Some(true), ..b2_el(105, .Some(104), "button", .Some("Edit")) }
+        UIElement { level: .Some(2), ..b2_el(106, .Some(100), "heading", .Some("Profile")) }
+        UIElement { description: .Some("Work"), placeholder: .Some("a@b.c"), value: .Some("x"), value_truncated: .Some(true), readonly: .Some(true), required: .Some(true), invalid: .Some("spelling"), ..b2_el(107, .Some(100), "textbox", .Some("Email")) }
+        UIElement { value: .Some("[redacted]"), value_redacted: .Some(true), ..b2_el(108, .Some(100), "textbox", .Some("Pass")) }
+        UIElement { url: .Some("https://example.com"), haspopup: .Some("dialog"), modal: .Some(true), ..b2_el(109, .Some(100), "link", .Some("Docs")) }
+        UIElement { value: .Some("5"), valuetext: .Some("5 percent"), ..b2_el(110, .Some(100), "slider", .Some("Vol")) }
+        b2_el(900_000_001, .Some(104), "button", .Some("Edit Ghost")), b2_el(111, .Some(100), "Iframe", .Some("Pay"))
+    ]
+    let tree = TreeRead { revision: 1, elements: elems.clone(), budget: SnapshotOptions {}.budget(), truncated: true, truncation_reason: .Some(.DepthBudget) }
+    let out = format_browser_outline(tree, elems.clone(), BrowserOutlineOptions { include_bounds: true })
+    assert out.text.contains("    - row \"Alice\" [ref=e102]\n      - button \"Edit\" [ref=e103] [10,20,80,30]")
+    assert out.text.contains("    - row \"Bob\" [ref=e104]\n      - button \"Edit\" [ref=e105]")
+    assert out.text.contains("heading \"Profile\" [ref=e106 level=2]")
+    assert out.text.contains("readonly required invalid=\"spelling\" desc=\"Work\" placeholder=\"a@b.c\"")
+    assert out.text.contains("val=\"x\" [truncated]") && out.text.contains("val=\"[redacted]\" [redacted]")
+    assert out.text.contains("href=\"https://example.com\"") && out.text.contains("haspopup=\"dialog\"") && out.text.contains("modal") && out.text.contains("valuetext=\"5 percent\"")
+    assert out.text.contains("button \"Edit Ghost\" [non-actionable]") && !out.text.contains("ref=e900000001")
+    assert out.text.contains("# truncated=depth_budget") && out.text.contains("iframes=1 detected") && out.iframe_count == 1 && out.chars < std.json.encode(elems).len()
+    assert !format_browser_outline(tree, elems.clone(), BrowserOutlineOptions {}).text.contains("[10,20,80,30]")
+    let .Ok(sub) = scope_browser_elements(elems.clone(), .Some("e104"), .None) else { fail std.NotFound {} }
+    assert sub.len() == 3 && sub[0].element_id == 104 && sub[1].element_id == 105
+    assert scope_browser_elements(elems.clone(), .Some("e999"), .None) == .Err(.StaleElementToken)
+    assert scope_browser_elements(elems.clone(), .Some("e900000001"), .None) == .Err(.UnsupportedAction)
+    let .Ok(q_sub) = scope_browser_elements(elems.clone(), .None, .Some("alice")) else { fail std.NotFound {} }
+    assert q_sub.len() == 3 && q_sub[0].element_id == 100 && q_sub[1].element_id == 101 && q_sub[2].element_id == 102
+    // Unicode character count (not UTF-8 bytes) enforces MAX_QUERY_LEN in scope_browser_elements.
+    assert scope_browser_elements(elems.clone(), .None, .Some(std.text.repeat("é", 256))).is_ok()
+    assert scope_browser_elements(elems.clone(), .None, .Some(std.text.repeat("é", 257))) == .Err(.UnsupportedAction)
+    let found = find_browser_elements(elems.clone(), .Some("edit"), .Some("button"), MAX_FIND_MATCHES)
+    assert found.total_matches == 3 && found.matches[0].element_ref == .Some("e103") && found.matches[0].parent_context == .Some("row \"Alice\"")
+    assert found.matches[1].element_ref == .Some("e105") && found.matches[1].parent_context == .Some("row \"Bob\"")
+    assert !found.matches[2].actionable && found.matches[2].element_ref.is_none()
+    let after_elems = elems.clone()
+    after_elems[3] = UIElement { title: .Some("Saved"), ..after_elems[3].clone() }
+    let before_tr = TreeRead { revision: 1, elements: elems.clone(), budget: SnapshotOptions {}.budget() }
+    let after_tr = TreeRead { revision: 2, elements: after_elems.clone(), budget: SnapshotOptions {}.budget() }
+    let diff: BrowserActionDiffPayload = std.json.decode(build_browser_action_diff(
+        before_tr, after_tr, "aria_yaml", DEFAULT_ACTION_DIFF_MAX_CHARS
+    ))?
+    assert diff.mode == "diff" && diff.changed_count == 1 && diff.text.contains("~ button \"Saved\" [ref=e103]")
+    // Truncated before or after tree MUST NOT claim a diff.
+    let trunc_before = TreeRead { truncated: true, truncation_reason: .Some(.NodeBudget), ..before_tr.clone() }
+    let trunc_after = TreeRead { truncated: true, truncation_reason: .Some(.NodeBudget), ..after_tr.clone() }
+    assert build_browser_action_diff(trunc_before, after_tr, "aria_yaml", DEFAULT_ACTION_DIFF_MAX_CHARS).is_empty()
+    assert build_browser_action_diff(before_tr, trunc_after, "aria_yaml", DEFAULT_ACTION_DIFF_MAX_CHARS).is_empty()
 }
 
 

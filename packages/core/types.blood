@@ -198,6 +198,14 @@ pub struct UIElement {
     @std.Json(omit_empty) pub selected: Option<bool> = .None
     @std.Json(omit_empty) pub checked: Option<CheckState> = .None
     @std.Json(omit_empty) pub expanded: Option<bool> = .None
+    @std.Json(omit_empty) pub readonly: Option<bool> = .None
+    @std.Json(omit_empty) pub required: Option<bool> = .None
+    @std.Json(omit_empty) pub invalid: Option<str> = .None
+    @std.Json(omit_empty) pub modal: Option<bool> = .None
+    @std.Json(omit_empty) pub level: Option<u64> = .None
+    @std.Json(omit_empty) pub haspopup: Option<str> = .None
+    @std.Json(omit_empty) pub url: Option<str> = .None
+    @std.Json(omit_empty) pub valuetext: Option<str> = .None
     @std.Json(omit_empty) pub interactive: Option<bool> = .None
     pub bounds_known: bool
     @std.Json(omit_empty) pub bounds: Option<NormalizedRect> = .None
