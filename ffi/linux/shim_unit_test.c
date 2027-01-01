@@ -325,6 +325,56 @@ static void test_frame_int_bounds_and_monitor_code(void) {
     CHECK(dracua_linux_check_human_monitor(1) == DRACUA_LINUX_OK);
 }
 
+static void test_hover_scroll_drag_and_defaults(void) {
+    /* All-apps mandate: generous default walk budgets when req == NULL. */
+    dracua_linux_budget_t def_b;
+    dracua_linux_budget_init(&def_b, NULL, 6u);
+    CHECK(def_b.node_budget == 400u);
+    CHECK(def_b.depth_budget == 32u);
+    CHECK(def_b.time_budget_ms == 500u);
+
+    /* Hover (MOUSE_MOVE). */
+    dracua_linux_event_t hover = {
+        .pid = 42, .kind = DRACUA_LINUX_EVENT_MOUSE_MOVE, .window_id = 10u,
+        .local_x = 12.5, .local_y = 24.0, .button = 0u, .click_count = 1u,
+        .modifiers = 0u, .flags = 0u,
+    };
+    CHECK(dracua_linux_validate_event(&hover, NULL, 0u) == DRACUA_LINUX_OK);
+    hover.local_x = NAN;
+    CHECK(dracua_linux_validate_event(&hover, NULL, 0u) == DRACUA_LINUX_ERR_INVALID_ARG);
+
+    /* Scroll (MOUSE_SCROLL). */
+    dracua_linux_event_t scroll = {
+        .pid = 42, .kind = DRACUA_LINUX_EVENT_MOUSE_SCROLL, .window_id = 10u,
+        .local_x = 50.0, .local_y = 60.0, .button = 1u, .click_count = 4u,
+        .modifiers = 0u, .flags = 0u,
+    };
+    CHECK(dracua_linux_validate_event(&scroll, NULL, 0u) == DRACUA_LINUX_OK);
+    scroll.button = 4u;
+    CHECK(dracua_linux_validate_event(&scroll, NULL, 0u) == DRACUA_LINUX_ERR_INVALID_ARG);
+    scroll.button = 0u;
+    scroll.click_count = 0u;
+    CHECK(dracua_linux_validate_event(&scroll, NULL, 0u) == DRACUA_LINUX_ERR_INVALID_ARG);
+
+    /* Drag (MOUSE_DRAG) with strict target parsing. */
+    dracua_linux_event_t drag = {
+        .pid = 42, .kind = DRACUA_LINUX_EVENT_MOUSE_DRAG, .window_id = 10u,
+        .local_x = 10.0, .local_y = 20.0, .button = 0u, .click_count = 1u,
+        .modifiers = 0u, .flags = 0u,
+    };
+    const uint8_t target_ok[] = "140.5,220";
+    CHECK(dracua_linux_validate_event(&drag, target_ok, sizeof(target_ok) - 1u) == DRACUA_LINUX_OK);
+    double ex = 0.0, ey = 0.0;
+    CHECK(dracua_linux_parse_drag_target(target_ok, sizeof(target_ok) - 1u, &ex, &ey) == DRACUA_LINUX_OK);
+    CHECK(ex == 140.5 && ey == 220.0);
+
+    const uint8_t target_nan[] = "nan,20";
+    const uint8_t target_bad[] = "10,20,30";
+    CHECK(dracua_linux_validate_event(&drag, target_nan, sizeof(target_nan) - 1u) == DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_validate_event(&drag, target_bad, sizeof(target_bad) - 1u) == DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_validate_event(&drag, NULL, 0u) == DRACUA_LINUX_ERR_INVALID_ARG);
+}
+
 int main(void) {
     test_abi_layout_and_status_bands();
     test_session_classifier_and_capabilities();
@@ -334,6 +384,7 @@ int main(void) {
     test_input_route_selector();
     test_buffer_protocol_and_nonlinux_stubs();
     test_frame_int_bounds_and_monitor_code();
+    test_hover_scroll_drag_and_defaults();
 
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

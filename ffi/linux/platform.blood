@@ -332,6 +332,69 @@ priv fn frame_dispatch(status: i32, activated: bool) -> dracua.core.Dispatch {
     not_sent(.AxValue, refusal_for(status, .UnsupportedAction))
 }
 
+/// Generous default Linux AT-SPI2 walk budgets (400 nodes, depth 32, 500 ms) so complex desktop
+/// apps read cleanly without premature truncation.
+pub const LINUX_DEFAULT_NODE_BUDGET: u64 = 400
+pub const LINUX_DEFAULT_DEPTH_BUDGET: u64 = 32
+pub const LINUX_DEFAULT_TIME_BUDGET_MS: u64 = 500
+
+priv fn linux_default_budget() -> dracua.core.SnapshotBudget {
+    dracua.core.SnapshotOptions {
+        node_budget: LINUX_DEFAULT_NODE_BUDGET
+        depth_budget: LINUX_DEFAULT_DEPTH_BUDGET
+        time_budget_ms: LINUX_DEFAULT_TIME_BUDGET_MS
+    }.budget()
+}
+
+priv fn infer_linux_surface_kind(w: dracua.core.WindowMeta) -> dracua.core.SurfaceKind {
+    if w.surface_kind != .Unknown { return w.surface_kind }
+    let id = std.text.lower(w.app_bundle_id)
+    if id.contains("chromium") || id.contains("chrome") || id.contains("brave") {
+        return .Chromium
+    }
+    if id.contains("electron") || id.contains("vscode") || id.contains("code") || id.contains("slack") || id.contains("discord") {
+        return .Electron
+    }
+    if id.contains("gtk") || id.starts_with("org.gnome.") {
+        return .AtspiGtk4
+    }
+    if id.contains("qt") || id.starts_with("org.kde.") {
+        return .AtspiQt
+    }
+    .Unknown
+}
+
+/// Classifies a Linux window into honest surface traits for arbitrary third-party apps.
+/// Native AT-SPI2 toolkits (`AtspiGtk3`, `AtspiGtk4`, `AtspiQt`) trust fresh attribute-backed
+/// readbacks (`echo_risk: false`); web and unknown surfaces keep `echo_risk: true`.
+/// Isolated `Xvfb` accepts Rung 2 background events when XTest is available; host X11 and Wayland
+/// keep `accepts_background_events: false` to preserve the `background_only` wall.
+pub fn traits_for_window(
+    w: dracua.core.WindowMeta,
+    session_kind: LinuxSessionKind,
+    xtest_available: bool
+) -> dracua.core.SurfaceTraits {
+    let kind = infer_linux_surface_kind(w)
+    let native_atspi = kind == .AtspiGtk3 || kind == .AtspiGtk4 || kind == .AtspiQt
+    let bg_ok = session_kind == .Xvfb && xtest_available && kind != .CanvasGpu
+    dracua.core.SurfaceTraits {
+        surface_kind: kind
+        echo_risk: !native_atspi
+        accepts_background_events: bg_ok
+    }
+}
+
+priv fn read_host_traits(window_id: u64) -> dracua.core.SurfaceTraits needs { Native } {
+    let .Some(w) = find_window(window_id) else { return untested_traits() }
+    let (session_kind, xtest_ok) = try {
+        let report = probe_doctor()?
+        (session_kind_from_raw(report.probe.session_kind), report.probe.xtest_available != 0)
+    } catch {
+        NativeError { .. } => (LinuxSessionKind.Unknown, false),
+    }
+    traits_for_window(w, session_kind, xtest_ok)
+}
+
 pub layer LinuxWindows: dracua.core.Windows needs { Native } {
     fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows(WINDOWS_OFFSCREEN)) }
     fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows(0) }
@@ -339,10 +402,7 @@ pub layer LinuxWindows: dracua.core.Windows needs { Native } {
         read_windows_checked(0)
     }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
-    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
-        let .Some(w) = find_window(window_id) else { return untested_traits() }
-        traits_for_surface(w.surface_kind)
-    }
+    fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits { read_host_traits(window_id) }
     fn frontmost_pid() -> Option<u64> { front_pid() }
     fn set_frame(window_id: u64, frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
         if !frame_is_usable(frame) { return not_sent(.AxValue, .InvalidCoordinates) }
@@ -541,7 +601,7 @@ priv fn read_ax(
         time_budget_ms: budget.time_budget_ms.to_u32()
         window_id: window_id
     }
-    let echo_risk = traits_for_surface(w.surface_kind).echo_risk
+    let echo_risk = traits_for_window(w, .Unknown, false).echo_risk
     try {
         let snap = snapshot_ax_json(req)?
         decode_tree_with_echo(snap.json, snap.stats, budget, w.display_id, echo_risk)
@@ -641,8 +701,16 @@ pub layer LinuxAccessibility: dracua.core.Accessibility needs { Native, std.sys.
             }
         }
         let last: Option<u64> = .None
-        while std.sys.Clock.now() < deadline {
-            let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline { return }
+            let rem_ms = deadline.saturating_sub(now) / 1_000_000
+            let base = linux_default_budget()
+            let read_budget = dracua.core.SnapshotBudget {
+                time_budget_ms: std.num.clamp(rem_ms, 1, base.time_budget_ms)
+                ..base
+            }
+            let .Ok(tree) = read_ax(window_id, read_budget) else { return }
             if last == .Some(tree.revision) { return }
             last = .Some(tree.revision)
         }
@@ -765,6 +833,52 @@ pub fn plan_event(
                 text: name
             })
         }
+        .Hover => {
+            let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
+            let (x, y) = dracua.core.logical_screen_to_window_local(at.0, at.1, window)
+            .Ok(PlannedLinuxEvent {
+                event: InputEvent {
+                    pid: pid.to_i32(), kind: EVENT_MOUSE_MOVE, window_id: window_id
+                    local_x: x, local_y: y, button: 0, click_count: 1, modifiers: mask, flags: 0
+                }
+            })
+        }
+        .Scroll => {
+            let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
+            let (x, y) = dracua.core.logical_screen_to_window_local(at.0, at.1, window)
+            let dx = a.delta_x
+            let dy = a.delta_y
+            if dx == 0.0 && dy == 0.0 { return .Err(.InvalidCoordinates) }
+            let abs_x = if dx < 0.0 { 0.0 - dx } else { dx }
+            let abs_y = if dy < 0.0 { 0.0 - dy } else { dy }
+            let dir: u32 = if abs_y >= abs_x {
+                if dy < 0.0 { 0 } else { 1 }
+            } else {
+                if dx < 0.0 { 2 } else { 3 }
+            }
+            let raw_mag = if abs_y >= abs_x { abs_y } else { abs_x }
+            let notches: u32 = std.num.clamp(raw_mag.to_u64(), 1, 100).to_u32()
+            .Ok(PlannedLinuxEvent {
+                event: InputEvent {
+                    pid: pid.to_i32(), kind: EVENT_MOUSE_SCROLL, window_id: window_id
+                    local_x: x, local_y: y, button: dir, click_count: notches, modifiers: mask, flags: 0
+                }
+            })
+        }
+        .Drag => {
+            let .Some(from) = a.at else { return .Err(.InvalidCoordinates) }
+            let .Some(to) = a.to else { return .Err(.InvalidCoordinates) }
+            let (sx, sy) = dracua.core.logical_screen_to_window_local(from.0, from.1, window)
+            let (ex, ey) = dracua.core.logical_screen_to_window_local(to.0, to.1, window)
+            .Ok(PlannedLinuxEvent {
+                event: InputEvent {
+                    pid: pid.to_i32(), kind: EVENT_MOUSE_DRAG, window_id: window_id
+                    local_x: sx, local_y: sy, button: button_code(a.button), click_count: 1
+                    modifiers: mask, flags: 0
+                }
+                text: "$ex,$ey"
+            })
+        }
         _ => .Err(.UnsupportedAction),
     }
 }
@@ -775,8 +889,12 @@ pub fn input_dispatch(
     kind: u32,
     activated: bool
 ) -> dracua.core.Dispatch {
+    let moves = kind == EVENT_MOUSE_CLICK
+        || kind == EVENT_MOUSE_MOVE
+        || kind == EVENT_MOUSE_SCROLL
+        || kind == EVENT_MOUSE_DRAG
     let may_move_pointer = (route == .ForegroundHid || route == .X11Xtest || route == .PortalEis)
-        && kind == EVENT_MOUSE_CLICK
+        && moves
     match sent {
         .Ok(_) => dracua.core.Dispatch {
             route: route
