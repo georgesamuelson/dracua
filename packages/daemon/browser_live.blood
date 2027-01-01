@@ -740,9 +740,9 @@ priv struct EvalRefusalDetails {
 pub const BROWSER_VERIFY_SETTLE_MS: u64 = 150
 priv const BROWSER_VERIFY_POLL_STEP_MS: u64 = 25
 
-priv const PROBE_ELEMENT_JS: str = "function(){if(!this||this.nodeType!==1){return null;}var t=String(this.tagName||'').toUpperCase();var it=t==='INPUT'?String(this.type||'').toLowerCase():'';var ac=String((this.getAttribute&&this.getAttribute('autocomplete'))||'').toLowerCase();var sens=(it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);var a=String((this.getAttribute&&this.getAttribute('aria-label'))||'');var ti=String((this.getAttribute&&this.getAttribute('title'))||'');var tx=String(this.innerText!=null?this.innerText:(this.textContent||'')).trim();if(tx.length>256){tx=tx.slice(0,256);}var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(this.value||'');}else if(this.isContentEditable){rv=String(this.innerText!=null?this.innerText:(this.textContent||''));}var v=sens?'':rv;var so=(t==='SELECT')?((this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null)):null;var st=so?String(so.label||so.textContent||'').trim():'';var iv=(t==='INPUT'&&(it==='submit'||it==='button'))?String(this.value||''):'';var lb=(a+' '+ti+' '+(t==='SELECT'?st:(sens?'':tx))+' '+iv).trim();return {exists:true,tag:t,label:lb,value:v,value_len:rv.length,value_redacted:sens,text:sens?'':tx,selected_value:t==='SELECT'?v:'',selected_text:st,disabled:Boolean(this.disabled||(this.matches&&this.matches(':disabled'))),checked:Boolean(this.checked),pressed:String((this.getAttribute&&this.getAttribute('aria-pressed'))||''),expanded:String((this.getAttribute&&this.getAttribute('aria-expanded'))||'')};}"
-priv const PROBE_ACTIVE_ELEMENT_JS: str = "(function(){var el=document.activeElement;if(!el||el.nodeType!==1){return null;}var t=String(el.tagName||'').toUpperCase();var it=t==='INPUT'?String(el.type||'').toLowerCase():'';var ac=String((el.getAttribute&&el.getAttribute('autocomplete'))||'').toLowerCase();var sens=(it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(el.value||'');}else if(el.isContentEditable){rv=String(el.innerText!=null?el.innerText:(el.textContent||''));}var v=sens?'':rv;return {exists:true,tag:t,label:'',value:v,value_len:rv.length,value_redacted:sens,text:'',selected_value:'',selected_text:'',disabled:Boolean(el.disabled||(el.matches&&el.matches(':disabled'))),checked:Boolean(el.checked),pressed:'',expanded:''};})()"
-priv const SELECT_OPTION_JS: str = "function(want){if(!this||this.nodeType!==1){return {ok:false,reason:'missing_element'};}var t=String(this.tagName||'').toUpperCase();if(t!=='SELECT'){return {ok:false,reason:'not_a_select'};}if(this.disabled||(this.matches&&this.matches(':disabled'))){return {ok:false,reason:'disabled'};}var opts=this.options;if(!opts||opts.length===0){return {ok:false,reason:'option_not_found'};}var target=String(want);var matched=null;var matchedIdx=-1;for(var i=0;i<opts.length;i++){if(String(opts[i].value)===target){matched=opts[i];matchedIdx=i;break;}}if(!matched){for(var i=0;i<opts.length;i++){var lbl=String(opts[i].label||'').trim();var txt=String(opts[i].textContent||'').trim();if(lbl===target||txt===target){matched=opts[i];matchedIdx=i;break;}}}if(!matched){return {ok:false,reason:'option_not_found'};}var grp=matched.parentElement;if(matched.disabled||(matched.matches&&matched.matches(':disabled'))||(grp&&String(grp.tagName||'').toUpperCase()==='OPTGROUP'&&grp.disabled)){return {ok:false,reason:'option_disabled'};}this.value=matched.value;if(matchedIdx>=0){this.selectedIndex=matchedIdx;}matched.selected=true;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));var so=(this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null);var st=so?String(so.label||so.textContent||'').trim():'';return {ok:true,matched_value:String(matched.value||''),selected_value:String(this.value||''),selected_text:st};}"
+priv const PROBE_ELEMENT_JS: str = "function(){if(!this||this.nodeType!==1){return null;}var t=String(this.tagName||'').toUpperCase();var it=t==='INPUT'?String(this.type||'').toLowerCase():'';var ac=String((this.getAttribute&&this.getAttribute('autocomplete'))||'').toLowerCase();var sens=(it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);var a=String((this.getAttribute&&this.getAttribute('aria-label'))||'');var ti=String((this.getAttribute&&this.getAttribute('title'))||'');var al='';var lbIds=String((this.getAttribute&&this.getAttribute('aria-labelledby'))||'').trim();if(lbIds&&typeof document!=='undefined'&&document&&document.getElementById){var ids=lbIds.split(/\\s+/);var lparts=[];for(var i=0;i<ids.length&&i<16;i++){var ref=ids[i]?document.getElementById(ids[i]):null;if(ref){var rt=String(ref.tagName||'').toUpperCase();var rit=rt==='INPUT'?String(ref.type||'').toLowerCase():'';if(rit!=='password'){var rtxt=String(ref.innerText||'').trim()||String(ref.textContent||'').trim()||String((ref.getAttribute&&ref.getAttribute('aria-label'))||'').trim();if(rtxt){lparts.push(rtxt);}}}}al=lparts.join(' ').trim();if(al.length>256){al=al.slice(0,256);}}var desc='';if(!sens&&this.querySelectorAll){var dparts=[];var imgs=this.querySelectorAll('img[alt]');for(var i=0;i<imgs.length&&i<16;i++){var alt=String((imgs[i].getAttribute&&imgs[i].getAttribute('alt'))||imgs[i].alt||'').trim();if(alt){dparts.push(alt);}}var aels=this.querySelectorAll('[aria-label]');for(var i=0;i<aels.length&&i<16;i++){var da=String((aels[i].getAttribute&&aels[i].getAttribute('aria-label'))||'').trim();if(da){dparts.push(da);}}desc=dparts.join(' ').trim();if(desc.length>256){desc=desc.slice(0,256);}}var selfAlt=(!sens&&t==='IMG')?String((this.getAttribute&&this.getAttribute('alt'))||this.alt||'').trim():'';var tx=String(this.innerText||'').trim()||String(this.textContent||'').trim();if(tx.length>256){tx=tx.slice(0,256);}var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(this.value||'');}else if(this.isContentEditable){rv=String(this.innerText!=null?this.innerText:(this.textContent||''));}var v=sens?'':rv;var so=(t==='SELECT')?((this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null)):null;var st=so?String(so.label||so.textContent||'').trim():'';var iv='';if(t==='INPUT'){if(it==='submit'){iv=String(this.value||'').trim()||'Submit';}else if(it==='reset'){iv=String(this.value||'').trim()||'Reset';}else if(it==='button'){iv=String(this.value||'').trim();}else if(it==='image'){iv=String((this.getAttribute&&this.getAttribute('alt'))||this.alt||'').trim()||'Submit';}}var lb=[a,al,ti,selfAlt,desc,(t==='SELECT'?st:(sens?'':tx)),iv].join(' ').replace(/\\s+/g,' ').trim();if(lb.length>512){lb=lb.slice(0,512);}return {exists:true,tag:t,label:lb,value:v,value_len:rv.length,value_redacted:sens,text:sens?'':tx,selected_value:t==='SELECT'?v:'',selected_text:st,selected_index:typeof this.selectedIndex==='number'?this.selectedIndex:-1,disabled:Boolean(this.disabled||(this.matches&&this.matches(':disabled'))),checked:Boolean(this.checked),pressed:String((this.getAttribute&&this.getAttribute('aria-pressed'))||''),expanded:String((this.getAttribute&&this.getAttribute('aria-expanded'))||'')};}"
+priv const PROBE_ACTIVE_ELEMENT_JS: str = "(function(){var el=document.activeElement;if(!el||el.nodeType!==1){return null;}var t=String(el.tagName||'').toUpperCase();var it=t==='INPUT'?String(el.type||'').toLowerCase():'';var ac=String((el.getAttribute&&el.getAttribute('autocomplete'))||'').toLowerCase();var sens=(it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(el.value||'');}else if(el.isContentEditable){rv=String(el.innerText!=null?el.innerText:(el.textContent||''));}var v=sens?'':rv;return {exists:true,tag:t,label:'',value:v,value_len:rv.length,value_redacted:sens,text:'',selected_value:'',selected_text:'',selected_index:typeof el.selectedIndex==='number'?el.selectedIndex:-1,disabled:Boolean(el.disabled||(el.matches&&el.matches(':disabled'))),checked:Boolean(el.checked),pressed:'',expanded:''};})()"
+priv const SELECT_OPTION_JS: str = "function(want){if(!this||this.nodeType!==1){return {ok:false,reason:'missing_element'};}var t=String(this.tagName||'').toUpperCase();if(t!=='SELECT'){return {ok:false,reason:'not_a_select'};}if(this.disabled||(this.matches&&this.matches(':disabled'))){return {ok:false,reason:'disabled'};}var opts=this.options;if(!opts||opts.length===0){return {ok:false,reason:'option_not_found'};}var target=String(want);var matched=null;var matchedIdx=-1;for(var i=0;i<opts.length;i++){if(String(opts[i].value)===target){matched=opts[i];matchedIdx=i;break;}}if(!matched){for(var i=0;i<opts.length;i++){var lbl=String(opts[i].label||'').trim();var txt=String(opts[i].textContent||'').trim();if(lbl===target||txt===target){matched=opts[i];matchedIdx=i;break;}}}if(!matched){return {ok:false,reason:'option_not_found'};}var grp=matched.parentElement;if(matched.disabled||(matched.matches&&matched.matches(':disabled'))||(grp&&String(grp.tagName||'').toUpperCase()==='OPTGROUP'&&grp.disabled)){return {ok:false,reason:'option_disabled'};}this.value=matched.value;if(matchedIdx>=0){this.selectedIndex=matchedIdx;}matched.selected=true;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));var so=(this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null);var st=so?String(so.label||so.textContent||'').trim():'';return {ok:true,matched_value:String(matched.value||''),matched_index:matchedIdx,selected_value:String(this.value||''),selected_text:st};}"
 
 @derive(Eq, Show, std.Json)
 priv struct CdpCallArgument { value: str }
@@ -772,12 +772,14 @@ priv struct CdpCallFunctionReply {
 }
 @derive(Eq, Show, std.Json)
 priv struct DirectSelectPayload {
-    ok: bool = false, reason: str = "", matched_value: str = "", selected_value: str = "", selected_text: str = ""
+    ok: bool = false, reason: str = "", matched_value: str = "", matched_index: i64 = -1
+    selected_value: str = "", selected_text: str = ""
 }
 @derive(Eq, Show, std.Json)
 priv struct DirectElementState {
     exists: bool = false, tag: str = "", label: str = "", value: str = "", value_len: u64 = 0, text: str = ""
-    selected_value: str = "", selected_text: str = "", disabled: bool = false, checked: bool = false
+    selected_value: str = "", selected_text: str = "", selected_index: i64 = -1
+    disabled: bool = false, checked: bool = false
     pressed: str = "", expanded: str = "", value_redacted: bool = false, has_value: bool = false, from_dom_probe: bool = false
 }
 @derive(Eq, Show)
@@ -860,9 +862,16 @@ priv fn execute_direct_select(target_id: str, bid: u64, want: str) -> Result<Dir
     let .Ok(payload) = try std.json.decode<DirectSelectPayload>(res_box.value) else { return .Err(.UnsupportedAction) }
     .Ok(payload)
 }
-priv fn select_state_matches(post: DirectElementState, matched_value: str, matched_text: str, want: str) -> bool {
+priv fn select_state_matches(
+    post: DirectElementState,
+    matched_value: str,
+    matched_text: str,
+    matched_index: i64,
+    want: str
+) -> bool {
     if post.from_dom_probe {
         if post.tag != "SELECT" { return false }
+        if matched_index >= 0 && post.selected_index != matched_index { return false }
         if !matched_value.is_empty() { return post.selected_value == matched_value }
         return post.selected_value.is_empty()
             && ((!matched_text.is_empty() && post.selected_text == matched_text) || post.selected_text == want)
@@ -877,6 +886,7 @@ priv fn direct_element_mutated(before: DirectElementState, after: DirectElementS
         || after.value_len != before.value_len || after.disabled != before.disabled
         || after.checked != before.checked || after.pressed != before.pressed
         || after.expanded != before.expanded || after.selected_value != before.selected_value
+        || after.selected_index != before.selected_index
 }
 priv fn utf16_code_units(s: str) -> u64 {
     let units: u64 = 0
@@ -886,13 +896,25 @@ priv fn utf16_code_units(s: str) -> u64 {
     }
     units
 }
+priv fn is_utf8_char_boundary(s: str, i: u64) -> bool {
+    i == 0 || i == s.len() || (i < s.len() && (s.byte(i) & 0xC0u8) != 0x80u8)
+}
+priv fn bytes_match_at(haystack: str, offset: u64, needle: str) -> bool {
+    if offset > haystack.len() || needle.len() > haystack.len() - offset { return false }
+    for j in 0..needle.len() {
+        if haystack.byte(offset + j) != needle.byte(j) { return false }
+    }
+    true
+}
 priv fn count_substr_occurrences(haystack: str, needle: str) -> u64 {
     if needle.is_empty() || haystack.len() < needle.len() { return 0 }
     let count: u64 = 0
     let i: u64 = 0
     let limit = haystack.len() - needle.len()
     while i <= limit {
-        if haystack[i..i + needle.len()] == needle {
+        if is_utf8_char_boundary(haystack, i)
+            && is_utf8_char_boundary(haystack, i + needle.len())
+            && bytes_match_at(haystack, i, needle) {
             count += 1
             i += needle.len()
         } else {
@@ -902,7 +924,9 @@ priv fn count_substr_occurrences(haystack: str, needle: str) -> u64 {
     count
 }
 priv fn is_exact_insertion(before: str, after: str, inserted: str) -> bool {
-    if inserted.is_empty() || after.len() != before.len() + inserted.len() { return false }
+    if inserted.is_empty() || after.len() < before.len() || after.len() - before.len() != inserted.len() {
+        return false
+    }
     let prefix: u64 = 0
     while prefix < before.len() && before.byte(prefix) == after.byte(prefix) { prefix += 1 }
     let suffix: u64 = 0
@@ -913,10 +937,69 @@ priv fn is_exact_insertion(before: str, after: str, inserted: str) -> bool {
     let p_min = before.len() - suffix
     let p = p_min
     while p <= prefix {
-        if after[p..p + inserted.len()] == inserted { return true }
+        if is_utf8_char_boundary(before, p)
+            && is_utf8_char_boundary(after, p)
+            && is_utf8_char_boundary(after, p + inserted.len())
+            && bytes_match_at(after, p, inserted) {
+            return true
+        }
         p += 1
     }
     false
+}
+priv fn enforce_browser_destructive_guard(
+    target_id: str,
+    bid: u64,
+    before_state: DirectElementState,
+    existing_tree: Option<dracua.core.TreeRead>,
+    allow_tree_fetch: bool,
+    budget: dracua.core.SnapshotBudget,
+    ctx: dracua.core.SessionContext
+) -> Result<(), dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
+    let dom_label = before_state.label.trim()
+    if dracua.core.label_is_destructive(dom_label) {
+        return .Err(.DestructiveConfirmationRequired)
+    }
+    let ax_elem: Option<dracua.core.UIElement> = probe_partial_ax_element(target_id, bid, ctx.secrets)
+    if ax_elem.is_none() {
+        if existing_tree is .Some(t) {
+            ax_elem = find_element_in_tree(t, bid)
+        } else if allow_tree_fetch {
+            if read_best_effort_tree(target_id, ctx, budget) is .Ok(t) {
+                ax_elem = find_element_in_tree(t, bid)
+            }
+        }
+    }
+    if ax_elem is .Some(elem) {
+        let ax_title = match elem.title { .Some(t) => t.clone(), .None => "" }
+        let ax_desc = match elem.description { .Some(d) => d.clone(), .None => "" }
+        let ax_label = "$ax_title $ax_desc".trim()
+        if dracua.core.label_is_destructive(ax_label) {
+            return .Err(.DestructiveConfirmationRequired)
+        }
+        return .Ok(())
+    }
+    if dom_label.is_empty() {
+        return .Err(.AxTreeUnavailable)
+    }
+    .Ok(())
+}
+priv fn encode_destructive_guard_refusal(
+    ctx: dracua.core.SessionContext,
+    session_id: str,
+    start_mono: u64,
+    redacted: bool,
+    code: dracua.core.RefusalCode
+) -> str needs { std.sys.Clock } {
+    if code == .AxTreeUnavailable {
+        let base = make_act_base(ctx, session_id, start_mono, redacted, false)
+        let hint = dracua.core.EscalationHint {
+            reason: "Cannot verify destructive safety: the target element has no DOM label and its accessibility name could not be read."
+            ..dracua.core.refusal_hint(.AxTreeUnavailable, ctx.session_label)
+        }
+        return std.json.encode(dracua.core.make_refused(base, .AxTreeUnavailable, .Policy, hint))
+    }
+    encode_refused_act(ctx, session_id, start_mono, redacted, false, code, .Policy)
 }
 priv fn value_reflects_typed_text(before_val: str, after_val: str, typed_text: str) -> bool {
     if is_exact_insertion(before_val, after_val, typed_text) { return true }
@@ -1787,8 +1870,8 @@ pub fn handle_browser_act(
             let before_state = match resolve_before_target_state(target.target_id, bid, ctx, session_id, start_mono, params.secret, budget, .None, .None) {
                 .Ok(s) => s, .Err(refused_json) => { return .Ok(refused_json) }
             }
-            if dracua.core.label_is_destructive(before_state.label) {
-                return .Ok(encode_refused_act(ctx, session_id, start_mono, params.secret, false, .DestructiveConfirmationRequired, .Policy))
+            if enforce_browser_destructive_guard(target.target_id, bid, before_state, .None, true, budget, ctx) is .Err(code) {
+                return .Ok(encode_destructive_guard_refusal(ctx, session_id, start_mono, params.secret, code))
             }
             let dispatch_start = wall_ms(); ctx.record_action(mono_ms())
             let sel_res = execute_direct_select(target.target_id, bid, want)
@@ -1803,6 +1886,7 @@ pub fn handle_browser_act(
             }
             let matched_val = payload.matched_value.clone()
             let matched_txt = payload.selected_text.clone()
+            let matched_idx = payload.matched_index
             let receipt = make_cdp_receipt(.CdpInput, .Delivered, 1, dispatch_start, dispatch_end)
             let deadline = mono_ms().saturating_add(BROWSER_VERIFY_SETTLE_MS)
             let samples: u64 = 0; let prev_sel_val: Option<str> = .None; let stable_unmatched = false
@@ -1810,8 +1894,8 @@ pub fn handle_browser_act(
                 samples += 1
                 match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                     .Found { state: post_state } => {
-                        if select_state_matches(post_state, matched_val, matched_txt, want) { return .Ok(encode_confirmed_dom(base, receipt, samples)) }
-                        let observed = "${post_state.selected_value}\0${post_state.selected_text}"
+                        if select_state_matches(post_state, matched_val, matched_txt, matched_idx, want) { return .Ok(encode_confirmed_dom(base, receipt, samples)) }
+                        let observed = "${post_state.selected_index}\0${post_state.selected_value}\0${post_state.selected_text}"
                         stable_unmatched = prev_sel_val == .Some(observed.clone()); prev_sel_val = .Some(observed)
                     }
                     _ => { stable_unmatched = false; prev_sel_val = .None }
@@ -1899,8 +1983,10 @@ pub fn handle_browser_act(
             let state = match resolve_before_target_state(target.target_id, bid, ctx, session_id, start_mono, params.secret, budget, before_tree_opt, before_tree_err) {
                 .Ok(s) => s, .Err(refused_json) => { return .Ok(refused_json) }
             }
-            if op == .Click && dracua.core.label_is_destructive(state.label) {
-                return .Ok(encode_refused_act(ctx, session_id, start_mono, params.secret, false, .DestructiveConfirmationRequired, .Policy))
+            if op == .Click {
+                if enforce_browser_destructive_guard(target.target_id, bid, state, before_tree_opt, before_tree_err.is_none(), budget, ctx) is .Err(code) {
+                    return .Ok(encode_destructive_guard_refusal(ctx, session_id, start_mono, params.secret, code))
+                }
             }
             before_state_opt = .Some(state)
         }

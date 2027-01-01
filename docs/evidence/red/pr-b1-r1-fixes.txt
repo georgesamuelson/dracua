@@ -1,0 +1,106 @@
+=== RED EVIDENCE: PR-B1 Round 1 Fixes (#351, #67, U76) ===
+
+Base commit: 3aaddb439bc4881d03f3355725859ece51b90255
+Command: blood test --no-color -k "#351 R1" --show-output (executed before editing packages/daemon/browser_live.blood)
+Exit code: 1
+
+query-v2 test scope=workspace
+dracua.daemon.#351 R1 B1 UTF-8 multibyte exact insertion e-acute plus u-tilde does not trap (depth 0, Direct) native
+  fail cases=1: blood trap: utf8_boundary in dracua.daemon:dracua.daemon.is_exact_insertion at packages/daemon/browser_live.blood:916
+hint: slice at a character boundary (`s.get_view`, `s.is_char_boundary`, `s.floor_char_boundary`, `s.chars()`, `s.char_indices()`), or validate raw UTF-8 bytes from buffers/FFI with `std.bytes.validate_utf8`
+backtrace:
+  #0 0x100b54e2c
+  #1 0x100b17798
+  #2 0x100b3bc0c
+  #3 dracua.daemon_dracua.daemon._351_R1_B1_UTF_8_multibyte_exact_ins (0x10065a14c)
+  #4 0x100ac49ac
+  #5 0x100ac4bf0
+  #6 0x19ee38d78
+
+blood trap: utf8_boundary in dracua.daemon:dracua.daemon.is_exact_insertion at packages/daemon/browser_live.blood:916
+hint: slice at a character boundary (`s.get_view`, `s.is_char_boundary`, `s.floor_char_boundary`, `s.chars()`, `s.char_indices()`), or validate raw UTF-8 bytes from buffers/FFI with `std.bytes.validate_utf8`
+backtrace:
+  #0 0x100b54e2c
+  #1 0x100b17798
+  #2 0x100b3bc0c
+  #3 dracua.daemon_dracua.daemon._351_R1_B1_UTF_8_multibyte_exact_ins (0x10065a14c)
+  #4 0x100ac49ac
+  #5 0x100ac4bf0
+  #6 0x19ee38d78
+
+  rerun: blood test 'dracua.daemon.#351 R1 B1 UTF-8 multibyte exact insertion e-acute plus u-tilde does not trap' --engine native
+dracua.daemon.#351 R1 B1 UTF-8 nbsp and euro do not trap in count_substr_occurrences or value_reflects_typed_text (depth 0, Direct) native
+  fail cases=1: blood trap: utf8_boundary in dracua.daemon:dracua.daemon.count_substr_occurrences at packages/daemon/browser_live.blood:895
+hint: slice at a character boundary (`s.get_view`, `s.is_char_boundary`, `s.floor_char_boundary`, `s.chars()`, `s.char_indices()`), or validate raw UTF-8 bytes from buffers/FFI with `std.bytes.validate_utf8`
+backtrace:
+  #0 0x1008a8e2c
+  #1 0x10086b798
+  #2 0x10088fc0c
+  #3 dracua.daemon_dracua.daemon._351_R1_B1_UTF_8_nbsp_and_euro_do_no (0x10023f33c)
+  #4 0x10081890c
+  #5 0x100818bf0
+  #6 0x19ee38d78
+
+blood trap: utf8_boundary in dracua.daemon:dracua.daemon.count_substr_occurrences at packages/daemon/browser_live.blood:895
+hint: slice at a character boundary (`s.get_view`, `s.is_char_boundary`, `s.floor_char_boundary`, `s.chars()`, `s.char_indices()`), or validate raw UTF-8 bytes from buffers/FFI with `std.bytes.validate_utf8`
+backtrace:
+  #0 0x1008a8e2c
+  #1 0x10086b798
+  #2 0x10088fc0c
+  #3 dracua.daemon_dracua.daemon._351_R1_B1_UTF_8_nbsp_and_euro_do_no (0x10023f33c)
+  #4 0x10081890c
+  #5 0x100818bf0
+  #6 0x19ee38d78
+
+  rerun: blood test 'dracua.daemon.#351 R1 B1 UTF-8 nbsp and euro do not trap in count_substr_occurrences or value_reflects_typed_text' --engine native
+dracua.daemon.#351 R1 B1 handle_browser_act type with nbsp post-read does not trap (depth 0, Direct) native
+  fail cases=1: blood trap: utf8_boundary in dracua.daemon:dracua.daemon.count_substr_occurrences at packages/daemon/browser_live.blood:895
+hint: slice at a character boundary (`s.get_view`, `s.is_char_boundary`, `s.floor_char_boundary`, `s.chars()`, `s.char_indices()`), or validate raw UTF-8 bytes from buffers/FFI with `std.bytes.validate_utf8`
+backtrace:
+  #0 0x102d6ce2c
+  #1 0x102d2f798
+  #2 0x102d53c0c
+  #3 dracua.daemon_dracua.daemon.value_reflects_typed_text (0x1027696f4)
+  #4 dracua.daemon_dracua.daemon.evaluate_type_verdict (0x1026e6454)
+  #5 dracua.daemon_dracua.daemon.handle_browser_act_1abf3784048e1c1e0 (0x10270d8c0)
+  #6 dracua.daemon_dracua.daemon.act_ok_resp_5786755cf7ff148c39024d6e (0x1026ba0a0)
+  #7 dracua.daemon_dracua.daemon._351_R1_B1_handle_browser_act_type_w (0x102699b40)
+  #8 0x102cdc86c
+  #9 0x102cdcbf0
+  #10 0x19ee38d78
+
+blood trap: utf8_boundary in dracua.daemon:dracua.daemon.count_substr_occurrences at packages/daemon/browser_live.blood:895
+hint: slice at a character boundary (`s.get_view`, `s.is_char_boundary`, `s.floor_char_boundary`, `s.chars()`, `s.char_indices()`), or validate raw UTF-8 bytes from buffers/FFI with `std.bytes.validate_utf8`
+backtrace:
+  #0 0x102d6ce2c
+  #1 0x102d2f798
+  #2 0x102d53c0c
+  #3 dracua.daemon_dracua.daemon.value_reflects_typed_text (0x1027696f4)
+  #4 dracua.daemon_dracua.daemon.evaluate_type_verdict (0x1026e6454)
+  #5 dracua.daemon_dracua.daemon.handle_browser_act_1abf3784048e1c1e0 (0x10270d8c0)
+  #6 dracua.daemon_dracua.daemon.act_ok_resp_5786755cf7ff148c39024d6e (0x1026ba0a0)
+  #7 dracua.daemon_dracua.daemon._351_R1_B1_handle_browser_act_type_w (0x102699b40)
+  #8 0x102cdc86c
+  #9 0x102cdcbf0
+  #10 0x19ee38d78
+
+  rerun: blood test 'dracua.daemon.#351 R1 B1 handle_browser_act type with nbsp post-read does not trap' --engine native
+dracua.daemon.#351 R1 B2 PROBE_ELEMENT_JS covers img alt, aria-labelledby, descendant aria-label, reset and submit defaults, and selected_index (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R1 B2 PROBE_ELEMENT_JS covers img alt, aria-labelledby, descendant aria-label, reset and submit defaults, and selected_index (packages/daemon/browser_live_tests.blood:3062)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R1 B2 PROBE_ELEMENT_JS covers img alt, aria-labelledby, descendant aria-label, reset and submit defaults, and selected_index (packages/daemon/browser_live_tests.blood:3062)
+
+  rerun: blood test 'dracua.daemon.#351 R1 B2 PROBE_ELEMENT_JS covers img alt, aria-labelledby, descendant aria-label, reset and submit defaults, and selected_index' --engine native
+dracua.daemon.#351 R1 B2 destructive AX name refuses click and select with empty DOM label and fails closed when AX unreadable (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R1 B2 destructive AX name refuses click and select with empty DOM label and fails closed when AX unreadable (packages/daemon/browser_live_tests.blood:3021)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R1 B2 destructive AX name refuses click and select with empty DOM label and fails closed when AX unreadable (packages/daemon/browser_live_tests.blood:3021)
+
+  rerun: blood test 'dracua.daemon.#351 R1 B2 destructive AX name refuses click and select with empty DOM label and fails closed when AX unreadable' --engine native
+dracua.daemon.#351 R1 F1 duplicate-value select reverted to earlier index must not confirm (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R1 F1 duplicate-value select reverted to earlier index must not confirm (packages/daemon/browser_live_tests.blood:3085)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R1 F1 duplicate-value select reverted to earlier index must not confirm (packages/daemon/browser_live_tests.blood:3085)
+
+  rerun: blood test 'dracua.daemon.#351 R1 F1 duplicate-value select reverted to earlier index must not confirm' --engine native
+listed=0 picked=6 executed=6 passed=0 failed=6 skipped=0 refused=0
