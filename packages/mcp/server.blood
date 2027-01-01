@@ -303,6 +303,19 @@ priv fn opt_u64_field(obj: std.json.Value, key: str) -> Result<Option<u64>, str>
     }
 }
 
+priv fn opt_f64_field(obj: std.json.Value, key: str) -> Result<Option<f64>, str> {
+    match try obj.get(key) {
+        .Err(_) => .Ok(.None),
+        .Ok(val) => {
+            if val.is_null() { return .Ok(.None) }
+            match try std.json.decode<f64>(val.encode()) {
+                .Ok(n) => .Ok(.Some(n)),
+                .Err(_) => .Err("$key must be a number"),
+            }
+        }
+    }
+}
+
 priv fn opt_bool_field(obj: std.json.Value, key: str) -> Result<Option<bool>, str> {
     match try obj.get(key) {
         .Err(_) => .Ok(.None),
@@ -606,6 +619,8 @@ priv fn dispatch_browser(
 } {
     let valid = action == "open" || action == "tabs" || action == "navigate" || action == "dom_snapshot" ||
         action == "find" || action == "click" || action == "type" || action == "select" || action == "pointer" ||
+        action == "key" || action == "scroll" || action == "back" || action == "wait" ||
+        action == "new_tab" || action == "close_tab" || action == "switch_tab" ||
         action == "set_input_files" || action == "eval_readonly" || action == "screenshot" ||
         action == "close" || action == "handoff" || action == "handoff_status" || action == "resume"
     if !valid {
@@ -617,6 +632,9 @@ priv fn dispatch_browser(
     }
     let .Ok(tab_id) = opt_str_field(args, "tab_id") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "tab_id must be a string" })
+    }
+    let .Ok(frame_id) = opt_str_field(args, "frame_id") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "frame_id must be a string" })
     }
 
     if action == "open" {
@@ -875,7 +893,7 @@ priv fn dispatch_browser(
         let req = dracua.daemon.IpcRequest {
             id: 1, method: "browser_snapshot", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.BrowserSnapshotParams {
-                target_id: target_id, tab_id: tab_id, depth: depth, snapshot_format: snapshot_format
+                target_id: target_id, tab_id: tab_id, frame_id: frame_id, depth: depth, snapshot_format: snapshot_format
                 include_boxes: include_boxes ?? false, root_ref: root_ref, query: query
             })
         }
@@ -896,7 +914,7 @@ priv fn dispatch_browser(
         let req = dracua.daemon.IpcRequest {
             id: 1, method: "browser_act", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.BrowserActParams {
-                target_id: target_id, tab_id: tab_id, action: "find"
+                target_id: target_id, tab_id: tab_id, frame_id: frame_id, action: "find"
                 root_ref: root_ref, query: query, role: role, depth: depth, text: text
             })
         }
@@ -948,6 +966,27 @@ priv fn dispatch_browser(
     let .Ok(files) = opt_str_vec_field(args, "files") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "files must be an array of strings" })
     }
+    let .Ok(url) = opt_str_field(args, "url") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "url must be a string" })
+    }
+    let .Ok(key) = opt_str_field(args, "key") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "key must be a string" })
+    }
+    let .Ok(delta_x) = opt_f64_field(args, "delta_x") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "delta_x must be a number" })
+    }
+    let .Ok(delta_y) = opt_f64_field(args, "delta_y") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "delta_y must be a number" })
+    }
+    let .Ok(timeout_ms) = opt_u64_field(args, "timeout_ms") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "timeout_ms must be a whole number" })
+    }
+    let .Ok(gone) = opt_bool_field(args, "gone") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "gone must be a boolean" })
+    }
+    let .Ok(confirm_token) = opt_str_field(args, "confirm_token") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "confirm_token must be a string" })
+    }
     if action == "set_input_files" {
         let missing_target = match target_id {
             .None => true,
@@ -974,11 +1013,18 @@ priv fn dispatch_browser(
         params: std.json.encode(dracua.daemon.BrowserActParams {
             target_id: target_id
             tab_id: tab_id
+            frame_id: frame_id
             action: action.clone()
             element_ref: element_ref
             selector: selector
             text: text
             value: value
+            url: url
+            key: key
+            delta_x: delta_x
+            delta_y: delta_y
+            timeout_ms: timeout_ms
+            gone: gone ?? false
             secret: secret ?? false
             expression: expression
             snapshot_format: snapshot_format
@@ -986,12 +1032,14 @@ priv fn dispatch_browser(
             screenshot_format: screenshot_format
             screenshot_quality: screenshot_quality
             files: files
+            confirm_token: confirm_token
         })
     }
     let result_mode: ToolResultMode = if action == "screenshot" {
         .BrowserScreenshot
     } else if action == "click" || action == "type" || action == "select"
-        || action == "pointer" || action == "set_input_files" {
+        || action == "pointer" || action == "key" || action == "scroll"
+        || action == "wait" || action == "set_input_files" {
         .Action
     } else {
         .Plain

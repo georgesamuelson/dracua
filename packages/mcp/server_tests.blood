@@ -2400,3 +2400,49 @@ test "#350 resources/read serves full compile-embedded playbook when running out
         assert text.contains("## 5. Reporting")
     }
 }
+
+test "#353 #340 MCP browser verbs, frame_id, and confirm_token redemption" {
+    let lj = tool_list_json()
+    assert lj.len() <= TOOL_LIST_BUDGET_BYTES
+    assert lj.contains("\"key\"") && lj.contains("\"scroll\"") && lj.contains("\"back\"")
+        && lj.contains("\"wait\"") && lj.contains("\"new_tab\"") && lj.contains("\"close_tab\"")
+        && lj.contains("\"switch_tab\"") && lj.contains("\"frame_id\"") && lj.contains("\"confirm_token\"")
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true }), McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        let m = dracua.core.CapabilityManifest {
+            label: "mcp-353", mode: .Background, allow_apps: [TEST_APP]
+            background_only: true, allow_destructive: true, rung_ceiling: .BrowserCdp
+        }
+        let .Ok(_) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("mcp-353"))
+        let .Some(r_open) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"open\"}}}") else { fail std.NotFound {} }
+        let tid = (std.json.decode<dracua.daemon.BrowserTargetSummary>(extract_tool_text(r_open)?)?).target_id
+        let .Some(r_key) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"key\",\"target_id\":\"$tid\",\"key\":\"Control+a\"}}}") else { fail std.NotFound {} }
+        assert r_key.contains("\"isError\":false")
+        let .Some(r_scr) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"scroll\",\"target_id\":\"$tid\",\"delta_y\":240}}}") else { fail std.NotFound {} }
+        assert r_scr.contains("\"isError\":false")
+        let .Some(r_wait) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"wait\",\"target_id\":\"$tid\",\"text\":\"Name\",\"timeout_ms\":500}}}") else { fail std.NotFound {} }
+        assert r_wait.contains("\"isError\":false") && extract_tool_text(r_wait)?.contains("\"confirmed\"")
+        let .Some(r_snap) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"dom_snapshot\",\"target_id\":\"$tid\",\"frame_id\":\"frame-1\"}}}") else { fail std.NotFound {} }
+        assert r_snap.contains("\"isError\":false")
+        let .Some(r_ref) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"click\",\"target_id\":\"$tid\",\"element_ref\":\"cdp_dom:604\"}}}") else { fail std.NotFound {} }
+        assert r_ref.contains("\"isError\":true") && r_ref.contains("destructive_confirmation_required") && r_ref.contains("approval_request_id")
+        let pending = st.list_pending_approvals()
+        assert pending.len() == 1
+        let .Some(appr) = dracua.daemon.HumanApproval.record(.MenuBar, "george", dracua.daemon.wall_ms()) else { fail std.NotFound {} }
+        let .Ok(dec) = st.decide_pending_approval(pending[0].approval_request_id, true, .None, .None, .None, appr) else { fail std.NotFound {} }
+        let .Some(ctok) = dec.confirm_token else { fail std.NotFound {} }
+        let .Some(r_st) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"session_status\"}}}") else { fail std.NotFound {} }
+        assert r_st.contains("\"isError\":false") && r_st.contains(ctok)
+        let .Some(r_ok) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"click\",\"target_id\":\"$tid\",\"element_ref\":\"cdp_dom:604\",\"confirm_token\":\"$ctok\"}}}") else { fail std.NotFound {} }
+        assert r_ok.contains("\"isError\":false") && extract_tool_text(r_ok)?.contains("\"confirmed\"")
+        let .Some(r_rep) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"click\",\"target_id\":\"$tid\",\"element_ref\":\"cdp_dom:604\",\"confirm_token\":\"$ctok\"}}}") else { fail std.NotFound {} }
+        assert r_rep.contains("\"isError\":true") && r_rep.contains("destructive_confirmation_required")
+    }
+}

@@ -3998,3 +3998,200 @@ test "PR-B2 R2 Replan LiveCdpBrowser.read_page pins tab and refuses mid-read red
         assert read_res == .Err(.ProfileGrantRequired)
     }
 }
+
+priv struct B3VerbState {
+    rev: u64 = 1
+    wait_polls: u64 = 0
+    cdp_ax_err: bool = false
+    cdp_sel_err: bool = false
+    redirect_tab1_after_poll: u64 = 0
+    tab1_url: str = "https://example.com/a"
+    tab2_url: str = "https://example.com/b"
+    back_prev_url: str = "https://example.com/prev"
+    masked_banner: str = ""
+}
+priv service B3VerbBus { fn load() -> B3VerbState; fn store(st: B3VerbState); }
+priv layer B3VerbBus.Memory(move init: B3VerbState): B3VerbBus {
+    let slot: std.sync.Mutex<B3VerbState> = std.sync.Mutex.new(move init)
+    fn load() -> B3VerbState { slot.with { mut s => s.clone() } }
+    fn store(st: B3VerbState) { slot.with { mut s => s = st.clone() } }
+}
+priv layer B3VerbLauncher: BrowserLauncher needs { B3VerbBus, std.sys.Fs } {
+    fn launch(_b: str, _a: Vec<str>, dir: str, _h: str, _t: u64) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Err(.BrowserCdpUnavailable) }
+        .Ok(SpawnedBrowser { pid: 77_001, ws_url: "ws://127.0.0.1:54353/devtools/browser/b3" })
+    }
+    fn terminate(_pid: u64, _g: u64) -> bool { true }
+    fn cdp_list_targets(_u: str, _t: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        let s = B3VerbBus.load()
+        .Ok([
+            CdpPageTarget { id: "tab-1", kind: "page", title: "Home", url: s.tab1_url.clone(), ws_url: .Some("ws://127.0.0.1:54353/devtools/page/tab-1") }
+            CdpPageTarget { id: "tab-2", kind: "page", title: "Docs", url: s.tab2_url.clone(), ws_url: .Some("ws://127.0.0.1:54353/devtools/page/tab-2") }
+            CdpPageTarget { id: "tab-evil", kind: "page", title: "Evil", url: "https://evil.example/steal", ws_url: .Some("ws://127.0.0.1:54353/devtools/page/tab-evil") }
+        ])
+    }
+    fn cdp_send(_u: str, _tid: Option<str>, method: str, params_json: str, _t: u64) -> Result<str, dracua.core.RefusalCode> {
+        let s = B3VerbBus.load()
+        if method == "Accessibility.getFullAXTree" {
+            if s.cdp_ax_err { return .Err(.BrowserCdpUnavailable) }
+            s.wait_polls += 1
+            if s.redirect_tab1_after_poll > 0 && s.wait_polls >= s.redirect_tab1_after_poll {
+                s.tab1_url = "https://evil.example/redirected"
+            }
+            let ready = if s.wait_polls >= 2 { "Loaded" } else { "Pending" }
+            let rv = s.rev
+            let banner = s.masked_banner.clone()
+            B3VerbBus.store(s)
+            if params_json.contains("\"frameId\":\"iframe-1\"") {
+                return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"FrameBtn-$rv\"},\"backendDOMNodeId\":501}]}")
+            }
+            return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Submit\"},\"backendDOMNodeId\":101},{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"string\",\"value\":\"$ready-$rv $banner\"},\"backendDOMNodeId\":102},{\"nodeId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Delete Item\"},\"backendDOMNodeId\":103}]}")
+        }
+        if method == "Input.dispatchKeyEvent" || method == "Input.dispatchMouseEvent" {
+            s.rev += 1
+            B3VerbBus.store(s)
+            return .Ok("{}")
+        }
+        if method == "DOM.getBoxModel" { return .Ok("{\"model\":{\"content\":[10,10,90,10,90,40,10,40]}}") }
+        if method == "DOM.getFrameOwner" { return .Ok("{\"backendNodeId\":400}") }
+        if method == "DOM.describeNode" {
+            return .Ok(if params_json.contains("400") { "{\"node\":{\"contentDocument\":{\"nodeId\":410}}}" } else { "{\"node\":{\"backendNodeId\":501}}" })
+        }
+        if method == "DOM.querySelector" { return .Ok("{\"nodeId\":411}") }
+        if method == "Page.getNavigationHistory" {
+            return .Ok("{\"currentIndex\":1,\"entries\":[{\"id\":1,\"url\":${std.json.encode(s.back_prev_url)}},{\"id\":2,\"url\":\"https://example.com/cur\"}]}")
+        }
+        if method == "Target.createTarget" { return .Ok("{\"targetId\":\"tab-new\"}") }
+        .Ok("{}")
+    }
+    fn cdp_resolve_selector(_u: str, _tid: Option<str>, sel: str, _t: u64) -> Result<u64, dracua.core.RefusalCode> {
+        let s = B3VerbBus.load()
+        if s.cdp_sel_err { return .Err(.BrowserCdpUnavailable) }
+        if sel == "#submit" { .Ok(101) } else if sel == "#delete" { .Ok(103) } else if sel == "#gone" { .Err(.StaleElementToken) } else { .Ok(102) }
+    }
+    fn cdp_fetch_boxes(_u: str, _tid: Option<str>, _ids: Vec<u64>, _t: u64) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> { .Ok([]) }
+}
+
+test "#353 #340 browser verbs, tabs, iframe targeting, and destructive confirm_token redemption" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState {}), B3VerbLauncher } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let m = dracua.core.CapabilityManifest { label: "b3-qa", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp, allow_destructive: true }
+        let .Ok(sess) = st.create_session(m, "tok-b3") else { fail std.NotFound {} }
+        let sid = sess.session_id.clone()
+        let m2 = dracua.core.CapabilityManifest { label: "b3-other", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp, allow_destructive: true }
+        let .Ok(sess2) = st.create_session(m2, "tok-b3-other") else { fail std.NotFound {} }
+        let sid2 = sess2.session_id.clone()
+        let .Ok(t) = st.open_browser(sid, "tok-b3", BrowserOpenConfig { base_temp_dir: "/tmp/b3", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }
+        let tid = t.target_id.clone()
+        let .Ok(t2) = st.open_browser(sid2, "tok-b3-other", BrowserOpenConfig { base_temp_dir: "/tmp/b3-o", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }
+
+        // Core browser verbs: key, scroll, back, wait (text + gone), tabs (new/switch/close), iframe frame_id.
+        let .Ok(kr) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "key", key: .Some("Cmd+a") }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(kr)?).outcome == .Confirmed
+        let .Ok(sr) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "scroll", delta_y: .Some(240.0) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(sr)?).outcome == .Confirmed
+        let .Ok(br) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "back" }) else { fail std.NotFound {} }
+        assert (std.json.decode<BrowserNavigateResult>(br)?).url == "https://example.com/prev"
+        let .Ok(wr) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "wait", text: .Some("Loaded"), timeout_ms: .Some(500) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(wr)?).outcome == .Confirmed
+        let .Ok(wg) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "wait", selector: .Some("#gone"), gone: true, timeout_ms: .Some(200) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(wg)?).outcome == .Confirmed
+
+        // Tab verbs enforce allowed_domains on new_tab, switch_tab, and close_tab.
+        let .Ok(nt) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "new_tab", url: .Some("https://example.com/n") }) else { fail std.NotFound {} }
+        assert (std.json.decode<BrowserTabActionResult>(nt)?).tab_id == "tab-new"
+        assert handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "new_tab", url: .Some("https://evil.com/") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "switch_tab", tab_id: .Some("tab-2") }).is_ok()
+        assert handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "switch_tab", tab_id: .Some("tab-evil") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "close_tab", tab_id: .Some("tab-2") }).is_ok()
+        assert handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "close_tab", tab_id: .Some("tab-evil") }).is_err()
+
+        // Iframe targeting works for dom_snapshot (compact aria_yaml default) and click.
+        let .Ok(fsnap) = handle_browser_snapshot(mut st, sid, "tok-b3", BrowserSnapshotParams { target_id: .Some(tid.clone()), frame_id: .Some("iframe-1") }) else { fail std.NotFound {} }
+        assert (fsnap.tree_text ?? "").contains("FrameBtn-")
+        let .Ok(fsnap_raw) = handle_browser_snapshot(mut st, sid, "tok-b3", BrowserSnapshotParams { target_id: .Some(tid.clone()), frame_id: .Some("iframe-1"), snapshot_format: .Some("dom_refs") }) else { fail std.NotFound {} }
+        assert !fsnap_raw.elements.is_empty() && fsnap_raw.elements[0].element_id == 501
+        let .Ok(fclk) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), frame_id: .Some("iframe-1"), action: "click", selector: .Some("#fbtn") }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(fclk)?).outcome == .Confirmed
+
+        // Destructive approval queuing + single-use scoped confirm_token redemption + cross-session/scope/replay rejection.
+        let .Ok(d1) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "click", selector: .Some("#submit") }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(d1)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+        let pending = st.list_pending_approvals()
+        assert pending.len() == 1 && pending[0].kind == .Destructive
+        let .Some(ap) = HumanApproval.record(.MenuBar, "george", wall_ms()) else { fail std.NotFound {} }
+        let .Ok(dec) = st.decide_pending_approval(pending[0].approval_request_id, true, .None, .None, .None, ap) else { fail std.NotFound {} }
+        let .Some(ctok) = dec.confirm_token else { fail std.NotFound {} }
+
+        // Wrong session cannot redeem session 1's confirm_token.
+        let .Ok(d_x) = handle_browser_act(mut st, sid2, "tok-b3-other", BrowserActParams { target_id: .Some(t2.target_id.clone()), action: "click", selector: .Some("#submit"), confirm_token: .Some(ctok.clone()) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(d_x)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+
+        // Wrong element scope (#delete vs #submit) cannot redeem #submit's confirm_token.
+        let .Ok(d_sc) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "click", selector: .Some("#delete"), confirm_token: .Some(ctok.clone()) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(d_sc)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+
+        // Exact session + scope redeems once, prunes DecidedApproval, and rejects replay.
+        let .Ok(d2) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "click", selector: .Some("#submit"), confirm_token: .Some(ctok.clone()) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(d2)?).outcome == .Confirmed
+        let .Ok(st_after) = handle_session_status(mut st, sid, "tok-b3") else { fail std.NotFound {} }
+        assert st_after.decided_approvals.is_empty() && st_after.active_grants.is_empty()
+        let .Ok(d3) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "click", selector: .Some("#submit"), confirm_token: .Some(ctok) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(d3)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+
+        // human_takeover pauses session and blocks destructive confirm_token redemption with UserInterference.
+        let .Ok(d4) = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid.clone()), action: "click", selector: .Some("#delete") }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(d4)?).refusal_code == .Some(.DestructiveConfirmationRequired)
+        let pending2 = st.list_pending_approvals()
+        assert pending2.len() == 1
+        let .Some(ap2) = HumanApproval.record(.MenuBar, "george", wall_ms()) else { fail std.NotFound {} }
+        let .Ok(dec2) = st.decide_pending_approval(pending2[0].approval_request_id, true, .None, .None, .None, ap2) else { fail std.NotFound {} }
+        assert st.human_takeover(sid).is_ok()
+        let tk_res = handle_browser_act(mut st, sid, "tok-b3", BrowserActParams { target_id: .Some(tid), action: "click", selector: .Some("#delete"), confirm_token: dec2.confirm_token })
+        assert tk_res.is_err()
+        let .Err(tk_env) = tk_res else { fail std.NotFound {} }
+        assert tk_env.code == .UserInterference
+    }
+}
+
+test "#353 wait fails closed on off-list redirect, transport errors on gone, and redacted secrets" {
+    // 1. Mid-wait redirect outside allowed_domains refuses with ProfileGrantRequired.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { redirect_tab1_after_poll: 2 }), B3VerbLauncher } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let m = dracua.core.CapabilityManifest { label: "b3-w1", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(m, "tok-w1") else { fail std.NotFound {} }
+        let .Ok(t) = st.open_browser(sess.session_id, "tok-w1", BrowserOpenConfig { base_temp_dir: "/tmp/b3-w1", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }
+        let w_res = handle_browser_act(mut st, sess.session_id, "tok-w1", BrowserActParams { target_id: .Some(t.target_id), action: "wait", text: .Some("Loaded"), timeout_ms: .Some(200) })
+        assert w_res.is_err()
+        let .Err(w_env) = w_res else { fail std.NotFound {} }
+        assert w_env.code == .ProfileGrantRequired
+    }
+
+    // 2. CDP transport error must NEVER falsely confirm wait(gone: true).
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { cdp_ax_err: true, cdp_sel_err: true }), B3VerbLauncher } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let m = dracua.core.CapabilityManifest { label: "b3-w2", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(m, "tok-w2") else { fail std.NotFound {} }
+        let .Ok(t) = st.open_browser(sess.session_id, "tok-w2", BrowserOpenConfig { base_temp_dir: "/tmp/b3-w2", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }
+        let .Ok(wt) = handle_browser_act(mut st, sess.session_id, "tok-w2", BrowserActParams { target_id: .Some(t.target_id.clone()), action: "wait", text: .Some("Pending"), gone: true, timeout_ms: .Some(60) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(wt)?).outcome == .Unverifiable
+        let .Ok(ws) = handle_browser_act(mut st, sess.session_id, "tok-w2", BrowserActParams { target_id: .Some(t.target_id), action: "wait", selector: .Some("#submit"), gone: true, timeout_ms: .Some(60) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(ws)?).outcome == .Unverifiable
+    }
+
+    // 3. Registered session secrets are redacted before wait(text:) matching (no secret oracle).
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { masked_banner: "masked-banner-phrase" }), B3VerbLauncher } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let m = dracua.core.CapabilityManifest { label: "b3-w3", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(m, "tok-w3") else { fail std.NotFound {} }
+        let .Ok(t) = st.open_browser(sess.session_id, "tok-w3", BrowserOpenConfig { base_temp_dir: "/tmp/b3-w3", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }
+        let _ = handle_browser_act(mut st, sess.session_id, "tok-w3", BrowserActParams { target_id: .Some(t.target_id.clone()), action: "type", selector: .Some("#submit"), text: .Some("masked-banner-phrase"), secret: true })
+        let .Ok(ws) = handle_browser_act(mut st, sess.session_id, "tok-w3", BrowserActParams { target_id: .Some(t.target_id), action: "wait", text: .Some("masked-banner-phrase"), timeout_ms: .Some(60) }) else { fail std.NotFound {} }
+        assert (std.json.decode<dracua.core.ActionResponse>(ws)?).outcome == .Unverifiable
+    }
+}
