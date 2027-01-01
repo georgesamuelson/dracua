@@ -439,7 +439,7 @@ pub fn take_snapshot_for_window(
     let used_ocr = false
     let need_ocr = known.surface_kind == .CanvasGpu
         || known.surface_kind == .Sparse
-        || tree.ax_coverage < OCR_COVERAGE_THRESHOLD
+        || (!tree.truncated && tree.ax_coverage < OCR_COVERAGE_THRESHOLD)
     if need_ocr {
         if Accessibility.ocr_window(w.window_id, ctx.manifest.max_image_edge, options.budget()) is .Ok(ocr_elems) {
             if !ocr_elems.is_empty() {

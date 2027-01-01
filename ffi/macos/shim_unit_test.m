@@ -1416,6 +1416,32 @@ static void v013_walk_from_root_child_honesty(void) {
 
 static bool approx_eq(double a, double b) { return fabs(a - b) < 1e-6; }
 
+static CGImageRef make_test_cgimage_16x16(void) {
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, 16, 16, 8, 16 * 4, cs,
+                                             (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return img;
+}
+
+static BOOL test_ocr_perform_yes(VNImageRequestHandler *handler, VNRecognizeTextRequest *req, NSError **error) {
+    (void)handler;
+    (void)req;
+    if (error) *error = nil;
+    return YES;
+}
+
+static BOOL test_ocr_perform_no(VNImageRequestHandler *handler, VNRecognizeTextRequest *req, NSError **error) {
+    (void)handler;
+    (void)req;
+    if (error) *error = [NSError errorWithDomain:@"dracua.test" code:1 userInfo:nil];
+    return NO;
+}
+
 static void v02_vision_ocr_abi7(void) {
     CHECK(DRACUA_MACOS_ABI_VERSION == 7);
     CHECK(dracua_macos_abi_version() == 7);
@@ -1483,12 +1509,94 @@ static void v02_vision_ocr_abi7(void) {
     // zero live desktop/permissions and zero ANE/CoreML runtime hang).
     VNRecognizeTextRequest *req = ocr_make_request();
     CHECK(req != nil);
-    CHECK(req.recognitionLevel == VNRequestTextRecognitionLevelAccurate);
+    CHECK(req.recognitionLevel == VNRequestTextRecognitionLevelFast);
     CHECK(req.usesLanguageCorrection == NO);
     NSMutableData *ocr_out = nil;
-    CHECK(ocr_recognize_image_json(NULL, main_win, 10, 0, &ocr_out) == DRACUA_MACOS_ERR_INVALID_ARG);
-    CHECK(ocr_recognize_image_json(NULL, CGRectZero, 10, 0, &ocr_out) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(ocr_recognize_image_json(NULL, req, main_win, 10, 0, &ocr_out) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(ocr_recognize_image_json(NULL, nil, main_win, 10, 0, &ocr_out) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(ocr_recognize_image_json(NULL, req, CGRectZero, 10, 0, &ocr_out) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(ocr_recognize_image_json(NULL, req, main_win, 10, 0, NULL) == DRACUA_MACOS_ERR_INVALID_ARG);
     CHECK(ocr_out == nil);
+    [req cancel];
+
+    // B1 regression test: run_ocr_job success path under ASan+UBSan with __strong out-parameter.
+    {
+        g_ocr_perform_hook = test_ocr_perform_yes;
+        CGImageRef img = make_test_cgimage_16x16();
+        CHECK(img != NULL);
+        ocr_job *job = calloc(1, sizeof *job);
+        CHECK(job != NULL);
+        atomic_init(&job->refs, 2);
+        atomic_init(&job->settled, 0);
+        job->done = dispatch_semaphore_create(0);
+        job->req = ocr_make_request();
+        job->image = img;
+        job->win_frame = main_win;
+        job->max_boxes = 10;
+        job->deadline_ms = now_ms() + 5000;
+        run_ocr_job(job);
+        CHECK(job->status == DRACUA_MACOS_OK);
+        CHECK(job->json != NULL);
+        if (job->json) {
+            NSData *data = (__bridge NSData *)job->json;
+            NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            CHECK([s isEqualToString:@"[]"]);
+        }
+        release_ocr_job(job);
+        g_ocr_perform_hook = NULL;
+    }
+
+    // run_ocr_job error path: perform hook returning NO yields DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE.
+    {
+        g_ocr_perform_hook = test_ocr_perform_no;
+        CGImageRef img = make_test_cgimage_16x16();
+        CHECK(img != NULL);
+        ocr_job *job = calloc(1, sizeof *job);
+        CHECK(job != NULL);
+        atomic_init(&job->refs, 2);
+        atomic_init(&job->settled, 0);
+        job->done = dispatch_semaphore_create(0);
+        job->req = ocr_make_request();
+        job->image = img;
+        job->win_frame = main_win;
+        job->max_boxes = 10;
+        job->deadline_ms = now_ms() + 5000;
+        run_ocr_job(job);
+        CHECK(job->status == DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE);
+        CHECK(job->json == NULL);
+        release_ocr_job(job);
+        g_ocr_perform_hook = NULL;
+    }
+
+    // Single-flight guard: concurrent dracua_macos_ocr_window refuses immediately with CAPTURE_TIMEOUT
+    // without touching permissions or spawning threads, and run_ocr_job clears g_ocr_in_flight on exit.
+    {
+        atomic_store(&g_ocr_in_flight, 1);
+        uint64_t sf_written = 99;
+        CHECK(dracua_macos_ocr_window(1, 1280, 200, 1000, tiny, sizeof tiny, &sf_written) ==
+              DRACUA_MACOS_ERR_CAPTURE_TIMEOUT);
+        CHECK(sf_written == 0);
+        CHECK(atomic_load(&g_ocr_in_flight) == 1);
+
+        g_ocr_perform_hook = test_ocr_perform_yes;
+        CGImageRef img = make_test_cgimage_16x16();
+        CHECK(img != NULL);
+        ocr_job *job = calloc(1, sizeof *job);
+        CHECK(job != NULL);
+        atomic_init(&job->refs, 2);
+        atomic_init(&job->settled, 0);
+        job->done = dispatch_semaphore_create(0);
+        job->req = ocr_make_request();
+        job->image = img;
+        job->win_frame = main_win;
+        job->max_boxes = 10;
+        job->deadline_ms = now_ms() + 5000;
+        run_ocr_job(job);
+        CHECK(job->status == DRACUA_MACOS_OK);
+        CHECK(atomic_load(&g_ocr_in_flight) == 0);
+        release_ocr_job(job);
+        g_ocr_perform_hook = NULL;
+    }
 }
 
 int main(void) {

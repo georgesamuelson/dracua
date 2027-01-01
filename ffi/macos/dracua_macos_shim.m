@@ -2783,52 +2783,68 @@ static uint32_t ocr_clamp_boxes(uint32_t max_boxes) {
     return max_boxes > OCR_MAX_BOXES_CAP ? OCR_MAX_BOXES_CAP : max_boxes;
 }
 
+static BOOL (*g_ocr_perform_hook)(VNImageRequestHandler *, VNRecognizeTextRequest *, NSError **) = NULL;
+static _Atomic int g_ocr_in_flight = 0;
+
 static VNRecognizeTextRequest *ocr_make_request(void) {
     VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
-    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    req.recognitionLevel = VNRequestTextRecognitionLevelFast;
     req.usesLanguageCorrection = NO;
     return req;
 }
 
-static int32_t ocr_recognize_image_json(CGImageRef image, CGRect win_frame, uint32_t max_boxes, uint64_t deadline_ms,
-                                        NSMutableData **out_json) {
-    if (!image || !out_json || win_frame.size.width <= 0.0 || win_frame.size.height <= 0.0) {
+static int32_t ocr_recognize_image_json(CGImageRef image, VNRecognizeTextRequest *req, CGRect win_frame,
+                                        uint32_t max_boxes, uint64_t deadline_ms,
+                                        NSMutableData *__strong *out_json) {
+    if (!out_json) return DRACUA_MACOS_ERR_INVALID_ARG;
+    *out_json = nil;
+    if (!image || !req || win_frame.size.width <= 0.0 || win_frame.size.height <= 0.0) {
         return DRACUA_MACOS_ERR_INVALID_ARG;
     }
+    NSMutableData *result = nil;
+    int32_t status = DRACUA_MACOS_OK;
     @autoreleasepool {
-        VNRecognizeTextRequest *req = ocr_make_request();
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
         NSError *err = nil;
-        if (![handler performRequests:@[ req ] error:&err]) {
-            return DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE;
+        BOOL ok = g_ocr_perform_hook ? g_ocr_perform_hook(handler, req, &err)
+                                     : [handler performRequests:@[ req ] error:&err];
+        if (!ok) {
+            status = DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE;
+        } else {
+            uint32_t cap_boxes = ocr_clamp_boxes(max_boxes);
+            NSMutableData *out = [NSMutableData dataWithCapacity:4096];
+            put(out, "[");
+            bool first = true;
+            uint32_t emitted = 0;
+            for (VNRecognizedTextObservation *obs in req.results) {
+                if (emitted >= cap_boxes) break;
+                if (deadline_ms > 0 && now_ms() >= deadline_ms) break;
+                VNRecognizedText *top = [obs topCandidates:1].firstObject;
+                if (!top) continue;
+                NSString *trimmed =
+                    [top.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmed.length == 0) continue;
+                CGRect logical = CGRectZero;
+                if (!ocr_vision_box_to_logical(obs.boundingBox, win_frame, &logical)) continue;
+                if (!ocr_append_box_json(out, &first, trimmed, logical, (double)top.confidence, OCR_MAX_JSON_BYTES))
+                    break;
+                emitted++;
+            }
+            put(out, "]");
+            result = out;
         }
-        uint32_t cap_boxes = ocr_clamp_boxes(max_boxes);
-        NSMutableData *out = [NSMutableData dataWithCapacity:4096];
-        put(out, "[");
-        bool first = true;
-        uint32_t emitted = 0;
-        for (VNRecognizedTextObservation *obs in req.results) {
-            if (emitted >= cap_boxes) break;
-            if (deadline_ms > 0 && now_ms() >= deadline_ms) break;
-            VNRecognizedText *top = [obs topCandidates:1].firstObject;
-            if (!top) continue;
-            NSString *trimmed = [top.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (trimmed.length == 0) continue;
-            CGRect logical = CGRectZero;
-            if (!ocr_vision_box_to_logical(obs.boundingBox, win_frame, &logical)) continue;
-            if (!ocr_append_box_json(out, &first, trimmed, logical, (double)top.confidence, OCR_MAX_JSON_BYTES)) break;
-            emitted++;
-        }
-        put(out, "]");
-        *out_json = out;
-        return DRACUA_MACOS_OK;
     }
+    if (status == DRACUA_MACOS_OK) {
+        *out_json = result;
+    }
+    return status;
 }
 
 typedef struct {
     _Atomic int refs;
     _Atomic int settled;
     dispatch_semaphore_t done;
+    VNRecognizeTextRequest *req;
     CGImageRef image;
     CGRect win_frame;
     uint32_t max_boxes;
@@ -2841,22 +2857,28 @@ static void release_ocr_job(ocr_job *job) {
     if (atomic_fetch_sub(&job->refs, 1) != 1) return;
     if (job->image) CGImageRelease(job->image);
     if (job->json) CFRelease(job->json);
+    job->req = nil;
     job->done = nil;
     free(job);
 }
 
 static void run_ocr_job(void *context) {
     ocr_job *job = context;
+    bool won = false;
+    dispatch_semaphore_t done = job->done;
     @autoreleasepool {
         NSMutableData *out = nil;
-        int32_t status = ocr_recognize_image_json(job->image, job->win_frame, job->max_boxes, job->deadline_ms, &out);
-        if (!atomic_exchange(&job->settled, 1)) {
+        int32_t status =
+            ocr_recognize_image_json(job->image, job->req, job->win_frame, job->max_boxes, job->deadline_ms, &out);
+        won = !atomic_exchange(&job->settled, 1);
+        if (won) {
             job->status = status;
             if (status == DRACUA_MACOS_OK && out) job->json = (CFDataRef)CFBridgingRetain(out);
-            dispatch_semaphore_signal(job->done);
         }
     }
     release_ocr_job(job);
+    atomic_store(&g_ocr_in_flight, 0);
+    if (won) dispatch_semaphore_signal(done);
 }
 
 int32_t dracua_macos_ocr_window(uint64_t window_id, uint32_t max_edge, uint32_t max_boxes, uint32_t timeout_ms,
@@ -2867,6 +2889,9 @@ int32_t dracua_macos_ocr_window(uint64_t window_id, uint32_t max_edge, uint32_t 
         timeout_ms > 60000) {
         return DRACUA_MACOS_ERR_INVALID_ARG;
     }
+    if (atomic_exchange(&g_ocr_in_flight, 1) != 0) {
+        return DRACUA_MACOS_ERR_CAPTURE_TIMEOUT;
+    }
     @autoreleasepool {
         uint64_t deadline = now_ms() + timeout_ms;
         CGImageRef image = NULL;
@@ -2875,21 +2900,27 @@ int32_t dracua_macos_ocr_window(uint64_t window_id, uint32_t max_edge, uint32_t 
             capture_window_internal(window_id, max_edge, 80, timeout_ms, true, NULL, NULL, &image, &win_frame);
         if (status != DRACUA_MACOS_OK) {
             if (image) CGImageRelease(image);
+            atomic_store(&g_ocr_in_flight, 0);
             return status;
         }
         uint64_t cur = now_ms();
         if (cur >= deadline) {
             CGImageRelease(image);
+            atomic_store(&g_ocr_in_flight, 0);
             return DRACUA_MACOS_ERR_CAPTURE_TIMEOUT;
         }
+        VNRecognizeTextRequest *req = ocr_make_request();
         ocr_job *job = calloc(1, sizeof *job);
-        if (!job) {
+        if (!job || !req) {
             CGImageRelease(image);
+            if (job) free(job);
+            atomic_store(&g_ocr_in_flight, 0);
             return DRACUA_MACOS_ERR_INTERNAL;
         }
         atomic_init(&job->refs, 2); // this thread and run_ocr_job
         atomic_init(&job->settled, 0);
         job->done = dispatch_semaphore_create(0);
+        job->req = req;
         job->image = image; // takes ownership
         job->win_frame = win_frame;
         job->max_boxes = max_boxes;
@@ -2899,6 +2930,7 @@ int32_t dracua_macos_ocr_window(uint64_t window_id, uint32_t max_edge, uint32_t 
         if (dispatch_semaphore_wait(job->done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)rem_ms * (int64_t)NSEC_PER_MSEC)) !=
             0) {
             if (!atomic_exchange(&job->settled, 1)) {
+                [job->req cancel];
                 release_ocr_job(job);
                 return DRACUA_MACOS_ERR_CAPTURE_TIMEOUT;
             }

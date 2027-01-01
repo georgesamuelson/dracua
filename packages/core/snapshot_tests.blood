@@ -546,3 +546,23 @@ test "#316 OCR element tokens refuse AxPress and AxSetValue, resolve Click cente
         assert typed.outcome == .Unverifiable
     }
 }
+
+test "#316 truncated native AX tree with low ax_coverage does not falsely trigger OCR or taint echo_risk" {
+    let base = fake_textedit()
+    let w = FakeWorld {
+        traits_known: SurfaceTraits { surface_kind: .NativeAppkit, accepts_background_events: true }
+        tree: TreeRead { truncated: true, ax_coverage: 0.05, ..base.tree.clone() }
+        ocr_elements: [ocr_box("Should Not Run", -1200.0, 120.0, 140.0, 24.0)]
+        ..base
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry_for_snapshot()
+        let .Ok(snap) = take_snapshot(
+            mut r, snapshot_ctx(), snapshot_target(), SnapshotOptions { tree_format: .Json }
+        ) else { fail std.NotFound {} }
+        assert FakeDesktop.load().ocr_reads == 0
+        assert snap.echo_risk == .Some(false)
+        assert snap.degraded_reason.is_none()
+        assert !(snap.tree_text ?? "").contains("[ocr]")
+    }
+}
