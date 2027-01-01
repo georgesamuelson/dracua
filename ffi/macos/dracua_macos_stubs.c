@@ -1,5 +1,5 @@
 /*
- * Non-Apple fail-closed C11 stubs for the 12 dracua_macos_* ABI symbols.
+ * Non-Apple fail-closed C11 stubs for the 13 dracua_macos_* ABI symbols.
  *
  * Linked on Linux and Windows so every workspace package builds and links cleanly
  * across operating systems. dracua_macos_abi_version reports DRACUA_MACOS_ABI_VERSION
@@ -33,6 +33,15 @@ int32_t dracua_macos_list_displays(dracua_macos_display_t *out, size_t cap, uint
 int32_t dracua_macos_list_windows_json(uint32_t include_offscreen, uint8_t *json_buf,
                                        size_t json_cap, uint64_t *bytes_written) {
     (void)include_offscreen;
+    (void)json_buf;
+    (void)json_cap;
+    if (bytes_written) *bytes_written = 0;
+    return DRACUA_MACOS_ERR_UNSUPPORTED;
+}
+
+int32_t dracua_macos_find_window_json(uint64_t window_id, uint8_t *json_buf, size_t json_cap,
+                                      uint64_t *bytes_written) {
+    (void)window_id;
     (void)json_buf;
     (void)json_cap;
     if (bytes_written) *bytes_written = 0;

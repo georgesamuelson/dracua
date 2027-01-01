@@ -364,3 +364,91 @@ test "project_element clears value_chars on secure and redacted elements while p
     assert proj_secret.value_redacted == .Some(true)
     assert proj_secret.value_chars.is_none()
 }
+
+priv layer MultiWindowFake(windows: Vec<WindowMeta>): Windows {
+    fn list_apps() -> Vec<AppInfo> { [] }
+    fn list_windows() -> Vec<WindowMeta> { windows.clone() }
+    fn list_windows_checked() -> Result<Vec<WindowMeta>, RefusalCode> { .Ok(windows.clone()) }
+    fn find(window_id: u64) -> Option<WindowMeta> {
+        for w in windows { if w.window_id == window_id { return .Some(w.clone()) } }
+        .None
+    }
+    fn traits_of(_window_id: u64) -> SurfaceTraits {
+        SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: false, accepts_background_events: true }
+    }
+    fn frontmost_pid() -> Option<u64> { .Some(1) }
+    fn set_frame(_window_id: u64, _frame: NormalizedRect) -> Dispatch {
+        Dispatch { route: .AxValue, delivered: .NotDelivered, refusal: .Some(.UnsupportedAction) }
+    }
+}
+
+test "#288 #256 resolve_target matches bundle_id case-insensitively and prefers titled larger window over untitled helper strip" {
+    let strip = WindowMeta {
+        pid: 7001
+        window_id: 301
+        app_bundle_id: "com.apple.calculator"
+        window_title: ""
+        window_bounds: NormalizedRect {
+            x: 100.0, y: 100.0, width: 320.0, height: 24.0
+            coord_space: .LogicalScreen, display_id: "main"
+        }
+        display_id: "main"
+        surface_kind: .NativeAppkit
+    }
+    let main_win = WindowMeta {
+        pid: 7001
+        window_id: 302
+        app_bundle_id: "com.apple.calculator"
+        window_title: "Calculator"
+        window_bounds: NormalizedRect {
+            x: 100.0, y: 124.0, width: 320.0, height: 500.0
+            coord_space: .LogicalScreen, display_id: "main"
+        }
+        display_id: "main"
+        surface_kind: .NativeAppkit
+    }
+    let m = CapabilityManifest {
+        label: "calc", mode: .Background, allow_apps: ["com.apple.Calculator"], background_only: true
+    }
+    provide { MultiWindowFake([strip, main_win.clone()]) } {
+        let target = TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.Calculator") }
+        let .Ok(picked) = resolve_target(m, target) else { fail std.NotFound {} }
+        assert picked.window_id == 302
+        assert picked.window_title == "Calculator"
+
+        // Explicit window_id with mixed-case app_bundle_id also passes final verification.
+        let explicit = TargetSelector {
+            kind: .Window, window_id: .Some(301), app_bundle_id: .Some("COM.APPLE.CALCULATOR")
+        }
+        let .Ok(exact) = resolve_target(m, explicit) else { fail std.NotFound {} }
+        assert exact.window_id == 301
+    }
+
+    // Ranking tie-breakers: larger area beats smaller titled window; equal area keeps earlier z-order.
+    let small_titled = WindowMeta {
+        window_id: 401, window_title: "Palette"
+        window_bounds: NormalizedRect { x: 0.0, y: 0.0, width: 200.0, height: 100.0, coord_space: .LogicalScreen, display_id: "main" }
+        ..main_win.clone()
+    }
+    let large_first = WindowMeta {
+        window_id: 402, window_title: "Main A"
+        window_bounds: NormalizedRect { x: 0.0, y: 0.0, width: 800.0, height: 600.0, coord_space: .LogicalScreen, display_id: "main" }
+        ..main_win.clone()
+    }
+    let large_second = WindowMeta {
+        window_id: 403, window_title: "Main B"
+        window_bounds: NormalizedRect { x: 50.0, y: 50.0, width: 800.0, height: 600.0, coord_space: .LogicalScreen, display_id: "main" }
+        ..main_win.clone()
+    }
+    let blank_huge = WindowMeta {
+        window_id: 404, window_title: "   "
+        window_bounds: NormalizedRect { x: 0.0, y: 0.0, width: 1600.0, height: 1000.0, coord_space: .LogicalScreen, display_id: "main" }
+        ..main_win.clone()
+    }
+    provide { MultiWindowFake([blank_huge, small_titled, large_first, large_second]) } {
+        let target = TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.Calculator") }
+        let .Ok(picked) = resolve_target(m, target) else { fail std.NotFound {} }
+        assert picked.window_id == 402
+        assert picked.window_title == "Main A"
+    }
+}

@@ -556,7 +556,7 @@ static void empty_layout_axgroup_collapse_and_cycles(void) {
                                          node[@"help"], node[@"placeholder"], node[@"identifier"], node[@"value"],
                                          node[@"actions"], kAXErrorSuccess, [node[@"focused"] boolValue],
                                          [node[@"selected"] boolValue], [node[@"checked"] boolValue], children)) {
-            enqueue_collapsed_children(queue, seen, children, parent, depth, lazy, false);
+            enqueue_collapsed_children(queue, seen, children, parent, depth, lazy, false, false);
             continue;
         }
         nodes_visited++;
@@ -598,7 +598,7 @@ static AXError fake_ax_get_window(AXUIElementRef element, CGWindowID *out_id) {
 }
 
 static void abi5_edge_tolerance_and_symbol_keys(void) {
-    CHECK(DRACUA_MACOS_ABI_VERSION == 5);
+    CHECK(DRACUA_MACOS_ABI_VERSION == 6);
     CHECK(EVENT_PACE_US >= 4000 && EVENT_PACE_US <= 8000);
 
     CGRect bounds = CGRectMake(-300, 40, 200, 100);
@@ -740,6 +740,186 @@ static void abi5_edge_tolerance_and_symbol_keys(void) {
     CHECK(doc.post_event_access == 0 || doc.post_event_access == 1);
 }
 
+static void v013_ax_speed_and_abi6(void) {
+    // Deliverable 1 (#285): ABI v6, O(1) find_window_json validation, visible-children selection,
+    // passive action skip list, expanded role_has_value skip list, zero-char read_value short-circuit,
+    // and collapsed AXGroup visit cap.
+    CHECK(DRACUA_MACOS_ABI_VERSION == 6);
+    CHECK(dracua_macos_abi_version() == 6);
+
+    uint64_t written = 99;
+    uint8_t tiny[4] = {0};
+    CHECK(dracua_macos_find_window_json(1, tiny, sizeof tiny, NULL) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_find_window_json(1, NULL, 16, &written) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_find_window_json(0, tiny, sizeof tiny, &written) == DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
+    CHECK(written == 0);
+    CHECK(dracua_macos_find_window_json((uint64_t)UINT32_MAX + 1ull, tiny, sizeof tiny, &written) ==
+          DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
+    CHECK(written == 0);
+
+    // Visible-children preference and clean fallback to kAXChildrenAttribute.
+    CHECK(parent_role_hints_visible_children(@"AXScrollArea"));
+    CHECK(parent_role_hints_visible_children(@"AXBrowser"));
+    CHECK(parent_role_hints_visible_children(@"AXSplitGroup"));
+    CHECK(parent_role_hints_visible_children(@"AXTable"));
+    CHECK(parent_role_hints_visible_children(@"AXOutline"));
+    CHECK(parent_role_hints_visible_children(@"AXList"));
+    CHECK(!parent_role_hints_visible_children(@"AXWindow"));
+    CHECK(!parent_role_hints_visible_children(@"AXButton"));
+    CHECK(role_prefers_visible_children(@"AXTable"));
+    CHECK(role_prefers_visible_children(@"AXOutline"));
+    CHECK(role_prefers_visible_children(@"AXList"));
+    CHECK(role_prefers_visible_children(@"AXBrowser"));
+    CHECK(!role_prefers_visible_children(@"AXGroup"));
+
+    NSArray *vis = @[ @"row1", @"row2" ];
+    NSArray *all = @[ @"row1", @"row2", @"row3", @"row4" ];
+    CHECK(select_children_array(vis, kAXErrorSuccess, all) == vis);
+    CHECK(select_children_array(vis, kAXErrorAttributeUnsupported, all) == all);
+    CHECK(select_children_array(vis, kAXErrorNoValue, all) == all);
+    CHECK(select_children_array(@"not-an-array", kAXErrorSuccess, all) == all);
+    CHECK(select_children_array(nil, kAXErrorSuccess, all) == all);
+    CHECK(select_children_array(nil, kAXErrorAttributeUnsupported, @"not-an-array") == nil);
+
+    // Passive non-collapsible roles skip AXUIElementCopyActionNames; interactive roles and AXGroup keep it (#262).
+    CHECK(!role_needs_actions(@"AXWindow"));
+    CHECK(!role_needs_actions(@"AXScrollArea"));
+    CHECK(!role_needs_actions(@"AXSplitGroup"));
+    CHECK(!role_needs_actions(@"AXTable"));
+    CHECK(!role_needs_actions(@"AXOutline"));
+    CHECK(!role_needs_actions(@"AXColumn"));
+    CHECK(!role_needs_actions(@"AXImage"));
+    CHECK(!role_needs_actions(@"AXStaticText"));
+    CHECK(!role_needs_actions(@"AXToolbar"));
+    CHECK(!role_needs_actions(@"AXSplitter"));
+    CHECK(role_needs_actions(@"AXButton"));
+    CHECK(role_needs_actions(@"AXCheckBox"));
+    CHECK(role_needs_actions(@"AXTextField"));
+    CHECK(role_needs_actions(@"AXRow"));
+    CHECK(role_needs_actions(@"AXGroup"));
+
+    // Expanded role_has_value skip list and zero-character read_value short-circuit.
+    CHECK(!role_has_value(@"AXBrowser"));
+    CHECK(!role_has_value(@"AXLayoutArea"));
+    CHECK(!role_has_value(@"AXSortButton"));
+    CHECK(!role_has_value(@"AXScrollBar"));
+    CHECK(!role_has_value(@"AXLink"));
+    CHECK(!role_has_value(@"AXSplitter"));
+    CHECK(role_has_value(@"AXTextField"));
+    CHECK(role_has_value(@"AXStaticText"));
+
+    bool cut = true;
+    NSString *empty_val = read_value(NULL, 0, &cut);
+    CHECK(empty_val != nil && empty_val.length == 0);
+
+    // Collapsed AXGroup visit cap prevents deeply nested empty AXGroup trees from bypassing budget.
+    CHECK(collapse_visit_budget(10) == 40);
+    CHECK(collapse_visit_budget(400) == 1600);
+    uint32_t node_budget = 2;
+    uint64_t max_collapsed = collapse_visit_budget(node_budget);
+    NSMutableDictionary *leaf = [NSMutableDictionary dictionaryWithDictionary:@{@"role" : @"AXButton", @"title" : @"Deep"}];
+    NSMutableDictionary *chain = leaf;
+    for (int i = 0; i < 12; i++) {
+        chain = [NSMutableDictionary dictionaryWithDictionary:@{@"role" : @"AXGroup", @"children" : @[ chain ]}];
+    }
+    NSMutableDictionary *root = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"role" : @"AXWindow", @"title" : @"DeepGroups", @"children" : @[ chain ]
+    }];
+    NSMutableArray<NSArray *> *q = [NSMutableArray arrayWithObject:@[ root, @-1, @0, @NO, @NO ]];
+    NSMutableSet *seen = [NSMutableSet setWithObject:root];
+    NSUInteger head = 0;
+    uint32_t visited = 0;
+    uint64_t collapsed = 0;
+    while (head < q.count && visited < node_budget) {
+        NSArray *entry = q[head++];
+        NSDictionary *n = entry[0];
+        int parent = [entry[1] intValue];
+        uint32_t depth = [entry[2] unsignedIntValue];
+        bool lazy = [entry[3] boolValue];
+        bool pref_vis = [entry[4] boolValue];
+        NSArray *children = n[@"children"];
+        if (collapsed < max_collapsed &&
+            should_collapse_layout_group(depth, n[@"role"], nil, n[@"title"], nil, nil, nil, nil, nil, nil,
+                                         kAXErrorSuccess, false, false, false, children)) {
+            collapsed++;
+            enqueue_collapsed_children(q, seen, children, parent, depth, lazy, pref_vis, false);
+            continue;
+        }
+        visited++;
+        for (id c in children) {
+            if ([seen containsObject:c]) continue;
+            [seen addObject:c];
+            [q addObject:@[ c, @(visited - 1), @(depth + 1), @NO, @NO ]];
+        }
+    }
+    CHECK(collapsed == max_collapsed);
+    CHECK(visited == node_budget);
+    CHECK(head < q.count); // Stopped at budget without traversing unbounded empty AXGroups.
+}
+
+static void forget_filter_cache(void) {
+    os_unfair_lock_lock(&g_filter_cache.lock);
+    for (size_t i = 0; i < CAPTURE_FILTER_CACHE_CAP; i++) {
+        filter_cache_clear_entry_locked(&g_filter_cache.entries[i]);
+    }
+    g_filter_cache.clock = 0;
+    os_unfair_lock_unlock(&g_filter_cache.lock);
+}
+
+static void v013_capture_filter_cache(void) {
+    // Deliverable 2 (#286): filter cache hit, bounds-change invalidation, TTL expiry, LRU eviction,
+    // and single error-retry invalidation.
+    forget_filter_cache();
+    CGRect b1 = CGRectMake(10, 20, 800, 600);
+    CGRect b1_moved = CGRectMake(11, 20, 800, 600);
+    CGRect b1_resized = CGRectMake(10, 20, 801, 600);
+    id f1 = [NSObject new];
+    id f2 = [NSObject new];
+
+    // Miss on empty cache, then store and hit with identical bounds within TTL.
+    CHECK(filter_cache_lookup(101, b1, 1000) == nil);
+    filter_cache_store(101, f1, b1, 1000);
+    CHECK(filter_cache_lookup(101, b1, 1000) == f1);
+    CHECK(filter_cache_lookup(101, b1, 1000 + CAPTURE_FILTER_TTL_MS - 1) == f1);
+
+    // Bounds move or resize invalidates immediately.
+    CHECK(filter_cache_lookup(101, b1_moved, 2000) == nil);
+    CHECK(filter_cache_lookup(101, b1, 2000) == nil);
+    filter_cache_store(101, f1, b1, 2000);
+    CHECK(filter_cache_lookup(101, b1_resized, 2500) == nil);
+    CHECK(filter_cache_lookup(101, b1, 2500) == nil);
+
+    // TTL expiry invalidates cleanly.
+    filter_cache_store(101, f1, b1, 5000);
+    CHECK(filter_cache_lookup(101, b1, 5000 + CAPTURE_FILTER_TTL_MS) == nil);
+    CHECK(filter_cache_lookup(101, b1, 5000 + CAPTURE_FILTER_TTL_MS + 1) == nil);
+
+    // Explicit error invalidation removes only the target window, and retry guard fires at most once.
+    filter_cache_store(101, f1, b1, 10000);
+    filter_cache_store(202, f2, b1, 10000);
+    bool used_cached = true;
+    CHECK(should_retry_cached_capture(&used_cached));
+    CHECK(!used_cached);
+    CHECK(!should_retry_cached_capture(&used_cached));
+    filter_cache_invalidate(101);
+    CHECK(filter_cache_lookup(101, b1, 10050) == nil);
+    CHECK(filter_cache_lookup(202, b1, 10050) == f2);
+
+    // Bounded LRU eviction: fill all 16 slots, touch slot 1 so slot 2 becomes LRU, insert 17th entry.
+    forget_filter_cache();
+    NSArray *filters = new_objects(CAPTURE_FILTER_CACHE_CAP + 1);
+    for (uint32_t i = 0; i < CAPTURE_FILTER_CACHE_CAP; i++) {
+        filter_cache_store(1000 + i, filters[i], b1, 20000);
+    }
+    // Touch window 1000 so window 1001 is least recently used.
+    CHECK(filter_cache_lookup(1000, b1, 20010) == filters[0]);
+    filter_cache_store(1000 + CAPTURE_FILTER_CACHE_CAP, filters[CAPTURE_FILTER_CACHE_CAP], b1, 20020);
+    CHECK(filter_cache_lookup(1000, b1, 20030) == filters[0]);
+    CHECK(filter_cache_lookup(1001, b1, 20030) == nil);
+    CHECK(filter_cache_lookup(1000 + CAPTURE_FILTER_CACHE_CAP, b1, 20030) == filters[CAPTURE_FILTER_CACHE_CAP]);
+    forget_filter_cache();
+}
+
 int main(void) {
     @autoreleasepool {
         labels_follow_what_names_an_element();
@@ -763,6 +943,8 @@ int main(void) {
         ax_timeout_is_raised_for_real_apps();
         empty_layout_axgroup_collapse_and_cycles();
         abi5_edge_tolerance_and_symbol_keys();
+        v013_ax_speed_and_abi6();
+        v013_capture_filter_cache();
     }
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

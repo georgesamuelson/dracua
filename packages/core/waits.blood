@@ -146,6 +146,16 @@ priv fn window_has_element_only_criteria(p: VerifyPredicate) -> bool {
         || p.selected.is_some() || p.checked.is_some() || p.expanded.is_some()
 }
 
+/// Returns `true` when any predicate specifies element-only criteria (`role`, `value_equals`,
+/// `enabled`, `selected`, `checked`, or `expanded`) that require element-tree evaluation rather
+/// than a window-list check.
+pub fn predicates_have_element_criteria(preds: [VerifyPredicate]) -> bool {
+    for p in preds {
+        if window_has_element_only_criteria(p) { return true }
+    }
+    false
+}
+
 priv fn window_matches_predicate(w: WindowMeta, p: VerifyPredicate) -> bool {
     if p.window_bounds is .Some(want) {
         if !rect_is_sane(want) || !same_bounds(w.window_bounds, want) { return false }
@@ -1127,6 +1137,310 @@ priv fn execute_wait_for_window_inner(
             changed: false
             checked_at_ms: .Some(end.wall_ms)
             stable_samples: .Some(stable_count)
+        },
+        .None,
+        unverified_hint(reason, label)
+    )
+}
+
+/// Waits for element-level predicates against a `TargetSelector` before a `view_id` exists.
+/// Resolves matching allowlisted non-denied windows via `Windows.list_windows_checked()` and
+/// `pick_preferred_window`, enforces paused browser handoff barriers, waits state-driven via
+/// `Accessibility.wait_settled` up to `effective_wait_timeout`, and returns a fresh `new_view_id`
+/// on `.Confirmed`.
+pub fn execute_wait_for_target_element(
+    mut r: TokenRegistry,
+    mut ctx: SessionContext,
+    target: TargetSelector,
+    step: ActionStep
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    apply_interference_pause(mut ctx, execute_wait_for_target_element_inner(mut r, ctx, target, step))
+}
+
+priv fn execute_wait_for_target_element_inner(
+    mut r: TokenRegistry,
+    ctx: SessionContext,
+    target: TargetSelector,
+    step: ActionStep
+) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
+    let start = Ticker.now()
+    let label = ctx.session_label.clone()
+    let base_refuse = ResponseBase {
+        session_label: label.clone()
+        session_id: ctx.session_id.clone()
+        rung_used: .Accessibility
+        duration_ms: 0
+    }
+    if target.kind != .Window {
+        let resp = make_refused(base_refuse, .UnsupportedSurface, .Policy, refusal_hint(.UnsupportedSurface, label))
+        resp.safe_to_retry = false
+        return resp
+    }
+    if target.app_bundle_id is .Some(app) {
+        if check_app(ctx.manifest, app) is .Err(code) {
+            let resp = make_refused(base_refuse, code, .Policy, refusal_hint(code, label))
+            resp.safe_to_retry = false
+            return resp
+        }
+    }
+    let policy_app: str = if target.app_bundle_id is .Some(app) {
+        app.clone()
+    } else if !ctx.manifest.allow_apps.is_empty() {
+        ctx.manifest.allow_apps[0].clone()
+    } else {
+        ""
+    }
+    let req = PolicyRequest { app_bundle_id: policy_app, op: .WaitForElement, step_count: 1 }
+    if evaluate_policy(ctx.manifest, req, ctx.usage(start.mono_ms), start.wall_ms) is .Err(code) {
+        let resp = make_refused(base_refuse, code, .Policy, refusal_hint(code, label))
+        resp.safe_to_retry = waiting_helps(.Some(code))
+        return resp
+    }
+    if step.expect.is_empty() {
+        let resp = make_refused(base_refuse, .UnsupportedAction, .Policy, refusal_hint(.UnsupportedAction, label))
+        resp.safe_to_retry = false
+        return resp
+    }
+    if target.window_id.is_none() && target.app_bundle_id.is_none() && target.pid.is_none() {
+        let resp = make_refused(base_refuse, .WindowChanged, .WindowWatch, refusal_hint(.WindowChanged, label))
+        resp.safe_to_retry = false
+        return resp
+    }
+
+    let predicates: Vec<VerifyPredicate> = step.expect.clone()
+    let target_id = step.element_id
+    let target_only = target_id.is_some()
+    let timeout_ms = effective_wait_timeout(step, ctx.manifest)
+    let deadline = start.mono_ms.saturating_add(timeout_ms)
+    let required_samples: u64 = std.num.clamp(
+        std.num.max(step.stable_samples ?? 1, expect_stable_samples(predicates)), 1, 10
+    )
+    let required_stable_ms: u64 = std.num.min(step.stable_ms ?? 0, 2_000)
+    let budget = SnapshotOptions {}.budget()
+
+    let watch_wid: u64 = target.window_id ?? 0
+    let touched: u64 = if watch_wid > 0 { Input.human_events(watch_wid) } else { 0 }
+    let polls: u64 = 0
+    let stable_count: u64 = 0
+    let stable_since: u64 = start.mono_ms
+    let stalled_waits: u64 = 0
+    let last_tree: Option<TreeRead> = .None
+    let last_verdict: PredicateVerdict = .Unsatisfied
+    let last_surface: Option<SurfaceKind> = .None
+
+    while polls < MAX_WAIT_POLLS {
+        if watch_wid > 0 && Input.human_events(watch_wid) != touched {
+            let end = Ticker.now()
+            let b = ResponseBase {
+                duration_ms: end.mono_ms.saturating_sub(start.mono_ms)
+                surface_kind: last_surface
+                ..base_refuse.clone()
+            }
+            return make_refused(b, .UserInterference, .WindowWatch, refusal_hint(.UserInterference, label))
+        }
+
+        let raw_windows: Vec<WindowMeta> = match Windows.list_windows_checked() {
+            .Ok(ws) => ws,
+            .Err(code) => {
+                let end = Ticker.now()
+                let b = ResponseBase {
+                    duration_ms: end.mono_ms.saturating_sub(start.mono_ms)
+                    surface_kind: last_surface
+                    ..base_refuse.clone()
+                }
+                return make_refused(b, code, .Readback, refusal_hint(code, label))
+            }
+        }
+        // Fail closed immediately if an explicit window_id or pid belongs to a disallowed/hard-denied app.
+        if target.window_id is .Some(want_wid) {
+            for rw in raw_windows {
+                if rw.window_id == want_wid {
+                    if check_app(ctx.manifest, rw.app_bundle_id) is .Err(code) {
+                        let b = ResponseBase {
+                            duration_ms: Ticker.now().mono_ms.saturating_sub(start.mono_ms), ..base_refuse.clone()
+                        }
+                        let resp = make_refused(b, code, .Policy, refusal_hint(code, label))
+                        resp.safe_to_retry = false
+                        return resp
+                    }
+                }
+            }
+        } else if target.pid is .Some(want_pid) {
+            for rw in raw_windows {
+                if rw.pid == want_pid {
+                    if check_app(ctx.manifest, rw.app_bundle_id) is .Err(code) {
+                        let b = ResponseBase {
+                            duration_ms: Ticker.now().mono_ms.saturating_sub(start.mono_ms), ..base_refuse.clone()
+                        }
+                        let resp = make_refused(b, code, .Policy, refusal_hint(code, label))
+                        resp.safe_to_retry = false
+                        return resp
+                    }
+                }
+            }
+        }
+
+        let filtered = filter_allowed_windows(ctx.manifest, raw_windows, .Some(target.clone()), ctx)
+        let picked = pick_preferred_window(filtered)
+        polls += 1
+
+        if picked is .Some(win) {
+            last_surface = .Some(win.surface_kind)
+            if watch_wid != win.window_id {
+                watch_wid = win.window_id
+                touched = Input.human_events(watch_wid)
+                last_tree = .None
+                stable_count = 0
+            }
+            let known = Windows.traits_of(win.window_id)
+            let use_cdp = is_web(known.surface_kind) && known.browser_channel
+                && rung_number(ctx.manifest.rung_ceiling) >= 3
+            let rung: Rung = if use_cdp { .BrowserCdp } else { .Accessibility }
+            let kind: EvidenceKind = if use_cdp { .DomDiff } else { .AxDiff }
+
+            let tree_res: Result<TreeRead, RefusalCode> = if use_cdp {
+                match Browser.read_page(win.window_id, budget) {
+                    .Ok(t) => .Ok(ctx.redact_tree(t)),
+                    .Err(code) => .Err(code),
+                }
+            } else {
+                Accessibility.read_tree(win.window_id, budget)
+            }
+            let tree = match tree_res {
+                .Ok(t) => t,
+                .Err(code) => {
+                    let end = Ticker.now()
+                    let b = ResponseBase {
+                        rung_used: rung
+                        duration_ms: end.mono_ms.saturating_sub(start.mono_ms)
+                        surface_kind: .Some(win.surface_kind)
+                        ..base_refuse.clone()
+                    }
+                    if use_cdp && code == .UserInterference {
+                        return make_refused(b, .UserInterference, .Policy, refusal_hint(.UserInterference, label))
+                    }
+                    let stage: FailureStage = if use_cdp { .Dispatch } else { .WindowWatch }
+                    return make_refused(b, code, stage, refusal_hint(code, label))
+                }
+            }
+            if Input.human_events(win.window_id) != touched {
+                let end = Ticker.now()
+                let b = ResponseBase {
+                    rung_used: rung
+                    duration_ms: end.mono_ms.saturating_sub(start.mono_ms)
+                    surface_kind: .Some(win.surface_kind)
+                    ..base_refuse.clone()
+                }
+                return make_refused(b, .UserInterference, .WindowWatch, refusal_hint(.UserInterference, label))
+            }
+
+            let now = Ticker.now()
+            let verdict = evaluate_predicates_scoped(predicates, tree, win, target_id, target_only, ctx)
+            let resolved = verdict == .Satisfied || verdict == .Unsatisfied
+            let blind = is_blind_read(win.surface_kind, tree, target_id, resolved)
+            last_verdict = if blind { .Unknown } else { verdict }
+
+            if verdict == .Satisfied && !blind {
+                let same_as_prev = if last_tree is .Some(prev) { tree_reads_agree(prev, tree) } else { true }
+                if stable_count == 0 || !same_as_prev {
+                    stable_count = 1
+                    stable_since = now.mono_ms
+                } else {
+                    stable_count += 1
+                }
+            } else {
+                stable_count = 0
+            }
+            last_tree = .Some(tree.clone())
+
+            if verdict == .Satisfied && !blind && stable_count >= required_samples
+                && now.mono_ms.saturating_sub(stable_since) >= required_stable_ms {
+                let after_ax: Option<TreeRead> = if use_cdp {
+                    (Accessibility.read_tree(win.window_id, budget)).ok()
+                } else {
+                    .Some(tree.clone())
+                }
+                let new_view: Option<str> = .None
+                let new_rev: Option<u64> = .None
+                if after_ax is .Some(ax_tree) {
+                    let fresh = r.issue_view(ctx.session_id, win, ax_tree, Displays.generation(), now.wall_ms)
+                    new_view = .Some(fresh.view_id.clone())
+                    new_rev = .Some(fresh.tree_revision)
+                }
+                let b = ResponseBase {
+                    rung_used: rung
+                    duration_ms: now.mono_ms.saturating_sub(start.mono_ms)
+                    surface_kind: .Some(win.surface_kind)
+                    ..base_refuse.clone()
+                }
+                let ev = Evidence {
+                    kind: kind
+                    trustworthy: true
+                    changed: true
+                    fresh_view_id: new_view.clone()
+                    checked_at_ms: .Some(now.wall_ms)
+                    stable_samples: .Some(stable_count)
+                    surface_kind: .Some(win.surface_kind)
+                }
+                let fallback = make_unverifiable(
+                    b,
+                    Evidence { trustworthy: false, ..ev.clone() },
+                    .None,
+                    unverified_hint("The element wait result could not be proven.", label)
+                )
+                let ans = (try make_confirmed(b, ev, .None, new_view)).unwrap_or(fallback)
+                ans.new_tree_revision = new_rev
+                return ans
+            }
+
+            if now.mono_ms >= deadline { break }
+            let remaining = deadline.saturating_sub(now.mono_ms)
+            let before_wait = now.mono_ms
+            Accessibility.wait_settled(win.window_id, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+            if Ticker.now().mono_ms <= before_wait && remaining > 0 {
+                stalled_waits += 1
+                if stalled_waits >= 2 { break }
+            } else {
+                stalled_waits = 0
+            }
+        } else {
+            stable_count = 0
+            last_tree = .None
+            last_verdict = .Unsatisfied
+            let now = Ticker.now()
+            if now.mono_ms >= deadline { break }
+            let remaining = deadline.saturating_sub(now.mono_ms)
+            let before_wait = now.mono_ms
+            Accessibility.wait_settled(0, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+            if Ticker.now().mono_ms <= before_wait && remaining > 0 {
+                stalled_waits += 1
+                if stalled_waits >= 2 { break }
+            } else {
+                stalled_waits = 0
+            }
+        }
+    }
+
+    let end = Ticker.now()
+    let b = ResponseBase {
+        duration_ms: end.mono_ms.saturating_sub(start.mono_ms)
+        surface_kind: last_surface
+        ..base_refuse.clone()
+    }
+    let reason = if last_verdict == .Unknown {
+        "The window did not expose enough information to evaluate the wait predicate."
+    } else {
+        "The expected element state did not appear before the wait deadline."
+    }
+    make_unverifiable(
+        b,
+        Evidence {
+            kind: .AxDiff
+            trustworthy: false
+            changed: false
+            checked_at_ms: .Some(end.wall_ms)
+            stable_samples: .Some(stable_count)
+            surface_kind: last_surface
         },
         .None,
         unverified_hint(reason, label)

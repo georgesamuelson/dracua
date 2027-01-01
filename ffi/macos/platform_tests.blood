@@ -425,6 +425,11 @@ priv layer CannedMacShim(move initial: CannedMacState): MacShim {
         let bundle = cell.with { s => s.bundle_id.clone() }
         .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":${std.json.encode(bundle)},\"title\":\"Untitled\"}]")
     }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        if window_id != 912 { return .Err(ERR_WINDOW_NOT_FOUND) }
+        let bundle = cell.with { s => s.bundle_id.clone() }
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":${std.json.encode(bundle)},\"title\":\"Untitled\"}]")
+    }
     fn frontmost_pid() -> Result<i32, i32> {
         .Ok(1)
     }
@@ -767,6 +772,10 @@ priv layer MutatingMacShim: MacShim needs { SettleRig } {
     fn list_windows_json(_flags: u32) -> Result<str, i32> {
         .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
     }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        if window_id != 912 { return .Err(ERR_WINDOW_NOT_FOUND) }
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
+    }
     fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
     fn snapshot_ax_json(req: AxRequest) -> Result<AxSnapshot, i32> {
         let val = match SettleRig.next_snapshot_value(req.time_budget_ms) {
@@ -877,6 +886,10 @@ priv layer PerformSpy.Memory: PerformSpy {
 
 priv layer SpyMacShim: MacShim needs { PerformSpy } {
     fn list_windows_json(_flags: u32) -> Result<str, i32> {
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
+    }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        if window_id != 912 { return .Err(ERR_WINDOW_NOT_FOUND) }
         .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
     }
     fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
@@ -1064,6 +1077,10 @@ priv layer CountingCapsMacShim: MacShim needs { CapsProbeCounter } {
     fn list_windows_json(_flags: u32) -> Result<str, i32> {
         .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
     }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        if window_id != 912 { return .Err(ERR_WINDOW_NOT_FOUND) }
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Untitled\"}]")
+    }
     fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
     fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> { .Err(ERR_UNSUPPORTED) }
     fn perform_ax(_pid: i32, _window_id: u64, _action: str, _value: str, _element_id: u64) -> AxOutcome {
@@ -1107,7 +1124,7 @@ test "#249 MacWindowsOnShim caches bg_event_caps across traits_of calls while ke
 }
 
 test "#240 macOS shim upgrades to ABI v5 with Hover, Scroll, Drag, punctuation symbols, and F-keys" {
-    assert EXPECTED_ABI_VERSION == 5
+    assert EXPECTED_ABI_VERSION == 6
     let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
     let at: Option<(f64, f64)> = .Some((-1270.0, 60.5))
     let to: Option<(f64, f64)> = .Some((-1200.0, 90.5))
@@ -1173,6 +1190,10 @@ priv layer DelayedWinTicker: dracua.core.Ticker needs { DelayedWinBus } {
 
 priv layer DelayedWinMacShim: MacShim needs { DelayedWinBus } {
     fn list_windows_json(_flags: u32) -> Result<str, i32> { DelayedWinBus.tick_list() }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        if window_id != 912 { return .Err(ERR_WINDOW_NOT_FOUND) }
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Export Dialog\"}]")
+    }
     fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
     fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> {
         let payload = "[{\"index\":0,\"parent\":null,\"element_id\":40,\"depth\":0,\"role\":\"AXWindow\",\"title\":\"Export Dialog\",\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"actions\":[\"AXRaise\"]}]"
@@ -1245,6 +1266,60 @@ test "#241 R1 B3 execute_wait_for_window gone=true returns Unverifiable when Mac
                 let ans = dracua.core.execute_wait_for_window(mut reg, mut ctx, target, step)
                 assert ans.outcome == .Unverifiable
                 assert !ans.evidence.trustworthy
+            }
+        }
+    }
+}
+
+priv shareable service FindWindowSpy {
+    fn record_list();
+    fn record_find(window_id: u64);
+    fn list_calls() -> u64;
+    fn find_calls() -> Vec<u64>;
+}
+
+priv layer FindWindowSpy.Memory: FindWindowSpy {
+    let lists: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    let finds: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    fn record_list() { lists.with { mut n => n += 1 } }
+    fn record_find(window_id: u64) { finds.with { mut v => v.push(window_id) } }
+    fn list_calls() -> u64 { lists.with { n => n } }
+    fn find_calls() -> Vec<u64> { finds.with { v => v.clone() } }
+}
+
+priv layer O1FindMacShim: MacShim needs { FindWindowSpy } {
+    fn list_windows_json(_flags: u32) -> Result<str, i32> {
+        FindWindowSpy.record_list()
+        .Ok("[]")
+    }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        FindWindowSpy.record_find(window_id)
+        if window_id != 912 { return .Err(ERR_WINDOW_NOT_FOUND) }
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Fast Lookup\"}]")
+    }
+    fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
+    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> { .Err(ERR_UNSUPPORTED) }
+    fn perform_ax(_pid: i32, _window_id: u64, _action: str, _value: str, _element_id: u64) -> AxOutcome {
+        AxOutcome { status: ERR_UNSUPPORTED, ax_error: 0 }
+    }
+    fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
+        ERR_UNSUPPORTED
+    }
+    fn bg_event_caps() -> MacEventCaps {
+        MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
+    }
+}
+
+test "#285 MacWindows.find uses O(1) find_window_json without full list_windows_json scan" {
+    provide { FindWindowSpy.Memory } {
+        provide { O1FindMacShim } {
+            provide { MacWindowsOnShim } {
+                let .Some(found) = dracua.core.Windows.find(912) else { fail std.NotFound {} }
+                assert found.window_id == 912
+                assert found.window_title == "Fast Lookup"
+                assert dracua.core.Windows.find(999).is_none()
+                assert FindWindowSpy.find_calls() == [912u64, 999u64]
+                assert FindWindowSpy.list_calls() == 0
             }
         }
     }

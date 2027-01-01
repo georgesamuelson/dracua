@@ -1,0 +1,60 @@
+=== RED EVIDENCE: v0.1.3 perf and fixes (#285, #286, #287, #288, #289, #256, U59) ===
+
+$ bash scripts/gate/ffi-macos.sh
+FAIL shim_unit_test.m:745 v013_ax_speed_and_abi6: DRACUA_MACOS_ABI_VERSION == 6
+FAIL shim_unit_test.m:746 v013_ax_speed_and_abi6: !role_has_value(@"AXBrowser")
+FAIL shim_unit_test.m:747 v013_ax_speed_and_abi6: !role_has_value(@"AXLayoutArea")
+FAIL shim_unit_test.m:748 v013_ax_speed_and_abi6: !role_has_value(@"AXSortButton")
+FAIL shim_unit_test.m:749 v013_ax_speed_and_abi6: !role_has_value(@"AXScrollBar")
+FAIL shim_unit_test.m:750 v013_ax_speed_and_abi6: !role_has_value(@"AXLink")
+859 shim checks, 6 failed
+shim unit tests failed
+[exit=1]
+
+$ blood test
+query-v2 test scope=workspace
+dracua.core.#288 #256 resolve_target matches bundle_id case-insensitively and prefers titled larger window over untitled helper strip (depth 0, Direct) native
+  fail cases=1: blood failure: test dracua.core.#288 #256 resolve_target matches bundle_id case-insensitively and prefers titled larger window over untitled helper strip returned error std.NotFound (tag 1), propagated by '?' or 'fail'
+
+  rerun: blood test 'dracua.core.#288 #256 resolve_target matches bundle_id case-insensitively and prefers titled larger window over untitled helper strip' --engine native
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.#287 IPC wait with target and element-only predicate routes to WaitForElement and confirms with fresh view_id (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#287 IPC wait with target and element-only predicate routes to WaitForElement and confirms with fresh view_id (packages/daemon/ipc_tests.blood:1430)
+
+  rerun: blood test 'dracua.daemon.#287 IPC wait with target and element-only predicate routes to WaitForElement and confirms with fresh view_id' --engine native
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.macos.#285 #286 macOS shim expects ABI v6 and 128 KiB initial JPEG buffer (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.#285 #286 macOS shim expects ABI v6 and 128 KiB initial JPEG buffer (ffi/macos/native.blood:387)
+5 != 6
+
+  rerun: blood test 'dracua.macos.#285 #286 macOS shim expects ABI v6 and 128 KiB initial JPEG buffer' --engine native
+dracua.mcp.#289 MCP browser.set_input_files is exposed in catalog and dispatches DOM.setFileInputFiles (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.#289 MCP browser.set_input_files is exposed in catalog and dispatches DOM.setFileInputFiles (packages/mcp/server_tests.blood:2021)
+
+  rerun: blood test 'dracua.mcp.#289 MCP browser.set_input_files is exposed in catalog and dispatches DOM.setFileInputFiles' --engine native
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=574 executed=574 passed=570 failed=4 skipped=0 refused=0
+[exit=1]

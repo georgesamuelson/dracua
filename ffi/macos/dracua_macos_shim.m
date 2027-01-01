@@ -44,6 +44,8 @@
 #define DRAG_STEPS 8            // interpolated drag motion steps between mouse down and up
 #define OWN_PRESS_WAIT_MS 500   // how late macOS may count a press that dracua sent
 #define MANUAL_AX_PIDS_CAP 32   // cached PIDs that already received AXManualAccessibility
+#define CAPTURE_FILTER_CACHE_CAP 16
+#define CAPTURE_FILTER_TTL_MS 30000
 
 // ---------------------------------------------------------------- shared state
 
@@ -351,6 +353,46 @@ static uint32_t display_for(CGRect window, const CGDirectDisplayID *ids, uint32_
     return best;
 }
 
+static void append_window_json(NSMutableData *out, NSDictionary *window, const CGDirectDisplayID *ids,
+                               uint32_t display_count, NSMutableDictionary<NSNumber *, NSString *> *bundles) {
+    int layer = [window[(__bridge NSString *)kCGWindowLayer] intValue];
+    NSNumber *pid = window[(__bridge NSString *)kCGWindowOwnerPID] ?: @0;
+    NSString *bundle = bundles ? bundles[pid] : nil;
+    if (!bundle) {
+        bundle = [NSRunningApplication runningApplicationWithProcessIdentifier:pid.intValue].bundleIdentifier ?: @"";
+        if (bundles) bundles[pid] = bundle;
+    }
+    CGRect bounds = window_bounds(window);
+    put(out, out.length > 1 ? ",{" : "{");
+    put_int(out, "window_id", [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]);
+    put(out, ",");
+    put_int(out, "pid", pid.intValue);
+    put(out, ",");
+    put_int(out, "layer", layer);
+    put(out, ",");
+    put_int(out, "display_id", display_for(bounds, ids, display_count));
+    put(out, ",");
+    put_bool(out, "is_on_screen", [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]);
+    put(out, ",");
+    put_rect(out, bounds);
+    put_text(out, "bundle_id", bundle);
+    put_text(out, "title", window[(__bridge NSString *)kCGWindowName] ?: @"");
+    put(out, "}");
+}
+
+// The live description of one window by CGWindowID in O(1), or nil if absent.
+static NSDictionary *window_by_id(uint64_t window_id) {
+    if (window_id == 0 || window_id > UINT32_MAX) return nil;
+    NSArray<NSDictionary *> *found = CFBridgingRelease(
+        CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)window_id));
+    for (NSDictionary *window in found) {
+        if ([window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == window_id) {
+            return window;
+        }
+    }
+    return nil;
+}
+
 int32_t dracua_macos_list_windows_json(uint32_t include_offscreen, uint8_t *json_buf, size_t json_cap,
                                        uint64_t *bytes_written) {
     const uint32_t known = DRACUA_MACOS_WINDOWS_OFFSCREEN | DRACUA_MACOS_WINDOWS_ALL_LAYERS;
@@ -375,29 +417,37 @@ int32_t dracua_macos_list_windows_json(uint32_t include_offscreen, uint8_t *json
         for (NSDictionary *window in windows) {
             int layer = [window[(__bridge NSString *)kCGWindowLayer] intValue];
             if (layer != 0 && !(include_offscreen & DRACUA_MACOS_WINDOWS_ALL_LAYERS)) continue;
-            NSNumber *pid = window[(__bridge NSString *)kCGWindowOwnerPID] ?: @0;
-            NSString *bundle = bundles[pid];
-            if (!bundle) {
-                bundle = [NSRunningApplication runningApplicationWithProcessIdentifier:pid.intValue].bundleIdentifier ?: @"";
-                bundles[pid] = bundle;
-            }
-            CGRect bounds = window_bounds(window);
-            put(out, out.length > 1 ? ",{" : "{");
-            put_int(out, "window_id", [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]);
-            put(out, ",");
-            put_int(out, "pid", pid.intValue);
-            put(out, ",");
-            put_int(out, "layer", layer);
-            put(out, ",");
-            put_int(out, "display_id", display_for(bounds, ids, display_count));
-            put(out, ",");
-            put_bool(out, "is_on_screen", [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]);
-            put(out, ",");
-            put_rect(out, bounds);
-            put_text(out, "bundle_id", bundle);
-            put_text(out, "title", window[(__bridge NSString *)kCGWindowName] ?: @"");
-            put(out, "}");
+            append_window_json(out, window, ids, display_count, bundles);
         }
+        put(out, "]");
+        *bytes_written = out.length;
+        return copy_out(out, json_buf, json_cap);
+    }
+}
+
+int32_t dracua_macos_find_window_json(uint64_t window_id, uint8_t *json_buf, size_t json_cap,
+                                      uint64_t *bytes_written) {
+    if (!bytes_written || (!json_buf && json_cap > 0)) {
+        return DRACUA_MACOS_ERR_INVALID_ARG;
+    }
+    *bytes_written = 0;
+    if (window_id == 0 || window_id > UINT32_MAX) {
+        return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+    }
+    @autoreleasepool {
+        NSDictionary *window = window_by_id(window_id);
+        if (!window) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+        int layer = [window[(__bridge NSString *)kCGWindowLayer] intValue];
+        bool on_screen = [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue];
+        if (layer != 0 || !on_screen) return DRACUA_MACOS_ERR_WINDOW_NOT_FOUND;
+
+        CGDirectDisplayID ids[MAX_DISPLAYS];
+        uint32_t display_count = 0;
+        if (CGGetOnlineDisplayList(MAX_DISPLAYS, ids, &display_count) != kCGErrorSuccess) display_count = 0;
+
+        NSMutableData *out = [NSMutableData data];
+        put(out, "[");
+        append_window_json(out, window, ids, display_count, nil);
         put(out, "]");
         *bytes_written = out.length;
         return copy_out(out, json_buf, json_cap);
@@ -421,16 +471,9 @@ int32_t dracua_macos_frontmost_pid(int32_t *out_pid) {
 
 // The live description of one window, or nil if it is gone or belongs to another process.
 static NSDictionary *window_of(int32_t pid, uint64_t window_id) {
-    if (window_id == 0 || window_id > UINT32_MAX) return nil;
-    NSArray<NSDictionary *> *found = CFBridgingRelease(
-        CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)window_id));
-    for (NSDictionary *window in found) {
-        if ([window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == window_id &&
-            [window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid) {
-            return window;
-        }
-    }
-    return nil;
+    NSDictionary *window = window_by_id(window_id);
+    if (!window) return nil;
+    return [window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid ? window : nil;
 }
 
 // ---------------------------------------------------------------- accessibility
@@ -777,7 +820,9 @@ static bool role_has_value(NSString *role) {
     static NSString *const none[] = {
         @"AXApplication", @"AXWindow", @"AXGroup", @"AXScrollArea", @"AXSplitGroup", @"AXToolbar", @"AXList",
         @"AXTable", @"AXOutline", @"AXRow", @"AXColumn", @"AXCell", @"AXMenuBar", @"AXMenu", @"AXMenuBarItem",
-        @"AXMenuItem", @"AXButton", @"AXImage", @"AXWebArea", @"AXTabGroup",
+        @"AXMenuItem", @"AXButton", @"AXImage", @"AXWebArea", @"AXTabGroup", @"AXBrowser", @"AXLayoutArea",
+        @"AXSortButton", @"AXScrollBar", @"AXLink", @"AXSplitter", @"AXGrowArea", @"AXRuler", @"AXMatte",
+        @"AXHeading", @"AXBusyIndicator", @"AXHelpTag",
     };
     for (size_t i = 0; i < sizeof none / sizeof none[0]; i++) {
         if ([role isEqualToString:none[i]]) return false;
@@ -785,9 +830,46 @@ static bool role_has_value(NSString *role) {
     return true;
 }
 
-// Reads a value as text. Long editable text is asked for by range, so the app never sends
-// a whole document. Password fields must not reach this function.
+// Passive non-collapsible roles do not need an extra AXUIElementCopyActionNames IPC round trip.
+// Interactive roles and AXGroup (including empty collapse candidates per #262) still query actions.
+static bool role_needs_actions(NSString *role) {
+    static NSString *const passive[] = {
+        @"AXApplication", @"AXWindow", @"AXScrollArea", @"AXSplitGroup", @"AXTable", @"AXOutline", @"AXColumn",
+        @"AXImage", @"AXStaticText", @"AXToolbar", @"AXSplitter", @"AXScrollBar", @"AXLayoutArea", @"AXBrowser",
+        @"AXHeading", @"AXList", @"AXRuler", @"AXGrowArea", @"AXTabGroup", @"AXUnknown",
+    };
+    for (size_t i = 0; i < sizeof passive / sizeof passive[0]; i++) {
+        if ([role isEqualToString:passive[i]]) return false;
+    }
+    return true;
+}
+
+// Virtualized containers whose children should prefer kAXVisibleChildrenAttribute before kAXChildrenAttribute.
+static bool parent_role_hints_visible_children(NSString *role) {
+    return [role isEqualToString:@"AXScrollArea"] || [role isEqualToString:@"AXBrowser"] ||
+           [role isEqualToString:@"AXSplitGroup"] || [role isEqualToString:@"AXTable"] ||
+           [role isEqualToString:@"AXOutline"] || [role isEqualToString:@"AXList"];
+}
+
+static bool role_prefers_visible_children(NSString *role) {
+    return [role isEqualToString:@"AXTable"] || [role isEqualToString:@"AXOutline"] ||
+           [role isEqualToString:@"AXList"] || [role isEqualToString:@"AXBrowser"];
+}
+
+static NSArray *select_children_array(id visible_attr, AXError visible_err, id all_attr) {
+    if (visible_err == kAXErrorSuccess && is_type(visible_attr, CFArrayGetTypeID())) {
+        return (NSArray *)visible_attr;
+    }
+    return is_type(all_attr, CFArrayGetTypeID()) ? (NSArray *)all_attr : nil;
+}
+
+static uint64_t collapse_visit_budget(uint32_t node_budget) { return (uint64_t)node_budget * 4u; }
+
+// Reads a value as text. When kAXNumberOfCharactersAttribute reports 0, short-circuit to @"" with
+// zero extra AX IPC. Long editable text is asked for by range, so the app never sends a whole
+// document. Password fields must not reach this function.
 static NSString *read_value(AXUIElementRef element, int64_t characters, bool *cut) {
+    if (characters == 0) return @"";
     CFTypeRef raw = NULL;
     if (characters > TEXT_CAP_BYTES) {
         *cut = true;
@@ -886,17 +968,18 @@ static bool should_collapse_layout_group(uint32_t depth, NSString *role, NSStrin
 }
 
 static void enqueue_collapsed_children(NSMutableArray<NSArray *> *queue, NSMutableSet *seen, NSArray *children,
-                                       int parent, uint32_t depth, bool lazy_children, bool require_ax_type) {
+                                       int parent, uint32_t depth, bool lazy_children, bool prefer_visible,
+                                       bool require_ax_type) {
     for (id child in children) {
         if (require_ax_type && !is_type(child, AXUIElementGetTypeID())) continue;
         if (!child || [seen containsObject:child]) continue;
         [seen addObject:child];
-        [queue addObject:@[ child, @(parent), @(depth), @(lazy_children) ]];
+        [queue addObject:@[ child, @(parent), @(depth), @(lazy_children), @(prefer_visible) ]];
     }
 }
 
-// One waiting element, stored as [element, parent index, depth, lazy]. A lazy element is a
-// menu item: asking a closed one for children makes the app build the menu, and can hang.
+// One waiting element, stored as [element, parent index, depth, lazy, prefer_visible]. A lazy
+// element is a menu item: asking a closed one for children makes the app build the menu, and can hang.
 static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *stats, NSMutableData *out,
                     uint64_t started) {
     uint64_t deadline = started + req->time_budget_ms;
@@ -924,14 +1007,25 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
         (__bridge NSString *)kAXSizeAttribute, (__bridge NSString *)kAXNumberOfCharactersAttribute,
         (__bridge NSString *)kAXPlaceholderValueAttribute, (__bridge NSString *)kAXChildrenAttribute
     ];
+    NSArray *visible_eager_names = @[
+        (__bridge NSString *)kAXRoleAttribute, (__bridge NSString *)kAXSubroleAttribute,
+        (__bridge NSString *)kAXTitleAttribute, (__bridge NSString *)kAXDescriptionAttribute,
+        (__bridge NSString *)kAXHelpAttribute, (__bridge NSString *)kAXIdentifierAttribute,
+        (__bridge NSString *)kAXEnabledAttribute, (__bridge NSString *)kAXFocusedAttribute,
+        (__bridge NSString *)kAXSelectedAttribute, (__bridge NSString *)kAXPositionAttribute,
+        (__bridge NSString *)kAXSizeAttribute, (__bridge NSString *)kAXNumberOfCharactersAttribute,
+        (__bridge NSString *)kAXPlaceholderValueAttribute, (__bridge NSString *)kAXVisibleChildrenAttribute
+    ];
     NSArray *lazy_names = [eager_names subarrayWithRange:NSMakeRange(0, ATTR_CHILDREN)];
 
-    NSMutableArray<NSArray *> *queue = [NSMutableArray arrayWithObject:@[ root, @-1, @0, @NO ]];
+    NSMutableArray<NSArray *> *queue = [NSMutableArray arrayWithObject:@[ root, @-1, @0, @NO, @NO ]];
     NSMutableSet *seen = [NSMutableSet setWithObject:root];
     NSMutableArray *elements = [NSMutableArray array];
     NSMutableData *rows = [NSMutableData data];
     NSUInteger head = 0;
     uint32_t reason = DRACUA_MACOS_TRUNCATED_NONE, skipped = 0;
+    uint64_t collapsed_visits = 0;
+    uint64_t max_collapsed = collapse_visit_budget(req->node_budget);
     int silent = 0;
 
     put(out, "[");
@@ -950,10 +1044,12 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             int parent = [entry[1] intValue];
             uint32_t depth = [entry[2] unsignedIntValue];
             bool lazy = [entry[3] boolValue];
+            bool prefer_visible = [entry[4] boolValue];
 
             NSArray *v = nil;
             set_timeout(element, deadline);
-            AXError error = read_attributes(element, lazy ? lazy_names : eager_names, &v);
+            NSArray *query_names = lazy ? lazy_names : (prefer_visible ? visible_eager_names : eager_names);
+            AXError error = read_attributes(element, query_names, &v);
             if (error != kAXErrorSuccess) {
                 stats->nodes_visited++;
                 if (depth == 0) return ax_status(error);
@@ -982,7 +1078,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
 
             NSMutableArray<NSString *> *action_names = nil;
             AXError actions_error = kAXErrorSuccess;
-            if (![role isEqualToString:(__bridge NSString *)kAXStaticTextRole]) {
+            if (role_needs_actions(role)) {
                 CFArrayRef raw_actions = NULL;
                 set_timeout(element, deadline);
                 actions_error = AXUIElementCopyActionNames(element, &raw_actions);
@@ -995,18 +1091,42 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
                 }
             }
 
-            id children = lazy ? nil : v[ATTR_CHILDREN];
-            if (lazy && selected) {
-                CFTypeRef raw_children = NULL;
+            NSArray *child_array = nil;
+            if (lazy) {
+                if (selected) {
+                    CFTypeRef raw_children = NULL;
+                    set_timeout(element, deadline);
+                    AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &raw_children);
+                    id children = raw_children ? CFBridgingRelease(raw_children) : nil;
+                    child_array = is_type(children, CFArrayGetTypeID()) ? (NSArray *)children : nil;
+                }
+            } else if (prefer_visible) {
+                id vis_attr = v[ATTR_CHILDREN];
+                if (is_type(vis_attr, CFArrayGetTypeID())) {
+                    child_array = (NSArray *)vis_attr;
+                } else {
+                    CFTypeRef raw_children = NULL;
+                    set_timeout(element, deadline);
+                    AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &raw_children);
+                    id all_attr = raw_children ? CFBridgingRelease(raw_children) : nil;
+                    child_array = is_type(all_attr, CFArrayGetTypeID()) ? (NSArray *)all_attr : nil;
+                }
+            } else if (role_prefers_visible_children(role)) {
+                CFTypeRef raw_vis = NULL;
                 set_timeout(element, deadline);
-                AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &raw_children);
-                children = raw_children ? CFBridgingRelease(raw_children) : nil;
+                AXError vis_err = AXUIElementCopyAttributeValue(element, kAXVisibleChildrenAttribute, &raw_vis);
+                id vis_attr = raw_vis ? CFBridgingRelease(raw_vis) : nil;
+                child_array = select_children_array(vis_attr, vis_err, v[ATTR_CHILDREN]);
+            } else {
+                id children = v[ATTR_CHILDREN];
+                child_array = is_type(children, CFArrayGetTypeID()) ? (NSArray *)children : nil;
             }
-            NSArray *child_array = is_type(children, CFArrayGetTypeID()) ? (NSArray *)children : nil;
 
-            if (should_collapse_layout_group(depth, role, subrole, title, description, help, placeholder, identifier,
+            if (collapsed_visits < max_collapsed &&
+                should_collapse_layout_group(depth, role, subrole, title, description, help, placeholder, identifier,
                                              nil, action_names, actions_error, focused, selected, false, child_array)) {
-                enqueue_collapsed_children(queue, seen, child_array, parent, depth, lazy, true);
+                collapsed_visits++;
+                enqueue_collapsed_children(queue, seen, child_array, parent, depth, lazy, prefer_visible, true);
                 continue;
             }
 
@@ -1057,8 +1177,8 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
                     bool has_chars = is_type(count, CFNumberGetTypeID());
                     int64_t chars = has_chars ? [count longLongValue] : -1;
                     bool cut = false;
-                    set_timeout(element, deadline);
-                    NSString *value = read_value(element, chars > 0 ? chars : 0, &cut);
+                    if (chars != 0) set_timeout(element, deadline);
+                    NSString *value = read_value(element, chars, &cut);
                     if (value && put_text(out, "value", value)) cut = true;
                     if (cut) put(out, ",\"value_truncated\":true");
                     if (has_chars && chars >= 0) {
@@ -1083,6 +1203,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             // Roles are known only after a read, so a menu's items are marked by their parent.
             bool lazy_children = [role isEqualToString:(__bridge NSString *)kAXMenuBarRole] ||
                                  [role isEqualToString:(__bridge NSString *)kAXMenuRole];
+            bool child_prefer_visible = !lazy_children && parent_role_hints_visible_children(role);
             for (id child in child_array) {
                 if (!is_type(child, AXUIElementGetTypeID()) || [seen containsObject:child]) continue;
                 [seen addObject:child];
@@ -1090,7 +1211,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
                     skipped++;
                     reason = DRACUA_MACOS_TRUNCATED_DEPTH;
                 } else {
-                    [queue addObject:@[ child, @(index), @(depth + 1), @(lazy_children) ]];
+                    [queue addObject:@[ child, @(index), @(depth + 1), @(lazy_children), @(child_prefer_visible) ]];
                 }
             }
         }
@@ -1973,6 +2094,89 @@ int32_t dracua_macos_fg_event(int32_t pid, uint64_t window_id, uint32_t kind, do
 
 // ---------------------------------------------------------------- capture
 
+// Bounded LRU + TTL cache of single-window SCContentFilter objects. Zero persistent SCStream and
+// zero capture indicator; guarded by `lock` so lookups, stores, and invalidations stay race-free
+// across capture_queue and ScreenCaptureKit callbacks.
+typedef struct {
+    CGWindowID window_id;
+    CFTypeRef filter; // retained SCContentFilter* (or plain NSObject* in Tier 1 unit tests)
+    CGRect bounds;
+    uint64_t cached_at_ms;
+    uint64_t used_seq; // 0 for an empty slot
+} capture_filter_entry;
+
+static struct {
+    os_unfair_lock lock;
+    capture_filter_entry entries[CAPTURE_FILTER_CACHE_CAP];
+    uint64_t clock;
+} g_filter_cache = {.lock = OS_UNFAIR_LOCK_INIT};
+
+static void filter_cache_clear_entry_locked(capture_filter_entry *e) {
+    if (e->filter) CFRelease(e->filter);
+    memset(e, 0, sizeof *e);
+}
+
+static void filter_cache_invalidate(CGWindowID window_id) {
+    if (window_id == 0) return;
+    os_unfair_lock_lock(&g_filter_cache.lock);
+    for (size_t i = 0; i < CAPTURE_FILTER_CACHE_CAP; i++) {
+        capture_filter_entry *e = &g_filter_cache.entries[i];
+        if (e->used_seq && e->window_id == window_id) {
+            filter_cache_clear_entry_locked(e);
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_filter_cache.lock);
+}
+
+static id filter_cache_lookup(CGWindowID window_id, CGRect live_bounds, uint64_t now) {
+    if (window_id == 0) return nil;
+    id hit = nil;
+    os_unfair_lock_lock(&g_filter_cache.lock);
+    for (size_t i = 0; i < CAPTURE_FILTER_CACHE_CAP; i++) {
+        capture_filter_entry *e = &g_filter_cache.entries[i];
+        if (!e->used_seq || e->window_id != window_id) continue;
+        bool expired = now < e->cached_at_ms || (now - e->cached_at_ms) >= CAPTURE_FILTER_TTL_MS;
+        bool moved_or_resized = !CGRectEqualToRect(e->bounds, live_bounds);
+        if (expired || moved_or_resized) {
+            filter_cache_clear_entry_locked(e);
+        } else {
+            e->used_seq = ++g_filter_cache.clock;
+            hit = (__bridge id)e->filter;
+        }
+        break;
+    }
+    os_unfair_lock_unlock(&g_filter_cache.lock);
+    return hit;
+}
+
+static void filter_cache_store(CGWindowID window_id, id filter, CGRect bounds, uint64_t now) {
+    if (window_id == 0 || !filter) return;
+    os_unfair_lock_lock(&g_filter_cache.lock);
+    capture_filter_entry *slot = &g_filter_cache.entries[0];
+    for (size_t i = 0; i < CAPTURE_FILTER_CACHE_CAP; i++) {
+        capture_filter_entry *e = &g_filter_cache.entries[i];
+        if (e->used_seq && e->window_id == window_id) {
+            slot = e;
+            break;
+        }
+        if (e->used_seq < slot->used_seq) slot = e;
+    }
+    filter_cache_clear_entry_locked(slot);
+    slot->window_id = window_id;
+    slot->filter = CFBridgingRetain(filter);
+    slot->bounds = bounds;
+    slot->cached_at_ms = now;
+    slot->used_seq = ++g_filter_cache.clock;
+    os_unfair_lock_unlock(&g_filter_cache.lock);
+}
+
+static bool should_retry_cached_capture(bool *used_cached_filter) {
+    if (!used_cached_filter || !*used_cached_filter) return false;
+    *used_cached_filter = false;
+    return true;
+}
+
 // One capture. The caller, the deadline timer, and each live completion block hold a
 // reference, so an answer that arrives after the deadline still finds valid memory. Only the
 // caller's thread writes to the caller's buffers.
@@ -1983,6 +2187,10 @@ typedef struct {
     CGWindowID window_id;
     uint32_t max_edge;
     uint32_t quality;
+    bool used_cached_filter;
+    bool tried_on_screen_only;
+    bool has_live_bounds;
+    CGRect live_bounds;
     // Written once by whoever settles, before `done` is signaled.
     int32_t status;
     dracua_macos_capture_meta_t meta;
@@ -2081,16 +2289,34 @@ static CFDataRef encode_jpeg(CGImageRef image, uint32_t quality) {
     return NULL;
 }
 
+static void start_fresh_shareable_content(capture_request *request, bool on_screen_only);
+
+static void retry_capture_fresh(void *context) {
+    capture_request *request = context;
+    @autoreleasepool {
+        filter_cache_invalidate(request->window_id);
+        if (!atomic_load(&request->settled)) {
+            start_fresh_shareable_content(request, true);
+        }
+    }
+    release_request(request);
+}
+
 // The filter's size in points travels in `meta` as pixel_to_logical until the image arrives.
 static void image_ready(completion_block *block, CGImageRef image, NSError *error) {
     capture_request *request = block->request;
     if (atomic_load(&request->settled)) return;
     @autoreleasepool {
         if (!image) {
+            if (should_retry_cached_capture(&request->used_cached_filter)) {
+                atomic_fetch_add(&request->refs, 1);
+                dispatch_async_f(g_shim.capture_queue, request, retry_capture_fresh);
+                return;
+            }
             settle(request, capture_error(error), NULL, NULL);
             return;
         }
-        // Written on capture's first callback, which finished before this one was requested.
+        // Written before SCScreenshotManager was invoked for this capture attempt.
         dracua_macos_capture_meta_t meta = request->meta;
         size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
         CFDataRef jpeg = width && height ? encode_jpeg(image, request->quality) : NULL;
@@ -2111,6 +2337,42 @@ static void image_ready(completion_block *block, CGImageRef image, NSError *erro
 static const completion_descriptor g_image_descriptor = {
     0, sizeof(completion_block), completion_copy, completion_dispose, "v24@?0^{CGImage=}8@\"NSError\"16"};
 
+static void capture_with_filter(capture_request *request, SCContentFilter *filter) {
+    CGSize points = filter.contentRect.size;
+    double scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1.0;
+    double full_width = round(points.width * scale), full_height = round(points.height * scale);
+    if (!(full_width >= 1) || !(full_height >= 1)) {
+        if (should_retry_cached_capture(&request->used_cached_filter)) {
+            atomic_fetch_add(&request->refs, 1);
+            dispatch_async_f(g_shim.capture_queue, request, retry_capture_fresh);
+            return;
+        }
+        settle(request, DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE, NULL, NULL);
+        return;
+    }
+    double shrink = fmin(1.0, request->max_edge / fmax(full_width, full_height));
+
+    SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+    config.width = (size_t)fmax(1, round(full_width * shrink));
+    config.height = (size_t)fmax(1, round(full_height * shrink));
+    config.scalesToFit = YES;
+    config.showsCursor = NO;
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.colorSpaceName = kCGColorSpaceSRGB;
+    config.ignoreShadowsSingleWindow = YES;
+    if (@available(macOS 14.2, *)) config.includeChildWindows = NO;
+    if (@available(macOS 15.0, *)) config.captureDynamicRange = SCCaptureDynamicRangeSDR;
+
+    request->meta.original_width = (uint32_t)full_width;
+    request->meta.original_height = (uint32_t)full_height;
+    request->meta.pixel_to_logical_x = points.width;
+    request->meta.pixel_to_logical_y = points.height;
+    completion_block next = make_completion(request, (void (*)(void))image_ready, &g_image_descriptor);
+    [SCScreenshotManager captureImageWithFilter:filter
+                                  configuration:config
+                              completionHandler:(__bridge void (^)(CGImageRef, NSError *))(void *)&next];
+}
+
 static void content_ready(completion_block *block, SCShareableContent *content, NSError *error) {
     capture_request *request = block->request;
     if (atomic_load(&request->settled)) return;
@@ -2121,41 +2383,27 @@ static void content_ready(completion_block *block, SCShareableContent *content, 
         }
         SCWindow *target = nil;
         for (SCWindow *window in content.windows) {
-            if (window.windowID == request->window_id) target = window;
+            if (window.windowID == request->window_id) {
+                target = window;
+                break;
+            }
         }
         if (!target) {
+            if (request->tried_on_screen_only) {
+                start_fresh_shareable_content(request, false);
+                return;
+            }
             settle(request, DRACUA_MACOS_ERR_WINDOW_NOT_FOUND, NULL, NULL);
             return;
         }
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
-        CGSize points = filter.contentRect.size;
-        double scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1.0;
-        double full_width = round(points.width * scale), full_height = round(points.height * scale);
-        if (!(full_width >= 1) || !(full_height >= 1)) {
-            settle(request, DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE, NULL, NULL);
-            return;
+        NSDictionary *live_win = window_by_id(request->window_id);
+        if (live_win) {
+            filter_cache_store(request->window_id, filter, window_bounds(live_win), now_ms());
+        } else if (request->has_live_bounds) {
+            filter_cache_store(request->window_id, filter, request->live_bounds, now_ms());
         }
-        double shrink = fmin(1.0, request->max_edge / fmax(full_width, full_height));
-
-        SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-        config.width = (size_t)fmax(1, round(full_width * shrink));
-        config.height = (size_t)fmax(1, round(full_height * shrink));
-        config.scalesToFit = YES;
-        config.showsCursor = NO;
-        config.pixelFormat = kCVPixelFormatType_32BGRA;
-        config.colorSpaceName = kCGColorSpaceSRGB;
-        config.ignoreShadowsSingleWindow = YES;
-        if (@available(macOS 14.2, *)) config.includeChildWindows = NO;
-        if (@available(macOS 15.0, *)) config.captureDynamicRange = SCCaptureDynamicRangeSDR;
-
-        request->meta.original_width = (uint32_t)full_width;
-        request->meta.original_height = (uint32_t)full_height;
-        request->meta.pixel_to_logical_x = points.width;
-        request->meta.pixel_to_logical_y = points.height;
-        completion_block next = make_completion(request, (void (*)(void))image_ready, &g_image_descriptor);
-        [SCScreenshotManager captureImageWithFilter:filter
-                                      configuration:config
-                                  completionHandler:(__bridge void (^)(CGImageRef, NSError *))(void *)&next];
+        capture_with_filter(request, filter);
     }
 }
 
@@ -2163,15 +2411,34 @@ static const completion_descriptor g_content_descriptor = {
     0, sizeof(completion_block), completion_copy, completion_dispose,
     "v24@?0@\"SCShareableContent\"8@\"NSError\"16"};
 
+static void start_fresh_shareable_content(capture_request *request, bool on_screen_only) {
+    request->tried_on_screen_only = on_screen_only;
+    completion_block block = make_completion(request, (void (*)(void))content_ready, &g_content_descriptor);
+    [SCShareableContent
+        getShareableContentExcludingDesktopWindows:YES
+                               onScreenWindowsOnly:on_screen_only ? YES : NO
+                                 completionHandler:(__bridge void (^)(SCShareableContent *, NSError *))(void *)&block];
+}
+
 static void start_capture(void *context) {
     capture_request *request = context;
     @autoreleasepool {
         if (!atomic_load(&request->settled)) {
-            completion_block block = make_completion(request, (void (*)(void))content_ready, &g_content_descriptor);
-            [SCShareableContent
-                getShareableContentExcludingDesktopWindows:YES
-                                       onScreenWindowsOnly:NO
-                                         completionHandler:(__bridge void (^)(SCShareableContent *, NSError *))(void *)&block];
+            NSDictionary *live_win = window_by_id(request->window_id);
+            if (live_win) {
+                request->live_bounds = window_bounds(live_win);
+                request->has_live_bounds = true;
+                SCContentFilter *cached = filter_cache_lookup(request->window_id, request->live_bounds, now_ms());
+                if (cached) {
+                    request->used_cached_filter = true;
+                    capture_with_filter(request, cached);
+                    release_request(request);
+                    return;
+                }
+            } else {
+                filter_cache_invalidate(request->window_id);
+            }
+            start_fresh_shareable_content(request, true);
         }
     }
     release_request(request);

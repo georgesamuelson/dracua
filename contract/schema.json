@@ -2061,6 +2061,7 @@
             "type",
             "select",
             "pointer",
+            "set_input_files",
             "eval_readonly",
             "screenshot",
             "close",
@@ -2224,6 +2225,15 @@
         "handoff_id": {
           "type": "string",
           "minLength": 1
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "allOf": [
@@ -2293,6 +2303,24 @@
           "then": {
             "required": [
               "handoff_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "const": "set_input_files"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "target_id",
+              "files"
             ]
           }
         }

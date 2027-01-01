@@ -1394,3 +1394,156 @@ test "#241 R1 B1+F3 capture_id wait refuses paused browser handoff and list_wind
         assert st.tokens.peek_capture(cap.capture_id, sid, wall_ms()).is_ok()
     }
 }
+
+test "#287 IPC wait with target and element-only predicate routes to WaitForElement and confirms with fresh view_id" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs
+        NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = ipc_store()
+        let start_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 401, method: "start"
+                params: std.json.encode(StartParams {
+                    manifest: dracua.core.CapabilityManifest {
+                        label: "ipc-287", mode: .Background
+                        allow_apps: ["com.apple.TextEdit"], background_only: true
+                    }
+                })
+            })
+        )
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        let tok = started.caller_token.clone()
+
+        let wait_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 402, method: "wait", session_label: .Some("ipc-287"), caller_token: .Some(tok.clone())
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\",\"enabled\":true}],\"timeout_ms\":50}"
+            })
+        )
+        assert wait_resp.ok
+        let ans: dracua.core.ActionResponse = std.json.decode(wait_resp.result)?
+        assert ans.outcome == .Confirmed
+        assert ans.new_view_id.is_some()
+        assert ans.evidence.kind == .AxDiff
+
+        // Element criteria `value_equals` and `checked` also route to WaitForElement.
+        let wait_checked = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 403, method: "wait", session_label: .Some("ipc-287"), caller_token: .Some(tok.clone())
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"predicates\":[{\"checked\":\"unchecked\"}],\"timeout_ms\":50}"
+            })
+        )
+        assert wait_checked.ok
+        let checked_ans: dracua.core.ActionResponse = std.json.decode(wait_checked.result)?
+        assert checked_ans.outcome == .Confirmed
+        assert checked_ans.new_view_id.is_some()
+
+        // Pure window-level predicate still routes to WaitForWindow (WindowGeometry evidence).
+        let wait_win = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 404, method: "wait", session_label: .Some("ipc-287"), caller_token: .Some(tok.clone())
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"predicates\":[{\"label_contains\":\"Untitled\"}],\"timeout_ms\":50}"
+            })
+        )
+        assert wait_win.ok
+        let win_ans: dracua.core.ActionResponse = std.json.decode(wait_win.result)?
+        assert win_ans.outcome == .Confirmed
+        assert win_ans.evidence.kind == .WindowGeometry
+
+        // Unsatisfied element predicate reports Unverifiable honestly.
+        let wait_missing = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 405, method: "wait", session_label: .Some("ipc-287"), caller_token: .Some(tok.clone())
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"DoesNotExist\"}],\"timeout_ms\":50}"
+            })
+        )
+        assert wait_missing.ok
+        let missing_ans: dracua.core.ActionResponse = std.json.decode(wait_missing.result)?
+        assert missing_ans.outcome == .Unverifiable
+
+        // Non-allowlisted app target is refused at policy stage.
+        let wait_denied = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 406, method: "wait", session_label: .Some("ipc-287"), caller_token: .Some(tok)
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.Notes\"},\"predicates\":[{\"role\":\"AXButton\"}],\"timeout_ms\":50}"
+            })
+        )
+        assert !wait_denied.ok
+        let .Some(env) = wait_denied.error else { fail std.NotFound {} }
+        assert env.code == .AppNotAllowlisted
+    }
+}
+
+test "#287 target-based element wait enforces paused browser handoff barrier" {
+    let base = dracua.core.fake_textedit()
+    let .Some(win) = base.window else { fail std.NotFound {} }
+    let browser_world = dracua.core.FakeWorld {
+        window: .Some(dracua.core.WindowMeta {
+            pid: 62_101, window_id: 950, app_bundle_id: "com.google.Chrome"
+            window_title: "Login 2FA", surface_kind: .Chromium, ..win
+        })
+        traits_known: dracua.core.SurfaceTraits { surface_kind: .Chromium, browser_channel: false }
+        ..base
+    }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs
+        IpcHandoffBrowserLauncher
+        dracua.core.FakeDesktop.Memory(browser_world), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = ipc_store()
+        let start_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 410, method: "start"
+                params: std.json.encode(StartParams {
+                    manifest: dracua.core.CapabilityManifest {
+                        label: "ipc-287-ho", mode: .Background
+                        allow_apps: ["com.google.Chrome"], background_only: true
+                    }
+                })
+            })
+        )
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        let tok = started.caller_token.clone()
+
+        assert dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 411, method: "browser_open", session_label: .Some("ipc-287-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/ipc-287-ho" })
+            })
+        ).ok
+        assert dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 412, method: "browser_handoff", session_label: .Some("ipc-287-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserHandoffParams { reason: .Login })
+            })
+        ).ok
+
+        let blocked = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 413, method: "wait", session_label: .Some("ipc-287-ho"), caller_token: .Some(tok)
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.google.Chrome\"},\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}],\"timeout_ms\":50}"
+            })
+        )
+        assert !blocked.ok
+        let .Some(env) = blocked.error else { fail std.NotFound {} }
+        assert env.code == .UserInterference
+    }
+}

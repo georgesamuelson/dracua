@@ -285,7 +285,7 @@ pub struct BrowserSnapshotResult {
     @std.Json(omit_empty) pub focus_element_id: Option<u64> = .None
 }
 
-/// Parameters for `browser_act` (`click`, `type`, `select`, `pointer`, `eval_readonly`, `screenshot`).
+/// Parameters for `browser_act` (`click`, `type`, `select`, `pointer`, `set_input_files`, `eval_readonly`, `screenshot`).
 @derive(Eq, Show, std.Json)
 pub struct BrowserActParams {
     @std.Json(omit_empty) pub target_id: Option<str> = .None
@@ -299,6 +299,7 @@ pub struct BrowserActParams {
     @std.Json(omit_empty) pub expression: Option<str> = .None
     @std.Json(omit_empty) pub screenshot_format: Option<str> = .None
     @std.Json(omit_empty) pub screenshot_quality: Option<u64> = .None
+    @std.Json(omit_empty) pub files: Vec<str> = []
 }
 
 /// Result of `browser_act` with `action: "eval_readonly"`.
@@ -728,6 +729,46 @@ pub fn parse_browser_element_ref(ref_str: str) -> Result<u64, dracua.core.Refusa
     .Ok(id)
 }
 
+/// Validates and canonicalizes file paths for `browser.set_input_files`.
+/// Fails closed if the list is empty or exceeds `MAX_UPLOAD_FILES`, if any raw or canonicalized
+/// path is sensitive or non-absolute, if canonicalization (`std.sys.Fs.resolve`) fails (broken
+/// symlink, loop, or missing file), or if the canonical target is not a regular file.
+pub fn resolve_and_validate_upload_files(
+    raw_files: [str]
+) -> Result<Vec<str>, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    if raw_files.is_empty() || raw_files.len() > dracua.core.MAX_UPLOAD_FILES {
+        return .Err(.UnsupportedAction)
+    }
+    let resolved_list: Vec<str> = []
+    for raw in raw_files {
+        let clean_raw = dracua.core.validate_upload_file_path_syntax(raw)?
+        let .Ok(raw_st) = try std.sys.Fs.lstat(clean_raw) else {
+            return .Err(.UnsupportedAction)
+        }
+        if raw_st.kind == .Dir {
+            return .Err(.UnsupportedAction)
+        }
+        let .Ok(canonical) = try std.path.resolve(clean_raw) else {
+            return .Err(.UnsupportedAction)
+        }
+        let safe_canonical = dracua.core.validate_upload_file_path_syntax(canonical)?
+        let .Ok(canon_lstat) = try std.sys.Fs.lstat(safe_canonical) else {
+            return .Err(.UnsupportedAction)
+        }
+        if canon_lstat.kind != .File {
+            return .Err(.UnsupportedAction)
+        }
+        let .Ok(canon_stat) = try std.sys.Fs.stat(safe_canonical) else {
+            return .Err(.UnsupportedAction)
+        }
+        if canon_stat.kind != .File {
+            return .Err(.UnsupportedAction)
+        }
+        resolved_list.push(safe_canonical)
+    }
+    .Ok(resolved_list)
+}
+
 priv fn cdp_action_op_for(name: str) -> Option<dracua.core.ActionOp> {
     if name == "click" { return .Some(.Click) }
     if name == "type" { return .Some(.Type) }
@@ -1095,6 +1136,262 @@ pub fn handle_browser_act(
             mime_type: "image/$fmt"
             data_base64: body.data
         }))
+    }
+
+    if params.action == "set_input_files" {
+        let has_target_id = match params.target_id {
+            .Some(tid) => !tid.trim().is_empty(),
+            .None => false,
+        }
+        if !has_target_id {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        let safe_files = match resolve_and_validate_upload_files(params.files) {
+            .Ok(fs_list) => fs_list,
+            .Err(code) => {
+                let base_env = refused(code, .Policy, ctx.session_label, session_id)
+                let hint = dracua.core.EscalationHint {
+                    reason: "Upload files must be existing regular files outside sensitive credential, key, or auth locations."
+                    ..base_env.hint
+                }
+                return .Err(dracua.core.ErrorEnvelope {
+                    message: "Upload file path was refused by file safety rules."
+                    hint: hint
+                    ..base_env
+                })
+            }
+        }
+        let elem_id: Option<u64> = match params.element_ref {
+            .Some(er) => match parse_browser_element_ref(er) {
+                .Ok(id) => .Some(id),
+                .Err(code) => { return .Err(refused(code, .Token, ctx.session_label, session_id)) }
+            },
+            .None => .None,
+        }
+        let pending_selector: Option<str> = if elem_id.is_none() {
+            match params.selector {
+                .Some(raw_sel) => {
+                    let trimmed = raw_sel.trim()
+                    if trimmed.is_empty() || trimmed.len() > 2_048 || trimmed.contains("\0") {
+                        return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
+                    }
+                    .Some(trimmed)
+                }
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        if elem_id.is_none() && pending_selector.is_none() {
+            return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
+        }
+
+        let budget = dracua.core.SnapshotOptions {}.budget()
+        let outcome_json = provide { LauncherCdpTransport(target.ws_url, params.tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+            provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } {
+                let before = match dracua.core.Browser.read_page(1, budget) {
+                    .Ok(t) => ctx.redact_tree(t),
+                    .Err(code) => {
+                        let base = dracua.core.ResponseBase {
+                            session_label: ctx.session_label.clone()
+                            session_id: session_id.clone()
+                            rung_used: .BrowserCdp
+                            duration_ms: mono_ms().saturating_sub(start_mono)
+                            surface_kind: .Some(.Chromium)
+                        }
+                        return .Ok(std.json.encode(dracua.core.make_refused(
+                            base, code, .Dispatch, dracua.core.refusal_hint(code, ctx.session_label)
+                        )))
+                    }
+                }
+                if elem_id.is_none() {
+                    if pending_selector is .Some(sel) {
+                        match BrowserLauncher.cdp_resolve_selector(
+                            target.ws_url, params.tab_id, sel, DEFAULT_CDP_TIMEOUT_MS
+                        ) {
+                            .Ok(bid) => { elem_id = .Some(bid) }
+                            .Err(code) => {
+                                let base = dracua.core.ResponseBase {
+                                    session_label: ctx.session_label.clone()
+                                    session_id: session_id.clone()
+                                    rung_used: .BrowserCdp
+                                    duration_ms: mono_ms().saturating_sub(start_mono)
+                                    surface_kind: .Some(.Chromium)
+                                }
+                                return .Ok(std.json.encode(dracua.core.make_refused(
+                                    base, code, .Token
+                                    dracua.core.refusal_hint(code, ctx.session_label)
+                                )))
+                            }
+                        }
+                    }
+                }
+                let .Some(bid) = elem_id else {
+                    let base = dracua.core.ResponseBase {
+                        session_label: ctx.session_label.clone()
+                        session_id: session_id.clone()
+                        rung_used: .BrowserCdp
+                        duration_ms: mono_ms().saturating_sub(start_mono)
+                        surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_refused(
+                        base, .InvalidCoordinates, .Token
+                        dracua.core.refusal_hint(.InvalidCoordinates, ctx.session_label)
+                    )))
+                }
+                let .Some(found) = find_element_in_tree(before, bid) else {
+                    let base = dracua.core.ResponseBase {
+                        session_label: ctx.session_label.clone()
+                        session_id: session_id.clone()
+                        rung_used: .BrowserCdp
+                        duration_ms: mono_ms().saturating_sub(start_mono)
+                        surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_refused(
+                        base, .StaleElementToken, .Token
+                        dracua.core.refusal_hint(.StaleElementToken, ctx.session_label)
+                    )))
+                }
+                if !dracua.core.is_cdp_actionable_dom_element(found) {
+                    let base = dracua.core.ResponseBase {
+                        session_label: ctx.session_label.clone()
+                        session_id: session_id.clone()
+                        rung_used: .BrowserCdp
+                        duration_ms: mono_ms().saturating_sub(start_mono)
+                        surface_kind: .Some(.Chromium)
+                    }
+                    return .Ok(std.json.encode(dracua.core.make_refused(
+                        base, .UnsupportedAction, .Token
+                        dracua.core.refusal_hint(.UnsupportedAction, ctx.session_label)
+                    )))
+                }
+
+                let dispatch_start = wall_ms()
+                ctx.record_action(mono_ms())
+                let cmd = dracua.core.cdp_dom_set_file_input_files(1, bid, safe_files)
+                let sent_res = dracua.core.CdpTransport.send_cdp(target.target_id, cmd.method, cmd.params)
+                let dispatch_end = wall_ms()
+                update_session_context_of(mut st, session_id, ctx, dispatch_end)
+
+                let base = dracua.core.ResponseBase {
+                    session_label: ctx.session_label.clone()
+                    session_id: session_id.clone()
+                    rung_used: .BrowserCdp
+                    route: .Some(.CdpInput)
+                    duration_ms: mono_ms().saturating_sub(start_mono)
+                    surface_kind: .Some(.Chromium)
+                }
+                if sent_res is .Err(code) {
+                    return .Ok(std.json.encode(dracua.core.make_refused(
+                        base, code, .Dispatch, dracua.core.refusal_hint(code, ctx.session_label)
+                    )))
+                }
+                let receipt = dracua.core.DeliveryReceipt {
+                    route: .CdpInput
+                    delivered: .Delivered
+                    events_sent: .Some(1)
+                    activation_detected: .Some(false)
+                    pointer_moved: .Some(false)
+                    restored_frontmost: .Some(false)
+                    user_interference: .Some(false)
+                    dispatch_started_at_ms: .Some(dispatch_start)
+                    dispatch_completed_at_ms: .Some(dispatch_end)
+                }
+
+                let after1 = match dracua.core.Browser.read_page(1, budget) {
+                    .Ok(t) => ctx.redact_tree(t),
+                    .Err(_) => {
+                        let ev = dracua.core.Evidence {
+                            kind: .DomDiff, trustworthy: false, changed: false, surface_kind: .Some(.Chromium)
+                        }
+                        return .Ok(std.json.encode(dracua.core.make_unverifiable(
+                            base, ev, .Some(receipt)
+                            dracua.core.unverified_hint("The page could not be read back after setting input files.", ctx.session_label)
+                        )))
+                    }
+                }
+                if after1.revision != before.revision {
+                    let ev = dracua.core.Evidence {
+                        kind: .DomDiff
+                        trustworthy: true
+                        changed: true
+                        checked_at_ms: .Some(wall_ms())
+                        stable_samples: .Some(1)
+                        surface_kind: .Some(.Chromium)
+                    }
+                    let fallback = dracua.core.make_unverifiable(
+                        base, ev, .Some(receipt)
+                        dracua.core.unverified_hint("Could not confirm the DOM change.", ctx.session_label)
+                    )
+                    return .Ok(std.json.encode(
+                        (try dracua.core.make_confirmed(base, ev, .Some(receipt), .None)).unwrap_or(fallback)
+                    ))
+                }
+                let after2 = match dracua.core.Browser.read_page(1, budget) {
+                    .Ok(t) => ctx.redact_tree(t),
+                    .Err(_) => {
+                        let ev = dracua.core.Evidence {
+                            kind: .DomDiff, trustworthy: false, changed: false, surface_kind: .Some(.Chromium)
+                        }
+                        return .Ok(std.json.encode(dracua.core.make_unverifiable(
+                            base, ev, .Some(receipt)
+                            dracua.core.unverified_hint("The second page read failed after setting input files.", ctx.session_label)
+                        )))
+                    }
+                }
+                if after2.revision != before.revision {
+                    let ev = dracua.core.Evidence {
+                        kind: .DomDiff
+                        trustworthy: true
+                        changed: true
+                        checked_at_ms: .Some(wall_ms())
+                        stable_samples: .Some(2)
+                        surface_kind: .Some(.Chromium)
+                    }
+                    let fallback = dracua.core.make_unverifiable(
+                        base, ev, .Some(receipt)
+                        dracua.core.unverified_hint("Could not confirm the DOM change.", ctx.session_label)
+                    )
+                    return .Ok(std.json.encode(
+                        (try dracua.core.make_confirmed(base, ev, .Some(receipt), .None)).unwrap_or(fallback)
+                    ))
+                }
+                let stable_noop = after2.revision == after1.revision && !after2.truncated && !after2.elements.is_empty()
+                if stable_noop {
+                    let ev = dracua.core.Evidence {
+                        kind: .DomDiff
+                        trustworthy: true
+                        changed: false
+                        checked_at_ms: .Some(wall_ms())
+                        stable_samples: .Some(2)
+                        surface_kind: .Some(.Chromium)
+                    }
+                    let fallback = dracua.core.make_unverifiable(
+                        base, ev, .Some(receipt)
+                        dracua.core.unverified_hint("The page did not show a change after setting input files.", ctx.session_label)
+                    )
+                    return .Ok(std.json.encode(
+                        (try dracua.core.make_suspected_noop(
+                            base, ev, receipt
+                            dracua.core.noop_hint("DOM.setFileInputFiles was sent, and two reads show no DOM change.", ctx.session_label)
+                        )).unwrap_or(fallback)
+                    ))
+                }
+                let ev = dracua.core.Evidence {
+                    kind: .DomDiff
+                    trustworthy: false
+                    changed: false
+                    checked_at_ms: .Some(wall_ms())
+                    stable_samples: .Some(2)
+                    surface_kind: .Some(.Chromium)
+                }
+                std.json.encode(dracua.core.make_unverifiable(
+                    base, ev, .Some(receipt)
+                    dracua.core.unverified_hint("The page was too sparse or truncated to confirm.", ctx.session_label)
+                ))
+            }
+        }
+        return .Ok(outcome_json)
     }
 
     let .Some(op) = cdp_action_op_for(params.action) else {

@@ -250,6 +250,43 @@ pub fn watch_window(
     check_window(seen, seen_generation, live, generation)
 }
 
+priv fn window_area(w: WindowMeta) -> f64 {
+    let bw = w.window_bounds.width
+    let bh = w.window_bounds.height
+    if bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0 {
+        bw * bh
+    } else {
+        0.0
+    }
+}
+
+priv fn window_rank_better(candidate: WindowMeta, current: WindowMeta) -> bool {
+    let cand_titled = !candidate.window_title.trim().is_empty()
+    let cur_titled = !current.window_title.trim().is_empty()
+    if cand_titled != cur_titled { return cand_titled }
+    let cand_area = window_area(candidate)
+    let cur_area = window_area(current)
+    if cand_area > cur_area { return true }
+    if cand_area < cur_area { return false }
+    // Equal title class and equal area: keep the earlier front-to-back z-order candidate.
+    false
+}
+
+/// Picks the best default window from front-to-back candidates when `window_id` is omitted:
+/// 1. Non-empty trimmed `window_title` over blank titles,
+/// 2. Larger window area (`width * height`) over smaller helper strips,
+/// 3. Earlier front-to-back z-order on ties.
+pub fn pick_preferred_window(candidates: [WindowMeta]) -> Option<WindowMeta> {
+    let best: Option<WindowMeta> = .None
+    for w in candidates {
+        best = match best {
+            .None => .Some(w.clone()),
+            .Some(cur) => if window_rank_better(w, cur) { .Some(w.clone()) } else { .Some(cur) },
+        }
+    }
+    best
+}
+
 /// Finds the window a request means. The allowlist is checked before anything else, so a refusal never
 /// says whether an app that is not allowed is running.
 pub fn resolve_target(
@@ -262,16 +299,27 @@ pub fn resolve_target(
     if target.window_id is .Some(id) {
         found = Windows.find(id)
     } else {
-        for w in Windows.list_windows() {
-            let app_ok = target.app_bundle_id.is_none() || (target.app_bundle_id ?? "") == w.app_bundle_id
-            let pid_ok = target.pid.is_none() || target.pid == .Some(w.pid)
-            let named = target.app_bundle_id.is_some() || target.pid.is_some()
-            if found.is_none() && named && app_ok && pid_ok { found = .Some(w.clone()) }
+        let named = target.app_bundle_id.is_some() || target.pid.is_some()
+        if named {
+            let candidates: Vec<WindowMeta> = []
+            for w in Windows.list_windows() {
+                let app_ok = match target.app_bundle_id {
+                    .None => true,
+                    .Some(app) => std.text.eq_ignore_ascii_case(app.trim(), w.app_bundle_id.trim()),
+                }
+                let pid_ok = target.pid.is_none() || target.pid == .Some(w.pid)
+                if app_ok && pid_ok { candidates.push(w.clone()) }
+            }
+            found = pick_preferred_window(candidates)
         }
     }
     let .Some(w) = found else { return .Err(.WindowChanged) }
     check_app(m, w.app_bundle_id)?
-    if target.app_bundle_id is .Some(app) { if app != w.app_bundle_id { return .Err(.WindowChanged) } }
+    if target.app_bundle_id is .Some(app) {
+        if !std.text.eq_ignore_ascii_case(app.trim(), w.app_bundle_id.trim()) {
+            return .Err(.WindowChanged)
+        }
+    }
     if target.pid is .Some(pid) { if pid != w.pid { return .Err(.WindowChanged) } }
     .Ok(w)
 }
