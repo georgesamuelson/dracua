@@ -324,6 +324,7 @@ typedef struct dracua_human_monitor {
 } dracua_human_monitor_t;
 
 static pthread_once_t g_dl_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_mon_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static dracua_dbus_api_t g_dbus;
 static dracua_x11_api_t g_x11;
@@ -450,26 +451,180 @@ static void dracua_sb_append_char(dracua_strbuf_t *sb, char c) {
     dracua_sb_append_len(sb, &c, 1u);
 }
 
+/* ---------------------------------------------------------------- UTF-8 / Latin-1 helpers */
+
+static size_t dracua_utf8_seq_len(const unsigned char *src, size_t n) {
+    if (src == NULL || n == 0u) {
+        return 0u;
+    }
+    unsigned char b0 = src[0];
+    if (b0 < 0x80u) {
+        return 1u;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        return (n >= 2u && (src[1] & 0xC0u) == 0x80u) ? 2u : 0u;
+    }
+    if (b0 == 0xE0u) {
+        return (n >= 3u && src[1] >= 0xA0u && src[1] <= 0xBFu && (src[2] & 0xC0u) == 0x80u) ? 3u
+                                                                                           : 0u;
+    }
+    if ((b0 >= 0xE1u && b0 <= 0xECu) || b0 == 0xEEu || b0 == 0xEFu) {
+        return (n >= 3u && (src[1] & 0xC0u) == 0x80u && (src[2] & 0xC0u) == 0x80u) ? 3u : 0u;
+    }
+    if (b0 == 0xEDu) {
+        return (n >= 3u && src[1] >= 0x80u && src[1] <= 0x9Fu && (src[2] & 0xC0u) == 0x80u) ? 3u
+                                                                                           : 0u;
+    }
+    if (b0 == 0xF0u) {
+        return (n >= 4u && src[1] >= 0x90u && src[1] <= 0xBFu && (src[2] & 0xC0u) == 0x80u &&
+                (src[3] & 0xC0u) == 0x80u)
+                   ? 4u
+                   : 0u;
+    }
+    if (b0 >= 0xF1u && b0 <= 0xF3u) {
+        return (n >= 4u && (src[1] & 0xC0u) == 0x80u && (src[2] & 0xC0u) == 0x80u &&
+                (src[3] & 0xC0u) == 0x80u)
+                   ? 4u
+                   : 0u;
+    }
+    if (b0 == 0xF4u) {
+        return (n >= 4u && src[1] >= 0x80u && src[1] <= 0x8Fu && (src[2] & 0xC0u) == 0x80u &&
+                (src[3] & 0xC0u) == 0x80u)
+                   ? 4u
+                   : 0u;
+    }
+    return 0u;
+}
+
+static size_t dracua_copy_latin1_to_utf8(const unsigned char *src, size_t src_len, char *out,
+                                         size_t cap) {
+    if (out == NULL || cap == 0u) {
+        return 0u;
+    }
+    size_t max_w = cap - 1u;
+    size_t w = 0u;
+    if (src != NULL) {
+        for (size_t i = 0u; i < src_len; i++) {
+            unsigned char b = src[i];
+            if (b < 0x80u) {
+                if (w + 1u > max_w) {
+                    break;
+                }
+                out[w++] = (char)b;
+            } else {
+                if (w + 2u > max_w) {
+                    break;
+                }
+                out[w++] = (char)(0xC0u | (b >> 6));
+                out[w++] = (char)(0x80u | (b & 0x3Fu));
+            }
+        }
+    }
+    out[w] = '\0';
+    return w;
+}
+
+static size_t dracua_trim_truncated_utf8_tail(const unsigned char *src, size_t len) {
+    if (src == NULL || len == 0u) {
+        return 0u;
+    }
+    size_t back = 0u;
+    while (back < len && back < 3u && (src[len - 1u - back] & 0xC0u) == 0x80u) {
+        back++;
+    }
+    if (back < len) {
+        size_t start = len - 1u - back;
+        unsigned char lead = src[start];
+        size_t need = 0u;
+        if (lead >= 0xC2u && lead <= 0xDFu) {
+            need = 2u;
+        } else if (lead >= 0xE0u && lead <= 0xEFu) {
+            need = 3u;
+        } else if (lead >= 0xF0u && lead <= 0xF4u) {
+            need = 4u;
+        }
+        if (need > 0u && (len - start) < need) {
+            int valid_prefix = 1;
+            if (len - start >= 2u) {
+                unsigned char b1 = src[start + 1u];
+                if ((lead == 0xE0u && (b1 < 0xA0u || b1 > 0xBFu)) ||
+                    (lead == 0xEDu && (b1 < 0x80u || b1 > 0x9Fu)) ||
+                    (lead == 0xF0u && (b1 < 0x90u || b1 > 0xBFu)) ||
+                    (lead == 0xF4u && (b1 < 0x80u || b1 > 0x8Fu))) {
+                    valid_prefix = 0;
+                }
+            }
+            if (valid_prefix) {
+                return start;
+            }
+        }
+    }
+    return len;
+}
+
+static size_t dracua_copy_utf8_sanitized(const unsigned char *src, size_t src_len, char *out,
+                                         size_t cap) {
+    if (out == NULL || cap == 0u) {
+        return 0u;
+    }
+    size_t max_w = cap - 1u;
+    size_t w = 0u;
+    size_t i = 0u;
+    while (src != NULL && i < src_len) {
+        size_t seq = dracua_utf8_seq_len(src + i, src_len - i);
+        if (seq > 0u) {
+            if (w + seq > max_w) {
+                break;
+            }
+            memcpy(out + w, src + i, seq);
+            w += seq;
+            i += seq;
+        } else {
+            if (w + 3u > max_w) {
+                break;
+            }
+            out[w++] = (char)0xEFu;
+            out[w++] = (char)0xBFu;
+            out[w++] = (char)0xBDu;
+            i++;
+        }
+    }
+    out[w] = '\0';
+    return w;
+}
+
 static void dracua_sb_append_json_str(dracua_strbuf_t *sb, const char *s, size_t n) {
     dracua_sb_append_char(sb, '"');
     if (s != NULL) {
-        for (size_t i = 0; i < n && !sb->oom; i++) {
+        size_t i = 0u;
+        while (i < n && !sb->oom) {
             unsigned char c = (unsigned char)s[i];
             switch (c) {
-                case '"': dracua_sb_append_len(sb, "\\\"", 2u); break;
-                case '\\': dracua_sb_append_len(sb, "\\\\", 2u); break;
-                case '\b': dracua_sb_append_len(sb, "\\b", 2u); break;
-                case '\f': dracua_sb_append_len(sb, "\\f", 2u); break;
-                case '\n': dracua_sb_append_len(sb, "\\n", 2u); break;
-                case '\r': dracua_sb_append_len(sb, "\\r", 2u); break;
-                case '\t': dracua_sb_append_len(sb, "\\t", 2u); break;
+                case '"': dracua_sb_append_len(sb, "\\\"", 2u); i++; break;
+                case '\\': dracua_sb_append_len(sb, "\\\\", 2u); i++; break;
+                case '\b': dracua_sb_append_len(sb, "\\b", 2u); i++; break;
+                case '\f': dracua_sb_append_len(sb, "\\f", 2u); i++; break;
+                case '\n': dracua_sb_append_len(sb, "\\n", 2u); i++; break;
+                case '\r': dracua_sb_append_len(sb, "\\r", 2u); i++; break;
+                case '\t': dracua_sb_append_len(sb, "\\t", 2u); i++; break;
                 default:
                     if (c < 0x20u) {
                         char esc[7];
                         snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)c);
                         dracua_sb_append_len(sb, esc, 6u);
-                    } else {
+                        i++;
+                    } else if (c < 0x80u) {
                         dracua_sb_append_char(sb, (char)c);
+                        i++;
+                    } else {
+                        size_t seq = dracua_utf8_seq_len((const unsigned char *)s + i, n - i);
+                        if (seq > 0u) {
+                            dracua_sb_append_len(sb, s + i, seq);
+                            i += seq;
+                        } else {
+                            dracua_sb_append_len(sb, "\xEF\xBF\xBD", 3u);
+                            i++;
+                        }
                     }
                     break;
             }
@@ -712,6 +867,27 @@ static X11Window dracua_x11_active_window(X11Display *dpy, X11Window root) {
     return active;
 }
 
+static size_t dracua_decode_x11_prop_bytes(X11Display *dpy, X11Atom prop_type,
+                                           const unsigned char *src, size_t src_len,
+                                           unsigned long bytes_after, char *out, size_t cap) {
+    if (out == NULL || cap == 0u) {
+        return 0u;
+    }
+    out[0] = '\0';
+    if (src == NULL || src_len == 0u) {
+        return 0u;
+    }
+    X11Atom a_string = (dpy != NULL && g_x11.intern_atom != NULL)
+                           ? g_x11.intern_atom(dpy, "STRING", 1)
+                           : 0ul;
+    if (prop_type == 31ul || (a_string != 0ul && prop_type == a_string)) {
+        return dracua_copy_latin1_to_utf8(src, src_len, out, cap);
+    }
+    size_t effective_len =
+        (bytes_after > 0ul) ? dracua_trim_truncated_utf8_tail(src, src_len) : src_len;
+    return dracua_copy_utf8_sanitized(src, effective_len, out, cap);
+}
+
 static size_t dracua_x11_read_text_prop(X11Display *dpy, X11Window win, const char *atom_name,
                                         char *out, size_t cap) {
     if (out == NULL || cap == 0u) {
@@ -730,14 +906,14 @@ static size_t dracua_x11_read_text_prop(X11Display *dpy, X11Window win, const ch
     int rc = g_x11.get_window_property(dpy, win, atom, 0l, 1024l, 0, 0ul, &pt, &pf, &pn, &pa, &pp);
     size_t len = 0u;
     if (rc == 0 && pp != NULL && pf == 8 && pn > 0ul && g_x11_last_error == 0) {
-        len = (pn < cap - 1u) ? (size_t)pn : (cap - 1u);
-        while (len > 0u && pp[len - 1u] == '\0') {
-            len--;
+        size_t raw_len = (size_t)pn;
+        while (raw_len > 0u && pp[raw_len - 1u] == '\0') {
+            raw_len--;
         }
-        if (len > 0u) {
-            memcpy(out, pp, len);
+        if (raw_len > 0u) {
+            unsigned long eff_after = (raw_len == (size_t)pn) ? pa : 0ul;
+            len = dracua_decode_x11_prop_bytes(dpy, pt, pp, raw_len, eff_after, out, cap);
         }
-        out[len] = '\0';
     }
     if (pp != NULL) {
         g_x11.free_mem(pp);
@@ -769,6 +945,7 @@ static size_t dracua_x11_read_wm_class(X11Display *dpy, X11Window win, char *out
         }
         const unsigned char *chosen = pp;
         size_t chosen_len = first_len;
+        unsigned long chosen_after = (first_len == (size_t)pn) ? pa : 0ul;
         if (first_len + 1u < pn) {
             size_t second_start = first_len + 1u;
             size_t second_len = 0u;
@@ -778,12 +955,11 @@ static size_t dracua_x11_read_wm_class(X11Display *dpy, X11Window win, char *out
             if (second_len > 0u) {
                 chosen = pp + second_start;
                 chosen_len = second_len;
+                chosen_after = (second_start + second_len == (size_t)pn) ? pa : 0ul;
             }
         }
         if (chosen_len > 0u) {
-            len = (chosen_len < cap - 1u) ? chosen_len : (cap - 1u);
-            memcpy(out, chosen, len);
-            out[len] = '\0';
+            len = dracua_decode_x11_prop_bytes(dpy, pt, chosen, chosen_len, chosen_after, out, cap);
         }
     }
     if (pp != NULL) {
@@ -857,12 +1033,15 @@ static uint32_t dracua_pick_display_id(const X11RRMonitorInfo *mons, int nmon, i
 
 /* ---------------------------------------------------------------- XInput2 human monitor */
 
-static void dracua_mon_refresh_xtest_ids(X11Display *mon_dpy) {
+static int dracua_mon_refresh_xtest_ids(X11Display *mon_dpy) {
     int ndevices = 0;
     X11IDeviceInfo *devs = g_x11.xi_query_device(mon_dpy, DRACUA_XI_ALL_DEVICES, &ndevices);
+    if (devs == NULL) {
+        return 0;
+    }
     int ids[DRACUA_XTEST_EXCLUDE_CAP];
     size_t count = 0u;
-    if (devs != NULL && ndevices > 0) {
+    if (ndevices > 0) {
         for (int i = 0; i < ndevices && count < DRACUA_XTEST_EXCLUDE_CAP; i++) {
             int is_slave = (devs[i].use == DRACUA_XI_SLAVE_POINTER ||
                             devs[i].use == DRACUA_XI_SLAVE_KEYBOARD);
@@ -873,16 +1052,15 @@ static void dracua_mon_refresh_xtest_ids(X11Display *mon_dpy) {
                 ids[count++] = devs[i].deviceid;
             }
         }
-        g_x11.xi_free_device_info(devs);
-    } else if (devs != NULL) {
-        g_x11.xi_free_device_info(devs);
     }
+    g_x11.xi_free_device_info(devs);
     pthread_mutex_lock(&g_state_mu);
     g_mon.xtest_id_count = count;
     if (count > 0u) {
         memcpy(g_mon.xtest_ids, ids, count * sizeof(int));
     }
     pthread_mutex_unlock(&g_state_mu);
+    return 1;
 }
 
 static int dracua_mon_is_xtest_device(int deviceid, int sourceid) {
@@ -980,7 +1158,11 @@ static void *dracua_xi2_monitor_thread(void *arg) {
         return NULL;
     }
 
-    dracua_mon_refresh_xtest_ids(mon_dpy);
+    if (!dracua_mon_refresh_xtest_ids(mon_dpy)) {
+        g_x11.close_display(mon_dpy);
+        dracua_mon_signal_start(0);
+        return NULL;
+    }
 
     X11Window root = g_x11.default_root_window(mon_dpy);
     unsigned char raw_mask[4] = {0, 0, 0, 0};
@@ -1050,7 +1232,7 @@ static void *dracua_xi2_monitor_thread(void *arg) {
                 if (g_x11.get_event_data(mon_dpy, &ev.xcookie) != 0) {
                     int evtype = ev.xcookie.evtype;
                     if (evtype == DRACUA_XI_HIERARCHY_CHANGED) {
-                        dracua_mon_refresh_xtest_ids(mon_dpy);
+                        (void)dracua_mon_refresh_xtest_ids(mon_dpy);
                     } else if ((evtype == DRACUA_XI_RAW_KEY_PRESS ||
                                 evtype == DRACUA_XI_RAW_BUTTON_PRESS) &&
                                ev.xcookie.data != NULL) {
@@ -1075,7 +1257,7 @@ static void *dracua_xi2_monitor_thread(void *arg) {
     return NULL;
 }
 
-static void dracua_stop_human_monitor(void) {
+static void dracua_stop_human_monitor_locked(void) {
     pthread_mutex_lock(&g_mon.mu);
     int running = g_mon.thread_running;
     pthread_t th = g_mon.thread;
@@ -1111,6 +1293,12 @@ static void dracua_stop_human_monitor(void) {
     pthread_mutex_unlock(&g_state_mu);
 }
 
+static void dracua_stop_human_monitor(void) {
+    pthread_mutex_lock(&g_mon_lifecycle_mu);
+    dracua_stop_human_monitor_locked();
+    pthread_mutex_unlock(&g_mon_lifecycle_mu);
+}
+
 static int32_t dracua_ensure_human_monitor_started(void) {
     pthread_mutex_lock(&g_state_mu);
     int32_t active = g_human_monitor_active;
@@ -1127,28 +1315,29 @@ static int32_t dracua_ensure_human_monitor_started(void) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
 
-    pthread_mutex_lock(&g_mon.mu);
-    if (g_mon.thread_running) {
-        while (!g_mon.start_done) {
-            pthread_cond_wait(&g_mon.cv, &g_mon.mu);
-        }
-        int ok = g_mon.start_ok;
-        pthread_mutex_unlock(&g_mon.mu);
-        if (ok) {
-            pthread_mutex_lock(&g_state_mu);
-            active = g_human_monitor_active;
-            pthread_mutex_unlock(&g_state_mu);
-            return active ? DRACUA_LINUX_OK : DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
-        }
-        /* Prior thread failed during startup; join it before retrying. */
-        dracua_stop_human_monitor();
-        pthread_mutex_lock(&g_mon.mu);
+    pthread_mutex_lock(&g_mon_lifecycle_mu);
+
+    pthread_mutex_lock(&g_state_mu);
+    active = g_human_monitor_active;
+    pthread_mutex_unlock(&g_state_mu);
+    if (active) {
+        pthread_mutex_unlock(&g_mon_lifecycle_mu);
+        return DRACUA_LINUX_OK;
     }
 
+    pthread_mutex_lock(&g_mon.mu);
+    int running = g_mon.thread_running;
+    pthread_mutex_unlock(&g_mon.mu);
+    if (running) {
+        dracua_stop_human_monitor_locked();
+    }
+
+    pthread_mutex_lock(&g_mon.mu);
     if (pipe(g_mon.wake_pipe) != 0) {
         g_mon.wake_pipe[0] = -1;
         g_mon.wake_pipe[1] = -1;
         pthread_mutex_unlock(&g_mon.mu);
+        pthread_mutex_unlock(&g_mon_lifecycle_mu);
         return DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
     }
     g_mon.start_done = 0;
@@ -1159,6 +1348,7 @@ static int32_t dracua_ensure_human_monitor_started(void) {
         g_mon.wake_pipe[0] = -1;
         g_mon.wake_pipe[1] = -1;
         pthread_mutex_unlock(&g_mon.mu);
+        pthread_mutex_unlock(&g_mon_lifecycle_mu);
         return DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
     }
     g_mon.thread_running = 1;
@@ -1169,9 +1359,11 @@ static int32_t dracua_ensure_human_monitor_started(void) {
     pthread_mutex_unlock(&g_mon.mu);
 
     if (!ok) {
-        dracua_stop_human_monitor();
+        dracua_stop_human_monitor_locked();
+        pthread_mutex_unlock(&g_mon_lifecycle_mu);
         return DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
     }
+    pthread_mutex_unlock(&g_mon_lifecycle_mu);
     return DRACUA_LINUX_OK;
 }
 

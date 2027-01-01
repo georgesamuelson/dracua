@@ -93,6 +93,8 @@ typedef struct mock_posix_state {
     /* XInput2 monitor mock configuration and pipe-backed raw event queue. */
     int xi_select_fail;
     int xi_select_x11_error;
+    int xi_select_delay_ms;
+    int xi_query_device_null;
     int xi_ext_missing;
     int xi_opcode;
     int xi_xtest_slave_id;
@@ -107,6 +109,7 @@ typedef struct mock_posix_state {
 
     /* Metadata & RandR mock configuration. */
     const char *win_net_wm_name;
+    unsigned long win_net_wm_name_bytes_after;
     const char *win_wm_name;
     const char *win_gtk_app_id;
     const char *win_wm_class;
@@ -665,6 +668,9 @@ static X11Atom mock_XInternAtom(X11Display *dpy, const char *name, int only_if_e
     if (strcmp(name, "WM_CLASS") == 0) {
         return ATOM_WM_CLASS;
     }
+    if (strcmp(name, "STRING") == 0) {
+        return 31ul;
+    }
     return 0ul;
 }
 
@@ -792,6 +798,7 @@ static int mock_XGetWindowProperty(X11Display *dpy, X11Window w, X11Atom prop, l
         *actual_type = 100ul;
         *actual_fmt = 8;
         *nitems = len;
+        *bytes_after = g_mock.win_net_wm_name_bytes_after;
         *data = buf;
         return 0;
     }
@@ -1083,6 +1090,10 @@ static X11IDeviceInfo *mock_XIQueryDevice(X11Display *dpy, int deviceid, int *nd
     (void)dpy;
     (void)deviceid;
     g_mock.xi_query_device_calls++;
+    if (g_mock.xi_query_device_null) {
+        *ndevices = 0;
+        return NULL;
+    }
     int count = (g_mock.xi_extra_xtest_slave_id > 0) ? 4 : 3;
     X11IDeviceInfo *devs = (X11IDeviceInfo *)calloc((size_t)count, sizeof(X11IDeviceInfo));
     if (devs == NULL) {
@@ -1115,6 +1126,10 @@ static int mock_XISelectEvents(X11Display *dpy, X11Window win, X11IEventMask *ma
     (void)win;
     (void)masks;
     (void)nmasks;
+    if (g_mock.xi_select_delay_ms > 0) {
+        struct timespec ts = {0, (long)g_mock.xi_select_delay_ms * 1000000l};
+        nanosleep(&ts, NULL);
+    }
     if (g_mock.xi_select_x11_error && g_mock.error_handler != NULL) {
         g_mock.error_handler(dpy, NULL);
         return 0;
@@ -2075,6 +2090,297 @@ static void test_193_unicode_hover_scroll_and_drag_xtest(void) {
           g_mock.events[10].b == 0);
 }
 
+static int mock_is_valid_utf8(const uint8_t *buf, size_t len) {
+    if (buf == NULL) {
+        return len == 0u;
+    }
+    size_t i = 0u;
+    while (i < len) {
+        uint8_t b0 = buf[i];
+        if (b0 < 0x80u) {
+            i += 1u;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= len || (buf[i + 1u] & 0xC0u) != 0x80u) {
+                return 0;
+            }
+            i += 2u;
+        } else if (b0 == 0xE0u) {
+            if (i + 2u >= len || buf[i + 1u] < 0xA0u || buf[i + 1u] > 0xBFu ||
+                (buf[i + 2u] & 0xC0u) != 0x80u) {
+                return 0;
+            }
+            i += 3u;
+        } else if ((b0 >= 0xE1u && b0 <= 0xECu) || b0 == 0xEEu || b0 == 0xEFu) {
+            if (i + 2u >= len || (buf[i + 1u] & 0xC0u) != 0x80u ||
+                (buf[i + 2u] & 0xC0u) != 0x80u) {
+                return 0;
+            }
+            i += 3u;
+        } else if (b0 == 0xEDu) {
+            if (i + 2u >= len || buf[i + 1u] < 0x80u || buf[i + 1u] > 0x9Fu ||
+                (buf[i + 2u] & 0xC0u) != 0x80u) {
+                return 0;
+            }
+            i += 3u;
+        } else if (b0 == 0xF0u) {
+            if (i + 3u >= len || buf[i + 1u] < 0x90u || buf[i + 1u] > 0xBFu ||
+                (buf[i + 2u] & 0xC0u) != 0x80u || (buf[i + 3u] & 0xC0u) != 0x80u) {
+                return 0;
+            }
+            i += 4u;
+        } else if (b0 >= 0xF1u && b0 <= 0xF3u) {
+            if (i + 3u >= len || (buf[i + 1u] & 0xC0u) != 0x80u ||
+                (buf[i + 2u] & 0xC0u) != 0x80u || (buf[i + 3u] & 0xC0u) != 0x80u) {
+                return 0;
+            }
+            i += 4u;
+        } else if (b0 == 0xF4u) {
+            if (i + 3u >= len || buf[i + 1u] < 0x80u || buf[i + 1u] > 0x8Fu ||
+                (buf[i + 2u] & 0xC0u) != 0x80u || (buf[i + 3u] & 0xC0u) != 0x80u) {
+                return 0;
+            }
+            i += 4u;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_193_r1_utf8_and_latin1_window_metadata(void) {
+    uint8_t buf[4096];
+    uint64_t len = 0u;
+
+    /* 1. Latin-1 WM_NAME ("caf\xe9") with _NET_WM_NAME absent -> valid UTF-8 "caf\xc3\xa9". */
+    mock_reset();
+    g_mock.win_wm_name = "caf\xe9";
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf) - 1u, &len) == DRACUA_LINUX_OK);
+    buf[len] = '\0';
+    CHECK(mock_is_valid_utf8(buf, (size_t)len) == 1);
+    CHECK(strstr((const char *)buf, "\"title\":\"caf\xc3\xa9\"") != NULL);
+
+    /* 2a. Overlong multi-byte _NET_WM_NAME (435 repeats of "\xe6\x97\xa5" = 1,305 bytes). */
+    char long_title[435 * 3 + 1];
+    for (int i = 0; i < 435; i++) {
+        long_title[i * 3 + 0] = '\xe6';
+        long_title[i * 3 + 1] = '\x97';
+        long_title[i * 3 + 2] = '\xa5';
+    }
+    long_title[435 * 3] = '\0';
+    mock_reset();
+    g_mock.win_net_wm_name = long_title;
+    len = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf) - 1u, &len) == DRACUA_LINUX_OK);
+    buf[len] = '\0';
+    CHECK(mock_is_valid_utf8(buf, (size_t)len) == 1);
+    CHECK(strstr((const char *)buf, "\xEF\xBF\xBD") == NULL);
+
+    /* 2b. Offset overlong multi-byte _NET_WM_NAME ("A" + 435 repeats -> splits 3-byte char at 1023). */
+    char offset_title[1 + 435 * 3 + 1];
+    offset_title[0] = 'A';
+    memcpy(offset_title + 1, long_title, sizeof(long_title));
+    mock_reset();
+    g_mock.win_net_wm_name = offset_title;
+    len = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf) - 1u, &len) == DRACUA_LINUX_OK);
+    buf[len] = '\0';
+    CHECK(mock_is_valid_utf8(buf, (size_t)len) == 1);
+    CHECK(strstr((const char *)buf, "\xEF\xBF\xBD") == NULL);
+    {
+        const char *tp = strstr((const char *)buf, "\"title\":\"");
+        CHECK(tp != NULL);
+        if (tp != NULL) {
+            tp += 9;
+            const char *te = strchr(tp, '"');
+            CHECK(te != NULL);
+            if (te != NULL) {
+                size_t tlen = (size_t)(te - tp);
+                CHECK(tlen == 1u + 340u * 3u);
+            }
+        }
+    }
+
+    /* 2c. X11 bytes_after > 0 trailing incomplete UTF-8 sequence trimmed cleanly without U+FFFD. */
+    mock_reset();
+    g_mock.win_net_wm_name = "Hi\xe6\x97";
+    g_mock.win_net_wm_name_bytes_after = 12ul;
+    len = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf) - 1u, &len) == DRACUA_LINUX_OK);
+    buf[len] = '\0';
+    CHECK(mock_is_valid_utf8(buf, (size_t)len) == 1);
+    CHECK(strstr((const char *)buf, "\"title\":\"Hi\"") != NULL);
+    CHECK(strstr((const char *)buf, "\xEF\xBF\xBD") == NULL);
+
+    /* 3. Invalid UTF-8 bytes in _NET_WM_NAME (lone 0xFF, overlong 0xC0 0xAF, surrogate 0xED 0xA0 0x80). */
+    mock_reset();
+    g_mock.win_net_wm_name = "a\xff" "b\xc0\xaf" "c\xed\xa0\x80" "d";
+    len = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf) - 1u, &len) == DRACUA_LINUX_OK);
+    buf[len] = '\0';
+    CHECK(mock_is_valid_utf8(buf, (size_t)len) == 1);
+    CHECK(strstr((const char *)buf, "\xEF\xBF\xBD") != NULL);
+
+    /* 4. Latin-1 WM_CLASS ("inst\0Caf\xe9App\0") -> valid UTF-8 "Caf\xc3\xa9App". */
+    mock_reset();
+    static const char latin1_class[] = "inst\0Caf\xe9" "App";
+    g_mock.win_wm_class = latin1_class;
+    g_mock.win_wm_class_len = sizeof(latin1_class);
+    len = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf) - 1u, &len) == DRACUA_LINUX_OK);
+    buf[len] = '\0';
+    CHECK(mock_is_valid_utf8(buf, (size_t)len) == 1);
+    CHECK(strstr((const char *)buf, "\"bundle_id\":\"Caf\xc3\xa9" "App\"") != NULL);
+
+    /* 5a. Overlong multi-byte _GTK_APPLICATION_ID (100 repeats of "\xe6\x97\xa5" = 300 bytes). */
+    char long_gtk[100 * 3 + 1];
+    for (int i = 0; i < 100; i++) {
+        long_gtk[i * 3 + 0] = '\xe6';
+        long_gtk[i * 3 + 1] = '\x97';
+        long_gtk[i * 3 + 2] = '\xa5';
+    }
+    long_gtk[100 * 3] = '\0';
+    mock_reset();
+    g_mock.win_gtk_app_id = long_gtk;
+    len = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf) - 1u, &len) == DRACUA_LINUX_OK);
+    buf[len] = '\0';
+    CHECK(mock_is_valid_utf8(buf, (size_t)len) == 1);
+    CHECK(strstr((const char *)buf, "\xEF\xBF\xBD") == NULL);
+
+    /* 5b. Offset overlong _GTK_APPLICATION_ID ("x" + 100 repeats -> splits 3-byte char at 255). */
+    char offset_gtk[1 + 100 * 3 + 1];
+    offset_gtk[0] = 'x';
+    memcpy(offset_gtk + 1, long_gtk, sizeof(long_gtk));
+    mock_reset();
+    g_mock.win_gtk_app_id = offset_gtk;
+    len = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, buf, sizeof(buf) - 1u, &len) == DRACUA_LINUX_OK);
+    buf[len] = '\0';
+    CHECK(mock_is_valid_utf8(buf, (size_t)len) == 1);
+    CHECK(strstr((const char *)buf, "\xEF\xBF\xBD") == NULL);
+    {
+        const char *bp = strstr((const char *)buf, "\"bundle_id\":\"");
+        CHECK(bp != NULL);
+        if (bp != NULL) {
+            bp += 13;
+            const char *be = strchr(bp, '"');
+            CHECK(be != NULL);
+            if (be != NULL) {
+                size_t blen = (size_t)(be - bp);
+                CHECK(blen == 1u + 84u * 3u);
+                CHECK(blen <= 255u);
+            }
+        }
+    }
+
+    /* 6. Direct dracua_sb_append_json_str test with invalid raw bytes -> valid UTF-8 with U+FFFD. */
+    dracua_strbuf_t sb;
+    memset(&sb, 0, sizeof(sb));
+    const char raw_bad[] = {'o', 'k', (char)0xFFu, (char)0xC0u, (char)0xAFu, (char)0xE6u,
+                            (char)0x97u, (char)0xA5u, (char)0xEDu, (char)0xA0u, (char)0x80u};
+    dracua_sb_append_json_str(&sb, raw_bad, sizeof(raw_bad));
+    CHECK(sb.oom == 0 && sb.data != NULL);
+    if (sb.data != NULL) {
+        CHECK(mock_is_valid_utf8((const uint8_t *)sb.data, sb.len) == 1);
+        CHECK(strstr(sb.data, "\xEF\xBF\xBD") != NULL);
+        CHECK(strstr(sb.data, "\xe6\x97\xa5") != NULL);
+    }
+    dracua_sb_free(&sb);
+}
+
+typedef struct concurrent_start_arg {
+    int32_t rc;
+    uint64_t count;
+} concurrent_start_arg_t;
+
+static void *concurrent_human_events_worker(void *arg) {
+    concurrent_start_arg_t *a = (concurrent_start_arg_t *)arg;
+    a->count = 99u;
+    a->rc = dracua_linux_human_events(0u, &a->count);
+    return NULL;
+}
+
+static void test_193_r1_monitor_lifecycle_hardening(void) {
+    /* 7. XIQueryDevice returning NULL during monitor startup must fail closed. */
+    mock_reset();
+    g_mock.xi_query_device_null = 1;
+    uint64_t count = 99u;
+    CHECK(dracua_linux_human_events(0u, &count) == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
+    CHECK(count == 0u);
+    pthread_mutex_lock(&g_state_mu);
+    int32_t active_after_null = g_human_monitor_active;
+    pthread_mutex_unlock(&g_state_mu);
+    CHECK(active_after_null == 0);
+
+    /* 7b. Runtime XI_HierarchyChanged with XIQueryDevice == NULL preserves existing xtest_ids. */
+    mock_reset();
+    g_mock.xi_xtest_slave_id = 4;
+    CHECK(dracua_linux_human_events(0u, &count) == DRACUA_LINUX_OK);
+    CHECK(count == 0u);
+    g_mock.xi_query_device_null = 1;
+    mock_enqueue_xi_event(DRACUA_XI_HIERARCHY_CHANGED, 0, 0);
+    mock_enqueue_xi_event(DRACUA_XI_RAW_KEY_PRESS, 4, 4);
+    mock_wait_xi_drained();
+    CHECK(dracua_linux_human_events(0u, &count) == DRACUA_LINUX_OK);
+    CHECK(count == 0u);
+    dracua_stop_human_monitor();
+
+    /* 9 (Follow-up #5). Monitor exit on POLLHUP allows clean restart on next call. */
+    mock_reset();
+    CHECK(dracua_linux_human_events(0u, &count) == DRACUA_LINUX_OK);
+    CHECK(count == 0u);
+    if (g_mock.xi_pipe[1] >= 0) {
+        close(g_mock.xi_pipe[1]);
+        g_mock.xi_pipe[1] = -1;
+    }
+    int32_t still_active = 1;
+    for (int i = 0; i < 200; i++) {
+        pthread_mutex_lock(&g_state_mu);
+        still_active = g_human_monitor_active;
+        pthread_mutex_unlock(&g_state_mu);
+        if (!still_active) {
+            break;
+        }
+        struct timespec ts = {0, 5 * 1000000l};
+        nanosleep(&ts, NULL);
+    }
+    CHECK(still_active == 0);
+    if (g_mock.xi_pipe[0] >= 0) {
+        close(g_mock.xi_pipe[0]);
+        g_mock.xi_pipe[0] = -1;
+    }
+    /* Next call must join the exited thread, recreate pipes, and restart cleanly. */
+    CHECK(dracua_linux_human_events(0u, &count) == DRACUA_LINUX_OK);
+    mock_enqueue_xi_event(DRACUA_XI_RAW_KEY_PRESS, 3, 9);
+    mock_wait_xi_drained();
+    CHECK(dracua_linux_human_events(0u, &count) == DRACUA_LINUX_OK);
+    CHECK(count == 1u);
+    dracua_stop_human_monitor();
+
+    /* 8 (Follow-up #4). Concurrent failed monitor startup: no double-join, no hang, clean ASan. */
+    mock_reset();
+    g_mock.xi_select_fail = 1;
+    g_mock.xi_select_delay_ms = 20;
+    pthread_t t1, t2;
+    concurrent_start_arg_t a1 = {0, 0u};
+    concurrent_start_arg_t a2 = {0, 0u};
+    CHECK(pthread_create(&t1, NULL, concurrent_human_events_worker, &a1) == 0);
+    CHECK(pthread_create(&t2, NULL, concurrent_human_events_worker, &a2) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    CHECK(a1.rc == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
+    CHECK(a2.rc == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE);
+    CHECK(a1.count == 0u && a2.count == 0u);
+    pthread_mutex_lock(&g_state_mu);
+    int32_t active_after_race = g_human_monitor_active;
+    pthread_mutex_unlock(&g_state_mu);
+    CHECK(active_after_race == 0);
+    pthread_mutex_lock(&g_mon.mu);
+    CHECK(g_mon.thread_running == 0);
+    CHECK(g_mon.wake_pipe[0] == -1 && g_mon.wake_pipe[1] == -1);
+    pthread_mutex_unlock(&g_mon.mu);
+}
+
 int main(void) {
     test_b1_password_role_constant();
     test_dbus_non_activating_probes_and_doctor();
@@ -2087,6 +2393,8 @@ int main(void) {
     test_193_xi2_monitor_xtest_exclusion_and_hierarchy();
     test_193_window_metadata_and_randr_display_id();
     test_193_unicode_hover_scroll_and_drag_xtest();
+    test_193_r1_utf8_and_latin1_window_metadata();
+    test_193_r1_monitor_lifecycle_hardening();
     mock_reset();
 
     printf("%d posix mock checks, %d failed\n", g_checks, g_failures);

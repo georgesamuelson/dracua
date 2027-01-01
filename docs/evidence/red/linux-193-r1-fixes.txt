@@ -1,0 +1,22 @@
+FAIL ffi/linux/posix_mock_test.c:2159 test_193_r1_utf8_and_latin1_window_metadata: mock_is_valid_utf8(buf, (size_t)len) == 1
+FAIL ffi/linux/posix_mock_test.c:2160 test_193_r1_utf8_and_latin1_window_metadata: strstr((const char *)buf, "\"title\":\"caf\xc3\xa9\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:2187 test_193_r1_utf8_and_latin1_window_metadata: mock_is_valid_utf8(buf, (size_t)len) == 1
+FAIL ffi/linux/posix_mock_test.c:2198 test_193_r1_utf8_and_latin1_window_metadata: tlen == 1u + 340u * 3u
+FAIL ffi/linux/posix_mock_test.c:2210 test_193_r1_utf8_and_latin1_window_metadata: mock_is_valid_utf8(buf, (size_t)len) == 1
+FAIL ffi/linux/posix_mock_test.c:2211 test_193_r1_utf8_and_latin1_window_metadata: strstr((const char *)buf, "\"title\":\"Hi\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:2220 test_193_r1_utf8_and_latin1_window_metadata: mock_is_valid_utf8(buf, (size_t)len) == 1
+FAIL ffi/linux/posix_mock_test.c:2221 test_193_r1_utf8_and_latin1_window_metadata: strstr((const char *)buf, "\xEF\xBF\xBD") != NULL
+FAIL ffi/linux/posix_mock_test.c:2231 test_193_r1_utf8_and_latin1_window_metadata: mock_is_valid_utf8(buf, (size_t)len) == 1
+FAIL ffi/linux/posix_mock_test.c:2232 test_193_r1_utf8_and_latin1_window_metadata: strstr((const char *)buf, "\"bundle_id\":\"Caf\xc3\xa9" "App\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:2259 test_193_r1_utf8_and_latin1_window_metadata: mock_is_valid_utf8(buf, (size_t)len) == 1
+FAIL ffi/linux/posix_mock_test.c:2270 test_193_r1_utf8_and_latin1_window_metadata: blen == 1u + 84u * 3u
+FAIL ffi/linux/posix_mock_test.c:2284 test_193_r1_utf8_and_latin1_window_metadata: mock_is_valid_utf8((const uint8_t *)sb.data, sb.len) == 1
+FAIL ffi/linux/posix_mock_test.c:2285 test_193_r1_utf8_and_latin1_window_metadata: strstr(sb.data, "\xEF\xBF\xBD") != NULL
+FAIL ffi/linux/posix_mock_test.c:2308 test_193_r1_monitor_lifecycle_hardening: dracua_linux_human_events(0u, &count) == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE
+FAIL ffi/linux/posix_mock_test.c:2313 test_193_r1_monitor_lifecycle_hardening: active_after_null == 0
+FAIL ffi/linux/posix_mock_test.c:2325 test_193_r1_monitor_lifecycle_hardening: count == 0u
+FAIL ffi/linux/posix_mock_test.c:2353 test_193_r1_monitor_lifecycle_hardening: dracua_linux_human_events(0u, &count) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:2356 test_193_r1_monitor_lifecycle_hardening: dracua_linux_human_events(0u, &count) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:2357 test_193_r1_monitor_lifecycle_hardening: count == 1u
+277 posix mock checks, 20 failed
+posix mock tests failed
