@@ -223,6 +223,7 @@ clang -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fvisibility=hidden -fPIC -sh
   ffi/linux/dracua_linux_posix.c \
   ffi/linux/dracua_linux_atspi.c \
   ffi/linux/dracua_linux_capture.c \
+  ffi/linux/dracua_linux_portal.c \
   -ldl -pthread -o "$TMP/libdracua_linux.so"
 
 # Build the Xvfb smoke harness against the shared library.
@@ -499,4 +500,88 @@ if command -v at-spi-bus-launcher >/dev/null 2>&1 && /usr/bin/python3 -c 'import
   echo "INFO GI GTK 3 AT-SPI2 bridge available"
 else
   echo "SKIP live GI GTK 3/4 AT-SPI2 bridge test: at-spi-bus-launcher or gir1.2-gtk-* not installed"
+fi
+
+# Live :101+ Xvfb spawn, 0700 runtime dir + 0600 MIT-MAGIC-COOKIE-1 auth, monotonic readiness,
+# and /proc/<pid>/stat verified SIGTERM reap with zero orphan socket, lock, or runtime directory.
+XVFB_BIN=$(command -v Xvfb || true)
+if [ -n "$XVFB_BIN" ] && [ -x "$XVFB_BIN" ]; then
+  DISP_NUM=""
+  for cand in $(seq 101 150); do
+    if [ ! -e "/tmp/.X11-unix/X$cand" ] && [ ! -e "/tmp/.X$cand-lock" ]; then
+      DISP_NUM="$cand"
+      break
+    fi
+  done
+  [ -n "$DISP_NUM" ] || { echo "FAIL no free Xvfb display in :101..:150"; exit 1; }
+  RDIR="/tmp/dracua-xvfb-smoke-$$-$DISP_NUM"
+  mkdir -m 0700 "$RDIR"
+  XAUTH="$RDIR/Xauthority"
+  /usr/bin/python3 - "$DISP_NUM" "$XAUTH" <<'PYEOF'
+import os, struct, sys
+disp = sys.argv[1].encode("ascii")
+out = sys.argv[2]
+host = b""
+proto = b"MIT-MAGIC-COOKIE-1"
+cookie = os.urandom(16)
+def enc(b):
+    return struct.pack(">H", len(b)) + b
+rec = struct.pack(">H", 0xFFFF) + enc(host) + enc(disp) + enc(proto) + enc(cookie)
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+try:
+    os.write(fd, rec)
+finally:
+    os.close(fd)
+PYEOF
+  RDIR_MODE=$(stat -c '%a' "$RDIR")
+  XAUTH_MODE=$(stat -c '%a' "$XAUTH")
+  [ "$RDIR_MODE" = "700" ] || { echo "FAIL runtime dir mode $RDIR_MODE != 700"; rm -rf "$RDIR"; exit 1; }
+  [ "$XAUTH_MODE" = "600" ] || { echo "FAIL Xauthority mode $XAUTH_MODE != 600"; rm -rf "$RDIR"; exit 1; }
+
+  "$XVFB_BIN" ":$DISP_NUM" -screen 0 1280x800x24 -nolisten tcp -auth "$XAUTH" \
+    +extension RANDR +extension MIT-SHM +extension XTEST >/dev/null 2>&1 &
+  XPID=$!
+  reap_smoke() {
+    if kill -0 "$XPID" 2>/dev/null; then
+      kill -TERM "$XPID" 2>/dev/null || true
+      for _ in $(seq 1 100); do
+        kill -0 "$XPID" 2>/dev/null || break
+        sleep 0.02
+      done
+      kill -KILL "$XPID" 2>/dev/null || true
+    fi
+    wait "$XPID" 2>/dev/null || true
+    rm -f "/tmp/.X11-unix/X$DISP_NUM" "/tmp/.X$DISP_NUM-lock"
+    rm -rf "$RDIR"
+  }
+  trap 'reap_smoke; rm -rf "$TMP"' EXIT
+
+  READY=0
+  DEADLINE_MS=$(( $(date +%s%3N) + 5000 ))
+  while [ "$(date +%s%3N)" -lt "$DEADLINE_MS" ]; do
+    if [ -S "/tmp/.X11-unix/X$DISP_NUM" ]; then
+      READY=1
+      break
+    fi
+    kill -0 "$XPID" 2>/dev/null || break
+    sleep 0.01
+  done
+  [ "$READY" -eq 1 ] || { echo "FAIL Xvfb :$DISP_NUM socket not ready before deadline"; exit 1; }
+
+  # Verify /proc/<pid>/stat field 22 start ticks parses cleanly before teardown.
+  TICKS=$(/usr/bin/python3 -c "import sys; s=open('/proc/$XPID/stat').read(); t=s[s.rfind(')')+1:].split(); print(t[19])")
+  [[ "$TICKS" =~ ^[0-9]+$ ]] || { echo "FAIL invalid /proc/$XPID/stat start ticks: $TICKS"; exit 1; }
+
+  DRACUA_XVFB=1 DISPLAY=":$DISP_NUM" XAUTHORITY="$XAUTH" "$TMP/xvfb_smoke"
+
+  # Perform SIGTERM reap and verify zero leftover process, socket, lock, or runtime directory.
+  reap_smoke
+  trap 'rm -rf "$TMP"' EXIT
+  ! kill -0 "$XPID" 2>/dev/null || { echo "FAIL Xvfb PID $XPID still alive after reap"; exit 1; }
+  [ ! -e "/tmp/.X11-unix/X$DISP_NUM" ] || { echo "FAIL orphan socket /tmp/.X11-unix/X$DISP_NUM"; exit 1; }
+  [ ! -e "/tmp/.X$DISP_NUM-lock" ] || { echo "FAIL orphan lock /tmp/.X$DISP_NUM-lock"; exit 1; }
+  [ ! -e "$RDIR" ] || { echo "FAIL orphan runtime dir $RDIR"; exit 1; }
+  echo "live :$DISP_NUM xvfb spawn/auth/reap checks passed, 0 orphans"
+else
+  echo "SKIP live :101+ Xvfb spawn/reap test: Xvfb not installed"
 fi

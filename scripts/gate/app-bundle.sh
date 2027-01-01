@@ -18,7 +18,22 @@ for f in "$APP/Package.swift" "$PLIST" "$APP/Resources/Dracua.entitlements" "$BU
 done
 
 # 1. The source, without building anything.
-plist() { plutil -extract "$2" raw "$1" 2>/dev/null || true; }
+plist() {
+  if [ "$(uname -s 2>/dev/null || echo unknown)" = "Darwin" ]; then
+    plutil -extract "$2" raw "$1" 2>/dev/null || true
+  else
+    python3 - "$1" "$2" <<'PYEOF' 2>/dev/null || true
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    data = plistlib.load(f)
+val = data.get(sys.argv[2])
+if isinstance(val, bool):
+    print("true" if val else "false")
+elif val is not None:
+    print(val)
+PYEOF
+  fi
+}
 check_plist() { # FILE
   [ "$(plist "$1" CFBundleIdentifier)" = com.dracua.app ] || fail "$1: CFBundleIdentifier must be com.dracua.app"
   [ "$(plist "$1" CFBundleExecutable)" = Dracua ] || fail "$1: CFBundleExecutable must be Dracua"
@@ -34,6 +49,20 @@ if hits=$(grep -rnE 'AXUIElement|CGEventPost|SLPS|\.post(ToPid)?[[:space:]]*\([[
 fi
 if grep -nF -- '--deep' "$BUILD"; then fail "$BUILD must sign from the inside out, never with --deep"; fi
 if grep -nF 'Contents/MacOS/dracua' "$BUILD"; then fail "$BUILD must put the command line in Contents/Helpers"; fi
+
+CODESIGN_SH=ffi/macos/codesign.sh
+[ -f "$CODESIGN_SH" ] || fail "missing $CODESIGN_SH"
+
+if [ "$(uname -s 2>/dev/null || echo unknown)" != "Darwin" ]; then
+  grep -qF 'Contents/Helpers/dracua' "$BUILD" || fail "$BUILD must install Contents/Helpers/dracua"
+  grep -qF -- '--options runtime' "$BUILD" || fail "$BUILD missing hardened runtime (--options runtime)"
+  grep -qF 'xcrun stapler staple' "$BUILD" || fail "$BUILD missing xcrun stapler staple"
+  grep -qF -- '--options runtime' "$CODESIGN_SH" || fail "$CODESIGN_SH missing hardened runtime (--options runtime)"
+  grep -qF -- '--timestamp' "$CODESIGN_SH" || fail "$CODESIGN_SH missing --timestamp"
+  grep -qF 'security find-identity' "$CODESIGN_SH" || fail "$CODESIGN_SH missing security find-identity"
+  echo "static bundle, Info.plist, automation-free, and codesign checks passed (non-Darwin; Swift/bundle build skipped)"
+  exit 0
+fi
 
 TMP_SCRATCH=$(mktemp -d)
 trap 'rm -rf "$TMP_SCRATCH"' EXIT

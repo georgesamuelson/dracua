@@ -52,7 +52,8 @@ priv fn sample_facts() -> dracua.macos.DoctorFacts {
 
 priv bundle TestDesk = {
     std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
-    std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, dracua.daemon.NoopBrowserLauncher
+    std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+    dracua.daemon.NoopBrowserLauncher, dracua.daemon.NoopXvfbRunner
     dracua.core.FakePlatform, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
 }
 
@@ -112,7 +113,8 @@ test "an unknown command is a command error that prints nothing to standard outp
 priv fn address_of(mut st: dracua.daemon.SessionStore, element_id: u64) -> str needs {
     std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random
     std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs
-    dracua.macos.Native, dracua.windows.Native, dracua.linux.Native, dracua.daemon.BrowserLauncher
+    dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+    dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError, std.json.Bad } {
@@ -827,7 +829,7 @@ test "dracua daemon stop shuts down a live Unix-socket daemon cleanly and valida
     provide {
         std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
-        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform
+        dracua.daemon.NoopBrowserLauncher, dracua.daemon.NoopXvfbRunner, dracua.core.FakePlatform
         dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), std.tasks.PoolTasks
     } {
@@ -1124,5 +1126,113 @@ test "#241 CLI apps and windows commands list allowlisted apps and redacted wind
             let ref_pw: dracua.core.ErrorEnvelope = std.json.decode(printed())?
             assert ref_pw.code == .AppNotAllowlisted
         }
+    }
+}
+
+test "setup --grant-portal is scoped to setup on Linux, and start --substrate accepts host_desktop or xvfb" {
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = test_store()
+        // --grant-portal is refused outside setup.
+        assert run(["doctor", "--grant-portal"], mut st, MINE)? == 1
+        assert run(["start", "--label", "qa", "--allow", APP, "--grant-portal"], mut st, MINE)? == 1
+        assert run(["ps", "--grant-portal"], mut st, MINE)? == 1
+
+        // grant_linux_portal refuses non-Linux targets without opening any portal prompt.
+        assert grant_linux_portal(.MacOs, true)? == 1
+        assert complained().contains("--grant-portal is only supported on Linux")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert grant_linux_portal(.Windows, false)? == 1
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // --substrate accepts host_desktop and xvfb on start, and refuses invalid values or other commands.
+        let allowed_start: Vec<str> = ["--label", "--allow", "--mode", "--substrate", "--socket", "--json"]
+        let .Ok(o_host) = parse_options(["--label", "qa", "--allow", APP, "--substrate", "host_desktop"], allowed_start)
+            else { fail std.NotFound {} }
+        assert o_host.substrate == .HostDesktop
+        let .Ok(o_xvfb) = parse_options(["--label", "qa", "--allow", APP, "--substrate", "xvfb"], allowed_start)
+            else { fail std.NotFound {} }
+        assert o_xvfb.substrate == .Xvfb
+
+        assert run(["start", "--label", "qa", "--allow", APP, "--substrate", "headless_vm"], mut st, MINE)? == 1
+        assert run(["start", "--label", "qa", "--allow", APP, "--substrate", "bad"], mut st, MINE)? == 1
+        assert run(["setup", "--substrate", "xvfb"], mut st, MINE)? == 1
+        assert run(["doctor", "--substrate", "xvfb"], mut st, MINE)? == 1
+
+        // Portal grant formatter never emits a raw token field.
+        let report = portal_grant_report(dracua.linux.PortalGrant {
+            session_handle: 7
+            state: dracua.linux.PortalState {
+                session_kind: dracua.linux.SESSION_WAYLAND
+                portal_grant_state: dracua.linux.PORTAL_GRANTED
+                remote_desktop_active: 1
+                screencast_active: 1
+                eis_connected: 1
+                has_restore_token: 1
+                persist_mode: 2
+                reserved: 0
+            }
+        })
+        let text = portal_grant_text(report)
+        assert text.contains("portal_grant granted")
+        assert text.contains("restore_token stored")
+        assert !text.contains("secret")
+    }
+}
+
+test "#195 R1 B2 daemon_cmd bind failure on locked socket does not panic-stop or reap Xvfb WAL" {
+    let xvfb_state = dracua.daemon.FakeXvfbRunnerState { live_owner_pids: [300] }
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        dracua.daemon.NoopBrowserLauncher
+        dracua.daemon.FakeXvfbRunnerStore.Memory(move xvfb_state), dracua.daemon.FakeXvfbRunner
+        dracua.core.FakePlatform, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-cli-bind-fail")
+        let base = "/tmp/dracua-cli-bind-fail-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let sock_path = "$base/daemon.sock"
+        let wal_path = "$sock_path.substrates.wal"
+
+        let rec = dracua.daemon.WalLeaseRecord {
+            lease_id: 1, session_id: "s_first", session_label: "first-x", substrate: .Xvfb
+            state: .Active, owner_pid: 100, created_ms: 1_000
+            expires_at_ms: dracua.daemon.mono_ms() + 60_000
+            shares_host_hid: false, display_ids: ["xvfb-:101"]
+            socket_path: .Some("/tmp/.X11-unix/X101"), server_pid: .Some(55_321)
+            proc_start_ticks: .Some(999), runtime_dir: .Some("/tmp/dracua-xvfb-1-first")
+        }
+        std.sys.Fs.write(wal_path, std.bytes.of_str("${std.json.encode(rec)}\n"))?
+
+        let bound = dracua.daemon.bind_locked_unix_socket(sock_path)?
+        let fixed: [u8; 16] = b"command-line-key"
+        let st = test_store()
+        st.enable_xvfb_substrate(std.crypto.SipKey.from_bytes(fixed), wal_path, 300)
+        let rc_res = try run_cli(["daemon", "--socket", sock_path.clone()], mut st, MINE)
+        let stopped = dracua.daemon.FakeXvfbRunnerStore.load().stopped_pids
+
+        dracua.daemon.close_bound_unix_socket(move bound)
+        let rc = rc_res?
+        std.sys.Fs.remove_tree(base)?
+
+        assert rc == 1
+        assert stopped.is_empty()
+    }
+}
+
+test "#195 R1 B2 distinct --socket paths derive distinct Xvfb WAL paths instead of default_socket_path" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TMPDIR", "/tmp/dracua-default-dir")
+        let sock_a = "/tmp/dracua-a/alpha.sock"
+        let sock_b = "/tmp/dracua-b/beta.sock"
+        let wal_a = xvfb_wal_path_for(sock_a)
+        let wal_b = xvfb_wal_path_for(sock_b)
+        let default_wal = xvfb_wal_path_for(dracua.daemon.default_socket_path())
+        assert wal_a == "/tmp/dracua-a/alpha.sock.substrates.wal"
+        assert wal_b == "/tmp/dracua-b/beta.sock.substrates.wal"
+        assert wal_a != wal_b
+        assert wal_a != default_wal
+        assert wal_b != default_wal
     }
 }

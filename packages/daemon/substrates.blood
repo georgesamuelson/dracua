@@ -38,6 +38,8 @@ pub struct WalLeaseRecord {
     @std.Json(omit_empty) pub clone_path: Option<str> = .None
     @std.Json(omit_empty) pub socket_path: Option<str> = .None
     @std.Json(omit_empty) pub server_pid: Option<u64> = .None
+    @std.Json(omit_empty) pub proc_start_ticks: Option<u64> = .None
+    @std.Json(omit_empty) pub runtime_dir: Option<str> = .None
 }
 
 /// Projects a daemon WAL record into a pure `dracua.core.SubstrateLease`.
@@ -118,6 +120,7 @@ pub struct SubstrateReapReport {
 pub struct SubstrateManager {
     priv config: SubstrateManagerConfig
     priv leases: std.SecureMap<str, WalLeaseRecord>
+    priv foreign_live_records: Vec<WalLeaseRecord> = []
     priv serial: u64
     priv display_gen: u64
 }
@@ -129,6 +132,7 @@ pub fn SubstrateManager.new(
     SubstrateManager {
         config: config.clone()
         leases: std.SecureMap.with_key(hash_key)
+        foreign_live_records: []
         serial: 0
         display_gen: 1
     }
@@ -206,9 +210,13 @@ priv fn count_active_substrate(
     count
 }
 
-priv fn encode_wal_jsonl(leases: std.SecureMap<str, WalLeaseRecord>) -> str {
+priv fn encode_wal_jsonl(
+    leases: std.SecureMap<str, WalLeaseRecord>,
+    foreign_live: Vec<WalLeaseRecord>
+) -> str {
     let rows: Vec<WalLeaseRecord> = []
     for rec in leases.values_view() { rows.push(rec.clone()) }
+    for rec in foreign_live { rows.push(rec.clone()) }
     rows.sort_by { a, b => a.lease_id.cmp(b.lease_id) }
     let out = ""
     for row in rows {
@@ -257,7 +265,7 @@ priv fn persist_wal(m: SubstrateManager) -> Result<(), dracua.core.SubstrateErro
         return .Err(.InvalidSpec { field: "wal_path" })
     }
     ensure_wal_parent_dir(path)?
-    let payload = encode_wal_jsonl(m.leases)
+    let payload = encode_wal_jsonl(m.leases, m.foreign_live_records)
     let tmp = "$path.tmp"
     let os_tmp = std.path.OsPath.from_str(tmp)
     let fd = match try std.sys.Fs.open_mode_os(os_tmp, .ReadWriteCreateTrunc, SUBSTRATE_WAL_MODE) {
@@ -718,5 +726,691 @@ pub layer FakeVmRunner: VmRunner needs { FakeVmRunnerStore } {
         st.reaped_clones.push(clone_path.clone())
         FakeVmRunnerStore.store(st)
         true
+    }
+}
+
+// ---------------------------------------------------------------- Xvfb runner and WAL crash-reaping
+
+/// Minimum isolated Xvfb display number (never touches host `:0`).
+pub const MIN_XVFB_DISPLAY_NUM: u64 = 101
+
+/// Owner-only permissions for Xvfb runtime directories (`0700`) and Xauthority files (`0600`).
+pub const XVFB_DIR_MODE: u32 = 448u32
+pub const XVFB_XAUTH_MODE: u32 = 384u32
+
+/// Maximum monotonic startup wait for Xvfb socket readiness (ms).
+pub const MAX_XVFB_STARTUP_MS: u64 = 5_000
+
+/// Bounded SIGTERM grace window before SIGKILL when tearing down Xvfb (ms).
+pub const XVFB_SIGTERM_GRACE_MS: u64 = 2_000
+
+/// Launch parameters passed from `SubstrateManager` to `XvfbRunner`.
+@derive(Eq, Show)
+pub struct XvfbLaunchSpec {
+    pub lease_id: u64
+    pub session_id: str
+    pub display_num: u64
+    pub width: u32 = 1280
+    pub height: u32 = 800
+    pub startup_timeout_ms: u64 = MAX_XVFB_STARTUP_MS
+}
+
+/// Running isolated Xvfb display metadata returned by `XvfbRunner.start_xvfb`.
+@derive(Eq, Show)
+pub struct XvfbInstance {
+    pub lease_id: u64
+    pub display_num: u64
+    pub display_id: str
+    pub display_env: str
+    pub socket_path: str
+    pub runtime_dir: str
+    pub xauth_path: str
+    pub server_pid: u64
+    pub proc_start_ticks: u64
+}
+
+/// Abstract runner for isolated non-`:0` Linux Xvfb servers.
+/// Production Linux builds provide `LiveXvfbRunner`; other OSes and tests provide `NoopXvfbRunner`
+/// or `FakeXvfbRunner`.
+pub service XvfbRunner {
+    fn start_xvfb(spec: XvfbLaunchSpec) -> Result<XvfbInstance, dracua.core.SubstrateError>;
+    fn stop_xvfb(
+        server_pid: u64,
+        expected_start_ticks: u64,
+        display_num: u64,
+        runtime_dir: str
+    ) -> Result<bool, dracua.core.SubstrateError>;
+    fn is_owner_alive(owner_pid: u64) -> bool;
+}
+
+/// Allowlists only standard system Xvfb executable paths.
+pub fn validate_xvfb_binary(path: str) -> bool {
+    path == "/usr/bin/Xvfb" || path == "/usr/local/bin/Xvfb"
+}
+
+/// True only when `path` is a single-segment absolute directory directly under `/tmp/dracua-xvfb-`.
+pub fn is_safe_xvfb_runtime_dir(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/tmp/dracua-xvfb-") || has_parent_traversal(path) {
+        return false
+    }
+    let suffix: view str = path[17..path.len()]
+    !suffix.is_empty() && !suffix.contains("/")
+}
+
+/// Extracts Linux `/proc/<pid>/stat` field 22 (`starttime` in clock ticks), handling process names
+/// that contain spaces or nested parentheses.
+pub fn parse_proc_stat_start_ticks(stat_text: str) -> Option<u64> {
+    let close_paren: Option<u64> = .None
+    for i in 0..stat_text.len() {
+        if stat_text.byte(i) == ')' { close_paren = .Some(i) }
+    }
+    let .Some(idx) = close_paren else { return .None }
+    if idx + 1 >= stat_text.len() { return .None }
+    let tail_slice: view str = stat_text[idx + 1..stat_text.len()]
+    let tail = tail_slice.trim()
+    let fields: Vec<str> = []
+    for tok in std.text.split(tail, " ") {
+        let cleaned = tok.trim()
+        if !cleaned.is_empty() { fields.push(cleaned) }
+    }
+    // After ')': index 0 is field 3 (state), so index 19 is field 22 (starttime).
+    if fields.len() <= 19 { return .None }
+    try { .Some(std.num.parse_u64(fields[19])?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Reads the current process PID from `/proc/self/stat` on Linux, returning `1` on non-Linux hosts.
+pub fn current_linux_pid() -> u64 needs { std.sys.Fs } {
+    if std.os.target() != .Linux { return 1 }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/stat")
+    let .Some(raw) = raw_opt else { return 1 }
+    let trimmed = raw.trim()
+    let first_space: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == ' ' {
+            first_space = .Some(i)
+            break
+        }
+    }
+    let .Some(sp) = first_space else { return 1 }
+    let pid_slice: view str = trimmed[0..sp]
+    try { std.num.parse_u64(pid_slice.to_owned())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 1,
+    }
+}
+
+priv fn push_be16(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn push_xauth_str(mut out: std.bytes.Bytes, text: str) {
+    let raw = std.bytes.of_str(text)
+    push_be16(mut out, raw.len())
+    out.push_bytes(raw.view_of())
+}
+
+/// Encodes one binary `.Xauthority` MIT-MAGIC-COOKIE-1 record for `FamilyWild` (`0xFFFF`).
+/// Using `FamilyWild` lets `libX11` match the random per-session cookie on the local Unix socket
+/// regardless of the host's configured hostname.
+pub fn encode_xauth_mit_cookie(display_num: u64, cookie: [u8]) -> Vec<u8> {
+    let disp_str = "$display_num"
+    let proto = "MIT-MAGIC-COOKIE-1"
+    let out = std.bytes.Bytes.with_capacity(48 + cookie.len())
+    // FamilyWild = 0xFFFF (65535) in big-endian; empty address matches any local hostname.
+    push_be16(mut out, 65535)
+    push_xauth_str(mut out, "")
+    push_xauth_str(mut out, disp_str)
+    push_xauth_str(mut out, proto)
+    push_be16(mut out, cookie.len())
+    for i in 0..cookie.len() { out.push_byte(cookie[i]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_xvfb_display_num(rec: WalLeaseRecord) -> Option<u64> {
+    if rec.socket_path is .Some(sp) {
+        let prefix = "/tmp/.X11-unix/X"
+        if sp.starts_with(prefix) && sp.len() > prefix.len() {
+            let num_slice: view str = sp[prefix.len()..sp.len()]
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_slice.to_owned())?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) { return .Some(n) }
+        }
+    }
+    for d in rec.display_ids {
+        let prefix = "xvfb-:"
+        if d.starts_with(prefix) && d.len() > prefix.len() {
+            let num_slice: view str = d[prefix.len()..d.len()]
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_slice.to_owned())?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) { return .Some(n) }
+        }
+    }
+    .None
+}
+
+priv fn read_proc_start_ticks(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pid == 0 { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("/proc/$pid/stat")
+    let .Some(raw) = raw_opt else { return .None }
+    parse_proc_stat_start_ticks(raw)
+}
+
+/// Returns `true` when `/tmp/.X<display_num>-lock` or `/tmp/.X11-unix/X<display_num>` already exists.
+pub fn xvfb_display_occupied(display_num: u64) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists("/tmp/.X$display_num-lock")).unwrap_or(false) {
+        return true
+    }
+    (try std.sys.Fs.exists("/tmp/.X11-unix/X$display_num")).unwrap_or(false)
+}
+
+/// Returns `true` only when `/tmp/.X<display_num>-lock` exists and its trimmed decimal PID equals `expected_pid`.
+pub fn xvfb_lock_matches_pid(display_num: u64, expected_pid: u64) -> bool needs { std.sys.Fs } {
+    if expected_pid == 0 { return false }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("/tmp/.X$display_num-lock")
+    let .Some(raw) = raw_opt else { return false }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    parsed == .Some(expected_pid)
+}
+
+priv fn display_claimed_in_manager(m: SubstrateManager, cand: u64) -> bool {
+    for rec in m.leases.values_view() {
+        if parse_xvfb_display_num(rec) == .Some(cand) { return true }
+    }
+    for rec in m.foreign_live_records {
+        if parse_xvfb_display_num(rec) == .Some(cand) { return true }
+    }
+    false
+}
+
+priv fn cleanup_xvfb_files(display_num: u64, expected_pid: u64, runtime_dir: str) -> bool needs { std.sys.Fs } {
+    let ok = true
+    if display_num >= MIN_XVFB_DISPLAY_NUM && expected_pid > 0 {
+        let lock_path = "/tmp/.X$display_num-lock"
+        let sock_path = "/tmp/.X11-unix/X$display_num"
+        let lock_exists = (try std.sys.Fs.exists(lock_path)).unwrap_or(false)
+        let owns_display = if lock_exists {
+            xvfb_lock_matches_pid(display_num, expected_pid)
+        } else {
+            true
+        }
+        if owns_display {
+            if (try std.sys.Fs.exists(sock_path)).unwrap_or(false) {
+                if (try std.sys.Fs.remove(sock_path)).is_err() { ok = false }
+            }
+            if lock_exists {
+                if (try std.sys.Fs.remove(lock_path)).is_err() { ok = false }
+            }
+        }
+    }
+    if is_safe_xvfb_runtime_dir(runtime_dir) {
+        if (try std.sys.Fs.remove_tree(runtime_dir)).is_err() { ok = false }
+    }
+    ok
+}
+
+/// Fail-closed no-op `XvfbRunner` used on non-Linux hosts and tests that do not exercise Xvfb.
+pub layer NoopXvfbRunner: XvfbRunner {
+    fn start_xvfb(spec: XvfbLaunchSpec) -> Result<XvfbInstance, dracua.core.SubstrateError> {
+        let _ = spec
+        .Err(.Unavailable { kind: .Xvfb, detail: "isolated Xvfb runner is unavailable on this host" })
+    }
+
+    fn stop_xvfb(
+        server_pid: u64,
+        expected_start_ticks: u64,
+        display_num: u64,
+        runtime_dir: str
+    ) -> Result<bool, dracua.core.SubstrateError> {
+        let _ = (server_pid, expected_start_ticks, display_num)
+        let _ = runtime_dir
+        .Ok(false)
+    }
+
+    fn is_owner_alive(owner_pid: u64) -> bool {
+        let _ = owner_pid
+        true
+    }
+}
+
+/// Live Linux `XvfbRunner` spawning isolated non-`:0` Xvfb servers with `0700` runtime directories,
+/// `0600` random MIT-MAGIC-COOKIE-1 auth files, monotonic socket-readiness polling, and
+/// `/proc/<pid>/stat` start-time verified teardown.
+pub layer LiveXvfbRunner: XvfbRunner needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    fn start_xvfb(spec: XvfbLaunchSpec) -> Result<XvfbInstance, dracua.core.SubstrateError> {
+        if std.os.target() != .Linux {
+            return .Err(.Unavailable { kind: .Xvfb, detail: "Xvfb is supported only on Linux" })
+        }
+        if spec.display_num < MIN_XVFB_DISPLAY_NUM {
+            return .Err(.InvalidSpec { field: "display_num" })
+        }
+        if xvfb_display_occupied(spec.display_num) {
+            return .Err(.Unavailable { kind: .Xvfb, detail: "Xvfb display is already occupied" })
+        }
+        let xvfb_bin: Option<str> = .None
+        for cand in ["/usr/bin/Xvfb", "/usr/local/bin/Xvfb"] {
+            if validate_xvfb_binary(cand) && (try std.sys.Fs.stat(cand)).is_ok() {
+                xvfb_bin = .Some(cand.clone())
+                break
+            }
+        }
+        let .Some(binary) = xvfb_bin else {
+            return .Err(.Unavailable { kind: .Xvfb, detail: "Xvfb binary not found at /usr/bin/Xvfb or /usr/local/bin/Xvfb" })
+        }
+        let .Ok(cookie) = try std.sys.Random.bytes(16) else {
+            return .Err(.Unavailable { kind: .Xvfb, detail: "failed to generate Xauthority entropy" })
+        }
+        let full_hex = std.enc.hex_str(cookie.clone())
+        let suffix: view str = full_hex[0..16]
+        let runtime_dir = "/tmp/dracua-xvfb-${spec.lease_id}-$suffix"
+        if !is_safe_xvfb_runtime_dir(runtime_dir) {
+            return .Err(.InvalidSpec { field: "runtime_dir" })
+        }
+        if (try std.sys.Fs.create_dir_mode(runtime_dir, XVFB_DIR_MODE)).is_err() {
+            return .Err(.Unavailable { kind: .Xvfb, detail: "failed to create 0700 Xvfb runtime directory" })
+        }
+        let xauth_path = "$runtime_dir/Xauthority"
+        let xauth_bytes = encode_xauth_mit_cookie(spec.display_num, cookie)
+        let xauth_buf = std.bytes.Bytes.with_capacity(xauth_bytes.len())
+        for b in xauth_bytes { xauth_buf.push_byte(b) }
+        let fd = match try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(xauth_path), .ReadWriteCreateTrunc, XVFB_XAUTH_MODE
+        ) {
+            .Ok(h) => h,
+            .Err(_) => {
+                let cleaned = (try std.sys.Fs.remove_tree(runtime_dir)).is_ok()
+                let note = if cleaned { "cleaned runtime dir" } else { "runtime dir cleanup failed" }
+                return .Err(.Unavailable { kind: .Xvfb, detail: "failed to create 0600 Xauthority file ($note)" })
+            }
+        }
+        let wr = try std.sys.Fs.write_all(fd, xauth_buf.view_of())
+        let cl = try std.sys.Fs.close(move fd)
+        if wr.is_err() || cl.is_err() {
+            let cleaned = (try std.sys.Fs.remove_tree(runtime_dir)).is_ok()
+            let note = if cleaned { "cleaned runtime dir" } else { "runtime dir cleanup failed" }
+            return .Err(.Unavailable { kind: .Xvfb, detail: "failed to write 0600 Xauthority file ($note)" })
+        }
+
+        let display_env = ":${spec.display_num}"
+        let screen_spec = "${spec.width}x${spec.height}x24"
+        let cmd = std.sys.command(binary)
+        for a in [
+            display_env.clone(), "-screen", "0", screen_spec, "-nolisten", "tcp"
+            "-auth", xauth_path.clone(), "+extension", "RANDR", "+extension", "MIT-SHM", "+extension", "XTEST"
+        ] {
+            std.sys.arg(mut cmd, a)
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Null
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: true
+            detached: false
+        }
+        let .Ok(child) = try std.sys.spawn_io(cmd, opts) else {
+            let cleaned = (try std.sys.Fs.remove_tree(runtime_dir)).is_ok()
+            let note = if cleaned { "cleaned runtime dir" } else { "runtime dir cleanup failed" }
+            return .Err(.Unavailable { kind: .Xvfb, detail: "failed to spawn Xvfb ($note)" })
+        }
+
+        let sock_path = "/tmp/.X11-unix/X${spec.display_num}"
+        let wait_ms = if spec.startup_timeout_ms == 0 {
+            MAX_XVFB_STARTUP_MS
+        } else {
+            std.num.min(spec.startup_timeout_ms, MAX_XVFB_STARTUP_MS)
+        }
+        let deadline = mono_ms().saturating_add(wait_ms)
+        let ready = false
+        while mono_ms() < deadline {
+            if (try std.sys.Fs.exists(sock_path)).unwrap_or(false) {
+                ready = true
+                break
+            }
+            let rem = deadline.saturating_sub(mono_ms())
+            if rem == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 10).to_i64()))
+        }
+        if !ready {
+            std.sys.IoChild.abort(move child)
+            let _ = cleanup_xvfb_files(spec.display_num, 0, runtime_dir)
+            return .Err(.Unavailable { kind: .Xvfb, detail: "Xvfb socket did not become ready before deadline" })
+        }
+        let pid = match std.sys.IoChild.detach(move child) {
+            .Ok(raw_pid) => raw_pid.to_u64(),
+            .Err(de) => {
+                let std.sys.IoDetachError { child: leftover, error: _ } = de
+                std.sys.IoChild.abort(move leftover)
+                let _ = cleanup_xvfb_files(spec.display_num, 0, runtime_dir)
+                return .Err(.Unavailable { kind: .Xvfb, detail: "failed to detach Xvfb child process" })
+            }
+        }
+        if !xvfb_lock_matches_pid(spec.display_num, pid) {
+            let killed = (try std.sys.Process.kill(pid, std.sys.SIGKILL)).is_ok()
+            let note = if killed { "terminated unowned child" } else { "child termination failed" }
+            let _ = cleanup_xvfb_files(spec.display_num, 0, runtime_dir)
+            return .Err(.Unavailable { kind: .Xvfb, detail: "Xvfb display lock owned by another process ($note)" })
+        }
+        let ticks = read_proc_start_ticks(pid) ?? 0
+        .Ok(XvfbInstance {
+            lease_id: spec.lease_id
+            display_num: spec.display_num
+            display_id: "xvfb-:${spec.display_num}"
+            display_env: display_env
+            socket_path: sock_path
+            runtime_dir: runtime_dir
+            xauth_path: xauth_path
+            server_pid: pid
+            proc_start_ticks: ticks
+        })
+    }
+
+    fn stop_xvfb(
+        server_pid: u64,
+        expected_start_ticks: u64,
+        display_num: u64,
+        runtime_dir: str
+    ) -> Result<bool, dracua.core.SubstrateError> {
+        let signaled = false
+        if server_pid > 0 && expected_start_ticks > 0 {
+            let live_ticks = read_proc_start_ticks(server_pid)
+            if live_ticks == .Some(expected_start_ticks) {
+                let term_ok = (try std.sys.Process.kill(server_pid, 15)).is_ok()
+                signaled = term_ok
+                if term_ok {
+                    let deadline = mono_ms().saturating_add(XVFB_SIGTERM_GRACE_MS)
+                    let exited = false
+                    while mono_ms() < deadline {
+                        if (try std.sys.Process.kill(server_pid, 0)).is_err() {
+                            exited = true
+                            break
+                        }
+                        let rem = deadline.saturating_sub(mono_ms())
+                        if rem == 0 { break }
+                        std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 10).to_i64()))
+                    }
+                    if !exited && (try std.sys.Process.kill(server_pid, 0)).is_ok() {
+                        if read_proc_start_ticks(server_pid) == .Some(expected_start_ticks) {
+                            if (try std.sys.Process.kill(server_pid, std.sys.SIGKILL)).is_ok() {
+                                signaled = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let owns_display = server_pid > 0 && (xvfb_lock_matches_pid(display_num, server_pid) || signaled)
+        let _ = cleanup_xvfb_files(display_num, if owns_display { server_pid } else { 0 }, runtime_dir)
+        .Ok(signaled)
+    }
+
+    fn is_owner_alive(owner_pid: u64) -> bool {
+        if owner_pid == 0 { return false }
+        (try std.sys.Process.kill(owner_pid, 0)).is_ok()
+    }
+}
+
+priv fn teardown_xvfb_record(rec: WalLeaseRecord) needs { XvfbRunner } {
+    if rec.substrate != .Xvfb { return }
+    let disp_num = parse_xvfb_display_num(rec) ?? 0
+    let _ = XvfbRunner.stop_xvfb(
+        rec.server_pid ?? 0,
+        rec.proc_start_ticks ?? 0,
+        disp_num,
+        rec.runtime_dir ?? ""
+    )
+}
+
+/// Acquires and journals a live `.Xvfb` lease via `XvfbRunner`, rolling back if WAL persistence fails.
+pub fn SubstrateManager.acquire_xvfb_lease(
+    mut m: SubstrateManager,
+    manifest: dracua.core.CapabilityManifest,
+    session_id: str,
+    lease_ms: u64
+) -> Result<WalLeaseRecord, dracua.core.SubstrateError> needs { std.sys.Clock, std.sys.Fs, XvfbRunner } {
+    if session_id.trim().is_empty() { return .Err(.InvalidSpec { field: "session_id" }) }
+    if manifest.execution_substrate != .Xvfb {
+        return .Err(.InvalidSpec { field: "execution_substrate" })
+    }
+    let policy = dracua.core.validate_substrate_manifest(manifest)
+    if !policy.allowed {
+        if manifest.guest_hid {
+            return .Err(.GuestHidForbidden { kind: .Xvfb })
+        }
+        return .Err(.ManifestRejected {
+            code: policy.refusal_code ?? .BackgroundOnlyViolation
+            reason: policy.reason
+        })
+    }
+    m.serial += 1
+    let id = m.serial
+    let start_disp = std.num.max(MIN_XVFB_DISPLAY_NUM, 100 + id)
+    let chosen_disp: Option<u64> = .None
+    for offset in 0..256 {
+        let cand = start_disp + offset
+        if !display_claimed_in_manager(m, cand) && !xvfb_display_occupied(cand) {
+            chosen_disp = .Some(cand)
+            break
+        }
+    }
+    let .Some(display_num) = chosen_disp else {
+        return .Err(.Unavailable { kind: .Xvfb, detail: "no free Xvfb display available" })
+    }
+    let inst = XvfbRunner.start_xvfb(XvfbLaunchSpec {
+        lease_id: id
+        session_id: session_id.clone()
+        display_num: display_num
+    })?
+    m.display_gen += 1
+    let now = mono_ms()
+    let ttl = if lease_ms > 0 { lease_ms } else { m.config.default_lease_ms }
+    let rec = WalLeaseRecord {
+        lease_id: id
+        session_id: session_id.clone()
+        session_label: manifest.label.clone()
+        substrate: .Xvfb
+        state: .Active
+        owner_pid: m.config.owner_pid
+        created_ms: now
+        expires_at_ms: now.saturating_add(ttl)
+        guest_hid: false
+        guest_hid_paused: false
+        shares_host_hid: false
+        configure_display_origin_forbidden: false
+        display_ids: [inst.display_id.clone()]
+        display_generation: m.display_gen
+        socket_path: .Some(inst.socket_path.clone())
+        server_pid: .Some(inst.server_pid)
+        proc_start_ticks: .Some(inst.proc_start_ticks)
+        runtime_dir: .Some(inst.runtime_dir.clone())
+    }
+    m.leases.insert(lease_key(id), rec.clone())
+    if persist_wal(m) is .Err(e) {
+        let _ = m.leases.remove(lease_key(id))
+        teardown_xvfb_record(rec)
+        return .Err(e)
+    }
+    .Ok(rec)
+}
+
+/// Releases and stops all `.Xvfb` leases owned by `session_id` and this daemon `owner_pid`.
+pub fn SubstrateManager.reap_session_xvfb(
+    mut m: SubstrateManager,
+    session_id: str
+) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Fs, XvfbRunner } {
+    let report = SubstrateReapReport {}
+    let doomed: Vec<WalLeaseRecord> = []
+    for rec in m.leases.values_view() {
+        if rec.session_id == session_id && rec.substrate == .Xvfb && rec.owner_pid == m.config.owner_pid {
+            doomed.push(rec.clone())
+        }
+    }
+    for rec in doomed {
+        let _ = m.leases.remove(lease_key(rec.lease_id))
+        m.display_gen += 1
+        teardown_xvfb_record(rec)
+        bump_reap_counter(mut report, rec.substrate)
+    }
+    report.preserved_live = m.leases.len() + m.foreign_live_records.len()
+    if report.reaped_total > 0 { persist_wal(m)? }
+    .Ok(report)
+}
+
+/// Panic teardown: immediately stops every `.Xvfb` lease owned by this daemon and rewrites the WAL,
+/// leaving any foreign live owner's WAL records untouched on disk.
+pub fn SubstrateManager.reap_all_xvfb(
+    mut m: SubstrateManager
+) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Fs, XvfbRunner } {
+    let report = SubstrateReapReport {}
+    let doomed: Vec<WalLeaseRecord> = []
+    for rec in m.leases.values_view() {
+        if rec.substrate == .Xvfb && rec.owner_pid == m.config.owner_pid {
+            doomed.push(rec.clone())
+        }
+    }
+    for rec in doomed {
+        let _ = m.leases.remove(lease_key(rec.lease_id))
+        m.display_gen += 1
+        teardown_xvfb_record(rec)
+        bump_reap_counter(mut report, rec.substrate)
+    }
+    report.preserved_live = m.leases.len() + m.foreign_live_records.len()
+    if report.reaped_total > 0 { persist_wal(m)? }
+    .Ok(report)
+}
+
+/// Startup WAL crash-reaper for `.Xvfb` leases: stops dead-owner or expired Xvfb records while
+/// preserving foreign live owners' records on disk without adopting them into `m.leases`.
+pub fn SubstrateManager.reap_orphaned_xvfb(
+    mut m: SubstrateManager
+) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Clock, std.sys.Fs, XvfbRunner } {
+    let path = m.config.wal_path.trim()
+    if path.is_empty() || !path.starts_with("/") || has_parent_traversal(path) {
+        return .Err(.InvalidSpec { field: "wal_path" })
+    }
+    let report = SubstrateReapReport {}
+    if !(try std.sys.Fs.exists(path)).unwrap_or(false) {
+        return .Ok(report)
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return .Err(.Unavailable { kind: .Xvfb, detail: "failed to read WAL journal" })
+    }
+    let persisted = decode_wal_jsonl(raw)?
+    let now = mono_ms()
+    let max_id = m.serial
+    let kept_own: Vec<WalLeaseRecord> = []
+    let kept_foreign: Vec<WalLeaseRecord> = []
+    for rec in persisted {
+        max_id = std.num.max(max_id, rec.lease_id)
+        if rec.substrate == .Xvfb {
+            let owner_live = XvfbRunner.is_owner_alive(rec.owner_pid)
+            let expired = now >= rec.expires_at_ms
+            if !owner_live || expired {
+                teardown_xvfb_record(rec)
+                m.display_gen += 1
+                bump_reap_counter(mut report, rec.substrate)
+            } else if rec.owner_pid != m.config.owner_pid {
+                kept_foreign.push(rec.clone())
+                report.preserved_live += 1
+            } else {
+                kept_own.push(rec.clone())
+                report.preserved_live += 1
+            }
+        } else if rec.owner_pid != m.config.owner_pid {
+            kept_foreign.push(rec.clone())
+            report.preserved_live += 1
+        } else {
+            kept_own.push(rec.clone())
+            report.preserved_live += 1
+        }
+    }
+    m.serial = max_id
+    m.leases.clear()
+    m.foreign_live_records = kept_foreign
+    for rec in kept_own {
+        m.leases.insert(lease_key(rec.lease_id), rec.clone())
+    }
+    persist_wal(m)?
+    .Ok(report)
+}
+
+/// Deterministic in-memory state backing `FakeXvfbRunner` for Tier 1 daemon tests.
+@derive(Eq, Show)
+pub struct FakeXvfbRunnerState {
+    pub live_owner_pids: Vec<u64> = [1]
+    pub started: Vec<XvfbInstance> = []
+    pub stopped_pids: Vec<u64> = []
+    pub stopped_displays: Vec<u64> = []
+    pub fail_start: bool = false
+    pub next_pid: u64 = 80_000
+}
+
+pub shareable service FakeXvfbRunnerStore {
+    fn load() -> FakeXvfbRunnerState;
+    fn store(state: FakeXvfbRunnerState);
+}
+
+pub layer FakeXvfbRunnerStore.Memory(move initial: FakeXvfbRunnerState): FakeXvfbRunnerStore {
+    let cell: std.sync.Mutex<FakeXvfbRunnerState> = std.sync.Mutex.new(move initial)
+    fn load() -> FakeXvfbRunnerState { cell.with { mut s => s.clone() } }
+    fn store(state: FakeXvfbRunnerState) { cell.with { mut s => s = state.clone() } }
+}
+
+/// Deterministic Tier 1 `XvfbRunner` layer. Never spawns real Xvfb servers or touches `/tmp`.
+pub layer FakeXvfbRunner: XvfbRunner needs { FakeXvfbRunnerStore } {
+    fn start_xvfb(spec: XvfbLaunchSpec) -> Result<XvfbInstance, dracua.core.SubstrateError> {
+        let st = FakeXvfbRunnerStore.load()
+        if st.fail_start {
+            return .Err(.Unavailable { kind: .Xvfb, detail: "fake Xvfb runner unavailable" })
+        }
+        if spec.display_num < MIN_XVFB_DISPLAY_NUM {
+            return .Err(.InvalidSpec { field: "display_num" })
+        }
+        let pid = st.next_pid
+        st.next_pid += 1
+        let rdir = "/tmp/dracua-xvfb-${spec.lease_id}-fake"
+        let inst = XvfbInstance {
+            lease_id: spec.lease_id
+            display_num: spec.display_num
+            display_id: "xvfb-:${spec.display_num}"
+            display_env: ":${spec.display_num}"
+            socket_path: "/tmp/.X11-unix/X${spec.display_num}"
+            runtime_dir: rdir.clone()
+            xauth_path: "$rdir/Xauthority"
+            server_pid: pid
+            proc_start_ticks: 12_345 + spec.lease_id
+        }
+        st.started.push(inst.clone())
+        FakeXvfbRunnerStore.store(st)
+        .Ok(inst)
+    }
+
+    fn stop_xvfb(
+        server_pid: u64,
+        expected_start_ticks: u64,
+        display_num: u64,
+        runtime_dir: str
+    ) -> Result<bool, dracua.core.SubstrateError> {
+        let _ = expected_start_ticks
+        let _ = runtime_dir
+        let st = FakeXvfbRunnerStore.load()
+        st.stopped_pids.push(server_pid)
+        st.stopped_displays.push(display_num)
+        FakeXvfbRunnerStore.store(st)
+        .Ok(true)
+    }
+
+    fn is_owner_alive(owner_pid: u64) -> bool {
+        FakeXvfbRunnerStore.load().live_owner_pids.contains(owner_pid)
     }
 }

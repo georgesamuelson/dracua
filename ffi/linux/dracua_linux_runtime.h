@@ -241,6 +241,15 @@ typedef struct dracua_dbus_api {
     void (*message_iter_recurse)(DBusMessageIter *, DBusMessageIter *);
     int (*message_iter_next)(DBusMessageIter *);
     int (*message_iter_get_fixed_array)(DBusMessageIter *, void *, int *);
+    void (*bus_add_match)(DBusConnection *, const char *, DBusError *);
+    int (*connection_read_write)(DBusConnection *, int);
+    DBusMessage *(*connection_pop_message)(DBusConnection *);
+    int (*message_is_signal)(DBusMessage *, const char *, const char *);
+    const char *(*message_get_path)(DBusMessage *);
+    int (*message_iter_open_container)(DBusMessageIter *, int, const char *, DBusMessageIter *);
+    int (*message_iter_close_container)(DBusMessageIter *, DBusMessageIter *);
+    int (*message_iter_append_basic)(DBusMessageIter *, int, const void *);
+    void (*message_iter_init_append)(DBusMessage *, DBusMessageIter *);
 } dracua_dbus_api_t;
 
 typedef struct dracua_x11_api {
@@ -338,6 +347,17 @@ typedef struct dracua_pw_frame_info {
     size_t map_size;
 } dracua_pw_frame_info_t;
 
+/* EIS event kinds matching upstream libei.h enum ei_event_type (zero libei header link). */
+#define DRACUA_EI_EVENT_NONE 0
+#define DRACUA_EI_EVENT_CONNECT 1
+#define DRACUA_EI_EVENT_DISCONNECT 2
+#define DRACUA_EI_EVENT_SEAT_ADDED 3
+#define DRACUA_EI_EVENT_SEAT_REMOVED 4
+#define DRACUA_EI_EVENT_DEVICE_ADDED 5
+#define DRACUA_EI_EVENT_DEVICE_REMOVED 6
+#define DRACUA_EI_EVENT_DEVICE_PAUSED 7
+#define DRACUA_EI_EVENT_DEVICE_RESUMED 8
+
 typedef struct dracua_pw_api {
     void *handle_pw;
     void *handle_ei;
@@ -345,8 +365,14 @@ typedef struct dracua_pw_api {
     int32_t loaded_ei;
     void (*pw_init)(int *, char ***);
     const char *(*pw_get_library_version)(void);
-    /* Optional single-frame grab hook populated by live PipeWire or mock harness. */
+    /* Mock-only single-frame grab hook (production PipeWire MemFd capture is Not implemented and fails closed). */
     int32_t (*grab_memfd_frame)(uint32_t timeout_ms, dracua_pw_frame_info_t *out_frame);
+    /* Mock-only EIS hooks; production libei EIS input sending is Not implemented (dlopen checks library presence only and fails closed). */
+    int32_t (*ei_attach_fd)(int fd);
+    int32_t (*ei_poll_event)(void);
+    int32_t (*ei_send_event)(const dracua_linux_event_t *event, const uint8_t *text_utf8,
+                             size_t text_len);
+    void (*ei_close)(void);
 } dracua_pw_api_t;
 
 typedef struct dracua_strbuf {
@@ -388,5 +414,11 @@ DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_window_info(uint64_t window_id, lon
 DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_atspi_list_wayland_windows_json(
     uint8_t *json_buf, size_t json_cap, uint64_t *bytes_written);
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_atspi_reset_cache(void);
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_portal_reset_state(void);
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_portal_close_conn(void);
+DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_portal_dispatch_eis(const dracua_linux_event_t *event,
+                                                                 const uint8_t *text_utf8,
+                                                                 size_t text_len);
+DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_portal_poll_human_events(uint64_t *out_count);
 
 #endif /* DRACUA_LINUX_RUNTIME_H */

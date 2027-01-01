@@ -1,0 +1,43 @@
+# Red-first failing evidence for #195 Round 1 fixes (2027-01-01)
+# Captured before any production edits atop commit a5cec185998a9fbad14dc05cdf945f0f55466320.
+
+## Command 1: blood test -k "#195 R1"
+query-v2 test scope=workspace
+dracua.cli.#195 R1 B2 daemon_cmd bind failure on locked socket does not panic-stop or reap Xvfb WAL (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.cli:dracua.cli.#195 R1 B2 daemon_cmd bind failure on locked socket does not panic-stop or reap Xvfb WAL (packages/cli/cli_tests.blood:1220)
+
+  rerun: blood test 'dracua.cli.#195 R1 B2 daemon_cmd bind failure on locked socket does not panic-stop or reap Xvfb WAL' --engine native
+dracua.daemon.#195 R1 B1 SessionStore with WAL reaping configured refuses unrouted Xvfb sessions (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#195 R1 B1 SessionStore with WAL reaping configured refuses unrouted Xvfb sessions (packages/daemon/substrates_tests.blood:426)
+
+  rerun: blood test 'dracua.daemon.#195 R1 B1 SessionStore with WAL reaping configured refuses unrouted Xvfb sessions' --engine native
+dracua.daemon.#195 R1 B2 foreign live owner Xvfb WAL lease is preserved on disk without adoption or reap_all stop (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#195 R1 B2 foreign live owner Xvfb WAL lease is preserved on disk without adoption or reap_all stop (packages/daemon/substrates_tests.blood:478)
+
+  rerun: blood test 'dracua.daemon.#195 R1 B2 foreign live owner Xvfb WAL lease is preserved on disk without adoption or reap_all stop' --engine native
+dracua.daemon.#195 R1 B2 occupied Xvfb display skips to free display and cleanup_xvfb_files preserves foreign lock (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#195 R1 B2 occupied Xvfb display skips to free display and cleanup_xvfb_files preserves foreign lock (packages/daemon/substrates_tests.blood:514)
+
+  rerun: blood test 'dracua.daemon.#195 R1 B2 occupied Xvfb display skips to free display and cleanup_xvfb_files preserves foreign lock' --engine native
+dracua.daemon.#195 R1 B2 second serve_unix_socket_with_xvfb on already-locked socket fails before reaping WAL (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#195 R1 B2 second serve_unix_socket_with_xvfb on already-locked socket fails before reaping WAL (packages/daemon/ipc_tests.blood:1588)
+
+  rerun: blood test 'dracua.daemon.#195 R1 B2 second serve_unix_socket_with_xvfb on already-locked socket fails before reaping WAL' --engine native
+listed=0 picked=5 executed=5 passed=0 failed=5 skipped=0 refused=0
+
+## Command 2: bash scripts/gate/ffi-linux.sh
+FAIL ffi/linux/posix_mock_test.c:4946 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: DRACUA_EI_EVENT_DEVICE_PAUSED == 7
+FAIL ffi/linux/posix_mock_test.c:4947 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: DRACUA_EI_EVENT_DEVICE_RESUMED == 8
+FAIL ffi/linux/posix_mock_test.c:4981 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: g_mock.portal_create_has_session_handle_token == 1
+FAIL ffi/linux/posix_mock_test.c:4982 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: g_mock.portal_start_has_parent_window == 1
+FAIL ffi/linux/posix_mock_test.c:4983 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: g_mock.portal_eis_has_session_and_opts == 1
+FAIL ffi/linux/posix_mock_test.c:4986 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: g_mock.dbus_live_connections == 1
+FAIL ffi/linux/posix_mock_test.c:4995 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:4996 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: g_mock.ei_send_calls == 1
+FAIL ffi/linux/posix_mock_test.c:4999 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: g_mock.ei_send_calls == 2
+FAIL ffi/linux/posix_mock_test.c:5001 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: dracua_linux_human_events(0u, &h0) == DRACUA_LINUX_OK && h0 == 0u
+FAIL ffi/linux/posix_mock_test.c:5005 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: dracua_linux_foreground_event(&ev, NULL, 0u) == DRACUA_LINUX_ERR_USER_INTERFERENCE
+FAIL ffi/linux/posix_mock_test.c:5018 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: g_mock.dbus_live_connections == 1
+FAIL ffi/linux/posix_mock_test.c:5027 test_195_r1_b3_ei_constants_and_portal_dbus_protocol: g_mock.dbus_live_connections == 1
+5197 posix mock checks, 13 failed
+posix mock tests failed
