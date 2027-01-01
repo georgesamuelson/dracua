@@ -47,9 +47,13 @@
 static void *dracua_mock_dlopen(const char *filename, int flag);
 static void *dracua_mock_dlsym(void *handle, const char *symbol);
 static const char *dracua_mock_getenv(const char *name);
+static int dracua_mock_setenv(const char *name, const char *value, int overwrite);
+static int dracua_mock_unsetenv(const char *name);
 #define dlopen dracua_mock_dlopen
 #define dlsym dracua_mock_dlsym
 #define getenv dracua_mock_getenv
+#define setenv dracua_mock_setenv
+#define unsetenv dracua_mock_unsetenv
 #endif
 
 #define DRACUA_X11_GENERIC_EVENT 35
@@ -69,6 +73,13 @@ static const char *dracua_mock_getenv(const char *name);
 #define DRACUA_X11_DRAG_STEPS 8
 #define DRACUA_X11_FRAME_SETTLE_MS 250
 #define DRACUA_X11_FRAME_POLL_MS 5
+
+typedef struct dracua_display_ctx {
+    int32_t active;
+    int32_t is_xvfb;
+    char display[64];
+    char xauthority[512];
+} dracua_display_ctx_t;
 
 typedef struct dracua_human_win_slot {
     uint64_t window_id;
@@ -90,12 +101,14 @@ typedef struct dracua_human_monitor {
 
 static pthread_once_t g_dl_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_mon_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_x11_open_mu = PTHREAD_MUTEX_INITIALIZER;
 DRACUA_LINUX_RUNTIME_INTERNAL pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 DRACUA_LINUX_RUNTIME_INTERNAL dracua_dbus_api_t g_dbus;
 DRACUA_LINUX_RUNTIME_INTERNAL dracua_x11_api_t g_x11;
 DRACUA_LINUX_RUNTIME_INTERNAL dracua_pw_api_t g_pw;
 DRACUA_LINUX_RUNTIME_INTERNAL dracua_linux_portal_lifecycle_t g_portal_lc;
 DRACUA_LINUX_RUNTIME_INTERNAL dracua_linux_id_table_t g_id_table;
+static dracua_display_ctx_t g_display_ctx;
 static int32_t g_state_initialized = 0;
 static int32_t g_human_monitor_active = 0;
 static uint64_t g_human_event_counter = 0u;
@@ -625,7 +638,11 @@ static void dracua_load_libs_once(void) {
     }
 }
 
-DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_detect_session_kind(void) {
+static int32_t dracua_detect_session_kind_locked(void) {
+    if (g_display_ctx.active != 0) {
+        return dracua_linux_classify_session(NULL, g_display_ctx.display, "x11",
+                                             g_display_ctx.is_xvfb);
+    }
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *x11 = getenv("DISPLAY");
     const char *xdg = getenv("XDG_SESSION_TYPE");
@@ -634,11 +651,57 @@ DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_detect_session_kind(void) {
     return dracua_linux_classify_session(wl, x11, xdg, is_xvfb);
 }
 
+DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_detect_session_kind(void) {
+    pthread_mutex_lock(&g_state_mu);
+    int32_t kind = dracua_detect_session_kind_locked();
+    pthread_mutex_unlock(&g_state_mu);
+    return kind;
+}
+
+DRACUA_LINUX_RUNTIME_INTERNAL X11Display *dracua_x11_open_display(void) {
+    if (!g_x11.loaded_x11 || g_x11.open_display == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_state_mu);
+    dracua_display_ctx_t ctx = g_display_ctx;
+    pthread_mutex_unlock(&g_state_mu);
+
+    pthread_mutex_lock(&g_x11_open_mu);
+    X11Display *dpy = NULL;
+    if (ctx.active != 0) {
+        if (ctx.xauthority[0] != '\0') {
+            char saved_xauth[512];
+            int had_saved = 0;
+            const char *prev = getenv("XAUTHORITY");
+            if (prev != NULL) {
+                size_t plen = strlen(prev);
+                if (plen < sizeof(saved_xauth)) {
+                    memcpy(saved_xauth, prev, plen + 1u);
+                    had_saved = 1;
+                }
+            }
+            (void)setenv("XAUTHORITY", ctx.xauthority, 1);
+            dpy = g_x11.open_display(ctx.display);
+            if (had_saved) {
+                (void)setenv("XAUTHORITY", saved_xauth, 1);
+            } else {
+                (void)unsetenv("XAUTHORITY");
+            }
+        } else {
+            dpy = g_x11.open_display(ctx.display);
+        }
+    } else {
+        dpy = g_x11.open_display(NULL);
+    }
+    pthread_mutex_unlock(&g_x11_open_mu);
+    return dpy;
+}
+
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_ensure_runtime_init(void) {
     pthread_once(&g_dl_once, dracua_load_libs_once);
     pthread_mutex_lock(&g_state_mu);
     if (!g_state_initialized) {
-        int32_t kind = dracua_detect_session_kind();
+        int32_t kind = dracua_detect_session_kind_locked();
         dracua_linux_portal_lifecycle_init(&g_portal_lc, kind);
         dracua_linux_id_table_init(&g_id_table);
         g_state_initialized = 1;
@@ -758,7 +821,7 @@ DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_window_info(uint64_t window_id, lon
     if (window_id == 0u || !g_x11.loaded_x11) {
         return 0;
     }
-    X11Display *dpy = g_x11.open_display(NULL);
+    X11Display *dpy = dracua_x11_open_display();
     if (dpy == NULL) {
         return 0;
     }
@@ -1014,7 +1077,7 @@ static void dracua_mon_signal_start(int ok) {
 
 static void *dracua_xi2_monitor_thread(void *arg) {
     (void)arg;
-    X11Display *mon_dpy = g_x11.open_display(NULL);
+    X11Display *mon_dpy = dracua_x11_open_display();
     if (mon_dpy == NULL) {
         dracua_mon_signal_start(0);
         return NULL;
@@ -1374,7 +1437,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_doctor_probe(dracua_linux_doctor_t *out
     }
 
     if (g_x11.loaded_x11) {
-        X11Display *dpy = g_x11.open_display(NULL);
+        X11Display *dpy = dracua_x11_open_display();
         if (dpy != NULL) {
             g_x11.set_error_handler(dracua_x11_nonfatal_error_handler);
             if (g_x11.loaded_xtst) {
@@ -1427,7 +1490,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_list_displays(dracua_linux_display_t *o
                    : DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
 
-    X11Display *dpy = g_x11.open_display(NULL);
+    X11Display *dpy = dracua_x11_open_display();
     if (dpy == NULL) {
         return DRACUA_LINUX_ERR_X11_UNAVAILABLE;
     }
@@ -1509,7 +1572,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_list_windows_json(uint32_t include_offs
     if (!g_x11.loaded_x11) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
-    X11Display *dpy = g_x11.open_display(NULL);
+    X11Display *dpy = dracua_x11_open_display();
     if (dpy == NULL) {
         return DRACUA_LINUX_ERR_X11_UNAVAILABLE;
     }
@@ -1677,7 +1740,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_frontmost_pid(int32_t *out_pid) {
     if (!g_x11.loaded_x11) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
-    X11Display *dpy = g_x11.open_display(NULL);
+    X11Display *dpy = dracua_x11_open_display();
     if (dpy == NULL) {
         return DRACUA_LINUX_ERR_X11_UNAVAILABLE;
     }
@@ -1937,7 +2000,7 @@ static int32_t dracua_x11_dispatch_xtest(const dracua_linux_event_t *event,
     if (!g_x11.loaded_x11 || !g_x11.loaded_xtst) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
-    X11Display *dpy = g_x11.open_display(NULL);
+    X11Display *dpy = dracua_x11_open_display();
     if (dpy == NULL) {
         return DRACUA_LINUX_ERR_X11_UNAVAILABLE;
     }
@@ -2315,7 +2378,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_set_window_frame(const dracua_linux_fra
     if (mrc != DRACUA_LINUX_OK) {
         return mrc;
     }
-    X11Display *dpy = g_x11.open_display(NULL);
+    X11Display *dpy = dracua_x11_open_display();
     if (dpy == NULL) {
         return DRACUA_LINUX_ERR_X11_UNAVAILABLE;
     }
@@ -2414,6 +2477,46 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_close(uint64_t session_handle) {
     return rc;
 }
 
+DRACUA_LINUX_EXPORT int32_t dracua_linux_set_display_context(const uint8_t *display_utf8,
+                                                             size_t display_len,
+                                                             const uint8_t *xauthority_utf8,
+                                                             size_t xauthority_len,
+                                                             int32_t is_xvfb) {
+    dracua_ensure_runtime_init();
+    int32_t vrc = dracua_linux_validate_display_context(display_utf8, display_len, xauthority_utf8,
+                                                        xauthority_len, is_xvfb);
+    if (vrc != DRACUA_LINUX_OK) {
+        return vrc;
+    }
+
+    dracua_display_ctx_t next;
+    memset(&next, 0, sizeof(next));
+    if (display_len > 0u) {
+        next.active = 1;
+        next.is_xvfb = (is_xvfb != 0) ? 1 : 0;
+        memcpy(next.display, display_utf8, display_len);
+        next.display[display_len] = '\0';
+        if (xauthority_len > 0u) {
+            memcpy(next.xauthority, xauthority_utf8, xauthority_len);
+            next.xauthority[xauthority_len] = '\0';
+        }
+    }
+
+    int changed = 0;
+    pthread_mutex_lock(&g_state_mu);
+    if (memcmp(&g_display_ctx, &next, sizeof(next)) != 0) {
+        g_display_ctx = next;
+        changed = 1;
+    }
+    pthread_mutex_unlock(&g_state_mu);
+
+    /* Stop any active XInput2 monitor on display switch so events never mix across displays. */
+    if (changed) {
+        dracua_stop_human_monitor();
+    }
+    return DRACUA_LINUX_OK;
+}
+
 #ifdef DRACUA_LINUX_TEST_POSIX_MOCK
 static void dracua_posix_test_reset(void) {
     dracua_stop_human_monitor();
@@ -2424,6 +2527,7 @@ static void dracua_posix_test_reset(void) {
     memset(&g_dbus, 0, sizeof(g_dbus));
     memset(&g_x11, 0, sizeof(g_x11));
     memset(&g_pw, 0, sizeof(g_pw));
+    memset(&g_display_ctx, 0, sizeof(g_display_ctx));
     g_state_initialized = 0;
     g_human_monitor_active = 0;
     g_human_event_counter = 0u;

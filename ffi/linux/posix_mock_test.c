@@ -117,6 +117,11 @@ typedef struct mock_posix_state {
     int have_ei;
     const char *env_xdg_state;
     const char *env_home;
+    int env_xauthority_set;
+    char env_xauthority_buf[512];
+    char last_opened_display[64];
+    char last_opened_xauthority[512];
+    int x11_open_display_calls;
 
     /* Portal / EIS mock configuration. */
     int portal_mode; /* 0=off, 1=allow, 2=cancel(1), 3=wlroots sc-only */
@@ -1945,8 +1950,13 @@ static int mock_dbus_message_iter_next(DBusMessageIter *iter) {
 /* ---------------------------------------------------------------- mock X11 / XTest / Xi */
 
 static X11Display *mock_XOpenDisplay(const char *name) {
-    (void)name;
-    if (g_mock.env_display == NULL || g_mock.env_display[0] == '\0') {
+    g_mock.x11_open_display_calls++;
+    mock_copy_str(g_mock.last_opened_display, sizeof(g_mock.last_opened_display),
+                  (name != NULL) ? name : "");
+    mock_copy_str(g_mock.last_opened_xauthority, sizeof(g_mock.last_opened_xauthority),
+                  g_mock.env_xauthority_set ? g_mock.env_xauthority_buf : "");
+    const char *eff = (name != NULL && name[0] != '\0') ? name : g_mock.env_display;
+    if (eff == NULL || eff[0] == '\0') {
         return NULL;
     }
     return (X11Display *)&g_fake_display_obj;
@@ -2802,7 +2812,12 @@ static void mock_dbus_bus_add_match(DBusConnection *conn, const char *rule, DBus
 }
 
 static int mock_dbus_connection_read_write(DBusConnection *conn, int timeout_ms) {
-    (void)conn; (void)timeout_ms;
+    (void)conn;
+    if (g_mock.portal_mode == 4 && g_mock.portal_pop_step == 3) {
+        long ms = (timeout_ms > 0 && timeout_ms < 20) ? (long)timeout_ms : 5L;
+        struct timespec ts = {0, ms * 1000000L};
+        nanosleep(&ts, NULL);
+    }
     return 1;
 }
 
@@ -2810,6 +2825,9 @@ static DBusMessage *mock_dbus_connection_pop_message(DBusConnection *conn) {
     (void)conn;
     if (g_mock.portal_pop_step == 0) {
         return NULL;
+    }
+    if (g_mock.portal_mode == 4 && g_mock.portal_pop_step == 3) {
+        return NULL; /* simulate Start timeout */
     }
     int step = g_mock.portal_pop_step;
     g_mock.portal_pop_step = 0;
@@ -2820,7 +2838,8 @@ static DBusMessage *mock_dbus_connection_pop_message(DBusConnection *conn) {
     mock_copy_str(sig->method, sizeof(sig->method), "Response");
     mock_copy_str(sig->path, sizeof(sig->path), g_mock.portal_last_req_path);
 
-    uint32_t status = (g_mock.portal_mode == 2 && step == 3) ? 1u : 0u;
+    uint32_t status =
+        ((g_mock.portal_mode == 2 && step == 3) || (g_mock.portal_mode == 5 && step == 1)) ? 1u : 0u;
     g_mock.portal_last_resp_status = (int)status;
     int n0 = mock_msg_add_node(sig, -1, DRACUA_DBUS_TYPE_UINT32, NULL, status, 0, 0u);
     int arr = mock_msg_add_node(sig, -1, DRACUA_DBUS_TYPE_ARRAY, NULL, 0u, 0, 0u);
@@ -3098,7 +3117,32 @@ static const char *dracua_mock_getenv(const char *name) {
     if (strcmp(name, "AT_SPI_BUS_ADDRESS") == 0) return g_mock.env_atspi;
     if (strcmp(name, "XDG_STATE_HOME") == 0) return g_mock.env_xdg_state;
     if (strcmp(name, "HOME") == 0) return g_mock.env_home;
+    if (strcmp(name, "XAUTHORITY") == 0) {
+        return g_mock.env_xauthority_set ? g_mock.env_xauthority_buf : NULL;
+    }
     return NULL;
+}
+
+static int dracua_mock_setenv(const char *name, const char *value, int overwrite) {
+    if (name == NULL || value == NULL) {
+        return -1;
+    }
+    if (strcmp(name, "XAUTHORITY") == 0 && (overwrite != 0 || !g_mock.env_xauthority_set)) {
+        mock_copy_str(g_mock.env_xauthority_buf, sizeof(g_mock.env_xauthority_buf), value);
+        g_mock.env_xauthority_set = 1;
+    }
+    return 0;
+}
+
+static int dracua_mock_unsetenv(const char *name) {
+    if (name == NULL) {
+        return -1;
+    }
+    if (strcmp(name, "XAUTHORITY") == 0) {
+        g_mock.env_xauthority_set = 0;
+        g_mock.env_xauthority_buf[0] = '\0';
+    }
+    return 0;
 }
 
 /* ---------------------------------------------------------------- tests */
@@ -5037,6 +5081,229 @@ static void test_195_r1_b3_ei_constants_and_portal_dbus_protocol(void) {
     (void)rmdir(state_dir);
 }
 
+static void test_309_atspi_password_set_value_and_title_redaction(void) {
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.atspi_mode = 1;
+    g_mock.atspi_toolkit = "gtk4";
+
+    uint8_t wbuf[2048];
+    uint64_t wlen = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, wbuf, sizeof(wbuf), &wlen) == DRACUA_LINUX_OK);
+    wbuf[wlen] = '\0';
+    const char *wid_p = strstr((const char *)wbuf, "\"window_id\":");
+    uint64_t wid = wid_p ? (uint64_t)strtoull(wid_p + 12u, NULL, 10) : 0u;
+    CHECK(wid != 0u);
+
+    dracua_linux_ax_req_t req = {
+        .pid = 4242, .node_budget = 400u, .depth_budget = 32u, .time_budget_ms = 500u,
+        .window_id = wid
+    };
+    dracua_linux_ax_stats_t st;
+    uint8_t jbuf[8192];
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+
+    /* Both sensitive password node and sensitive descendant MUST redact titles. */
+    CHECK(strstr((const char *)jbuf, "\"title\":\"User Input\"") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"title\":\"Child\"") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"role\":\"password_text\",\"title\":\"[redacted]\"") != NULL);
+    CHECK(strstr((const char *)jbuf, "\"role\":\"text\",\"title\":\"[redacted]\"") != NULL);
+    /* Non-sensitive siblings keep their titles intact. */
+    CHECK(strstr((const char *)jbuf, "\"title\":\"Save\"") != NULL);
+    CHECK(strstr((const char *)jbuf, "\"title\":\"Notes\"") != NULL);
+
+    /* Policy: set_value MUST refuse password nodes and sensitive descendants with UNSUPPORTED. */
+    uint64_t pw_id = mock_find_element_id_by_role((const char *)jbuf, "password_text");
+    uint64_t pw_child_id = mock_find_element_id_by_role((const char *)jbuf, "text");
+    uint64_t entry_id = mock_find_element_id_by_role((const char *)jbuf, "entry");
+    CHECK(pw_id != 0u && pw_child_id != 0u && entry_id != 0u);
+
+    int32_t ax_err = 0;
+    CHECK(dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u,
+                                  (const uint8_t *)"hunter2", 7u, pw_id,
+                                  &ax_err) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(g_mock.atspi_set_text_calls == 0);
+
+    CHECK(dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u,
+                                  (const uint8_t *)"hunter2", 7u, pw_child_id,
+                                  &ax_err) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(g_mock.atspi_set_text_calls == 0);
+
+    /* Non-sensitive entry continues to allow set_value cleanly. */
+    CHECK(dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u,
+                                  (const uint8_t *)"plain-ok", 8u, entry_id,
+                                  &ax_err) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_set_text_calls == 1);
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_323_portal_second_denial_and_start_timeout(void) {
+    char state_tmpl[] = "/tmp/dracua-323-XXXXXX";
+    char *state_dir = mkdtemp(state_tmpl);
+    CHECK(state_dir != NULL);
+    if (state_dir == NULL) {
+        return;
+    }
+
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.have_ei = 1;
+    g_mock.dbus_own_portal_desktop = 1;
+    g_mock.dbus_ver_remote_desktop = 2u;
+    g_mock.dbus_ver_screencast = 5u;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.env_xdg_state = state_dir;
+    g_mock.portal_mode = 1;
+    g_mock.portal_reply_token = "valid-restore-token-323";
+    dracua_ensure_runtime_init();
+    g_pw.ei_attach_fd = mock_ei_attach_fd;
+    g_pw.ei_poll_event = mock_ei_poll_event;
+    g_pw.ei_send_event = mock_ei_send_event;
+    g_pw.ei_close = mock_ei_close;
+
+    uint64_t ph1 = 0u;
+    dracua_linux_portal_state_t st;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP |
+                                       DRACUA_LINUX_PORTAL_WANT_SCREENCAST,
+                                   2u, 5000u, &ph1, &st) == DRACUA_LINUX_OK);
+    CHECK(ph1 != 0u && st.portal_grant_state == DRACUA_LINUX_PORTAL_GRANTED);
+
+    char vdir[512];
+    char vfile[576];
+    snprintf(vdir, sizeof(vdir), "%s/dracua", state_dir);
+    snprintf(vfile, sizeof(vfile), "%s/dracua/portal_restore.token", state_dir);
+    struct stat fst;
+    CHECK(stat(vfile, &fst) == 0);
+
+    /* 1. Start timeout (mode 4): must NOT record DENIED and must preserve saved restore token. */
+    g_mock.portal_mode = 4;
+    g_mock.portal_pop_step = 0;
+    uint64_t ph_tmo = 99u;
+    dracua_linux_portal_state_t st_tmo;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP |
+                                       DRACUA_LINUX_PORTAL_WANT_SCREENCAST,
+                                   2u, 20u, &ph_tmo, &st_tmo) ==
+          DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED);
+    CHECK(ph_tmo == 0u);
+    CHECK(st_tmo.portal_grant_state != DRACUA_LINUX_PORTAL_DENIED);
+    CHECK(stat(vfile, &fst) == 0); /* valid restore token preserved on timeout */
+
+    /* 2. Second-request denial at CreateSession (mode 5): clears active_handle and active flags. */
+    g_mock.portal_mode = 5;
+    g_mock.portal_pop_step = 0;
+    uint64_t ph2 = 99u;
+    dracua_linux_portal_state_t st_den;
+    CHECK(dracua_linux_portal_open(DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP |
+                                       DRACUA_LINUX_PORTAL_WANT_SCREENCAST,
+                                   2u, 5000u, &ph2, &st_den) ==
+          DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED);
+    CHECK(ph2 == 0u);
+    CHECK(st_den.portal_grant_state == DRACUA_LINUX_PORTAL_DENIED);
+    CHECK(st_den.remote_desktop_active == 0);
+    CHECK(st_den.screencast_active == 0);
+    CHECK(st_den.eis_connected == 0);
+    CHECK(st_den.has_restore_token == 0);
+    CHECK(st_den.persist_mode == 0u);
+    CHECK(stat(vfile, &fst) != 0); /* explicit denial deletes restore token */
+
+    dracua_linux_portal_state_t qst;
+    CHECK(dracua_linux_portal_query(&qst) == DRACUA_LINUX_OK);
+    CHECK(qst.portal_grant_state == DRACUA_LINUX_PORTAL_DENIED);
+    CHECK(qst.remote_desktop_active == 0 && qst.screencast_active == 0 && qst.eis_connected == 0);
+    CHECK(dracua_linux_portal_close(ph1) == DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(g_mock.dbus_live_connections == 0);
+
+    (void)unlink(vfile);
+    (void)rmdir(vdir);
+    (void)rmdir(state_dir);
+}
+
+static void test_324_per_session_xvfb_display_and_xauthority_routing(void) {
+    mock_reset();
+    g_mock.have_x11 = 1;
+    g_mock.have_xtst = 1;
+    g_mock.have_xi = 1;
+    g_mock.have_xrandr = 1;
+    g_mock.have_xext = 1;
+    g_mock.have_xcomp = 1;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.env_display = ":0";
+    g_mock.env_xvfb = NULL;
+    mock_copy_str(g_mock.env_xauthority_buf, sizeof(g_mock.env_xauthority_buf),
+                  "/home/user/.Xauthority");
+    g_mock.env_xauthority_set = 1;
+    g_mock.target_win = 0x101ul;
+    g_mock.attr_w = 32;
+    g_mock.attr_h = 24;
+
+    /* Negative guards: host :0 as Xvfb and ".." XAUTHORITY are rejected. */
+    CHECK(dracua_linux_set_display_context((const uint8_t *)":0", 2u, NULL, 0u, 1) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_set_display_context((const uint8_t *)":101", 4u,
+                                           (const uint8_t *)"/tmp/../bad", 11u, 1) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+
+    /* Route session A to isolated :101 with its own XAUTHORITY file. */
+    const uint8_t d101[] = ":101";
+    const uint8_t auth101[] = "/tmp/dracua-xvfb-1/Xauthority";
+    CHECK(dracua_linux_set_display_context(d101, 4u, auth101, sizeof(auth101) - 1u, 1) ==
+          DRACUA_LINUX_OK);
+
+    dracua_linux_doctor_t doc;
+    uint8_t fbuf[512];
+    uint64_t flen = 0u;
+    CHECK(dracua_linux_doctor_probe(&doc, fbuf, sizeof(fbuf) - 1u, &flen) == DRACUA_LINUX_OK);
+    CHECK(doc.session_kind == DRACUA_LINUX_SESSION_XVFB);
+    CHECK(strcmp(g_mock.last_opened_display, ":101") == 0);
+    CHECK(strcmp(g_mock.last_opened_xauthority, "/tmp/dracua-xvfb-1/Xauthority") == 0);
+    /* Host XAUTHORITY is restored immediately after XOpenDisplay returns. */
+    CHECK(g_mock.env_xauthority_set == 1 &&
+          strcmp(g_mock.env_xauthority_buf, "/home/user/.Xauthority") == 0);
+
+    dracua_linux_display_t disps[4];
+    uint64_t dcount = 0u;
+    CHECK(dracua_linux_list_displays(disps, 4u, &dcount) == DRACUA_LINUX_OK);
+    CHECK(dcount >= 1u && disps[0].is_virtual == 1u);
+    CHECK(strcmp(g_mock.last_opened_display, ":101") == 0);
+
+    dracua_linux_capture_t meta;
+    uint8_t jbuf[65536];
+    CHECK(dracua_linux_capture_window_jpeg(0x101ul, 16u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) ==
+          DRACUA_LINUX_OK);
+    CHECK(strcmp(g_mock.last_opened_display, ":101") == 0);
+    CHECK(strcmp(g_mock.last_opened_xauthority, "/tmp/dracua-xvfb-1/Xauthority") == 0);
+
+    uint64_t h0 = 99u;
+    CHECK(dracua_linux_human_events(0u, &h0) == DRACUA_LINUX_OK);
+    CHECK(strcmp(g_mock.last_opened_display, ":101") == 0);
+    CHECK(strcmp(g_mock.last_opened_xauthority, "/tmp/dracua-xvfb-1/Xauthority") == 0);
+
+    /* Switching to session B (:102) stops the old XI2 monitor and routes cleanly to :102. */
+    const uint8_t d102[] = ":102";
+    const uint8_t auth102[] = "/tmp/dracua-xvfb-2/Xauthority";
+    CHECK(dracua_linux_set_display_context(d102, 4u, auth102, sizeof(auth102) - 1u, 1) ==
+          DRACUA_LINUX_OK);
+    CHECK(g_human_monitor_active == 0);
+    CHECK(dracua_linux_human_events(0u, &h0) == DRACUA_LINUX_OK);
+    CHECK(strcmp(g_mock.last_opened_display, ":102") == 0);
+    CHECK(strcmp(g_mock.last_opened_xauthority, "/tmp/dracua-xvfb-2/Xauthority") == 0);
+    CHECK(strcmp(g_mock.env_xauthority_buf, "/home/user/.Xauthority") == 0);
+
+    /* Clearing context reverts to host Wayland environment and process-global DISPLAY/XAUTHORITY. */
+    CHECK(dracua_linux_set_display_context(NULL, 0u, NULL, 0u, 0) == DRACUA_LINUX_OK);
+    CHECK(g_human_monitor_active == 0);
+    CHECK(dracua_linux_doctor_probe(&doc, fbuf, sizeof(fbuf) - 1u, &flen) == DRACUA_LINUX_OK);
+    CHECK(doc.session_kind == DRACUA_LINUX_SESSION_WAYLAND);
+    CHECK(strcmp(g_mock.last_opened_display, "") == 0);
+    CHECK(strcmp(g_mock.last_opened_xauthority, "/home/user/.Xauthority") == 0);
+}
+
 int main(void) {
     test_b1_password_role_constant();
     test_dbus_non_activating_probes_and_doctor();
@@ -5061,6 +5328,9 @@ int main(void) {
     test_194_capture_x11_xshm_fallback_and_pipewire();
     test_195_portal_handshake_vault_wlroots_and_eis();
     test_195_r1_b3_ei_constants_and_portal_dbus_protocol();
+    test_309_atspi_password_set_value_and_title_redaction();
+    test_323_portal_second_denial_and_start_timeout();
+    test_324_per_session_xvfb_display_and_xauthority_routing();
     mock_reset();
 
     printf("%d posix mock checks, %d failed\n", g_checks, g_failures);

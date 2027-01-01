@@ -3,6 +3,11 @@
 # Builds libdracua_linux.so linking ONLY dl and pthread (zero $ORIGIN, zero hard desktop links).
 # Never touches any real host display or user desktop window.
 set -euo pipefail
+UNAME_S=$(uname -s 2>/dev/null || echo unknown)
+if [ "$UNAME_S" != "Linux" ]; then
+  echo "ERROR: scripts/test-linux-xvfb.sh requires a Linux host (detected: $UNAME_S)" >&2
+  exit 1
+fi
 cd "$(dirname "$0")/.."
 
 TMP=$(mktemp -d)
@@ -439,11 +444,14 @@ int main(int argc, char **argv) {
     jbuf[st.bytes_written] = '\0';
     CHECK(st.nodes_visited == 4u);
     CHECK(strstr((const char *)jbuf, "LIVE-WIRE-SECRET-SENTINEL") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"title\":\"Secret Field\"") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"role\":\"password_text\",\"title\":\"[redacted]\"") != NULL);
     CHECK(strstr((const char *)jbuf, "\"value\":\"[redacted]\",\"value_redacted\":true") != NULL);
 
     uint64_t btn = find_eid((const char *)jbuf, "push_button");
+    uint64_t pw = find_eid((const char *)jbuf, "password_text");
     uint64_t entry = find_eid((const char *)jbuf, "entry");
-    CHECK(btn != 0u && entry != 0u);
+    CHECK(btn != 0u && pw != 0u && entry != 0u);
     int32_t ax_err = 0;
     if (stale_mode) {
         /* Mutate button role on live bus, then verify dracua retires token and returns -13. */
@@ -452,6 +460,8 @@ int main(int argc, char **argv) {
         CHECK(dracua_linux_ax_perform(srv_pid, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE);
     } else {
         CHECK(strstr((const char *)jbuf, "\"value\":\"initial-wire-text\"") != NULL);
+        CHECK(dracua_linux_ax_perform(srv_pid, wid, (const uint8_t *)"set_value", 9u,
+                                      (const uint8_t *)"refused-pw", 10u, pw, &ax_err) == DRACUA_LINUX_ERR_UNSUPPORTED);
         CHECK(dracua_linux_ax_perform(srv_pid, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn, &ax_err) == DRACUA_LINUX_OK);
         CHECK(dracua_linux_ax_perform(srv_pid, wid, (const uint8_t *)"set_value", 9u,
                                       (const uint8_t *)"wire-updated", 12u, entry, &ax_err) == DRACUA_LINUX_OK);
@@ -568,20 +578,126 @@ PYEOF
   done
   [ "$READY" -eq 1 ] || { echo "FAIL Xvfb :$DISP_NUM socket not ready before deadline"; exit 1; }
 
-  # Verify /proc/<pid>/stat field 22 start ticks parses cleanly before teardown.
+  # Verify /proc/<pid>/stat field 22 start ticks and lock-file PID match before routing check.
   TICKS=$(/usr/bin/python3 -c "import sys; s=open('/proc/$XPID/stat').read(); t=s[s.rfind(')')+1:].split(); print(t[19])")
   [[ "$TICKS" =~ ^[0-9]+$ ]] || { echo "FAIL invalid /proc/$XPID/stat start ticks: $TICKS"; exit 1; }
+  LOCK_PID=$(tr -dc '0-9' < "/tmp/.X$DISP_NUM-lock" 2>/dev/null || true)
+  [ "$LOCK_PID" = "$XPID" ] || { echo "FAIL lock PID '$LOCK_PID' != Xvfb PID '$XPID'"; exit 1; }
 
   DRACUA_XVFB=1 DISPLAY=":$DISP_NUM" XAUTHORITY="$XAUTH" "$TMP/xvfb_smoke"
 
-  # Perform SIGTERM reap and verify zero leftover process, socket, lock, or runtime directory.
+  # Spawn a second concurrent isolated Xvfb (:102+, 1024x768) to verify live per-session
+  # DISPLAY + XAUTHORITY routing without touching process-global DISPLAY/XAUTHORITY (#324).
+  DISP_NUM2=""
+  for cand in $(seq $((DISP_NUM + 1)) 160); do
+    if [ ! -e "/tmp/.X11-unix/X$cand" ] && [ ! -e "/tmp/.X$cand-lock" ]; then
+      DISP_NUM2="$cand"
+      break
+    fi
+  done
+  [ -n "$DISP_NUM2" ] || { echo "FAIL no second free Xvfb display"; exit 1; }
+  RDIR2="/tmp/dracua-xvfb-smoke-$$-$DISP_NUM2"
+  mkdir -m 0700 "$RDIR2"
+  XAUTH2="$RDIR2/Xauthority"
+  /usr/bin/python3 - "$DISP_NUM2" "$XAUTH2" <<'PYEOF'
+import os, struct, sys
+disp = sys.argv[1].encode("ascii")
+out = sys.argv[2]
+def enc(b):
+    return struct.pack(">H", len(b)) + b
+rec = struct.pack(">H", 0xFFFF) + enc(b"") + enc(disp) + enc(b"MIT-MAGIC-COOKIE-1") + enc(os.urandom(16))
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+try:
+    os.write(fd, rec)
+finally:
+    os.close(fd)
+PYEOF
+  "$XVFB_BIN" ":$DISP_NUM2" -screen 0 1024x768x24 -nolisten tcp -auth "$XAUTH2" \
+    +extension RANDR +extension MIT-SHM +extension XTEST >/dev/null 2>&1 &
+  XPID2=$!
+  reap_smoke2() {
+    if kill -0 "$XPID2" 2>/dev/null; then
+      kill -TERM "$XPID2" 2>/dev/null || true
+      for _ in $(seq 1 100); do
+        kill -0 "$XPID2" 2>/dev/null || break
+        sleep 0.02
+      done
+      kill -KILL "$XPID2" 2>/dev/null || true
+    fi
+    wait "$XPID2" 2>/dev/null || true
+    rm -f "/tmp/.X11-unix/X$DISP_NUM2" "/tmp/.X$DISP_NUM2-lock"
+    rm -rf "$RDIR2"
+  }
+  trap 'reap_smoke2; reap_smoke; rm -rf "$TMP"' EXIT
+
+  READY2=0
+  DEADLINE_MS2=$(( $(date +%s%3N) + 5000 ))
+  while [ "$(date +%s%3N)" -lt "$DEADLINE_MS2" ]; do
+    if [ -S "/tmp/.X11-unix/X$DISP_NUM2" ]; then READY2=1; break; fi
+    kill -0 "$XPID2" 2>/dev/null || break
+    sleep 0.01
+  done
+  [ "$READY2" -eq 1 ] || { echo "FAIL second Xvfb :$DISP_NUM2 not ready"; exit 1; }
+  LOCK_PID2=$(tr -dc '0-9' < "/tmp/.X$DISP_NUM2-lock" 2>/dev/null || true)
+  [ "$LOCK_PID2" = "$XPID2" ] || { echo "FAIL second lock PID '$LOCK_PID2' != '$XPID2'"; exit 1; }
+
+  cat <<'EOF' > "$TMP/xvfb_route_smoke.c"
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "dracua_linux_abi.h"
+
+static int g_c = 0, g_f = 0;
+#define CHECK(x) do { g_c++; if (!(x)) { g_f++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
+
+int main(int argc, char **argv) {
+    if (argc < 5) return 2;
+    const char *d1 = argv[1], *a1 = argv[2], *d2 = argv[3], *a2 = argv[4];
+    CHECK(getenv("DISPLAY") == NULL && getenv("XAUTHORITY") == NULL);
+    CHECK(dracua_linux_set_display_context((const uint8_t *)":0", 2u, NULL, 0u, 1) == DRACUA_LINUX_ERR_INVALID_ARG);
+
+    CHECK(dracua_linux_set_display_context((const uint8_t *)d1, strlen(d1), (const uint8_t *)a1, strlen(a1), 1) == DRACUA_LINUX_OK);
+    dracua_linux_doctor_t doc; uint8_t fbuf[512]; uint64_t flen = 0u;
+    CHECK(dracua_linux_doctor_probe(&doc, fbuf, sizeof(fbuf) - 1u, &flen) == DRACUA_LINUX_OK);
+    CHECK(doc.session_kind == DRACUA_LINUX_SESSION_XVFB && doc.xtest_available == 1 && doc.xinput2_available == 1);
+    dracua_linux_display_t disps[4]; uint64_t dc = 0u;
+    CHECK(dracua_linux_list_displays(disps, 4u, &dc) == DRACUA_LINUX_OK && dc >= 1u);
+    CHECK(disps[0].is_virtual == 1u && disps[0].pixel_width == 1280u && disps[0].pixel_height == 800u);
+    uint64_t h0 = 99u;
+    CHECK(dracua_linux_human_events(0u, &h0) == DRACUA_LINUX_OK && h0 == 0u);
+    CHECK(getenv("DISPLAY") == NULL && getenv("XAUTHORITY") == NULL);
+
+    CHECK(dracua_linux_set_display_context((const uint8_t *)d2, strlen(d2), (const uint8_t *)a2, strlen(a2), 1) == DRACUA_LINUX_OK);
+    dc = 0u;
+    CHECK(dracua_linux_list_displays(disps, 4u, &dc) == DRACUA_LINUX_OK && dc >= 1u);
+    CHECK(disps[0].is_virtual == 1u && disps[0].pixel_width == 1024u && disps[0].pixel_height == 768u);
+    uint64_t h1 = 99u;
+    CHECK(dracua_linux_human_events(0u, &h1) == DRACUA_LINUX_OK && h1 == 0u);
+    CHECK(getenv("DISPLAY") == NULL && getenv("XAUTHORITY") == NULL);
+
+    CHECK(dracua_linux_set_display_context(NULL, 0u, NULL, 0u, 0) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_doctor_probe(&doc, fbuf, sizeof(fbuf) - 1u, &flen) == DRACUA_LINUX_OK);
+    CHECK(doc.session_kind == DRACUA_LINUX_SESSION_UNKNOWN);
+    printf("%d live xvfb-routing checks, %d failed\n", g_c, g_f);
+    return (g_f == 0) ? 0 : 1;
+}
+EOF
+  clang -std=c11 -Wall -Wextra -Werror -Iffi/linux "$TMP/xvfb_route_smoke.c" \
+    "$TMP/libdracua_linux.so" -Wl,-rpath,"$TMP" -o "$TMP/xvfb_route_smoke"
+  env -u DISPLAY -u XAUTHORITY -u DRACUA_XVFB "$TMP/xvfb_route_smoke" ":$DISP_NUM" "$XAUTH" ":$DISP_NUM2" "$XAUTH2"
+
+  # Perform SIGTERM reap on both displays and verify zero leftover process, socket, lock, or runtime directory.
+  reap_smoke2
   reap_smoke
   trap 'rm -rf "$TMP"' EXIT
   ! kill -0 "$XPID" 2>/dev/null || { echo "FAIL Xvfb PID $XPID still alive after reap"; exit 1; }
-  [ ! -e "/tmp/.X11-unix/X$DISP_NUM" ] || { echo "FAIL orphan socket /tmp/.X11-unix/X$DISP_NUM"; exit 1; }
-  [ ! -e "/tmp/.X$DISP_NUM-lock" ] || { echo "FAIL orphan lock /tmp/.X$DISP_NUM-lock"; exit 1; }
-  [ ! -e "$RDIR" ] || { echo "FAIL orphan runtime dir $RDIR"; exit 1; }
-  echo "live :$DISP_NUM xvfb spawn/auth/reap checks passed, 0 orphans"
+  ! kill -0 "$XPID2" 2>/dev/null || { echo "FAIL Xvfb PID $XPID2 still alive after reap"; exit 1; }
+  [ ! -e "/tmp/.X11-unix/X$DISP_NUM" ] && [ ! -e "/tmp/.X11-unix/X$DISP_NUM2" ] || { echo "FAIL orphan socket"; exit 1; }
+  [ ! -e "/tmp/.X$DISP_NUM-lock" ] && [ ! -e "/tmp/.X$DISP_NUM2-lock" ] || { echo "FAIL orphan lock"; exit 1; }
+  [ ! -e "$RDIR" ] && [ ! -e "$RDIR2" ] || { echo "FAIL orphan runtime dir"; exit 1; }
+  echo "live :$DISP_NUM + :$DISP_NUM2 xvfb spawn/auth/routing/reap checks passed, 0 orphans"
 else
   echo "SKIP live :101+ Xvfb spawn/reap test: Xvfb not installed"
 fi

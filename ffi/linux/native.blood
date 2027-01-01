@@ -2,7 +2,7 @@ namespace dracua.linux
 
 /// ABI version this package was written against. Keep equal to
 /// `DRACUA_LINUX_ABI_VERSION` in `dracua_linux_abi.h`.
-pub const EXPECTED_ABI_VERSION: i32 = 2
+pub const EXPECTED_ABI_VERSION: i32 = 3
 
 /// Frozen core status codes (`0..-16`).
 pub const OK: i32 = 0
@@ -207,6 +207,7 @@ pub extern service Native {
     fn portal_query(mut out: PortalState) -> i32 = "dracua_linux_portal_query"
     fn portal_close(session_handle: u64) -> i32 = "dracua_linux_portal_close"
     fn portal_open(want_flags: u32, persist_mode: u32, timeout_ms: u32, mut out_session_handle: u64, mut out_state: PortalState) -> i32 = "dracua_linux_portal_open"
+    fn set_display_context(display: [u8], xauthority: [u8], is_xvfb: i32) -> i32 = "dracua_linux_set_display_context"
 }
 
 /// Result of an operator-initiated `open_portal` call. Raw restore tokens never cross this boundary.
@@ -403,6 +404,17 @@ pub fn open_portal(want_flags: u32, persist_mode: u32, timeout_ms: u32) -> Porta
     PortalGrant { session_handle: handle, state: state }
 }
 
+/// Routes subsequent X11/Xvfb calls to a per-session `DISPLAY` and optional `XAUTHORITY` file.
+pub fn set_display_context(display: str, xauthority: str, is_xvfb: bool) needs { Native } fails { NativeError } {
+    let flag: i32 = if is_xvfb { 1 } else { 0 }
+    require_ok(Native.set_display_context(std.bytes.of_str(display), std.bytes.of_str(xauthority), flag))?
+}
+
+/// Clears any per-session `DISPLAY` and `XAUTHORITY` override and reverts to the host environment.
+pub fn clear_display_context() needs { Native } fails { NativeError } {
+    require_ok(Native.set_display_context([], [], 0))?
+}
+
 // Tier 1 non-invasive native tests (run on macOS and Linux without prompting or sending input).
 
 test "linux shim reports expected ABI version" {
@@ -428,6 +440,11 @@ test "linux shim validates bad arguments before touching any OS service" {
 
         let ax_err: i32 = 0
         assert Native.ax_perform(0, 1, std.bytes.of_str("click"), [], 1, mut ax_err) == ERR_INVALID_ARG
+
+        // Host :0 is never valid as an isolated Xvfb display; relative or ".." Xauthority is refused.
+        assert Native.set_display_context(std.bytes.of_str(":0"), [], 1) == ERR_INVALID_ARG
+        assert Native.set_display_context(std.bytes.of_str(":101"), std.bytes.of_str("../bad"), 1) == ERR_INVALID_ARG
+        assert Native.set_display_context([], std.bytes.of_str("/tmp/xauth"), 0) == ERR_INVALID_ARG
     }
 }
 
@@ -455,6 +472,12 @@ test "linux non-Linux stubs fail closed with ERR_UNSUPPORTED on valid calls" {
         if prc == ERR_UNSUPPORTED {
             assert pstate.portal_grant_state == PORTAL_NOT_APPLICABLE
             assert pstate.remote_desktop_active == 0
+        }
+
+        let drc = Native.set_display_context(std.bytes.of_str(":101"), std.bytes.of_str("/tmp/dracua-xauth"), 1)
+        assert drc == ERR_UNSUPPORTED || drc == OK
+        if drc == OK {
+            assert Native.set_display_context([], [], 0) == OK
         }
     }
 }

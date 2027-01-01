@@ -141,6 +141,9 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_event(const dracua_linux_eve
                                                           size_t text_len);
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_frame(const dracua_linux_frame_t *frame);
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_check_human_monitor(int32_t monitor_active);
+DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_display_context(
+    const uint8_t *display_utf8, size_t display_len, const uint8_t *xauthority_utf8,
+    size_t xauthority_len, int32_t is_xvfb);
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_ax_req(const dracua_linux_ax_req_t *req);
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_copy_out(const uint8_t *src, size_t src_len,
                                                     uint8_t *dst, size_t dst_cap,

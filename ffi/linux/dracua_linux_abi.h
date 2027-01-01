@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_LINUX_ABI_VERSION 2
+#define DRACUA_LINUX_ABI_VERSION 3
 
 /* Frozen core status codes (0..-16). */
 #define DRACUA_LINUX_OK 0
@@ -337,6 +337,17 @@ int32_t dracua_linux_portal_close(uint64_t session_handle);
 int32_t dracua_linux_portal_open(uint32_t want_flags, uint32_t persist_mode, uint32_t timeout_ms,
                                  uint64_t *out_session_handle,
                                  dracua_linux_portal_state_t *out_state);
+
+/*
+ * 16. Routes subsequent X11/Xvfb calls and the XInput2 monitor to a per-session DISPLAY
+ * and optional XAUTHORITY path without mutating process-global DISPLAY. Passing
+ * display_len == 0 (with xauthority_len == 0 and is_xvfb == 0) clears the override and
+ * reverts to the process environment. Rejects host :0/:0.0 when is_xvfb != 0, control
+ * characters, and relative or ".." XAUTHORITY paths with DRACUA_LINUX_ERR_INVALID_ARG.
+ */
+int32_t dracua_linux_set_display_context(const uint8_t *display_utf8, size_t display_len,
+                                         const uint8_t *xauthority_utf8, size_t xauthority_len,
+                                         int32_t is_xvfb);
 
 #ifdef __cplusplus
 }

@@ -318,71 +318,82 @@ and live Windows desktop runs require Windows CI and remain Untested.
 | GNOME Mutter | Wayland | Wire mock-verified | Refused (`background_unavailable`) | Not implemented (Portal EIS); live compositor Untested | `portal` | Only `dracua_linux_portal_open` D-Bus handshake, atomic `0700`/`0600` restore-token vault, and mock EIS event-state tests exist; production `libei` EIS input sending and PipeWire MemFd capture remain Not implemented (fail closed); live compositor Untested | Not implemented (EIS/capture); Untested (portal) |
 | KDE KWin | Wayland | Wire mock-verified | Refused (`background_unavailable`) | Not implemented (Portal EIS); live compositor Untested | `portal` | Restore tokens stay redacted and never cross the C ABI; production `libei` EIS input sending and PipeWire MemFd capture remain Not implemented (fail closed); live compositor Untested | Not implemented (EIS/capture); Untested (portal) |
 | wlroots compositors | Wayland | Wire mock-verified | Refused | Refused (`ERR_UNSUPPORTED` / `background_unavailable`) | `portal` | ScreenCast-only fallback verified in POSIX mocks when both RemoteDesktop and ScreenCast are requested; live compositor Untested; production Wayland PipeWire MemFd capture remains Not implemented | Untested (portal); Not implemented (capture) |
-| Any app | Xvfb (non-`:0`) | Wire mock-verified | C harness only (Ubuntu 24.04); daemon `--substrate xvfb` Not implemented | C harness only (Ubuntu 24.04); daemon `--substrate xvfb` Not implemented | | Isolated `:101+` Xvfb with `0700` dir, `0600` MIT-MAGIC-COOKIE-1 auth, and SIGTERM zero-orphan reap verified in the C harness (`scripts/test-linux-xvfb.sh`, not the `dracua` binary) on Cloud Ubuntu 24.04 `x86_64` (Untested on macOS); `--substrate xvfb` daemon sessions remain fail-closed (`SubstrateUnavailable`) until per-session `DISPLAY`/`XAUTHORITY` C ABI routing lands; host `:0` is never treated as isolated Xvfb | 2026-12-31, Ubuntu 24.04 x86_64 (C harness) |
+| Any app | Xvfb (non-`:0`) | Wire mock-verified | C harness only (Ubuntu 24.04); daemon `--substrate xvfb` Not implemented | C harness only (Ubuntu 24.04); daemon `--substrate xvfb` Not implemented | | Isolated `:101+` Xvfb with `0700` dir, `0600` MIT-MAGIC-COOKIE-1 auth, dual-Xvfb `:101`/`:102` per-session `DISPLAY`/`XAUTHORITY` routing via `dracua_linux_set_display_context` (ABI 3), and SIGTERM zero-orphan reap verified in the C harness (`scripts/test-linux-xvfb.sh`, not the `dracua` binary) on Cloud Ubuntu 24.04 `x86_64` (Untested on macOS); `--substrate xvfb` daemon sessions remain fail-closed (`SubstrateUnavailable`) until daemon-side `xvfb_display_routed` wiring lands; host `:0` is never treated as isolated Xvfb | 2027-01-01, Ubuntu 24.04 x86_64 (C harness) |
 
-### What Linux ABI 2 implements and verifies today (landing next in `v0.2`)
+### What Linux ABI 3 implements and verifies today (landing next in `v0.2`)
 
-2027-01-01, `dracua 0.1.3`, Linux ABI 2 (`ffi/linux`, `15` ABI symbols, `4,887` C11 shim checks, and `5,197`
+2027-01-01, `dracua 0.1.3`, Linux ABI 3 (`ffi/linux`, `16` ABI symbols, `4,900` C11 shim checks, and `5,265`
 POSIX mock checks under ASan and UBSan on macOS `arm64`, plus Cloud Ubuntu 24.04 `x86_64` C harness smoke
-verification on `2026-12-31`). **No live Linux desktop runs were executed on macOS.** On Ubuntu 24.04
+verification on `2027-01-01`). **No live Linux desktop runs were executed on macOS.** On Ubuntu 24.04
 (`x86_64`), the native shared library `libdracua_linux.so` compiles under `clang -std=c11 -Wall -Wextra -Werror`,
 links strictly `dl` and `pthread` (zero `-lm`, zero `$ORIGIN`, and zero `RPATH`/`RUNPATH`), and passes
 `G2-FFI-LINUX` under AddressSanitizer and UndefinedBehaviorSanitizer. Production Wayland RemoteDesktop v2
-EIS input sending, production Wayland PipeWire MemFd capture, and per-session `--substrate xvfb` daemon
-display routing remain **`Not implemented`** and fail closed.
+EIS input sending, production Wayland PipeWire MemFd capture, and daemon-side `--substrate xvfb` display
+routing (`packages/daemon/sessions.blood` `xvfb_display_routed` wiring) remain **`Not implemented`** and
+fail closed.
 
-- **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux` (`4,887` C11 checks):**
+- **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux` (`4,900` C11 checks):**
   the pure C11 header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as
-  isolated Xvfb), AT-SPI2 password role (`40`, distinct from `ATSPI_ROLE_ICON = 26`) and sensitive-descendant
-  redaction without treating `ATSPI_STATE_SENSITIVE` as secret, GTK3 chunk, depth, and time budgets, Wayland
-  portal grant state machine, opaque restore-token redaction, input route selector, C `int` frame bounds
-  validation, pure-C11 baseline sRGB JPEG encoder (zero `libm`) and bilinear `max_edge` downscaler, and
-  monotonic 4,096-entry LRU 53-bit element ID table.
-- **Mock-verified POSIX, AT-SPI2, XInput2, X11/Xvfb capture, and Wayland portal handshake runtime (`5,197`
+  isolated Xvfb), per-session `DISPLAY` and `XAUTHORITY` validator (`dracua_linux_validate_display_context`,
+  rejecting host `:0`/`:0.0` as Xvfb and relative or `..` `XAUTHORITY` paths), AT-SPI2 password role (`40`,
+  distinct from `ATSPI_ROLE_ICON = 26`) and sensitive-descendant value and title redaction without treating
+  `ATSPI_STATE_SENSITIVE` as secret, GTK3 chunk, depth, and time budgets, Wayland portal grant state
+  machine, opaque restore-token redaction, input route selector, C `int` frame bounds validation, pure-C11
+  baseline sRGB JPEG encoder (zero `libm`) and bilinear `max_edge` downscaler, and monotonic 4,096-entry LRU
+  53-bit element ID table.
+- **Mock-verified POSIX, AT-SPI2, XInput2, X11/Xvfb capture, and Wayland portal handshake runtime (`5,265`
   POSIX mock checks):** compiled and tested under AddressSanitizer and UndefinedBehaviorSanitizer against
   in-memory fake `dlopen` and `dlsym` handles (`ffi/linux/posix_mock_test.c`, run inside
   `scripts/gate/ffi-linux.sh`; links only `dl` and `pthread` with zero `$ORIGIN`):
-  - **D-Bus and AT-SPI2 (`dracua_linux_atspi.c`, `#194`):** non-activating `org.a11y.Bus` and
+  - **D-Bus and AT-SPI2 (`dracua_linux_atspi.c`, `#194`, `#309`):** non-activating `org.a11y.Bus` and
     `org.freedesktop.portal.Desktop` `NameHasOwner` probes, official GNOME `atspi-constants.h` roles and
     states, `Cache.GetItems` (`a(so)` and `ii`, skipped for Chromium/Electron), chunked BFS fallback, honest
-    truncation and pending counts, strict password/attribute/descendant fail-closed redaction, and a
-    4,096-entry LRU monotonic ID table synchronized with live role and parent revalidation returning `-13` on
-    drift before `DoAction` / `EditableText.SetTextContents` (with `dracua_secure_zero`).
-  - **XInput2 monitor and X11/Xvfb input (`dracua_linux_posix.c`, `#193`):** dedicated XInput2 raw input
-    monitor thread excluding XTEST slave events with `XI_HierarchyChanged` refresh and 64-slot
-    `_NET_ACTIVE_WINDOW` attribution, X11 window metadata (`_NET_WM_NAME`/`WM_NAME`,
-    `_GTK_APPLICATION_ID`/`WM_CLASS`, RandR `display_id`, and bare-Xvfb `XQueryTree` fallback),
-    UTF-8-hardened `EVENT_TEXT_UNICODE` keysym dispatch, additive Hover/Scroll/Drag event kinds, 32-bit
-    `_NET_WM_PID` and `_NET_ACTIVE_WINDOW` checks, `XTranslateCoordinates`, fail-closed modifier release, and
-    `dracua_linux_set_window_frame` with `XMoveResizeWindow` and 250 ms `_NET_FRAME_EXTENTS` geometry
-    readback on X11/Xvfb (refusing Wayland with `DRACUA_LINUX_ERR_UNSUPPORTED`).
+    truncation and pending counts, strict password/attribute/descendant fail-closed value and title redaction
+    (plus fail-closed `DRACUA_LINUX_ERR_UNSUPPORTED` refusal of `set_value` on password, sensitive, and
+    sensitive-descendant nodes with zero `SetTextContents` calls), and a 4,096-entry LRU monotonic ID table
+    synchronized with live role and parent revalidation returning `-13` on drift before `DoAction` /
+    `EditableText.SetTextContents` (with `dracua_secure_zero`).
+  - **XInput2 monitor, per-session display routing, and X11/Xvfb input (`dracua_linux_posix.c`, `#193`, `#324`):**
+    `dracua_linux_set_display_context` and thread-safe `dracua_x11_open_display()` routing every X11/Xvfb
+    call and the XInput2 monitor through per-session `DISPLAY` with atomic `XAUTHORITY` scoping and stopping
+    any active monitor on display switch, dedicated XInput2 raw input monitor thread excluding XTEST slave
+    events with `XI_HierarchyChanged` refresh and 64-slot `_NET_ACTIVE_WINDOW` attribution, X11 window
+    metadata (`_NET_WM_NAME`/`WM_NAME`, `_GTK_APPLICATION_ID`/`WM_CLASS`, RandR `display_id`, and bare-Xvfb
+    `XQueryTree` fallback), UTF-8-hardened `EVENT_TEXT_UNICODE` keysym dispatch, additive Hover/Scroll/Drag
+    event kinds, 32-bit `_NET_WM_PID` and `_NET_ACTIVE_WINDOW` checks, `XTranslateCoordinates`, fail-closed
+    modifier release, and `dracua_linux_set_window_frame` with `XMoveResizeWindow` and 250 ms
+    `_NET_FRAME_EXTENTS` geometry readback on X11/Xvfb (refusing Wayland with `DRACUA_LINUX_ERR_UNSUPPORTED`).
   - **X11/Xvfb capture (`dracua_linux_capture.c`, `#194`):** pure-C11 baseline sRGB JPEG encoder (zero
     `libm`) and bilinear `max_edge` downscaler with X11/Xvfb `XComposite` + `XShm` and `XGetImage` fallback
     (mock-verified on macOS and verified in the Cloud Ubuntu 24.04 Xvfb C harness).
-  - **Wayland portal handshake and mock EIS state (`dracua_linux_portal.c`, `#195`):** operator-only
+  - **Wayland portal handshake and mock EIS state (`dracua_linux_portal.c`, `#195`, `#323`):** operator-only
     `dracua_linux_portal_open` (`dracua setup --grant-portal`) subscribing to `Request.Response` before
     portal calls, passing `session_handle_token`, `Start` `parent_window`, and
     `ConnectToEIS(session_handle, a{sv})` while keeping the portal D-Bus connection alive until close or
-    disconnect, atomic `0700`/`0600` restore-token vault (`O_CREAT|O_EXCL|O_NOFOLLOW`, raw bytes never
-    crossing FFI), wlroots ScreenCast-only fallback, and mock-only EIS event-state tests matching upstream
-    `libei.h` (`DRACUA_EI_EVENT_DEVICE_PAUSED = 7` -> `-16` `user_interference`,
-    `DRACUA_EI_EVENT_DEVICE_RESUMED = 8`, and `DRACUA_EI_EVENT_DISCONNECT = 2` -> `-40`
+    disconnect, full active handle, state flag, EIS, and restore-metadata reset on every explicit denial path
+    (`CreateSession`, `SelectDevices`, `SelectSources`, and `Start`) while preserving saved restore tokens on
+    `Start` timeouts without recording `PORTAL_DENIED`, atomic `0700`/`0600` restore-token vault
+    (`O_CREAT|O_EXCL|O_NOFOLLOW`, raw bytes never crossing FFI), wlroots ScreenCast-only fallback, and
+    mock-only EIS event-state tests matching upstream `libei.h` (`DRACUA_EI_EVENT_DEVICE_PAUSED = 7` -> `-16`
+    `user_interference`, `DRACUA_EI_EVENT_DEVICE_RESUMED = 8`, and `DRACUA_EI_EVENT_DISCONNECT = 2` -> `-40`
     `portal_grant_required`); production `libei` EIS input sending is `Not implemented` (production
     `dlopen("libei.so.1")` checks library presence only and fails closed).
 - **Verified in Cloud Ubuntu 24.04 `x86_64` C harness (`scripts/test-linux-xvfb.sh`, not the `dracua` binary,
-  `2026-12-31`):** live Xvfb C smoke harness with `DRACUA_XVFB=1`, XInput2 monitor, XTest dispatch, frame
-  move and readback, live Xvfb JPEG capture with SOF0 dimension check, live `dbus-run-session` AT-SPI2 wire
-  checks (`Cache.GetItems`, BFS fallback, password sentinel redaction, `DoAction`, `SetTextContents`
-  readback, and live stale `-13`), and live `:101+` Xvfb spawn with `0700` runtime directory, `0600`
-  MIT-MAGIC-COOKIE-1 auth, monotonic readiness, `/proc/<pid>/stat` start-ticks check, and zero-orphan
-  SIGTERM reap.
+  `2027-01-01`):** explicit Linux host guard, live Xvfb C smoke harness with `DRACUA_XVFB=1`, XInput2
+  monitor, XTest dispatch, frame move and readback, live Xvfb JPEG capture with SOF0 dimension check, live
+  `dbus-run-session` AT-SPI2 wire checks (`Cache.GetItems`, BFS fallback, password value and title redaction,
+  fail-closed password `set_value` refusal, `DoAction`, `SetTextContents` readback, and live stale `-13`),
+  and live dual-Xvfb (`:101` + `:102`) per-session `DISPLAY`/`XAUTHORITY` routing with unset process
+  `DISPLAY`/`XAUTHORITY`, `0700` runtime directories, `0600` MIT-MAGIC-COOKIE-1 auth, monotonic readiness,
+  `/proc/<pid>/stat` start-ticks plus lock-PID checks, and zero-orphan SIGTERM reap.
 - **Not implemented in production yet (fails closed):** production Wayland RemoteDesktop v2 EIS input sending
   (`dracua_linux_portal.c`: `dlopen("libei.so.1")` checks library presence only and fails closed; EIS hooks
   are mock-only), production Wayland ScreenCast / PipeWire MemFd capture (`dracua_linux_capture.c`: only
   portal grant enforcement, DMA-BUF-only refusal, and mock MemFd decoder/encoder tests exist today;
-  production Wayland capture fails closed with `DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE`), and per-session
-  `DISPLAY`/`XAUTHORITY` C ABI routing for `--substrate xvfb` daemon sessions (production `--substrate xvfb`
-  daemon sessions fail closed with `SubstrateUnavailable` until per-session display routing lands).
+  production Wayland capture fails closed with `DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE`), and daemon-side
+  `--substrate xvfb` session display routing (`packages/daemon/sessions.blood` `xvfb_display_routed` flip
+  remains unwired, so production `--substrate xvfb` daemon sessions still fail closed with
+  `SubstrateUnavailable`).
 - **Untested:** live GI GTK 3/4 AT-SPI2 bridge (`at-spi-bus-launcher` and `gir1.2-gtk-*` were not installed
   in the Ubuntu 24.04 VM), live GNOME Mutter, KDE KWin, and wlroots Wayland compositors, live host X11
   desktop apps, and live `dracua` binary Xvfb panic-reap on Linux (`blood 0.0.26` was not installed in the
