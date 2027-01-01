@@ -1,0 +1,36 @@
+# Red-First Evidence: Wave 3B PR-B3 Dual-Drained Persistent CDP Pool, Browser Verbs, Iframes, and confirm_token (Closes #353, #340; U81)
+# Date: 2027-01-01 | Rebased onto main: f09905e919a630c81fe4bce98327b96ca27239fd
+# Imported from Cloud branch: origin/antigravity/cloud-pr-b3-cdp-poll-verbs-353 (48095b0b1d44620bada915649c656a5bafc280f6, originally based on b1352dcb)
+
+## Pre-fix defects at Cloud base commit b1352dcb (documented on Cloud Linux worker without Blood 0.0.26)
+1. Per-command WebSocket churn and 256-frame abort (`packages/daemon/browser_cdp_client.blood`, `packages/daemon/ipc.blood`):
+   - `cdp_call_loopback_with_timeout` opened and closed a fresh WebSocket per command; `cdp_ws_call_with_deadline` aborted when `frames_seen >= 256`.
+   - Unsolicited CDP events (console, network, and dialog) were dropped without ring buffering, an in-flight click triggering `Page.javascriptDialogOpening` stalled until timeout, and `ipc.blood` never registered or drained CDP descriptors in `std.sys.Poll`.
+2. Missing browser verbs and iframe targeting (`contract/schema.json`, `packages/mcp/catalog.blood`, `packages/mcp/server.blood`, `packages/daemon/browser_live.blood`):
+   - `BrowserToolRequest.action` lacked `key`, `scroll`, `back`, `wait`, `new_tab`, `close_tab`, and `switch_tab`; snapshot and action parameters lacked `frame_id`, `delta_x`, `delta_y`, `timeout_ms`, `gone`, and `confirm_token`.
+3. Destructive browser approvals (`packages/daemon/browser_live.blood`, `packages/daemon/ipc.blood`):
+   - `handle_browser_act` refused destructive labels without enqueuing a pending approval ticket or redeeming `confirm_token`.
+
+## Local Blood 0.0.26 intake defects caught and fixed when rebasing onto f09905e9
+1. Cloud syntax and lint failures under pinned Blood 0.0.26:
+   - `packages/daemon/browser_cdp_client.blood` failed `blood --json check` (`syntax_error: trailing brace closure cannot be written unparenthesized in a condition` on `if std.sync.Shared.with_mutex(shared) { mut s => s.done } { break }`).
+   - `blood lint` reported `unmarked_copy` on `DualDrainSrvState` and `silent_try_discard` on `let _ = try std.sys.Net.set_nonblocking(cfd, true)`.
+2. Unredacted CDP event ring retention and unbounded non-blocking drain (`packages/daemon/browser_cdp_client.blood`):
+   - Cloud `record_cdp_event` stored raw `msg.params` without redacting session secrets or sensitive `Network.*` headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`), and did not bound recv chunks or frames per `std.sys.Poll` drain tick.
+   - Fixed with `record_cdp_event_with_secrets`, `redact_cdp_event_params` (with valid-JSON fallback and `CDP_EVENT_MAX_PARAMS_BYTES` cap), per-tick drain caps, and `active_tabs` pruning in `cdp_pool_sync_poller`.
+3. Honest `wait(gone: true)` and `allowed_domains` brackets (`packages/daemon/browser_live.blood`):
+   - Cloud `wait` treated CDP read errors as `false`, allowing `wait(gone: true)` to falsely confirm on CDP failure, omitted per-poll `allowed_domains` checks, and skipped `redact_browser_tree`.
+   - Fixed with `WaitProbeState` (`Present`, `Absent`, `Unreadable`) so transport errors never confirm `gone: true`, pre/post `ensure_live_tab_allowed_domains` on every poll iteration, and `redact_browser_tree` before text matching.
+4. Full PR-B1, PR-B2, and #355 parity in pooled handlers (`packages/daemon/browser_live.blood`, `packages/daemon/ipc.blood`):
+   - Cloud `handle_browser_*_pooled` bypassed PR-B1 (`PROBE_ELEMENT_JS`, `SELECT_OPTION_JS`, `probe_partial_ax_chain`, unified enclosing-control destructive guard, navigation error checks), PR-B2 (`aria_yaml` outlines, `root_ref`/`query`, `clip_ui_element_values`, single-pinned tab identity, action diffs), and `#345`/`#355` (`serve_unix_socket_with_xvfb_and_launcher`, `last_enqueued_approval_id`, `find_unique_one_shot_grant`, `DecidedApproval`).
+   - Rebuilt all pooled handlers with full parity and wired `CdpConnPool` into `serve_unix_socket_with_xvfb_and_launcher`.
+5. Local Blood 0.0.26 test failures caught and fixed during verification:
+   - `resolve_page_ws_url_with_timeout` fell through to HTTP `/json/list` even when `ws_url` was already `/devtools/page/<tab_id>`, failing direct-page `CdpConnPool` tests; fixed to match exact `/devtools/page/<tab_id>` directly, and wired `Runtime.callFunctionOn` `backendNodeId` resolution via `call_function_on_backend_over_conn` in `cdp_pool_send_to_page_with_secrets`.
+   - `tools/list` grew to `13,416` bytes, exceeding `#350`'s `<= 13,200` assertion in `packages/mcp/mcp_tests.blood:100`; tightened tool descriptions in `packages/mcp/catalog.blood` to `13,065 / 18,000 bytes` without modifying `mcp_tests.blood` or any schema field.
+   - `packages/mcp/server_tests.blood` asserted unescaped `"confirmed"` against JSON-escaped MCP `content[0].text`; fixed to decode via `extract_tool_text(...)`.
+
+## Tier 1 deterministic tests verified under pinned Blood 0.0.26 on macOS arm64
+- `packages/daemon/browser_cdp_client.blood`: `#353 persistent CdpConnPool survives >256 frames, redacts secrets, avoids dialog deadlock, and drains in Poll`
+- `packages/daemon/browser_live_tests.blood`: `#353 #340 browser verbs, tabs, iframe targeting, and destructive confirm_token redemption`
+- `packages/daemon/browser_live_tests.blood`: `#353 wait fails closed on off-list redirect, transport errors on gone, and redacted secrets`
+- `packages/mcp/server_tests.blood`: `#353 #340 MCP browser verbs, frame_id, and confirm_token redemption`

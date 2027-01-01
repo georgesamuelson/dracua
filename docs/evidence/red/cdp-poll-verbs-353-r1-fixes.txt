@@ -1,0 +1,47 @@
+query-v2 test scope=workspace
+dracua.daemon.PR-B3 R1 B1a NumpadEnter and KP_Enter on destructive control refuse with DestructiveConfirmationRequired (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B1a NumpadEnter and KP_Enter on destructive control refuse with DestructiveConfirmationRequired (packages/daemon/browser_live_tests.blood:4555)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B1a NumpadEnter and KP_Enter on destructive control refuse with DestructiveConfirmationRequired' --engine native
+dracua.daemon.PR-B3 R1 B1b untargeted Enter refuses with AxTreeUnavailable on truncated, unreadable, or iframe target (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B1b untargeted Enter refuses with AxTreeUnavailable on truncated, unreadable, or iframe target (packages/daemon/browser_live_tests.blood:4575)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B1b untargeted Enter refuses with AxTreeUnavailable on truncated, unreadable, or iframe target' --engine native
+dracua.daemon.PR-B3 R1 B1c key with target fails closed when DOM.focus fails without sending key events (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B1c key with target fails closed when DOM.focus fails without sending key events (packages/daemon/browser_live_tests.blood:4612)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B1c key with target fails closed when DOM.focus fails without sending key events' --engine native
+dracua.daemon.PR-B3 R1 B2a wait text gone on truncated >400-node tree returns Unverifiable (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B2a wait text gone on truncated >400-node tree returns Unverifiable (packages/daemon/browser_live_tests.blood:4630)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B2a wait text gone on truncated >400-node tree returns Unverifiable' --engine native
+dracua.daemon.PR-B3 R1 B2b wait text gone on registered session secret returns Unverifiable (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B2b wait text gone on registered session secret returns Unverifiable (packages/daemon/browser_live_tests.blood:4644)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B2b wait text gone on registered session secret returns Unverifiable' --engine native
+dracua.daemon.PR-B3 R1 B3a realistic Chromium contentDocument nodeId 0 backendNodeId 410 resolves iframe click and wait gone honestly (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B3a realistic Chromium contentDocument nodeId 0 backendNodeId 410 resolves iframe click and wait gone honestly (packages/daemon/browser_live_tests.blood:4662)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B3a realistic Chromium contentDocument nodeId 0 backendNodeId 410 resolves iframe click and wait gone honestly' --engine native
+dracua.daemon.PR-B3 R1 B3b iframe DOM.getFrameOwner and DOM.describeNode errors return Unverifiable on wait gone (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B3b iframe DOM.getFrameOwner and DOM.describeNode errors return Unverifiable on wait gone (packages/daemon/browser_live_tests.blood:4783)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B3b iframe DOM.getFrameOwner and DOM.describeNode errors return Unverifiable on wait gone' --engine native
+dracua.daemon.PR-B3 R1 B4 destructive approval scope binds tab_id, URL, label, and frame_id for confirm_token and tokenless redemption (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B4 destructive approval scope binds tab_id, URL, label, and frame_id for confirm_token and tokenless redemption (packages/daemon/browser_live_tests.blood:4815)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B4 destructive approval scope binds tab_id, URL, label, and frame_id for confirm_token and tokenless redemption' --engine native
+dracua.daemon.PR-B3 R1 B5 cdp_pool_ensure_conn automatically enables Page, Runtime, Network, and Log domains before first user command (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B5 cdp_pool_ensure_conn automatically enables Page, Runtime, Network, and Log domains before first user command (packages/daemon/browser_cdp_client.blood:2685)
+1 < 5
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B5 cdp_pool_ensure_conn automatically enables Page, Runtime, Network, and Log domains before first user command' --engine native
+dracua.daemon.PR-B3 R1 B5 handle_browser_act_pooled returns honest Unverifiable on mid-action Page.javascriptDialogOpening without deadlock (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 B5 handle_browser_act_pooled returns honest Unverifiable on mid-action Page.javascriptDialogOpening without deadlock (packages/daemon/browser_live_tests.blood:4934)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 B5 handle_browser_act_pooled returns honest Unverifiable on mid-action Page.javascriptDialogOpening without deadlock' --engine native
+dracua.daemon.PR-B3 R1 pooled parity enforces B1a, B1b, B1c, B2a, B2b, and B4 on handle_browser_act_pooled (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R1 pooled parity enforces B1a, B1b, B1c, B2a, B2b, and B4 on handle_browser_act_pooled (packages/daemon/browser_live_tests.blood:5097)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R1 pooled parity enforces B1a, B1b, B1c, B2a, B2b, and B4 on handle_browser_act_pooled' --engine native
+listed=0 picked=11 executed=11 passed=0 failed=11 skipped=0 refused=0

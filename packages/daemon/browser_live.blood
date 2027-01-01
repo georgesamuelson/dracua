@@ -327,6 +327,7 @@ pub const MAX_SNAPSHOT_BOX_QUERIES: u64 = 64
 pub struct BrowserSnapshotParams {
     @std.Json(omit_empty) pub target_id: Option<str> = .None
     @std.Json(omit_empty) pub tab_id: Option<str> = .None
+    @std.Json(omit_empty) pub frame_id: Option<str> = .None
     @std.Json(omit_empty) pub depth: Option<u64> = .None
     @std.Json(omit_empty) pub snapshot_format: Option<str> = .None
     pub include_boxes: bool = false
@@ -351,11 +352,12 @@ pub struct BrowserSnapshotResult {
     @std.Json(omit_empty) pub iframe_count: Option<u64> = .None
 }
 
-/// Parameters for `browser_act` (`find`, `click`, `type`, `select`, `pointer`, `set_input_files`, `eval_readonly`, `screenshot`).
+/// Parameters for `browser_act` (core interaction, navigation, tab, wait, find, and capture verbs).
 @derive(Eq, Show, std.Json)
 pub struct BrowserActParams {
     @std.Json(omit_empty) pub target_id: Option<str> = .None
     @std.Json(omit_empty) pub tab_id: Option<str> = .None
+    @std.Json(omit_empty) pub frame_id: Option<str> = .None
     pub action: str
     @std.Json(omit_empty) pub element_ref: Option<str> = .None
     @std.Json(omit_empty) pub root_ref: Option<str> = .None
@@ -365,6 +367,12 @@ pub struct BrowserActParams {
     @std.Json(omit_empty) pub selector: Option<str> = .None
     @std.Json(omit_empty) pub text: Option<str> = .None
     @std.Json(omit_empty) pub value: Option<str> = .None
+    @std.Json(omit_empty) pub url: Option<str> = .None
+    @std.Json(omit_empty) pub key: Option<str> = .None
+    @std.Json(omit_empty) pub delta_x: Option<f64> = .None
+    @std.Json(omit_empty) pub delta_y: Option<f64> = .None
+    @std.Json(omit_empty) pub timeout_ms: Option<u64> = .None
+    pub gone: bool = false
     pub secret: bool = false
     @std.Json(omit_empty) pub expression: Option<str> = .None
     @std.Json(omit_empty) pub snapshot_format: Option<str> = .None
@@ -372,6 +380,19 @@ pub struct BrowserActParams {
     @std.Json(omit_empty) pub screenshot_format: Option<str> = .None
     @std.Json(omit_empty) pub screenshot_quality: Option<u64> = .None
     @std.Json(omit_empty) pub files: Vec<str> = []
+    @std.Json(omit_empty) pub confirm_token: Option<str> = .None
+}
+
+/// Result of `browser_act` for tab management actions (`new_tab`, `close_tab`, `switch_tab`).
+@derive(Eq, Show, std.Json)
+pub struct BrowserTabActionResult {
+    pub session_label: str
+    pub session_id: str
+    pub target_id: str
+    pub action: str
+    pub tab_id: str
+    @std.Json(omit_empty) pub url: Option<str> = .None
+    pub ok: bool = true
 }
 
 /// Result of `browser_act` with `action: "find"`.
@@ -783,9 +804,13 @@ priv struct NavigateReplyBody {
     @std.Json(omit_empty) errorText: Option<str> = .None
 }
 @derive(Eq, Show, std.Json)
-priv struct NavHistoryEntry { url: str = "" }
+priv struct NavHistoryEntry { id: i64 = 0, url: str = "" }
 @derive(Eq, Show, std.Json)
 priv struct NavHistoryReply { @std.Json(omit_empty) currentIndex: Option<i64> = .None, entries: Vec<NavHistoryEntry> = [] }
+@derive(Eq, Show, std.Json)
+priv struct AxTreeFrameParams { @std.Json(omit_empty) depth: Option<u64> = .None, @std.Json(omit_empty) frameId: Option<str> = .None }
+@derive(Eq, Show, std.Json)
+priv struct TargetCreateReply { targetId: str = "" }
 
 /// Returns `true` when `url` is a browser error interstitial URL (such as `chrome-error://`).
 pub fn is_browser_error_page_url(url: str) -> bool {
@@ -824,7 +849,7 @@ pub const BROWSER_VERIFY_SETTLE_MS: u64 = 150
 priv const BROWSER_VERIFY_POLL_STEP_MS: u64 = 25
 
 priv const PROBE_ELEMENT_JS: str = "function(){if(!this||this.nodeType!==1){return null;}function isSens(el){var tg=String(el.tagName||'').toUpperCase();var it=tg==='INPUT'?String(el.type||'').toLowerCase():'';var ac=String((el.getAttribute&&el.getAttribute('autocomplete'))||'').toLowerCase();return (it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);}function extractLabel(el){if(!el||el.nodeType!==1){return '';}var tg=String(el.tagName||'').toUpperCase();var it=tg==='INPUT'?String(el.type||'').toLowerCase():'';var s=isSens(el);var a=String((el.getAttribute&&el.getAttribute('aria-label'))||'');var ti=String((el.getAttribute&&el.getAttribute('title'))||'');var al='';var lbIds=String((el.getAttribute&&el.getAttribute('aria-labelledby'))||'').trim();if(lbIds&&typeof document!=='undefined'&&document&&document.getElementById){var ids=lbIds.split(/\\s+/);var lparts=[];for(var i=0;i<ids.length&&i<16;i++){var ref=ids[i]?document.getElementById(ids[i]):null;if(ref&&!isSens(ref)){var rtxt=String(ref.innerText||'').trim()||String(ref.textContent||'').trim()||String((ref.getAttribute&&ref.getAttribute('aria-label'))||'').trim();if(rtxt){lparts.push(rtxt);}}}al=lparts.join(' ').trim();if(al.length>256){al=al.slice(0,256);}}if(tg==='SELECT'){var slb=[a,al,ti].join(' ').replace(/\\s+/g,' ').trim();return slb.length>512?slb.slice(0,512):slb;}var desc='';if(!s&&el.querySelectorAll){var dparts=[];var imgs=el.querySelectorAll('img[alt]');for(var i=0;i<imgs.length&&i<16;i++){var alt=String((imgs[i].getAttribute&&imgs[i].getAttribute('alt'))||imgs[i].alt||'').trim();if(alt){dparts.push(alt);}}var aels=el.querySelectorAll('[aria-label]');for(var i=0;i<aels.length&&i<16;i++){var da=String((aels[i].getAttribute&&aels[i].getAttribute('aria-label'))||'').trim();if(da){dparts.push(da);}}desc=dparts.join(' ').trim();if(desc.length>256){desc=desc.slice(0,256);}}var selfAlt=(!s&&tg==='IMG')?String((el.getAttribute&&el.getAttribute('alt'))||el.alt||'').trim():'';var tx=s?'':(String(el.innerText||'').trim()||String(el.textContent||'').trim());if(tx.length>256){tx=tx.slice(0,256);}var iv='';if(tg==='INPUT'){if(it==='submit'){iv=String(el.value||'').trim()||'Submit';}else if(it==='reset'){iv=String(el.value||'').trim()||'Reset';}else if(it==='button'){iv=String(el.value||'').trim();}else if(it==='image'){iv=String((el.getAttribute&&el.getAttribute('alt'))||el.alt||'').trim()||'Submit';}}var lb=[a,al,ti,selfAlt,desc,tx,iv].join(' ').replace(/\\s+/g,' ').trim();return lb.length>512?lb.slice(0,512):lb;}function isActionable(el){var tg=String(el.tagName||'').toUpperCase();if(tg==='BUTTON'||tg==='A'||tg==='SUMMARY'||tg==='LABEL'){return true;}var rl=String((el.getAttribute&&el.getAttribute('role'))||'').trim().toLowerCase();return rl==='button'||rl==='link'||rl==='menuitem'||rl==='menuitemcheckbox'||rl==='menuitemradio'||rl==='option'||rl==='tab'||rl==='switch'||rl==='checkbox'||rl==='radio';}var t=String(this.tagName||'').toUpperCase();var sens=isSens(this);var tx=sens?'':(String(this.innerText||'').trim()||String(this.textContent||'').trim());if(tx.length>256){tx=tx.slice(0,256);}var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(this.value||'');}else if(this.isContentEditable){rv=String(this.innerText!=null?this.innerText:(this.textContent||''));}var v=sens?'':rv;var so=(t==='SELECT')?((this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null)):null;var st=so?String(so.label||so.textContent||'').trim():'';var lb=extractLabel(this);var hasAnc=false;var ancParts=[];var cur=this.parentElement;var depth=0;while(cur&&cur.nodeType===1&&depth<16){if(isActionable(cur)){hasAnc=true;var cl=extractLabel(cur);if(cl){ancParts.push(cl);}}cur=cur.parentElement;depth++;}var ancLb=ancParts.join(' ').replace(/\\s+/g,' ').trim();if(ancLb.length>512){ancLb=ancLb.slice(0,512);}return {exists:true,tag:t,label:lb,value:v,value_len:rv.length,value_redacted:sens,text:tx,selected_value:t==='SELECT'?v:'',selected_text:st,selected_index:typeof this.selectedIndex==='number'?this.selectedIndex:-1,has_actionable_ancestor:hasAnc,ancestor_label:ancLb,disabled:Boolean(this.disabled||(this.matches&&this.matches(':disabled'))),checked:Boolean(this.checked),pressed:String((this.getAttribute&&this.getAttribute('aria-pressed'))||''),expanded:String((this.getAttribute&&this.getAttribute('aria-expanded'))||'')};}"
-priv const PROBE_ACTIVE_ELEMENT_JS: str = "(function(){var el=document.activeElement;if(!el||el.nodeType!==1){return null;}var t=String(el.tagName||'').toUpperCase();var it=t==='INPUT'?String(el.type||'').toLowerCase():'';var ac=String((el.getAttribute&&el.getAttribute('autocomplete'))||'').toLowerCase();var sens=(it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(el.value||'');}else if(el.isContentEditable){rv=String(el.innerText!=null?el.innerText:(el.textContent||''));}var v=sens?'':rv;return {exists:true,tag:t,label:'',value:v,value_len:rv.length,value_redacted:sens,text:'',selected_value:'',selected_text:'',selected_index:typeof el.selectedIndex==='number'?el.selectedIndex:-1,disabled:Boolean(el.disabled||(el.matches&&el.matches(':disabled'))),checked:Boolean(el.checked),pressed:'',expanded:''};})()"
+priv const PROBE_ACTIVE_ELEMENT_JS: str = "(function(){var el=document.activeElement;if(!el||el.nodeType!==1){return null;}function isSens(e){var tg=String(e.tagName||'').toUpperCase();var it=tg==='INPUT'?String(e.type||'').toLowerCase():'';var ac=String((e.getAttribute&&e.getAttribute('autocomplete'))||'').toLowerCase();return (it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);}function extractLabel(e){if(!e||e.nodeType!==1){return '';}var tg=String(e.tagName||'').toUpperCase();if(tg==='BODY'||tg==='HTML'){return String((e.getAttribute&&e.getAttribute('aria-label'))||'').trim();}var it=tg==='INPUT'?String(e.type||'').toLowerCase():'';var s=isSens(e);var a=String((e.getAttribute&&e.getAttribute('aria-label'))||'');var ti=String((e.getAttribute&&e.getAttribute('title'))||'');var tx=s?'':(String(e.innerText||'').trim()||String(e.textContent||'').trim());if(tx.length>256){tx=tx.slice(0,256);}var iv='';if(tg==='INPUT'){if(it==='submit'){iv=String(e.value||'').trim()||'Submit';}else if(it==='reset'){iv=String(e.value||'').trim()||'Reset';}else if(it==='button'){iv=String(e.value||'').trim();}else if(it==='image'){iv=String((e.getAttribute&&e.getAttribute('alt'))||e.alt||'').trim()||'Submit';}}var lb=[a,ti,tx,iv].join(' ').replace(/\\s+/g,' ').trim();return lb.length>512?lb.slice(0,512):lb;}function isActionable(e){var tg=String(e.tagName||'').toUpperCase();if(tg==='BUTTON'||tg==='A'||tg==='SUMMARY'||tg==='LABEL'){return true;}var rl=String((e.getAttribute&&e.getAttribute('role'))||'').trim().toLowerCase();return rl==='button'||rl==='link'||rl==='menuitem'||rl==='tab'||rl==='switch'||rl==='checkbox'||rl==='radio';}var t=String(el.tagName||'').toUpperCase();var sens=isSens(el);var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(el.value||'');}else if(el.isContentEditable){rv=String(el.innerText!=null?el.innerText:(el.textContent||''));}var v=sens?'':rv;var hasAnc=false;var ancParts=[];var cur=el.parentElement;var depth=0;while(cur&&cur.nodeType===1&&depth<16){if(isActionable(cur)){hasAnc=true;var cl=extractLabel(cur);if(cl){ancParts.push(cl);}}cur=cur.parentElement;depth++;}var ancLb=ancParts.join(' ').replace(/\\s+/g,' ').trim();if(ancLb.length>512){ancLb=ancLb.slice(0,512);}return {exists:true,tag:t,label:extractLabel(el),value:v,value_len:rv.length,value_redacted:sens,text:'',selected_value:'',selected_text:'',selected_index:typeof el.selectedIndex==='number'?el.selectedIndex:-1,has_actionable_ancestor:hasAnc,ancestor_label:ancLb,disabled:Boolean(el.disabled||(el.matches&&el.matches(':disabled'))),checked:Boolean(el.checked),pressed:'',expanded:''};})()"
 priv const SELECT_OPTION_JS: str = "function(want){if(!this||this.nodeType!==1){return {ok:false,reason:'missing_element'};}var t=String(this.tagName||'').toUpperCase();if(t!=='SELECT'){return {ok:false,reason:'not_a_select'};}if(this.disabled||(this.matches&&this.matches(':disabled'))){return {ok:false,reason:'disabled'};}var opts=this.options;if(!opts||opts.length===0){return {ok:false,reason:'option_not_found'};}var target=String(want);var matched=null;var matchedIdx=-1;for(var i=0;i<opts.length;i++){if(String(opts[i].value)===target){matched=opts[i];matchedIdx=i;break;}}if(!matched){for(var i=0;i<opts.length;i++){var lbl=String(opts[i].label||'').trim();var txt=String(opts[i].textContent||'').trim();if(lbl===target||txt===target){matched=opts[i];matchedIdx=i;break;}}}if(!matched){return {ok:false,reason:'option_not_found'};}var grp=matched.parentElement;if(matched.disabled||(matched.matches&&matched.matches(':disabled'))||(grp&&String(grp.tagName||'').toUpperCase()==='OPTGROUP'&&grp.disabled)){return {ok:false,reason:'option_disabled'};}this.value=matched.value;if(matchedIdx>=0){this.selectedIndex=matchedIdx;}matched.selected=true;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));var so=(this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null);var st=so?String(so.label||so.textContent||'').trim():'';return {ok:true,matched_value:String(matched.value||''),matched_index:matchedIdx,selected_value:String(this.value||''),selected_text:st};}"
 
 @derive(Eq, Show, std.Json)
@@ -933,18 +958,21 @@ priv fn read_best_effort_tree(target_id: str, ctx: dracua.core.SessionContext, b
         match dracua.core.Browser.read_page(1, budget) { .Ok(t) => .Ok(redact_browser_tree(ctx, t)), .Err(code) => .Err(code) }
     }
 }
-priv fn execute_direct_select(target_id: str, bid: u64, want: str) -> Result<DirectSelectPayload, dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
-    let req_json = std.json.encode(BackendCallFnReq {
-        backendNodeId: bid, functionDeclaration: SELECT_OPTION_JS, arguments: [CdpCallArgument { value: want.clone() }]
-        returnByValue: true, awaitPromise: false, userGesture: true, silent: true
-    })
-    let raw = dracua.core.CdpTransport.send_cdp(target_id, "Runtime.callFunctionOn", req_json)?
+priv fn parse_direct_select_reply(raw: str) -> Result<DirectSelectPayload, dracua.core.RefusalCode> {
     let .Ok(reply) = try std.json.decode<CdpCallFunctionReply>(raw) else { return .Err(.UnsupportedAction) }
     if !reply.exceptionDetails.is_empty() && reply.exceptionDetails != "null" { return .Err(.UnsupportedAction) }
     let .Some(res_box) = reply.result else { return .Err(.UnsupportedAction) }
     if res_box.value.is_empty() || res_box.value == "null" { return .Err(.UnsupportedAction) }
     let .Ok(payload) = try std.json.decode<DirectSelectPayload>(res_box.value) else { return .Err(.UnsupportedAction) }
     .Ok(payload)
+}
+priv fn execute_direct_select(target_id: str, bid: u64, want: str) -> Result<DirectSelectPayload, dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
+    let req_json = std.json.encode(BackendCallFnReq {
+        backendNodeId: bid, functionDeclaration: SELECT_OPTION_JS, arguments: [CdpCallArgument { value: want.clone() }]
+        returnByValue: true, awaitPromise: false, userGesture: true, silent: true
+    })
+    let raw = dracua.core.CdpTransport.send_cdp(target_id, "Runtime.callFunctionOn", req_json)?
+    parse_direct_select_reply(raw)
 }
 priv fn select_state_matches(
     post: DirectElementState,
@@ -1081,15 +1109,11 @@ priv fn partial_ax_node_label(node: PartialAxNode, raw_secrets: [str]) -> str {
     let raw = "$title $desc".trim()
     if raw.is_empty() { "" } else { dracua.core.redact_text(raw, raw_secrets) }
 }
-priv fn probe_partial_ax_chain(
-    target_id: str,
+priv fn parse_partial_ax_chain(
+    raw: str,
     bid: u64,
     secrets: Vec<std.Redacted<str>>
-) -> Option<PartialAxChainCheck> needs { dracua.core.CdpTransport } {
-    let req_json = std.json.encode(PartialAxParams { backendNodeId: bid, fetchRelatives: true })
-    let .Ok(raw) = dracua.core.CdpTransport.send_cdp(target_id, "Accessibility.getPartialAXTree", req_json) else {
-        return .None
-    }
+) -> Option<PartialAxChainCheck> {
     if !raw.contains("\"nodes\"") { return .None }
     let .Ok(parsed) = try std.json.decode<PartialAxResponse>(raw) else { return .None }
     if parsed.nodes.is_empty() { return .None }
@@ -1164,6 +1188,17 @@ priv fn probe_partial_ax_chain(
     }
     .Some(out)
 }
+priv fn probe_partial_ax_chain(
+    target_id: str,
+    bid: u64,
+    secrets: Vec<std.Redacted<str>>
+) -> Option<PartialAxChainCheck> needs { dracua.core.CdpTransport } {
+    let req_json = std.json.encode(PartialAxParams { backendNodeId: bid, fetchRelatives: true })
+    let .Ok(raw) = dracua.core.CdpTransport.send_cdp(target_id, "Accessibility.getPartialAXTree", req_json) else {
+        return .None
+    }
+    parse_partial_ax_chain(raw, bid, secrets)
+}
 priv fn collect_full_tree_ax_chain(tree: dracua.core.TreeRead, bid: u64) -> PartialAxChainCheck {
     let out = PartialAxChainCheck {}
     let .Some(elem) = find_element_in_tree(tree, bid) else { return out }
@@ -1192,40 +1227,27 @@ priv fn collect_full_tree_ax_chain(tree: dracua.core.TreeRead, bid: u64) -> Part
     }
     out
 }
-priv fn enforce_browser_destructive_guard(
-    target_id: str,
-    bid: u64,
+@derive(Eq, Show)
+priv enum DestructiveGuardFailure {
+    NeedsConfirmation { label: str }
+    AxTreeUnavailable
+}
+
+priv fn evaluate_destructive_guard_with_chain(
     before_state: DirectElementState,
-    existing_tree: Option<dracua.core.TreeRead>,
-    allow_tree_fetch: bool,
-    budget: dracua.core.SnapshotBudget,
-    ctx: dracua.core.SessionContext
-) -> Result<(), dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
-    if dracua.core.label_is_destructive(before_state.label.trim()) {
-        return .Err(.DestructiveConfirmationRequired)
+    ax_check: PartialAxChainCheck
+) -> Result<(), DestructiveGuardFailure> {
+    let self_lbl = before_state.label.trim()
+    if dracua.core.label_is_destructive(self_lbl) {
+        return .Err(.NeedsConfirmation { label: self_lbl })
     }
     let anc_label = before_state.ancestor_label.trim()
     if dracua.core.label_is_destructive(anc_label) {
-        return .Err(.DestructiveConfirmationRequired)
-    }
-    let ax_check: PartialAxChainCheck = match probe_partial_ax_chain(target_id, bid, ctx.secrets) {
-        .Some(c) => c,
-        .None => {
-            if existing_tree is .Some(t) {
-                collect_full_tree_ax_chain(t, bid)
-            } else if allow_tree_fetch {
-                match read_best_effort_tree(target_id, ctx, budget) {
-                    .Ok(t) => collect_full_tree_ax_chain(t, bid),
-                    .Err(_) => PartialAxChainCheck {},
-                }
-            } else {
-                PartialAxChainCheck {}
-            }
-        }
+        return .Err(.NeedsConfirmation { label: anc_label })
     }
     for ax_lbl in ax_check.ax_labels {
         if dracua.core.label_is_destructive(ax_lbl) {
-            return .Err(.DestructiveConfirmationRequired)
+            return .Err(.NeedsConfirmation { label: ax_lbl.trim() })
         }
     }
     if before_state.has_actionable_ancestor && anc_label.is_empty() && !ax_check.interactive_ancestor_found {
@@ -1236,22 +1258,243 @@ priv fn enforce_browser_destructive_guard(
     }
     .Ok(())
 }
-priv fn encode_destructive_guard_refusal(
+
+priv fn enforce_browser_destructive_guard(
+    target_id: str,
+    bid: u64,
+    before_state: DirectElementState,
+    existing_tree: Option<dracua.core.TreeRead>,
+    allow_tree_fetch: bool,
+    budget: dracua.core.SnapshotBudget,
+    ctx: dracua.core.SessionContext,
+    frame_id: Option<str>
+) -> Result<(), DestructiveGuardFailure> needs { dracua.core.CdpTransport } {
+    let self_lbl = before_state.label.trim()
+    if dracua.core.label_is_destructive(self_lbl) {
+        return .Err(.NeedsConfirmation { label: self_lbl })
+    }
+    let anc_label = before_state.ancestor_label.trim()
+    if dracua.core.label_is_destructive(anc_label) {
+        return .Err(.NeedsConfirmation { label: anc_label })
+    }
+    let ax_check: PartialAxChainCheck = match probe_partial_ax_chain(target_id, bid, ctx.secrets) {
+        .Some(c) => c,
+        .None => {
+            if existing_tree is .Some(t) {
+                collect_full_tree_ax_chain(t, bid)
+            } else if allow_tree_fetch {
+                match read_best_effort_tree_in_frame(target_id, ctx, budget, frame_id) {
+                    .Ok(t) => collect_full_tree_ax_chain(t, bid),
+                    .Err(_) => PartialAxChainCheck {},
+                }
+            } else {
+                PartialAxChainCheck {}
+            }
+        }
+    }
+    evaluate_destructive_guard_with_chain(before_state, ax_check)
+}
+
+priv fn is_iframe_tag_or_role(tag_or_role: str) -> bool {
+    let lower = std.text.ascii_lower_str(tag_or_role.trim())
+    lower == "iframe" || lower == "iframepresentational" || lower == "frame" || lower == "webview"
+}
+
+priv fn evaluate_untargeted_active_element_guard(
+    outcome: DirectProbeOutcome
+) -> Result<(), DestructiveGuardFailure> {
+    match outcome {
+        .Unavailable => .Err(.AxTreeUnavailable),
+        .Missing => .Ok(()),
+        .Found { state } => {
+            let self_lbl = state.label.trim()
+            if dracua.core.label_is_destructive(self_lbl) {
+                return .Err(.NeedsConfirmation { label: self_lbl })
+            }
+            let anc_lbl = state.ancestor_label.trim()
+            if dracua.core.label_is_destructive(anc_lbl) {
+                return .Err(.NeedsConfirmation { label: anc_lbl })
+            }
+            if is_iframe_tag_or_role(state.tag) {
+                return .Err(.AxTreeUnavailable)
+            }
+            if state.tag != "BODY" && state.tag != "HTML" && self_lbl.is_empty() && anc_lbl.is_empty() {
+                return .Err(.AxTreeUnavailable)
+            }
+            .Ok(())
+        }
+    }
+}
+
+priv fn fnv1a_64_hex(text: str) -> str {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()).wrapping_mul(0x0100_0000_01b3u64)
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    let digits: str = "0123456789abcdef"
+    for shift_idx in 0..16 {
+        let shift = (15 - shift_idx) * 4
+        let nib = (h >> shift) & 0xFu64
+        out.push_byte(digits.byte(nib))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn resolve_pinned_tab_url(
+    target: BrowserTarget,
+    active_tab_id: Option<str>,
+    timeout_ms: u64
+) -> Result<str, dracua.core.RefusalCode> needs { BrowserLauncher } {
+    let pages = BrowserLauncher.cdp_list_targets(target.ws_url, timeout_ms)?
+    if active_tab_id is .Some(want) {
+        for p in pages {
+            if p.id == want && p.ws_url.is_some() {
+                let u = p.url.trim()
+                if !u.is_empty() { return .Ok(u) }
+            }
+        }
+        return .Err(.BrowserEndpointMismatch)
+    }
+    for p in pages {
+        if p.ws_url == .Some(target.ws_url.clone()) {
+            let u = p.url.trim()
+            if !u.is_empty() { return .Ok(u) }
+        }
+    }
+    for p in pages {
+        if p.ws_url.is_some() {
+            let u = p.url.trim()
+            if !u.is_empty() { return .Ok(u) }
+        }
+    }
+    .Err(.BrowserCdpUnavailable)
+}
+
+pub fn browser_destructive_scope(
+    op: dracua.core.ActionOp,
+    target_id: str,
+    tab_id: Option<str>,
+    frame_id: Option<str>,
+    tab_url: str,
+    element_id: u64,
+    raw_label: str
+) -> str {
+    let tab_key = match tab_id {
+        .Some(t) => if t.trim().is_empty() { "default" } else { t.trim() },
+        .None => "default",
+    }
+    let frame_key = match frame_id {
+        .Some(f) => f.trim(),
+        .None => "",
+    }
+    let norm_label = std.text.ascii_lower_str(raw_label.trim())
+    let fp = fnv1a_64_hex("${tab_url.trim()}\0$frame_key\0$norm_label")
+    "browser:${dracua.core.action_op_name(op)}:$target_id:$tab_key:$element_id:$fp"
+}
+
+priv fn redeem_or_enqueue_browser_destructive(
+    mut st: SessionStore,
+    ctx: dracua.core.SessionContext,
+    session_id: str,
+    op: dracua.core.ActionOp,
+    target_id: str,
+    tab_id: Option<str>,
+    frame_id: Option<str>,
+    tab_url: str,
+    element_id: u64,
+    raw_label: str,
+    confirm_token: Option<str>
+) -> Result<(), dracua.core.EscalationHint> needs { std.sys.Clock } {
+    let scope = browser_destructive_scope(op, target_id, tab_id, frame_id, tab_url, element_id, raw_label)
+    let now = wall_ms()
+    if ctx.manifest.allow_destructive {
+        match confirm_token {
+            .Some(raw_tok) => {
+                let tok = raw_tok.trim()
+                if !tok.is_empty() {
+                    if st.tokens.peek_grant(tok) is .Some(g) {
+                        if g.kind == .Destructive && g.session_id == session_id && g.human_approved
+                            && !g.consumed && g.scope == scope && now < g.expires_at_ms
+                            && st.tokens.spend_grant(tok) {
+                            return .Ok(())
+                        }
+                    }
+                }
+            }
+            .None => {
+                if dracua.core.find_unique_one_shot_grant(st.tokens, session_id, .Destructive, scope, now) is .Some(g) {
+                    if st.tokens.spend_grant(g.grant_id) { return .Ok(()) }
+                }
+            }
+        }
+    }
+    let base_hint = dracua.core.refusal_hint(.DestructiveConfirmationRequired, ctx.session_label)
+    if confirm_token.is_none() {
+        let lbl_desc = raw_label.trim()
+        let summary = if lbl_desc.is_empty() {
+            "Confirm destructive browser ${dracua.core.action_op_name(op)}"
+        } else {
+            "Confirm destructive browser ${dracua.core.action_op_name(op)} ($lbl_desc)"
+        }
+        if enqueue_pending_approval(mut st, session_id, .Destructive, summary, .Some(scope), .None, [], false) is .Some(aid) {
+            st.last_enqueued_approval_id = .Some(aid.clone())
+            return .Err(dracua.core.EscalationHint {
+                reason: "Destructive browser action requires human approval (approval_request_id: $aid). Retry with confirm_token after approval."
+                ..base_hint
+            })
+        }
+    }
+    .Err(base_hint)
+}
+
+priv fn check_destructive_guard_with_redemption(
+    mut st: SessionStore,
     ctx: dracua.core.SessionContext,
     session_id: str,
     start_mono: u64,
     redacted: bool,
-    code: dracua.core.RefusalCode
-) -> str needs { std.sys.Clock } {
-    if code == .AxTreeUnavailable {
-        let base = make_act_base(ctx, session_id, start_mono, redacted, false)
-        let hint = dracua.core.EscalationHint {
-            reason: "Cannot verify destructive safety: neither the target element nor an enclosing interactive control could be resolved in the accessibility tree."
-            ..dracua.core.refusal_hint(.AxTreeUnavailable, ctx.session_label)
+    op: dracua.core.ActionOp,
+    target: BrowserTarget,
+    active_tab_id: Option<str>,
+    frame_id: Option<str>,
+    element_id: u64,
+    confirm_token: Option<str>,
+    guard_res: Result<(), DestructiveGuardFailure>
+) -> Result<(), str> needs { std.sys.Clock, BrowserLauncher } {
+    match guard_res {
+        .Ok(()) => .Ok(()),
+        .Err(.AxTreeUnavailable) => {
+            let base = make_act_base(ctx, session_id, start_mono, redacted, false)
+            let hint = dracua.core.EscalationHint {
+                reason: "Cannot verify destructive safety: neither the target element nor an enclosing interactive control could be resolved in the accessibility tree."
+                ..dracua.core.refusal_hint(.AxTreeUnavailable, ctx.session_label)
+            }
+            .Err(std.json.encode(dracua.core.make_refused(base, .AxTreeUnavailable, .Policy, hint)))
         }
-        return std.json.encode(dracua.core.make_refused(base, .AxTreeUnavailable, .Policy, hint))
+        .Err(.NeedsConfirmation { label }) => {
+            let tab_url = match resolve_pinned_tab_url(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) {
+                .Ok(u) => u,
+                .Err(code) => {
+                    let base = make_act_base(ctx, session_id, start_mono, redacted, false)
+                    let hint = dracua.core.EscalationHint {
+                        reason: "Cannot verify pinned tab URL to scope destructive browser confirmation."
+                        ..dracua.core.refusal_hint(code, ctx.session_label)
+                    }
+                    return .Err(std.json.encode(dracua.core.make_refused(base, code, .Policy, hint)))
+                }
+            }
+            match redeem_or_enqueue_browser_destructive(
+                mut st, ctx, session_id, op, target.target_id, active_tab_id, frame_id, tab_url, element_id, label, confirm_token
+            ) {
+                .Ok(()) => .Ok(()),
+                .Err(hint) => {
+                    let base = make_act_base(ctx, session_id, start_mono, redacted, false)
+                    .Err(std.json.encode(dracua.core.make_refused(base, .DestructiveConfirmationRequired, .Policy, hint)))
+                }
+            }
+        }
     }
-    encode_refused_act(ctx, session_id, start_mono, redacted, false, code, .Policy)
 }
 priv fn value_reflects_typed_text(before_val: str, after_val: str, typed_text: str) -> bool {
     if is_exact_insertion(before_val, after_val, typed_text) { return true }
@@ -1351,7 +1594,8 @@ priv fn select_refusal_reason(reason_key: str) -> str {
 }
 priv fn resolve_before_target_state(
     target_id: str, bid: u64, ctx: dracua.core.SessionContext, session_id: str, start_mono: u64,
-    redacted: bool, budget: dracua.core.SnapshotBudget, existing_tree: Option<dracua.core.TreeRead>, existing_tree_err: Option<dracua.core.RefusalCode>
+    redacted: bool, budget: dracua.core.SnapshotBudget, existing_tree: Option<dracua.core.TreeRead>, existing_tree_err: Option<dracua.core.RefusalCode>,
+    frame_id: Option<str>
 ) -> Result<DirectElementState, str> needs { dracua.core.CdpTransport, std.sys.Clock } {
     match resolve_element_state(target_id, bid, existing_tree, ctx.secrets) {
         .Found { state } => { return .Ok(state) }
@@ -1360,7 +1604,7 @@ priv fn resolve_before_target_state(
     }
     let fallback_err = existing_tree_err
     if existing_tree.is_none() && existing_tree_err.is_none() {
-        match read_best_effort_tree(target_id, ctx, budget) {
+        match read_best_effort_tree_in_frame(target_id, ctx, budget, frame_id) {
             .Ok(t) => { match resolve_element_state(target_id, bid, .Some(t), ctx.secrets) { .Found { state } => { return .Ok(state) }, _ => {} } }
             .Err(c) => { fallback_err = .Some(c) }
         }
@@ -1368,6 +1612,234 @@ priv fn resolve_before_target_state(
     let code = fallback_err ?? .StaleElementToken
     let stage: dracua.core.FailureStage = if fallback_err.is_some() { .Dispatch } else { .Token }
     .Err(encode_refused_act(ctx, session_id, start_mono, redacted, false, code, stage))
+}
+
+/// Validates an optional CDP iframe `frame_id` (alphanumeric, `-`, `_`, `.`, 1..=256 bytes).
+pub fn validate_browser_frame_id(raw: Option<str>) -> Result<Option<str>, dracua.core.RefusalCode> {
+    let .Some(s) = raw else { return .Ok(.None) }
+    let t = s.trim()
+    if t.is_empty() || t.len() > 256 { return .Err(.BrowserEndpointMismatch) }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') {
+            return .Err(.BrowserEndpointMismatch)
+        }
+    }
+    .Ok(.Some(t))
+}
+
+/// Parses a browser key or modifier combination (such as `"Enter"`, `"Cmd+a"`, or `"Control+Shift+k"`).
+pub fn parse_browser_key_combo(raw: str) -> Result<(str, Vec<dracua.core.Modifier>), dracua.core.RefusalCode> {
+    let tr = raw.trim()
+    if tr.is_empty() || tr.len() > 64 { return .Err(.UnsupportedAction) }
+    for i in 0..tr.len() {
+        let b = tr.byte(i)
+        if (b < 32u8 && b != '\r' && b != '\n') || b == 127u8 { return .Err(.UnsupportedAction) }
+    }
+    if tr == "+" { return .Ok(("+", [])) }
+    let parts = tr.split("+")
+    let mods: Vec<dracua.core.Modifier> = []
+    for i in 0..(parts.len() - 1) {
+        let p = std.text.ascii_lower_str(parts[i].trim())
+        if p == "cmd" || p == "meta" || p == "command" {
+            mods.push(.Cmd)
+        } else if p == "ctrl" || p == "control" {
+            mods.push(.Ctrl)
+        } else if p == "shift" {
+            mods.push(.Shift)
+        } else if p == "option" || p == "alt" {
+            mods.push(.Option)
+        } else {
+            return .Err(.UnsupportedAction)
+        }
+    }
+    let key = parts[parts.len() - 1].trim()
+    if key.is_empty() { .Err(.UnsupportedAction) } else { .Ok((key, mods)) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum WaitProbeState { Present, Absent, Unreadable }
+
+priv fn tree_contains_text(tree: dracua.core.TreeRead, needle: str) -> bool {
+    for e in tree.elements {
+        if e.title is .Some(t) { if t.contains(needle) { return true } }
+        if e.description is .Some(d) { if d.contains(needle) { return true } }
+        if e.value is .Some(v) { if v.contains(needle) { return true } }
+    }
+    false
+}
+
+priv fn probe_wait_text_state(
+    tree: dracua.core.TreeRead,
+    needle: str,
+    ctx: dracua.core.SessionContext
+) -> WaitProbeState {
+    if ctx.redact(needle) != needle { return .Unreadable }
+    for s in ctx.secrets {
+        let raw = s.expose()
+        if !raw.is_empty() && (needle.contains(raw) || raw.contains(needle)) {
+            return .Unreadable
+        }
+    }
+    if tree_contains_text(tree, needle) { return .Present }
+    if tree.truncated { return .Unreadable }
+    .Absent
+}
+
+priv fn cdp_read_ax_tree_in_frame(
+    target_id: str,
+    ctx: dracua.core.SessionContext,
+    budget: dracua.core.SnapshotBudget,
+    frame_id: Option<str>
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
+    let raw = dracua.core.CdpTransport.send_cdp(
+        target_id, "Accessibility.getFullAXTree",
+        std.json.encode(AxTreeFrameParams { depth: .Some(budget.depth_budget), frameId: frame_id.clone() })
+    )?
+    let rs: Vec<str> = []
+    for s in ctx.secrets { rs.push(s.expose().to_owned()) }
+    .Ok(redact_browser_tree(ctx, dracua.core.parse_cdp_ax_tree(raw, budget, rs)?))
+}
+
+priv fn read_best_effort_tree_in_frame(
+    target_id: str,
+    ctx: dracua.core.SessionContext,
+    budget: dracua.core.SnapshotBudget,
+    frame_id: Option<str>
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
+    if frame_id.is_some() {
+        cdp_read_ax_tree_in_frame(target_id, ctx, budget, frame_id)
+    } else {
+        read_best_effort_tree(target_id, ctx, budget)
+    }
+}
+
+priv fn cdp_resolve_selector_in_frame(
+    target_id: str,
+    frame_id: str,
+    sel: str
+) -> Result<u64, dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
+    let trimmed = dracua.core.validate_cdp_selector(sel)?
+    let .Ok(r1) = dracua.core.CdpTransport.send_cdp(target_id, "DOM.getFrameOwner", "{\"frameId\":${std.json.encode(frame_id)}}") else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let obid = parse_dom_frame_owner_backend_id(r1)?
+    let .Ok(r2) = dracua.core.CdpTransport.send_cdp(target_id, "DOM.describeNode", "{\"backendNodeId\":$obid,\"depth\":0,\"pierce\":true}") else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let doc_bid = parse_dom_frame_content_doc_backend_id(r2)?
+    let .Ok(r3) = dracua.core.CdpTransport.send_cdp(target_id, "DOM.resolveNode", "{\"backendNodeId\":$doc_bid}") else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let .Ok(doc_oid) = dracua.core.parse_dom_resolve_node_object_id(r3) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let .Ok(r4) = dracua.core.CdpTransport.send_cdp(target_id, "Runtime.callFunctionOn", encode_frame_query_selector_params(doc_oid, trimmed)) else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    let el_oid = parse_runtime_query_selector_result(r4)?
+    let .Ok(r5) = dracua.core.CdpTransport.send_cdp(target_id, "DOM.describeNode", "{\"objectId\":${std.json.encode(el_oid)},\"depth\":0}") else {
+        return .Err(.BrowserCdpUnavailable)
+    }
+    match dracua.core.parse_dom_describe_backend_node_id(r5) {
+        .Ok(bid) => .Ok(bid),
+        .Err(_) => .Err(.BrowserCdpUnavailable),
+    }
+}
+
+priv fn cdp_navigate_back(target: BrowserTarget) -> Result<str, dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
+    let .Ok(hist) = try std.json.decode<NavHistoryReply>(
+        dracua.core.CdpTransport.send_cdp(target.target_id, "Page.getNavigationHistory", "{}")?
+    ) else { return .Err(.BrowserCdpUnavailable) }
+    let .Some(cur_idx) = hist.currentIndex else { return .Err(.UnsupportedAction) }
+    if cur_idx <= 0 || cur_idx.to_u64() >= hist.entries.len() { return .Err(.UnsupportedAction) }
+    let prev = hist.entries[cur_idx.to_u64() - 1].clone()
+    if is_browser_error_page_url(prev.url) { return .Err(.BrowserCdpUnavailable) }
+    let valid_url = dracua.core.validate_browser_navigation_url(prev.url)?
+    if !target.allowed_domains.is_empty() && !dracua.core.url_matches_allowed_domains(valid_url, target.allowed_domains) {
+        return .Err(.ProfileGrantRequired)
+    }
+    let _ = dracua.core.CdpTransport.send_cdp(target.target_id, "Page.navigateToHistoryEntry", "{\"entryId\":${prev.id}}")?
+    .Ok(valid_url)
+}
+
+priv fn read_browser_tree_in_frame(
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    frame_id: Option<str>,
+    depth_opt: Option<u64>,
+    ctx: dracua.core.SessionContext
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { BrowserLauncher } {
+    let base = dracua.core.SnapshotOptions {}.budget()
+    let depth = match depth_opt { .Some(d) => std.num.clamp(d, 1, 64), .None => base.depth_budget }
+    let budget = dracua.core.SnapshotBudget { depth_budget: depth, ..base }
+    provide { LauncherCdpTransport(target.ws_url, tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+        read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id)
+    }
+}
+
+priv fn finalize_browser_snapshot_result(
+    ctx: dracua.core.SessionContext,
+    session_id: str,
+    target_id: str,
+    fmt: str,
+    include_boxes: bool,
+    tree: dracua.core.TreeRead,
+    elems: Vec<dracua.core.UIElement>
+) -> BrowserSnapshotResult {
+    let base_res = BrowserSnapshotResult {
+        session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target_id.clone()
+        revision: tree.revision, snapshot_format: .Some(fmt.clone()), truncated: tree.truncated
+        truncation_reason: tree.truncation_reason, focus_element_id: tree.focus_element_id
+    }
+    if fmt == "dom_refs" || fmt == "json" {
+        let clipped_elems: Vec<dracua.core.UIElement> = []
+        for e in elems { clipped_elems.push(dracua.core.clip_ui_element_values(e)) }
+        return BrowserSnapshotResult { elements: clipped_elems, ..base_res }
+    }
+    let outline = dracua.core.format_browser_outline(
+        tree, elems
+        dracua.core.BrowserOutlineOptions {
+            semantic_v2: fmt == "semantic_v2", include_bounds: include_boxes, max_chars: ctx.manifest.max_snapshot_chars
+        }
+    )
+    BrowserSnapshotResult {
+        tree_text: .Some(ctx.redact(outline.text)), tree_chars: .Some(outline.chars)
+        truncated: outline.truncated, truncation_reason: outline.truncation_reason
+        iframe_count: if outline.iframe_count > 0 { .Some(outline.iframe_count) } else { .None }, ..base_res
+    }
+}
+
+priv fn collect_snapshot_box_ids(elems: Vec<dracua.core.UIElement>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for e in elems {
+        if ids.len() >= MAX_SNAPSHOT_BOX_QUERIES { break }
+        if dracua.core.is_cdp_actionable_dom_element(e) && e.interactive == .Some(true) {
+            if !ids.contains(e.element_id) { ids.push(e.element_id) }
+        }
+    }
+    for e in elems {
+        if ids.len() >= MAX_SNAPSHOT_BOX_QUERIES { break }
+        if dracua.core.is_cdp_actionable_dom_element(e) && e.interactive != .Some(true) {
+            if !ids.contains(e.element_id) { ids.push(e.element_id) }
+        }
+    }
+    ids
+}
+
+priv fn apply_snapshot_boxes(mut elems: Vec<dracua.core.UIElement>, boxes: Vec<CdpElementBox>) {
+    for b in boxes {
+        for i in 0..elems.len() {
+            if elems[i].element_id == b.element_id {
+                let cur = elems[i].clone()
+                elems[i] = dracua.core.UIElement {
+                    bounds_known: true
+                    bounds: .Some(b.rect.clone())
+                    ..cur
+                }
+            }
+        }
+    }
 }
 
 /// Parses a caller-supplied `element_ref` or `root_ref` (`"e<id>"`, `"cdp_dom:<id>"`, or `"<id>"`)
@@ -1435,7 +1907,7 @@ priv fn finalize_browser_action_resp(resp: dracua.core.ActionResponse, after_rev
 }
 
 priv fn read_post_action_diff(
-    target: BrowserTarget, tab_id: Option<str>, ctx: dracua.core.SessionContext,
+    target: BrowserTarget, tab_id: Option<str>, frame_id: Option<str>, ctx: dracua.core.SessionContext,
     budget: dracua.core.SnapshotBudget,
     before_opt: Option<dracua.core.TreeRead>, after_opt: Option<dracua.core.TreeRead>,
     params: BrowserActParams, confirmed_changed: bool
@@ -1446,7 +1918,7 @@ priv fn read_post_action_diff(
     }
     let after_tree: Option<dracua.core.TreeRead> = match after_opt {
         .Some(t) => .Some(t.clone()),
-        .None => match read_best_effort_tree(target.target_id, ctx, budget) { .Ok(t) => .Some(t), .Err(_) => .None },
+        .None => match read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id) { .Ok(t) => .Some(t), .Err(_) => .None },
     }
     if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
         return (.None, "")
@@ -1463,11 +1935,11 @@ priv fn read_post_action_diff(
 }
 
 priv fn complete_browser_dom_readback(
-    target: BrowserTarget, tab_id: Option<str>,
+    target: BrowserTarget, tab_id: Option<str>, frame_id: Option<str>,
     ctx: dracua.core.SessionContext, base: dracua.core.ResponseBase,
     receipt: dracua.core.DeliveryReceipt, before: dracua.core.TreeRead,
     budget: dracua.core.SnapshotBudget, params: BrowserActParams, noop_msg: str
-) -> str needs { std.sys.Clock, dracua.core.Browser, BrowserLauncher } {
+) -> str needs { std.sys.Clock, dracua.core.CdpTransport, BrowserLauncher } {
     let first_rev: u64 = 0
     let last_tree: Option<dracua.core.TreeRead> = .None
     for sample in 1u64..3u64 {
@@ -1475,8 +1947,8 @@ priv fn complete_browser_dom_readback(
             let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: false, changed: false, surface_kind: .Some(.Chromium) }
             return std.json.encode(dracua.core.make_unverifiable(base, ev, .Some(receipt), dracua.core.unverified_hint("The tab navigated outside allowed_domains; post-action page content was withheld.", ctx.session_label)))
         }
-        let cur = match dracua.core.Browser.read_page(1, budget) {
-            .Ok(t) => redact_browser_tree(ctx, t),
+        let cur = match read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id) {
+            .Ok(t) => t,
             .Err(_) => {
                 let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: false, changed: false, surface_kind: .Some(.Chromium) }
                 return std.json.encode(dracua.core.make_unverifiable(base, ev, .Some(receipt), dracua.core.unverified_hint("The page could not be read back after dispatch.", ctx.session_label)))
@@ -1553,6 +2025,8 @@ priv fn cdp_action_op_for(name: str) -> Option<dracua.core.ActionOp> {
     if name == "type" { return .Some(.Type) }
     if name == "select" { return .Some(.Select) }
     if name == "pointer" { return .Some(.Hover) }
+    if name == "key" { return .Some(.Key) }
+    if name == "scroll" { return .Some(.Scroll) }
     .None
 }
 
@@ -1764,76 +2238,33 @@ pub fn handle_browser_snapshot(
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
     }
+    let frame_id = match validate_browser_frame_id(params.frame_id) {
+        .Ok(fid) => fid,
+        .Err(code) => { return .Err(refused(code, .Policy, ctx.session_label, session_id)) }
+    }
     let active_tab_id = resolve_and_ensure_pinned_tab(target, params.tab_id, ctx.session_label, session_id)?
-    let tree = match read_browser_tree(target, active_tab_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
+    let tree = match read_browser_tree_in_frame(target, active_tab_id, frame_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
     ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
     let elems = match dracua.core.scope_browser_elements(tree.elements, params.root_ref, params.query) {
         .Ok(scoped) => scoped,
         .Err(code) => { return .Err(refused(code, if code == .StaleElementToken { .Token } else { .Policy }, ctx.session_label, session_id)) }
     }
     if params.include_boxes {
-        let ids: Vec<u64> = []
-        // Pass 1: prioritize interactive DOM-backed elements so controls get boxes before the cap.
-        for e in elems {
-            if ids.len() >= MAX_SNAPSHOT_BOX_QUERIES { break }
-            if dracua.core.is_cdp_actionable_dom_element(e) && e.interactive == .Some(true) {
-                if !ids.contains(e.element_id) { ids.push(e.element_id) }
-            }
-        }
-        // Pass 2: collect remaining actionable DOM-backed elements up to the query cap.
-        for e in elems {
-            if ids.len() >= MAX_SNAPSHOT_BOX_QUERIES { break }
-            if dracua.core.is_cdp_actionable_dom_element(e) && e.interactive != .Some(true) {
-                if !ids.contains(e.element_id) { ids.push(e.element_id) }
-            }
-        }
+        let ids = collect_snapshot_box_ids(elems)
         if !ids.is_empty() {
             let box_res = BrowserLauncher.cdp_fetch_boxes(
                 target.ws_url, active_tab_id, ids, DEFAULT_CDP_TIMEOUT_MS
             )
             ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
-            if box_res is .Ok(boxes) {
-                for b in boxes {
-                    for i in 0..elems.len() {
-                        if elems[i].element_id == b.element_id {
-                            let cur = elems[i].clone()
-                            elems[i] = dracua.core.UIElement {
-                                bounds_known: true
-                                bounds: .Some(b.rect.clone())
-                                ..cur
-                            }
-                        }
-                    }
-                }
-            }
+            if box_res is .Ok(boxes) { apply_snapshot_boxes(mut elems, boxes) }
         }
     }
-    let base_res = BrowserSnapshotResult {
-        session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
-        revision: tree.revision, snapshot_format: .Some(fmt.clone()), truncated: tree.truncated
-        truncation_reason: tree.truncation_reason, focus_element_id: tree.focus_element_id
-    }
-    if fmt == "dom_refs" || fmt == "json" {
-        let clipped_elems: Vec<dracua.core.UIElement> = []
-        for e in elems { clipped_elems.push(dracua.core.clip_ui_element_values(e)) }
-        return .Ok(BrowserSnapshotResult { elements: clipped_elems, ..base_res })
-    }
-    let outline = dracua.core.format_browser_outline(
-        tree, elems
-        dracua.core.BrowserOutlineOptions {
-            semantic_v2: fmt == "semantic_v2", include_bounds: params.include_boxes, max_chars: ctx.manifest.max_snapshot_chars
-        }
-    )
-    .Ok(BrowserSnapshotResult {
-        tree_text: .Some(ctx.redact(outline.text)), tree_chars: .Some(outline.chars)
-        truncated: outline.truncated, truncation_reason: outline.truncation_reason
-        iframe_count: if outline.iframe_count > 0 { .Some(outline.iframe_count) } else { .None }, ..base_res
-    })
+    .Ok(finalize_browser_snapshot_result(ctx, session_id, target.target_id, fmt, params.include_boxes, tree, elems))
 }
 
-/// Executes one CDP browser action (`click`, `type`, `select`, `pointer`, `eval_readonly`, or `screenshot`)
-/// for an authorized session, enforcing rate limits, secret redaction, destructive checks, and honest
-/// `DomDiff` readback outcomes. Returns the JSON-encoded response body.
+/// Executes one CDP browser action for an authorized session, enforcing rate limits, secret
+/// redaction, destructive `confirm_token` checks, iframe targeting, single-pinned tab identity,
+/// and honest `DomDiff` readback outcomes. Returns the JSON-encoded response body.
 pub fn handle_browser_act(
     mut st: SessionStore,
     session_id: str,
@@ -1842,6 +2273,7 @@ pub fn handle_browser_act(
 ) -> Result<str, dracua.core.ErrorEnvelope> needs {
     std.sys.Clock, std.sys.Fs, BrowserLauncher
 } {
+    st.last_enqueued_approval_id = .None
     let _ = st.tick_reap_idle_browsers()
     if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
     touch(mut st, session_id)
@@ -1871,7 +2303,171 @@ pub fn handle_browser_act(
     if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
         return .Err(env)
     }
+    let frame_id = match validate_browser_frame_id(params.frame_id) {
+        .Ok(fid) => fid,
+        .Err(code) => { return .Err(refused(code, .Policy, ctx.session_label, session_id)) }
+    }
+
+    if params.action == "new_tab" {
+        let nav_url = match dracua.core.validate_browser_navigation_url(params.url ?? "about:blank") {
+            .Ok(u) => u,
+            .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
+        }
+        if !target.allowed_domains.is_empty() && !dracua.core.url_matches_allowed_domains(nav_url, target.allowed_domains) {
+            return .Err(refused(.ProfileGrantRequired, .Policy, ctx.session_label, session_id))
+        }
+        ctx.record_action(mono_ms())
+        update_session_context_of(mut st, session_id, ctx, wall_ms())
+        let raw = match provide { LauncherCdpTransport(target.ws_url, .None, DEFAULT_CDP_TIMEOUT_MS) } {
+            dracua.core.CdpTransport.send_cdp(target.target_id, "Target.createTarget", "{\"url\":${std.json.encode(nav_url)}}")
+        } {
+            .Ok(r) => r,
+            .Err(c) => { return .Err(refused(c, .Dispatch, ctx.session_label, session_id)) }
+        }
+        let tid = match try std.json.decode<TargetCreateReply>(raw) { .Ok(b) => b.targetId, .Err(_) => "" }
+        if tid.is_empty() { return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id)) }
+        return .Ok(std.json.encode(BrowserTabActionResult {
+            session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
+            action: "new_tab", tab_id: tid, url: .Some(ctx.redact(nav_url))
+        }))
+    }
+
+    if params.action == "close_tab" || params.action == "switch_tab" {
+        let .Some(raw_tid) = params.tab_id else { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
+        let tid = raw_tid.trim()
+        if tid.is_empty() { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
+        let pages = match BrowserLauncher.cdp_list_targets(target.ws_url, DEFAULT_CDP_TIMEOUT_MS) {
+            .Ok(l) => l,
+            .Err(c) => { return .Err(refused(c, .Dispatch, ctx.session_label, session_id)) }
+        }
+        let matched_tab: Option<CdpPageTarget> = for p in pages { if p.id == tid { break .Some(p.clone()) } } else { .None }
+        let .Some(tab_info) = matched_tab else { return .Err(refused(.BrowserEndpointMismatch, .Policy, ctx.session_label, session_id)) }
+        ensure_live_tab_allowed_domains(target, .Some(tid.clone()), ctx.session_label, session_id)?
+        if params.action == "switch_tab" {
+            if dracua.core.validate_browser_navigation_url(tab_info.url).is_err() {
+                return .Err(refused(.ProfileGrantRequired, .Policy, ctx.session_label, session_id))
+            }
+        }
+        ctx.record_action(mono_ms())
+        update_session_context_of(mut st, session_id, ctx, wall_ms())
+        let m = if params.action == "close_tab" { "Target.closeTarget" } else { "Target.activateTarget" }
+        if (provide { LauncherCdpTransport(target.ws_url, .None, DEFAULT_CDP_TIMEOUT_MS) } {
+            dracua.core.CdpTransport.send_cdp(target.target_id, m, "{\"targetId\":${std.json.encode(tid)}}")
+        }) is .Err(c) {
+            return .Err(refused(c, .Dispatch, ctx.session_label, session_id))
+        }
+        if params.action == "switch_tab" {
+            ensure_live_tab_allowed_domains(target, .Some(tid.clone()), ctx.session_label, session_id)?
+        }
+        return .Ok(std.json.encode(BrowserTabActionResult {
+            session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
+            action: params.action.clone(), tab_id: tid, url: .Some(ctx.redact(tab_info.url))
+        }))
+    }
+
     let active_tab_id = resolve_and_ensure_pinned_tab(target, params.tab_id, ctx.session_label, session_id)?
+
+    if params.action == "back" {
+        ctx.record_action(mono_ms())
+        update_session_context_of(mut st, session_id, ctx, wall_ms())
+        let back_url = match provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+            cdp_navigate_back(target)
+        } {
+            .Ok(u) => u,
+            .Err(c) => { return .Err(refused(c, if c == .BrowserCdpUnavailable { .Dispatch } else { .Policy }, ctx.session_label, session_id)) }
+        }
+        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+        if BrowserLauncher.cdp_list_targets(target.ws_url, DEFAULT_CDP_TIMEOUT_MS) is .Ok(pages) {
+            for p in pages {
+                let matches_tab = match active_tab_id { .Some(want) => p.id == want && p.ws_url.is_some(), .None => p.ws_url.is_some() }
+                if matches_tab {
+                    if is_browser_error_page_url(p.url) { return .Err(navigation_failed_envelope(ctx, session_id, "Navigation landed on error page (${p.url.trim()}).")) }
+                    break
+                }
+            }
+        }
+        return .Ok(std.json.encode(BrowserNavigateResult {
+            session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
+            url: ctx.redact(back_url)
+        }))
+    }
+
+    if params.action == "wait" {
+        let want_text: Option<str> = match params.text { .Some(t) => if t.is_empty() { .None } else { .Some(t.clone()) }, .None => .None }
+        let want_sel: Option<str> = match params.selector {
+            .Some(s) => match dracua.core.validate_cdp_selector(s) {
+                .Ok(c) => .Some(c),
+                .Err(e) => { return .Err(refused(e, .Policy, ctx.session_label, session_id)) }
+            },
+            .None => .None,
+        }
+        if want_text.is_none() && want_sel.is_none() {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        let dl = start_mono.saturating_add(std.num.clamp(params.timeout_ms ?? DEFAULT_CDP_TIMEOUT_MS, 10, 30_000))
+        let budget = dracua.core.SnapshotOptions {}.budget()
+        let samples: u64 = 0
+        let domain_err: Option<dracua.core.ErrorEnvelope> = .None
+        let matched = provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+            let done = false
+            while true {
+                if ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id) is .Err(env) {
+                    domain_err = .Some(env)
+                    break
+                }
+                samples += 1
+                let sel_state: WaitProbeState = match want_sel {
+                    .Some(sel) => match (if frame_id is .Some(fid) {
+                        cdp_resolve_selector_in_frame(target.target_id, fid, sel)
+                    } else {
+                        BrowserLauncher.cdp_resolve_selector(target.ws_url, active_tab_id, sel, DEFAULT_CDP_TIMEOUT_MS)
+                    }) {
+                        .Ok(_) => .Present,
+                        .Err(.StaleElementToken) => .Absent,
+                        .Err(_) => .Unreadable,
+                    },
+                    .None => if params.gone { .Absent } else { .Present },
+                }
+                let txt_state: WaitProbeState = match want_text {
+                    .Some(n) => match cdp_read_ax_tree_in_frame(target.target_id, ctx, budget, frame_id) {
+                        .Ok(t) => probe_wait_text_state(t, n, ctx),
+                        .Err(_) => .Unreadable,
+                    },
+                    .None => if params.gone { .Absent } else { .Present },
+                }
+                if ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id) is .Err(env) {
+                    domain_err = .Some(env)
+                    break
+                }
+                let satisfied = if params.gone {
+                    sel_state == .Absent && txt_state == .Absent
+                } else {
+                    sel_state == .Present && txt_state == .Present
+                }
+                if satisfied { done = true; break }
+                let before_sleep = mono_ms()
+                if before_sleep >= dl { break }
+                std.sys.Clock.sleep(std.time.millis(std.num.min(dl.saturating_sub(before_sleep), 25).to_i64()))
+                if mono_ms() <= before_sleep { break }
+            }
+            done
+        }
+        if domain_err is .Some(env) { return .Err(env) }
+        let base = dracua.core.ResponseBase {
+            session_label: ctx.session_label.clone(), session_id: session_id.clone(), rung_used: .BrowserCdp
+            route: .Some(.CdpInput), duration_ms: mono_ms().saturating_sub(start_mono), surface_kind: .Some(.Chromium)
+        }
+        if matched {
+            let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: true, changed: true, checked_at_ms: .Some(wall_ms()), stable_samples: .Some(samples), surface_kind: .Some(.Chromium) }
+            return .Ok(std.json.encode((try dracua.core.make_confirmed(base, ev, .None, .None)).unwrap_or(dracua.core.make_unverifiable(base, ev, .None, dracua.core.unverified_hint("Wait condition could not be confirmed.", ctx.session_label)))))
+        }
+        return .Ok(std.json.encode(dracua.core.make_unverifiable(
+            base,
+            dracua.core.Evidence { kind: .DomDiff, trustworthy: false, changed: false, checked_at_ms: .Some(wall_ms()), stable_samples: .Some(samples), surface_kind: .Some(.Chromium) },
+            .None,
+            dracua.core.unverified_hint("The expected browser state did not appear before the wait deadline.", ctx.session_label)
+        )))
+    }
 
     if params.action == "eval_readonly" {
         if target.profile_mode != .Isolated || !ctx.secrets.is_empty() {
@@ -1984,7 +2580,7 @@ pub fn handle_browser_act(
         let has_r = match params.role { .Some(r) => !r.trim().is_empty(), .None => false }
         if !has_q && !has_r { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
         if query_text is .Some(q) { if dracua.core.utf8_char_count(q) > dracua.core.MAX_QUERY_LEN { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) } }
-        let tree = match read_browser_tree(target, active_tab_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
+        let tree = match read_browser_tree_in_frame(target, active_tab_id, frame_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
         ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
         let scoped = match dracua.core.scope_browser_elements(tree.elements, params.root_ref, .None) { .Ok(elems) => elems, .Err(code) => { return .Err(refused(code, if code == .StaleElementToken { .Token } else { .Policy }, ctx.session_label, session_id)) } }
         let found = dracua.core.find_browser_elements(scoped, query_text, params.role, dracua.core.MAX_FIND_MATCHES)
@@ -2057,8 +2653,8 @@ pub fn handle_browser_act(
         let budget = dracua.core.SnapshotOptions {}.budget()
         let outcome_json = provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
             provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } {
-                let before = match dracua.core.Browser.read_page(1, budget) {
-                    .Ok(t) => redact_browser_tree(ctx, t),
+                let before = match read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id) {
+                    .Ok(t) => t,
                     .Err(code) => {
                         let base = dracua.core.ResponseBase {
                             session_label: ctx.session_label.clone()
@@ -2074,9 +2670,11 @@ pub fn handle_browser_act(
                 }
                 if elem_id.is_none() {
                     if pending_selector is .Some(sel) {
-                        match BrowserLauncher.cdp_resolve_selector(
-                            target.ws_url, active_tab_id, sel, DEFAULT_CDP_TIMEOUT_MS
-                        ) {
+                        match (if frame_id is .Some(fid) {
+                            cdp_resolve_selector_in_frame(target.target_id, fid, sel)
+                        } else {
+                            BrowserLauncher.cdp_resolve_selector(target.ws_url, active_tab_id, sel, DEFAULT_CDP_TIMEOUT_MS)
+                        }) {
                             .Ok(bid) => { elem_id = .Some(bid) }
                             .Err(code) => {
                                 let base = dracua.core.ResponseBase {
@@ -2108,7 +2706,7 @@ pub fn handle_browser_act(
                     )))
                 }
                 let before_upload = match resolve_before_target_state(
-                    target.target_id, bid, ctx, session_id, start_mono, false, budget, .Some(before.clone()), .None
+                    target.target_id, bid, ctx, session_id, start_mono, false, budget, .Some(before.clone()), .None, frame_id
                 ) {
                     .Ok(s) => s,
                     .Err(refused_json) => { return .Ok(refused_json) }
@@ -2149,14 +2747,14 @@ pub fn handle_browser_act(
                 match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                     .Found { state: after_up } => {
                         if direct_element_mutated(before_upload, after_up) {
-                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, .Some(before.clone()), .None, params, true)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, .Some(before.clone()), .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, 1, rev_opt, diff_json))
                         }
                     }
                     _ => {}
                 }
                 complete_browser_dom_readback(
-                    target, active_tab_id, ctx, base, receipt, before, budget, params
+                    target, active_tab_id, frame_id, ctx, base, receipt, before, budget, params
                     "DOM.setFileInputFiles was sent, and two reads show no DOM change."
                 )
             }
@@ -2193,11 +2791,31 @@ pub fn handle_browser_act(
         return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
     }
     let input = dracua.core.InputAction { op: op }
+    let key_base = ""
     if op == .Type {
         let .Some(txt) = (if params.text.is_some() { params.text.clone() } else { params.value.clone() }) else {
             return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
         }
         input.text = txt
+    } else if op == .Key {
+        let .Some(rk) = params.key else {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        let (bk, mods) = match parse_browser_key_combo(rk) {
+            .Ok(p) => p,
+            .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
+        }
+        key_base = bk.clone()
+        input.text = bk
+        input.modifiers = mods
+    } else if op == .Scroll {
+        let dx = params.delta_x ?? 0.0
+        let dy = params.delta_y ?? 300.0
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
+        }
+        input.delta_x = dx
+        input.delta_y = dy
     }
 
     let select_want: Option<str> = .None
@@ -2215,28 +2833,33 @@ pub fn handle_browser_act(
         select_want = .Some(w)
     }
 
-    if elem_id.is_none() {
-        if pending_selector is .Some(sel) {
-            match BrowserLauncher.cdp_resolve_selector(target.ws_url, active_tab_id, sel, DEFAULT_CDP_TIMEOUT_MS) {
-                .Ok(bid) => { elem_id = .Some(bid) }
-                .Err(code) => { return .Ok(encode_refused_act(ctx, session_id, start_mono, params.secret, false, code, .Token)) }
-            }
-        }
-    }
-
     let budget = dracua.core.SnapshotOptions {}.budget()
     let outcome_json = provide { LauncherCdpTransport(target.ws_url, active_tab_id, DEFAULT_CDP_TIMEOUT_MS) } {
+        if elem_id.is_none() {
+            if pending_selector is .Some(sel) {
+                match (if frame_id is .Some(fid) {
+                    cdp_resolve_selector_in_frame(target.target_id, fid, sel)
+                } else {
+                    BrowserLauncher.cdp_resolve_selector(target.ws_url, active_tab_id, sel, DEFAULT_CDP_TIMEOUT_MS)
+                }) {
+                    .Ok(bid) => { elem_id = .Some(bid) }
+                    .Err(code) => { return .Ok(encode_refused_act(ctx, session_id, start_mono, params.secret, false, code, .Token)) }
+                }
+            }
+        }
+
         if op == .Select {
             let .Some(bid) = elem_id else { return .Ok(encode_refused_act(ctx, session_id, start_mono, params.secret, false, .InvalidCoordinates, .Token)) }
             let .Some(want) = select_want else { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
-            let before_state = match resolve_before_target_state(target.target_id, bid, ctx, session_id, start_mono, params.secret, budget, .None, .None) {
+            let before_state = match resolve_before_target_state(target.target_id, bid, ctx, session_id, start_mono, params.secret, budget, .None, .None, frame_id) {
                 .Ok(s) => s, .Err(refused_json) => { return .Ok(refused_json) }
             }
-            if enforce_browser_destructive_guard(target.target_id, bid, before_state, .None, true, budget, ctx) is .Err(code) {
-                return .Ok(encode_destructive_guard_refusal(ctx, session_id, start_mono, params.secret, code))
+            let guard_res = enforce_browser_destructive_guard(target.target_id, bid, before_state, .None, true, budget, ctx, frame_id)
+            if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, params.secret, op, target, active_tab_id, frame_id, bid, params.confirm_token, guard_res) is .Err(refused_json) {
+                return .Ok(refused_json)
             }
             let before_tree_opt: Option<dracua.core.TreeRead> = if params.include_snapshot {
-                match read_best_effort_tree(target.target_id, ctx, budget) { .Ok(t) => .Some(t), .Err(_) => .None }
+                match read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id) { .Ok(t) => .Some(t), .Err(_) => .None }
             } else { .None }
             let dispatch_start = wall_ms(); ctx.record_action(mono_ms())
             let sel_res = execute_direct_select(target.target_id, bid, want)
@@ -2260,7 +2883,7 @@ pub fn handle_browser_act(
                 match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                     .Found { state: post_state } => {
                         if select_state_matches(post_state, matched_val, matched_txt, matched_idx, want) {
-                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, true)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, samples, rev_opt, diff_json))
                         }
                         let observed = "${post_state.selected_index}\0${post_state.selected_value}\0${post_state.selected_text}"
@@ -2271,7 +2894,7 @@ pub fn handle_browser_act(
                 if !should_continue_verify_poll(deadline, samples) { break }
             }
             if stable_unmatched {
-                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, false)
+                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, params, false)
                 return .Ok(encode_noop_dom_with_diff(base, receipt, samples, "Select events were dispatched, and two post-reads show the requested option is not selected.", rev_opt, diff_json))
             }
             return .Ok(encode_unverifiable_dom(base, receipt, .Some(samples), "Select events were dispatched, but post-read could not confirm the selected option value."))
@@ -2282,14 +2905,14 @@ pub fn handle_browser_act(
             let before_state_opt: Option<DirectElementState> = .None
             let before_tree_opt: Option<dracua.core.TreeRead> = .None
             if elem_id is .Some(bid) {
-                match resolve_before_target_state(target.target_id, bid, ctx, session_id, start_mono, params.secret, budget, .None, .None) {
+                match resolve_before_target_state(target.target_id, bid, ctx, session_id, start_mono, params.secret, budget, .None, .None, frame_id) {
                     .Ok(s) => { before_state_opt = .Some(s) }, .Err(refused_json) => { return .Ok(refused_json) }
                 }
             } else {
                 match probe_active_element_state(target.target_id) {
                     .Found { state } => { before_state_opt = .Some(state) }
                     _ => {
-                        if read_best_effort_tree(target.target_id, ctx, budget) is .Ok(bt) {
+                        if read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id) is .Ok(bt) {
                             before_tree_opt = .Some(bt.clone())
                             if bt.focus_element_id is .Some(fid) {
                                 verify_elem_id = .Some(fid)
@@ -2300,7 +2923,7 @@ pub fn handle_browser_act(
                 }
             }
             if params.include_snapshot && before_tree_opt.is_none() {
-                if read_best_effort_tree(target.target_id, ctx, budget) is .Ok(bt) { before_tree_opt = .Some(bt) }
+                if read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id) is .Ok(bt) { before_tree_opt = .Some(bt) }
             }
             let dispatch_start = wall_ms(); ctx.record_action(mono_ms())
             let disp = provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } { dracua.core.Browser.send(1, elem_id, input) }
@@ -2317,7 +2940,7 @@ pub fn handle_browser_act(
                 let after_outcome: DirectProbeOutcome = match verify_elem_id {
                     .Some(bid) => match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                         .Found { state } => .Found { state: state }, .Missing => .Missing,
-                        .Unavailable => match read_best_effort_tree(target.target_id, ctx, budget) {
+                        .Unavailable => match read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id) {
                             .Ok(t) => match find_element_in_tree(t, bid) { .Some(e) => .Found { state: ui_element_to_direct_state(e) }, .None => .Unavailable },
                             .Err(_) => .Unavailable,
                         },
@@ -2329,7 +2952,7 @@ pub fn handle_browser_act(
                     .Found { state: after_state } => {
                         let verdict = evaluate_type_verdict(before_state, after_state, input.text, params.secret)
                         if verdict == .Confirmed {
-                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, true)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, samples, rev_opt, diff_json))
                         }
                         if verdict == .Unchanged {
@@ -2342,14 +2965,14 @@ pub fn handle_browser_act(
                 if !should_continue_verify_poll(deadline, samples) { break }
             }
             if stable_unchanged {
-                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, false)
+                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, params, false)
                 return .Ok(encode_noop_dom_with_diff(base, receipt, samples, "Input.insertText was sent, and two stable post-reads show the target element value did not change.", rev_opt, diff_json))
             }
             return .Ok(encode_unverifiable_dom(base, receipt, .Some(samples), "Input.insertText was sent, but post-read could not confirm that the target element reflects the typed text."))
         }
 
-        // Click and pointer: direct node resolution (no 400-node wall) + fresh CdpBrowserLayer dispatch.
-        let before_tree_res = read_best_effort_tree(target.target_id, ctx, budget)
+        // Click, pointer, key, and scroll: direct node resolution (no 400-node wall) + honest DomDiff readback.
+        let before_tree_res = read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id)
         let before_tree_opt: Option<dracua.core.TreeRead> = .None
         let before_tree_err: Option<dracua.core.RefusalCode> = .None
         match before_tree_res {
@@ -2358,18 +2981,77 @@ pub fn handle_browser_act(
         }
         let before_state_opt: Option<DirectElementState> = .None
         if elem_id is .Some(bid) {
-            let state = match resolve_before_target_state(target.target_id, bid, ctx, session_id, start_mono, params.secret, budget, before_tree_opt, before_tree_err) {
+            let state = match resolve_before_target_state(target.target_id, bid, ctx, session_id, start_mono, params.secret, budget, before_tree_opt, before_tree_err, frame_id) {
                 .Ok(s) => s, .Err(refused_json) => { return .Ok(refused_json) }
             }
-            if op == .Click {
-                if enforce_browser_destructive_guard(target.target_id, bid, state, before_tree_opt, before_tree_err.is_none(), budget, ctx) is .Err(code) {
-                    return .Ok(encode_destructive_guard_refusal(ctx, session_id, start_mono, params.secret, code))
+            if op == .Click || (op == .Key && dracua.core.cdp_key_is_submit_activation(key_base)) {
+                let guard_res = enforce_browser_destructive_guard(target.target_id, bid, state, before_tree_opt, before_tree_err.is_none(), budget, ctx, frame_id)
+                if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, params.secret, op, target, active_tab_id, frame_id, bid, params.confirm_token, guard_res) is .Err(refused_json) {
+                    return .Ok(refused_json)
                 }
             }
             before_state_opt = .Some(state)
+        } else if op == .Key && dracua.core.cdp_key_is_submit_activation(key_base) {
+            if frame_id.is_some() || before_tree_opt.is_none() {
+                if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, params.secret, op, target, active_tab_id, frame_id, 0, params.confirm_token, .Err(.AxTreeUnavailable)) is .Err(refused_json) {
+                    return .Ok(refused_json)
+                }
+            } else if before_tree_opt is .Some(bt) {
+                if bt.focus_element_id is .Some(fid) {
+                    let focused_is_iframe = match find_element_in_tree(bt, fid) {
+                        .Some(fe) => is_iframe_tag_or_role(fe.role),
+                        .None => false,
+                    }
+                    let guard_res: Result<(), DestructiveGuardFailure> = if focused_is_iframe {
+                        .Err(.AxTreeUnavailable)
+                    } else {
+                        match resolve_element_state(target.target_id, fid, .Some(bt.clone()), ctx.secrets) {
+                            .Found { state } => if is_iframe_tag_or_role(state.tag) {
+                                .Err(.AxTreeUnavailable)
+                            } else {
+                                enforce_browser_destructive_guard(target.target_id, fid, state, before_tree_opt, false, budget, ctx, frame_id)
+                            },
+                            _ => .Err(.AxTreeUnavailable),
+                        }
+                    }
+                    if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, params.secret, op, target, active_tab_id, frame_id, fid, params.confirm_token, guard_res) is .Err(refused_json) {
+                        return .Ok(refused_json)
+                    }
+                } else if bt.truncated {
+                    if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, params.secret, op, target, active_tab_id, frame_id, 0, params.confirm_token, .Err(.AxTreeUnavailable)) is .Err(refused_json) {
+                        return .Ok(refused_json)
+                    }
+                } else {
+                    let guard_res = evaluate_untargeted_active_element_guard(probe_active_element_state(target.target_id))
+                    if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, params.secret, op, target, active_tab_id, frame_id, 0, params.confirm_token, guard_res) is .Err(refused_json) {
+                        return .Ok(refused_json)
+                    }
+                }
+            }
         }
         let dispatch_start = wall_ms(); ctx.record_action(mono_ms())
-        let disp = provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } { dracua.core.Browser.send(1, elem_id, input) }
+        let disp: dracua.core.Dispatch = if op == .Scroll && elem_id.is_none() {
+            let wc = dracua.core.cdp_dispatch_mouse_event(1, "mouseWheel", 100.0, 100.0, .Left, 0, 0, input.delta_x, input.delta_y)
+            match dracua.core.CdpTransport.send_cdp(target.target_id, wc.method, wc.params) {
+                .Ok(_) => dracua.core.Dispatch { route: .CdpInput, delivered: .Delivered, events_sent: 1 },
+                .Err(c) => dracua.core.Dispatch { route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(c) },
+            }
+        } else {
+            let focus_err: Option<dracua.core.RefusalCode> = .None
+            if op == .Key {
+                if elem_id is .Some(bid) {
+                    let fc = dracua.core.cdp_dom_focus(1, bid)
+                    if dracua.core.CdpTransport.send_cdp(target.target_id, fc.method, fc.params) is .Err(c) {
+                        focus_err = .Some(c)
+                    }
+                }
+            }
+            if focus_err is .Some(c) {
+                dracua.core.Dispatch { route: .CdpInput, delivered: .NotDelivered, events_sent: 0, refusal: .Some(c) }
+            } else {
+                provide { dracua.core.CdpBrowserLayer(target.target_id.clone(), ctx.secrets.clone()) } { dracua.core.Browser.send(1, elem_id, input) }
+            }
+        }
         let dispatch_end = wall_ms(); update_session_context_of(mut st, session_id, ctx, dispatch_end)
         let receipt = make_cdp_receipt(disp.route, disp.delivered, disp.events_sent, dispatch_start, dispatch_end)
         let base = make_act_base(ctx, session_id, start_mono, params.secret, true)
@@ -2381,16 +3063,20 @@ pub fn handle_browser_act(
         for sample_num in 1..3 {
             if elem_id is .Some(bid) {
                 if before_state_opt is .Some(b_state) {
+                    let pre_el_allowed = verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
                     match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                         .Found { state: a_state } => {
+                            let post_el_allowed = pre_el_allowed && verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
                             if direct_element_mutated(b_state, a_state) {
-                                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, true)
+                                let (rev_opt, diff_json): (Option<u64>, str) = if post_el_allowed {
+                                    read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, params, true)
+                                } else { (.None, "") }
                                 return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
                             }
                         }
                         .Missing => {
                             if b_state.from_dom_probe {
-                                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .None, params, true)
+                                let (rev_opt, diff_json) = read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, params, true)
                                 return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
                             }
                         }
@@ -2399,12 +3085,12 @@ pub fn handle_browser_act(
                 }
             }
             let pre_allowed = verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
-            let tr = read_best_effort_tree(target.target_id, ctx, budget)
+            let tr = read_best_effort_tree_in_frame(target.target_id, ctx, budget, frame_id)
             if before_tree_opt is .Some(bt) {
                 if tr is .Ok(a_tree) {
                     if a_tree.revision != bt.revision {
                         let (rev_opt, diff_json): (Option<u64>, str) = if pre_allowed {
-                            read_post_action_diff(target, active_tab_id, ctx, budget, .Some(bt.clone()), .Some(a_tree.clone()), params, true)
+                            read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, .Some(bt.clone()), .Some(a_tree.clone()), params, true)
                         } else {
                             (.None, "")
                         }
@@ -2418,7 +3104,7 @@ pub fn handle_browser_act(
             if after2_res is .Ok(a2_tree) {
                 if a2_tree.revision == a1_tree.revision && !a2_tree.truncated && !a2_tree.elements.is_empty() {
                     let (rev_opt, diff_json): (Option<u64>, str) = if after2_pre_allowed {
-                        read_post_action_diff(target, active_tab_id, ctx, budget, before_tree_opt, .Some(a2_tree.clone()), params, false)
+                        read_post_action_diff(target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .Some(a2_tree.clone()), params, false)
                     } else {
                         (.None, "")
                     }
@@ -2429,4 +3115,1021 @@ pub fn handle_browser_act(
         encode_unverifiable_dom(base, receipt, .Some(2), "The page was too sparse, truncated, or unreadable to confirm.")
     }
     .Ok(outcome_json)
+}
+
+// ---------------------------------------------------------------- Persistent-Pool Browser Handlers
+
+priv fn pool_auth_target(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    target_id: Option<str>
+) -> Result<(dracua.core.SessionContext, BrowserTarget), dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher
+} {
+    let _ = st.tick_reap_idle_browsers()
+    if st.authorize(session_id, caller_token) is .Err(c) { return .Err(refused_anonymous(c, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(ctx) = session_context_of(st, session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let .Some(target) = st.browsers.find_for_session(session_id, target_id, .None) else {
+        return .Err(missing_browser_target_refusal(st, session_id, ctx.session_label, target_id))
+    }
+    if handoff_pause_refusal(st, session_id, ctx.session_label, target.target_id) is .Some(env) {
+        return .Err(env)
+    }
+    .Ok((ctx, target))
+}
+
+priv fn pool_send_cdp(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>,
+    method: str,
+    params_json: str
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    cdp_pool_send_to_page_with_secrets(
+        mut pool, target.target_id, target.ws_url, tab_id, secrets, method, params_json, DEFAULT_CDP_TIMEOUT_MS
+    )
+}
+
+priv fn pool_dispatch_cdp(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>,
+    method: str,
+    params_json: str
+) -> CdpPoolDispatchResult needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    cdp_pool_dispatch_to_page_with_secrets(
+        mut pool, target.target_id, target.ws_url, tab_id, secrets, method, params_json, DEFAULT_CDP_TIMEOUT_MS
+    )
+}
+
+priv fn pool_read_ax_tree(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    frame_id: Option<str>,
+    ctx: dracua.core.SessionContext,
+    budget: dracua.core.SnapshotBudget
+) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let raw = pool_send_cdp(
+        mut pool, target, tab_id, ctx.secrets, "Accessibility.getFullAXTree",
+        std.json.encode(AxTreeFrameParams { depth: .Some(budget.depth_budget), frameId: frame_id.clone() })
+    )?
+    let rs: Vec<str> = []
+    for s in ctx.secrets { rs.push(s.expose().to_owned()) }
+    .Ok(redact_browser_tree(ctx, dracua.core.parse_cdp_ax_tree(raw, budget, rs)?))
+}
+
+priv fn pool_probe_direct_element_state(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>,
+    bid: u64
+) -> DirectProbeOutcome needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let req_json = std.json.encode(BackendCallFnReq { backendNodeId: bid, functionDeclaration: PROBE_ELEMENT_JS })
+    match pool_send_cdp(mut pool, target, tab_id, secrets, "Runtime.callFunctionOn", req_json) {
+        .Ok(raw) => parse_direct_probe_reply(raw),
+        .Err(.StaleElementToken) => .Missing,
+        .Err(_) => .Unavailable,
+    }
+}
+
+priv fn pool_probe_active_element_state(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>
+) -> DirectProbeOutcome needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let req_json = std.json.encode(ActiveEvalReq { expression: PROBE_ACTIVE_ELEMENT_JS })
+    match pool_send_cdp(mut pool, target, tab_id, secrets, "Runtime.evaluate", req_json) {
+        .Ok(raw) => parse_direct_probe_reply(raw),
+        .Err(_) => .Unavailable,
+    }
+}
+
+priv fn pool_probe_partial_ax_element(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    bid: u64,
+    secrets: Vec<std.Redacted<str>>
+) -> Option<dracua.core.UIElement> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let req_json = std.json.encode(PartialAxParams { backendNodeId: bid, fetchRelatives: false })
+    let .Ok(raw) = pool_send_cdp(mut pool, target, tab_id, secrets, "Accessibility.getPartialAXTree", req_json) else { return .None }
+    if !raw.contains("\"nodes\"") { return .None }
+    let raw_secrets: Vec<str> = []
+    for s in secrets { raw_secrets.push(s.expose().to_owned()) }
+    let .Ok(tree) = dracua.core.parse_cdp_ax_tree(raw, dracua.core.SnapshotOptions {}.budget(), raw_secrets) else { return .None }
+    find_element_in_tree(tree, bid)
+}
+
+priv fn pool_resolve_element_state(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    bid: u64,
+    tree_opt: Option<dracua.core.TreeRead>,
+    secrets: Vec<std.Redacted<str>>
+) -> DirectProbeOutcome needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    match pool_probe_direct_element_state(mut pool, target, tab_id, secrets, bid) {
+        .Found { state } => { return .Found { state: state } },
+        .Missing => { return .Missing },
+        .Unavailable => {}
+    }
+    if pool_probe_partial_ax_element(mut pool, target, tab_id, bid, secrets) is .Some(elem) {
+        return .Found { state: ui_element_to_direct_state(elem) }
+    }
+    if tree_opt is .Some(tree) {
+        if find_element_in_tree(tree, bid) is .Some(elem) { return .Found { state: ui_element_to_direct_state(elem) } }
+        if !tree.truncated { return .Missing }
+    }
+    .Unavailable
+}
+
+priv fn pool_resolve_before_target_state(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    frame_id: Option<str>,
+    bid: u64,
+    ctx: dracua.core.SessionContext,
+    session_id: str,
+    start_mono: u64,
+    redacted: bool,
+    budget: dracua.core.SnapshotBudget,
+    existing_tree: Option<dracua.core.TreeRead>,
+    existing_tree_err: Option<dracua.core.RefusalCode>
+) -> Result<DirectElementState, str> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    match pool_resolve_element_state(mut pool, target, tab_id, bid, existing_tree, ctx.secrets) {
+        .Found { state } => { return .Ok(state) }
+        .Missing => { return .Err(encode_refused_act(ctx, session_id, start_mono, redacted, false, .StaleElementToken, .Token)) }
+        .Unavailable => {}
+    }
+    let fallback_err = existing_tree_err
+    if existing_tree.is_none() && existing_tree_err.is_none() {
+        match pool_read_ax_tree(mut pool, target, tab_id, frame_id, ctx, budget) {
+            .Ok(t) => {
+                match pool_resolve_element_state(mut pool, target, tab_id, bid, .Some(t), ctx.secrets) {
+                    .Found { state } => { return .Ok(state) },
+                    _ => {}
+                }
+            }
+            .Err(c) => { fallback_err = .Some(c) }
+        }
+    }
+    let code = fallback_err ?? .StaleElementToken
+    let stage: dracua.core.FailureStage = if fallback_err.is_some() { .Dispatch } else { .Token }
+    .Err(encode_refused_act(ctx, session_id, start_mono, redacted, false, code, stage))
+}
+
+priv fn pool_enforce_browser_destructive_guard(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    frame_id: Option<str>,
+    bid: u64,
+    before_state: DirectElementState,
+    existing_tree: Option<dracua.core.TreeRead>,
+    allow_tree_fetch: bool,
+    budget: dracua.core.SnapshotBudget,
+    ctx: dracua.core.SessionContext
+) -> Result<(), DestructiveGuardFailure> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let self_lbl = before_state.label.trim()
+    if dracua.core.label_is_destructive(self_lbl) { return .Err(.NeedsConfirmation { label: self_lbl }) }
+    let anc_label = before_state.ancestor_label.trim()
+    if dracua.core.label_is_destructive(anc_label) { return .Err(.NeedsConfirmation { label: anc_label }) }
+    let req_json = std.json.encode(PartialAxParams { backendNodeId: bid, fetchRelatives: true })
+    let ax_opt: Option<PartialAxChainCheck> = match pool_send_cdp(mut pool, target, tab_id, ctx.secrets, "Accessibility.getPartialAXTree", req_json) {
+        .Ok(raw) => parse_partial_ax_chain(raw, bid, ctx.secrets),
+        .Err(_) => .None,
+    }
+    let ax_check: PartialAxChainCheck = match ax_opt {
+        .Some(c) => c,
+        .None => {
+            if existing_tree is .Some(t) {
+                collect_full_tree_ax_chain(t, bid)
+            } else if allow_tree_fetch {
+                match pool_read_ax_tree(mut pool, target, tab_id, frame_id, ctx, budget) {
+                    .Ok(t) => collect_full_tree_ax_chain(t, bid),
+                    .Err(_) => PartialAxChainCheck {},
+                }
+            } else {
+                PartialAxChainCheck {}
+            }
+        }
+    }
+    evaluate_destructive_guard_with_chain(before_state, ax_check)
+}
+
+priv fn pool_read_post_action_diff(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    frame_id: Option<str>,
+    ctx: dracua.core.SessionContext,
+    budget: dracua.core.SnapshotBudget,
+    before_opt: Option<dracua.core.TreeRead>,
+    after_opt: Option<dracua.core.TreeRead>,
+    params: BrowserActParams,
+    confirmed_changed: bool
+) -> (Option<u64>, str) needs { std.sys.Net, std.sys.Random, std.sys.Clock, BrowserLauncher } {
+    if !params.include_snapshot { return (.None, "") }
+    if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
+        return (.None, "")
+    }
+    let after_tree: Option<dracua.core.TreeRead> = match after_opt {
+        .Some(t) => .Some(t.clone()),
+        .None => match pool_read_ax_tree(mut pool, target, tab_id, frame_id, ctx, budget) { .Ok(t) => .Some(t), .Err(_) => .None },
+    }
+    if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
+        return (.None, "")
+    }
+    let .Some(at) = after_tree else { return (.None, "") }
+    let diff_json = match before_opt {
+        .Some(bt) => browser_action_diff_json(ctx, bt, at, params),
+        .None => "",
+    }
+    if confirmed_changed && diff_json.contains("\"mode\":\"unchanged\"") { diff_json = "" }
+    (.Some(at.revision), diff_json)
+}
+
+priv fn pool_resolve_center(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>,
+    bid: u64
+) -> Option<(f64, f64)> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let sc = dracua.core.cdp_dom_scroll_into_view(1, bid)
+    let _ = pool_send_cdp(mut pool, target, tab_id, secrets, sc.method, sc.params)
+    let bc = dracua.core.cdp_dom_get_box_model(2, bid)
+    if pool_send_cdp(mut pool, target, tab_id, secrets, bc.method, bc.params) is .Ok(bj) {
+        if dracua.core.parse_box_model_center(bj) is .Some(pt) { return .Some(pt) }
+    }
+    let qc = dracua.core.cdp_dom_get_content_quads(3, bid)
+    if pool_send_cdp(mut pool, target, tab_id, secrets, qc.method, qc.params) is .Ok(qj) {
+        return dracua.core.parse_box_model_center(qj)
+    }
+    .None
+}
+
+priv fn pool_target_dialog_open(pool: CdpConnPool, target_id: str, tab_id: Option<str>) -> bool {
+    match cdp_pool_events(pool, target_id, tab_id) {
+        .Some(ring) => ring.dialog_open,
+        .None => false,
+    }
+}
+
+priv fn encode_dialog_interrupted_act(
+    base: dracua.core.ResponseBase,
+    receipt: dracua.core.DeliveryReceipt
+) -> str needs { std.sys.Clock } {
+    encode_unverifiable_dom(
+        base,
+        receipt,
+        .None,
+        "A JavaScript dialog opened during dispatch and interrupted post-action readback; inspect or handle the dialog before continuing."
+    )
+}
+
+priv fn pool_send_pair(
+    mut pool: CdpConnPool,
+    target: BrowserTarget,
+    tab: Option<str>,
+    secrets: Vec<std.Redacted<str>>,
+    c1: dracua.core.CdpCommand,
+    c2: dracua.core.CdpCommand
+) -> (u64, Option<dracua.core.RefusalCode>, bool) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    match pool_dispatch_cdp(mut pool, target, tab, secrets, c1.method, c1.params) {
+        .Err { code } => { return (0, .Some(code), false) }
+        .DialogOpening => { return (1, .None, true) }
+        .Ok { .. } => {
+            if pool_target_dialog_open(pool, target.target_id, tab) {
+                return (1, .None, true)
+            }
+        }
+    }
+    match pool_dispatch_cdp(mut pool, target, tab, secrets, c2.method, c2.params) {
+        .Err { code } => (1, .Some(code), false),
+        .DialogOpening => (2, .None, true),
+        .Ok { .. } => (2, .None, pool_target_dialog_open(pool, target.target_id, tab)),
+    }
+}
+
+pub fn handle_browser_navigate_pooled(
+    mut st: SessionStore,
+    mut pool: CdpConnPool,
+    session_id: str,
+    caller_token: str,
+    params: BrowserNavigateParams
+) -> Result<BrowserNavigateResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, BrowserLauncher
+} {
+    let (ctx, target) = pool_auth_target(mut st, session_id, caller_token, params.target_id)?
+    let url = match dracua.core.validate_browser_navigation_url(params.url) {
+        .Ok(v) => v,
+        .Err(c) => {
+            let base_env = refused(c, .Policy, ctx.session_label, session_id)
+            let hint = dracua.core.EscalationHint {
+                reason: "Only http://, https://, and about:blank URLs are allowed for browser navigation."
+                ..base_env.hint
+            }
+            return .Err(dracua.core.ErrorEnvelope { message: "Navigation URL scheme is not allowed.", hint: hint, ..base_env })
+        }
+    }
+    if dracua.core.rung_number(ctx.manifest.rung_ceiling) < 3 {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+    if !target.allowed_domains.is_empty() && !dracua.core.url_matches_allowed_domains(url, target.allowed_domains) {
+        let base_env = refused(.ProfileGrantRequired, .Policy, ctx.session_label, session_id)
+        let hint = dracua.core.EscalationHint {
+            reason: "URL host is outside the browser target's allowed_domains allowlist."
+            ..base_env.hint
+        }
+        return .Err(dracua.core.ErrorEnvelope { message: "Navigation URL host is not in allowed_domains.", hint: hint, ..base_env })
+    }
+    let requested_tab: Option<str> = match params.tab_id {
+        .Some(t) => .Some(t.clone()),
+        .None => cdp_pool_active_tab(pool, target.target_id),
+    }
+    let active_tab_id = match resolve_pinned_tab_id(target, requested_tab, DEFAULT_CDP_TIMEOUT_MS) {
+        .Ok(tid) => tid,
+        .Err(code) => {
+            let stage: dracua.core.FailureStage = if code == .BrowserCdpUnavailable { .Dispatch } else { .Policy }
+            return .Err(refused(code, stage, ctx.session_label, session_id))
+        }
+    }
+    if !target.allowed_domains.is_empty() && requested_tab.is_some() {
+        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+    }
+    let cmd = dracua.core.cdp_page_navigate(1, url)
+    let raw = match pool_send_cdp(mut pool, target, active_tab_id, ctx.secrets, cmd.method, cmd.params) {
+        .Ok(r) => r,
+        .Err(c) => { return .Err(refused(c, .Dispatch, ctx.session_label, session_id)) }
+    }
+    let frame_id: Option<str> = .None
+    if (try std.json.decode<NavigateReplyBody>(raw)) is .Ok(body) {
+        if body.errorText is .Some(raw_err) {
+            if !raw_err.trim().is_empty() { return .Err(navigation_failed_envelope(ctx, session_id, raw_err)) }
+        }
+        frame_id = body.frameId
+    }
+    if pool_send_cdp(mut pool, target, active_tab_id, ctx.secrets, "Page.getNavigationHistory", "{}") is .Ok(hist_raw) {
+        if (try std.json.decode<NavHistoryReply>(hist_raw)) is .Ok(hist) {
+            if hist.currentIndex is .Some(idx) {
+                if idx >= 0 && idx.to_u64() < hist.entries.len() && is_browser_error_page_url(hist.entries[idx.to_u64()].url) {
+                    return .Err(navigation_failed_envelope(ctx, session_id, "Navigation landed on error page (${hist.entries[idx.to_u64()].url.trim()})."))
+                }
+            }
+        }
+    }
+    if BrowserLauncher.cdp_list_targets(target.ws_url, DEFAULT_CDP_TIMEOUT_MS) is .Ok(pages) {
+        for p in pages {
+            let matches_tab = match active_tab_id { .Some(want) => p.id == want && p.ws_url.is_some(), .None => p.ws_url.is_some() }
+            if matches_tab {
+                if is_browser_error_page_url(p.url) { return .Err(navigation_failed_envelope(ctx, session_id, "Navigation landed on error page (${p.url.trim()}).")) }
+                break
+            }
+        }
+    }
+    let nav_rev: Option<u64> = .None
+    let nav_text: Option<str> = .None
+    if params.include_snapshot {
+        let nav_fmt = match normalize_browser_snapshot_format(params.snapshot_format) { .Ok(f) => f.clone(), .Err(_) => "aria_yaml" }
+        if verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
+            let base_b = dracua.core.SnapshotOptions {}.budget()
+            if pool_read_ax_tree(mut pool, target, active_tab_id, .None, ctx, base_b) is .Ok(safe_tree) {
+                if verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
+                    let outline = dracua.core.format_browser_outline(
+                        safe_tree, safe_tree.elements
+                        dracua.core.BrowserOutlineOptions {
+                            semantic_v2: nav_fmt == "semantic_v2", include_bounds: false, max_chars: ctx.manifest.max_snapshot_chars
+                        }
+                    )
+                    nav_rev = .Some(safe_tree.revision)
+                    nav_text = .Some(ctx.redact(outline.text))
+                }
+            }
+        }
+    }
+    .Ok(BrowserNavigateResult {
+        session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
+        url: ctx.redact(url), frame_id: frame_id, revision: nav_rev, tree_text: nav_text
+    })
+}
+
+pub fn handle_browser_snapshot_pooled(
+    mut st: SessionStore,
+    mut pool: CdpConnPool,
+    session_id: str,
+    caller_token: str,
+    params: BrowserSnapshotParams
+) -> Result<BrowserSnapshotResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, BrowserLauncher
+} {
+    let (ctx, target) = pool_auth_target(mut st, session_id, caller_token, params.target_id)?
+    let fmt = match normalize_browser_snapshot_format(params.snapshot_format) {
+        .Ok(f) => f.clone(),
+        .Err(code) => { return .Err(refused(code, .Policy, ctx.session_label, session_id)) }
+    }
+    let frame_id = match validate_browser_frame_id(params.frame_id) {
+        .Ok(f) => f,
+        .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
+    }
+    let requested_tab: Option<str> = match params.tab_id {
+        .Some(t) => .Some(t.clone()),
+        .None => cdp_pool_active_tab(pool, target.target_id),
+    }
+    let active_tab_id = resolve_and_ensure_pinned_tab(target, requested_tab, ctx.session_label, session_id)?
+    let base_b = dracua.core.SnapshotOptions {}.budget()
+    let budget = dracua.core.SnapshotBudget {
+        depth_budget: match params.depth { .Some(d) => std.num.clamp(d, 1, 64), .None => base_b.depth_budget }
+        ..base_b
+    }
+    let tree = match pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget) {
+        .Ok(t) => t,
+        .Err(c) => { return .Err(refused(c, .Readback, ctx.session_label, session_id)) }
+    }
+    ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+    let elems = match dracua.core.scope_browser_elements(tree.elements, params.root_ref, params.query) {
+        .Ok(scoped) => scoped,
+        .Err(code) => { return .Err(refused(code, if code == .StaleElementToken { .Token } else { .Policy }, ctx.session_label, session_id)) }
+    }
+    if params.include_boxes {
+        let ids = collect_snapshot_box_ids(elems)
+        if !ids.is_empty() {
+            let box_res = cdp_pool_fetch_boxes(
+                mut pool, target.target_id, target.ws_url, active_tab_id, ids, ctx.secrets, DEFAULT_CDP_TIMEOUT_MS
+            )
+            ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+            if box_res is .Ok(boxes) { apply_snapshot_boxes(mut elems, boxes) }
+        }
+    }
+    .Ok(finalize_browser_snapshot_result(ctx, session_id, target.target_id, fmt, params.include_boxes, tree, elems))
+}
+
+pub fn handle_browser_act_pooled(
+    mut st: SessionStore,
+    mut pool: CdpConnPool,
+    session_id: str,
+    caller_token: str,
+    params: BrowserActParams
+) -> Result<str, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, BrowserLauncher
+} {
+    st.last_enqueued_approval_id = .None
+    let (ctx, target) = pool_auth_target(mut st, session_id, caller_token, params.target_id)?
+    let requested_tab: Option<str> = match params.tab_id {
+        .Some(t) => .Some(t.clone()),
+        .None => cdp_pool_active_tab(pool, target.target_id),
+    }
+    let eff = BrowserActParams { tab_id: requested_tab.clone(), ..params.clone() }
+    if eff.action == "close_tab" || eff.action == "switch_tab" || eff.action == "new_tab" {
+        let res = handle_browser_act(mut st, session_id, caller_token, eff)?
+        if (try std.json.decode<BrowserTabActionResult>(res)) is .Ok(tr) {
+            if eff.action == "close_tab" {
+                cdp_pool_evict_tab(mut pool, tr.target_id, tr.tab_id)
+            } else {
+                cdp_pool_set_active_tab(mut pool, tr.target_id, tr.tab_id)
+            }
+        }
+        return .Ok(res)
+    }
+
+    let start_mono = mono_ms()
+    if eff.secret {
+        ctx.remember_secret(eff.text ?? eff.value ?? "")
+        update_session_context_of(mut st, session_id, ctx, wall_ms())
+    }
+    if dracua.core.rung_number(ctx.manifest.rung_ceiling) < 3 {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+    if ctx.usage(start_mono).actions_last_minute >= ctx.manifest.max_actions_per_minute {
+        return .Err(refused(.RateLimitExceeded, .Policy, ctx.session_label, session_id))
+    }
+    let frame_id = match validate_browser_frame_id(eff.frame_id) {
+        .Ok(f) => f,
+        .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
+    }
+    let active_tab_id = resolve_and_ensure_pinned_tab(target, requested_tab, ctx.session_label, session_id)?
+
+    if eff.action == "back" {
+        ctx.record_action(mono_ms())
+        update_session_context_of(mut st, session_id, ctx, wall_ms())
+        let hist_raw = match pool_send_cdp(mut pool, target, active_tab_id, ctx.secrets, "Page.getNavigationHistory", "{}") {
+            .Ok(r) => r,
+            .Err(c) => { return .Err(refused(c, .Dispatch, ctx.session_label, session_id)) }
+        }
+        let .Ok(hist) = try std.json.decode<NavHistoryReply>(hist_raw) else {
+            return .Err(refused(.BrowserCdpUnavailable, .Dispatch, ctx.session_label, session_id))
+        }
+        let .Some(cur_idx) = hist.currentIndex else { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
+        if cur_idx <= 0 || cur_idx.to_u64() >= hist.entries.len() {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        let prev = hist.entries[cur_idx.to_u64() - 1].clone()
+        if is_browser_error_page_url(prev.url) { return .Err(navigation_failed_envelope(ctx, session_id, "Previous history entry is an error page.")) }
+        let valid_url = match dracua.core.validate_browser_navigation_url(prev.url) {
+            .Ok(u) => u,
+            .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) }
+        }
+        if !target.allowed_domains.is_empty() && !dracua.core.url_matches_allowed_domains(valid_url, target.allowed_domains) {
+            return .Err(refused(.ProfileGrantRequired, .Policy, ctx.session_label, session_id))
+        }
+        if pool_send_cdp(mut pool, target, active_tab_id, ctx.secrets, "Page.navigateToHistoryEntry", "{\"entryId\":${prev.id}}") is .Err(c) {
+            return .Err(refused(c, .Dispatch, ctx.session_label, session_id))
+        }
+        ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+        if BrowserLauncher.cdp_list_targets(target.ws_url, DEFAULT_CDP_TIMEOUT_MS) is .Ok(pages) {
+            for p in pages {
+                let matches_tab = match active_tab_id { .Some(want) => p.id == want && p.ws_url.is_some(), .None => p.ws_url.is_some() }
+                if matches_tab {
+                    if is_browser_error_page_url(p.url) { return .Err(navigation_failed_envelope(ctx, session_id, "Navigation landed on error page (${p.url.trim()}).")) }
+                    break
+                }
+            }
+        }
+        return .Ok(std.json.encode(BrowserNavigateResult {
+            session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
+            url: ctx.redact(valid_url)
+        }))
+    }
+
+    if eff.action == "wait" {
+        let want_text: Option<str> = match eff.text { .Some(t) => if t.is_empty() { .None } else { .Some(t.clone()) }, .None => .None }
+        let want_sel: Option<str> = match eff.selector {
+            .Some(s) => match dracua.core.validate_cdp_selector(s) {
+                .Ok(c) => .Some(c),
+                .Err(e) => { return .Err(refused(e, .Policy, ctx.session_label, session_id)) }
+            },
+            .None => .None,
+        }
+        if want_text.is_none() && want_sel.is_none() {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        let dl = start_mono.saturating_add(std.num.clamp(eff.timeout_ms ?? DEFAULT_CDP_TIMEOUT_MS, 10, 30_000))
+        let budget = dracua.core.SnapshotOptions {}.budget()
+        let samples: u64 = 0
+        let matched = false
+        while true {
+            ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+            samples += 1
+            let sel_state: WaitProbeState = match want_sel {
+                .Some(sel) => match cdp_pool_resolve_selector(mut pool, target.target_id, target.ws_url, active_tab_id, frame_id, sel, ctx.secrets, DEFAULT_CDP_TIMEOUT_MS) {
+                    .Ok(_) => .Present,
+                    .Err(.StaleElementToken) => .Absent,
+                    .Err(_) => .Unreadable,
+                },
+                .None => if eff.gone { .Absent } else { .Present },
+            }
+            let txt_state: WaitProbeState = match want_text {
+                .Some(n) => match pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget) {
+                    .Ok(t) => probe_wait_text_state(t, n, ctx),
+                    .Err(_) => .Unreadable,
+                },
+                .None => if eff.gone { .Absent } else { .Present },
+            }
+            ensure_live_tab_allowed_domains(target, active_tab_id, ctx.session_label, session_id)?
+            let satisfied = if eff.gone {
+                sel_state == .Absent && txt_state == .Absent
+            } else {
+                sel_state == .Present && txt_state == .Present
+            }
+            if satisfied { matched = true; break }
+            let before_sleep = mono_ms()
+            if before_sleep >= dl { break }
+            std.sys.Clock.sleep(std.time.millis(std.num.min(dl.saturating_sub(before_sleep), 25).to_i64()))
+            if mono_ms() <= before_sleep { break }
+        }
+        let base = dracua.core.ResponseBase {
+            session_label: ctx.session_label.clone(), session_id: session_id.clone(), rung_used: .BrowserCdp
+            route: .Some(.CdpInput), duration_ms: mono_ms().saturating_sub(start_mono), surface_kind: .Some(.Chromium)
+        }
+        if matched {
+            let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: true, changed: true, checked_at_ms: .Some(wall_ms()), stable_samples: .Some(samples), surface_kind: .Some(.Chromium) }
+            return .Ok(std.json.encode((try dracua.core.make_confirmed(base, ev, .None, .None)).unwrap_or(dracua.core.make_unverifiable(base, ev, .None, dracua.core.unverified_hint("Wait condition could not be confirmed.", ctx.session_label)))))
+        }
+        return .Ok(std.json.encode(dracua.core.make_unverifiable(
+            base,
+            dracua.core.Evidence { kind: .DomDiff, trustworthy: false, changed: false, checked_at_ms: .Some(wall_ms()), stable_samples: .Some(samples), surface_kind: .Some(.Chromium) },
+            .None,
+            dracua.core.unverified_hint("The expected browser state did not appear before the wait deadline.", ctx.session_label)
+        )))
+    }
+
+    if !(eff.action == "click" || eff.action == "type" || eff.action == "select" || eff.action == "key" || eff.action == "scroll") {
+        return handle_browser_act(mut st, session_id, caller_token, BrowserActParams { tab_id: active_tab_id, ..eff })
+    }
+
+    let .Some(op) = cdp_action_op_for(eff.action) else {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+    let elem_id: Option<u64> = match eff.element_ref {
+        .Some(er) => match parse_browser_element_ref(er) {
+            .Ok(id) => .Some(id),
+            .Err(c) => { return .Err(refused(c, .Token, ctx.session_label, session_id)) }
+        },
+        .None => match eff.selector {
+            .Some(s) => match cdp_pool_resolve_selector(mut pool, target.target_id, target.ws_url, active_tab_id, frame_id, s, ctx.secrets, DEFAULT_CDP_TIMEOUT_MS) {
+                .Ok(bid) => .Some(bid),
+                .Err(c) => { return .Ok(encode_refused_act(ctx, session_id, start_mono, eff.secret, false, c, .Token)) }
+            },
+            .None => .None,
+        },
+    }
+    if (op == .Click || op == .Select) && elem_id.is_none() {
+        return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
+    }
+    let budget = dracua.core.SnapshotOptions {}.budget()
+
+    if op == .Select {
+        let .Some(bid) = elem_id else { return .Ok(encode_refused_act(ctx, session_id, start_mono, eff.secret, false, .InvalidCoordinates, .Token)) }
+        let raw_want = if eff.value.is_some() { eff.value.clone() } else { eff.text.clone() }
+        let want = match raw_want { .Some(v) => v, .None => "" }
+        if want.is_empty() {
+            let base_env = refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)
+            let hint = dracua.core.EscalationHint { reason: "Browser select requires a non-empty value naming the option to select.", ..base_env.hint }
+            return .Err(dracua.core.ErrorEnvelope { message: "Browser select requires a non-empty value.", hint: hint, ..base_env })
+        }
+        let before_state = match pool_resolve_before_target_state(mut pool, target, active_tab_id, frame_id, bid, ctx, session_id, start_mono, eff.secret, budget, .None, .None) {
+            .Ok(s) => s, .Err(rj) => { return .Ok(rj) }
+        }
+        let guard_res = pool_enforce_browser_destructive_guard(mut pool, target, active_tab_id, frame_id, bid, before_state, .None, true, budget, ctx)
+        if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, eff.secret, op, target, active_tab_id, frame_id, bid, eff.confirm_token, guard_res) is .Err(rj) {
+            return .Ok(rj)
+        }
+        let before_tree_opt: Option<dracua.core.TreeRead> = if eff.include_snapshot {
+            match pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget) { .Ok(t) => .Some(t), .Err(_) => .None }
+        } else { .None }
+        let d_start = wall_ms(); ctx.record_action(mono_ms())
+        let req_json = std.json.encode(BackendCallFnReq {
+            backendNodeId: bid, functionDeclaration: SELECT_OPTION_JS, arguments: [CdpCallArgument { value: want.clone() }]
+            returnByValue: true, awaitPromise: false, userGesture: true, silent: true
+        })
+        let sel_dialog = false
+        let sel_res: Result<DirectSelectPayload, dracua.core.RefusalCode> = match pool_dispatch_cdp(mut pool, target, active_tab_id, ctx.secrets, "Runtime.callFunctionOn", req_json) {
+            .DialogOpening => {
+                sel_dialog = true
+                .Err(.BrowserCdpUnavailable)
+            }
+            .Ok { result: raw } => {
+                if pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+                    sel_dialog = true
+                    .Err(.BrowserCdpUnavailable)
+                } else {
+                    parse_direct_select_reply(raw)
+                }
+            }
+            .Err { code } => .Err(code),
+        }
+        let d_end = wall_ms(); update_session_context_of(mut st, session_id, ctx, d_end)
+        let base = make_act_base(ctx, session_id, start_mono, eff.secret, true)
+        if sel_dialog {
+            return .Ok(encode_dialog_interrupted_act(base, make_cdp_receipt(.CdpInput, .Delivered, 1, d_start, d_end)))
+        }
+        let payload = match sel_res {
+            .Ok(p) => p, .Err(c) => { return .Ok(std.json.encode(dracua.core.make_refused(base, c, .Dispatch, dracua.core.refusal_hint(c, ctx.session_label)))) }
+        }
+        if !payload.ok {
+            let hint = dracua.core.EscalationHint { reason: select_refusal_reason(payload.reason), ..dracua.core.refusal_hint(.UnsupportedAction, ctx.session_label) }
+            return .Ok(std.json.encode(dracua.core.make_refused(base, .UnsupportedAction, .Dispatch, hint)))
+        }
+        let receipt = make_cdp_receipt(.CdpInput, .Delivered, 1, d_start, d_end)
+        let deadline = mono_ms().saturating_add(BROWSER_VERIFY_SETTLE_MS)
+        let samples: u64 = 0; let prev_sel_val: Option<str> = .None; let stable_unmatched = false
+        while true {
+            samples += 1
+            match pool_resolve_element_state(mut pool, target, active_tab_id, bid, .None, ctx.secrets) {
+                .Found { state: post_state } => {
+                    if select_state_matches(post_state, payload.matched_value, payload.selected_text, payload.matched_index, want) {
+                        let (rev_opt, diff_json) = pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, eff, true)
+                        return .Ok(encode_confirmed_dom_with_diff(base, receipt, samples, rev_opt, diff_json))
+                    }
+                    let observed = "${post_state.selected_index}\0${post_state.selected_value}\0${post_state.selected_text}"
+                    stable_unmatched = prev_sel_val == .Some(observed.clone()); prev_sel_val = .Some(observed)
+                }
+                _ => {
+                    if pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+                        return .Ok(encode_dialog_interrupted_act(base, receipt))
+                    }
+                    stable_unmatched = false; prev_sel_val = .None
+                }
+            }
+            if !should_continue_verify_poll(deadline, samples) { break }
+        }
+        if stable_unmatched {
+            let (rev_opt, diff_json) = pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, eff, false)
+            return .Ok(encode_noop_dom_with_diff(base, receipt, samples, "Select events were dispatched, and two post-reads show the requested option is not selected.", rev_opt, diff_json))
+        }
+        return .Ok(encode_unverifiable_dom(base, receipt, .Some(samples), "Select events were dispatched, but post-read could not confirm the selected option value."))
+    }
+
+    if op == .Type {
+        let .Some(txt) = (if eff.text.is_some() { eff.text.clone() } else { eff.value.clone() }) else {
+            return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+        }
+        let verify_elem_id: Option<u64> = elem_id
+        let before_state_opt: Option<DirectElementState> = .None
+        let before_tree_opt: Option<dracua.core.TreeRead> = .None
+        if elem_id is .Some(bid) {
+            match pool_resolve_before_target_state(mut pool, target, active_tab_id, frame_id, bid, ctx, session_id, start_mono, eff.secret, budget, .None, .None) {
+                .Ok(s) => { before_state_opt = .Some(s) }, .Err(rj) => { return .Ok(rj) }
+            }
+        } else {
+            match pool_probe_active_element_state(mut pool, target, active_tab_id, ctx.secrets) {
+                .Found { state } => { before_state_opt = .Some(state) }
+                _ => {
+                    if pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget) is .Ok(bt) {
+                        before_tree_opt = .Some(bt.clone())
+                        if bt.focus_element_id is .Some(fid) {
+                            verify_elem_id = .Some(fid)
+                            if find_element_in_tree(bt, fid) is .Some(fe) { before_state_opt = .Some(ui_element_to_direct_state(fe)) }
+                        }
+                    }
+                }
+            }
+        }
+        if eff.include_snapshot && before_tree_opt.is_none() {
+            if pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget) is .Ok(bt) { before_tree_opt = .Some(bt) }
+        }
+        let d_start = wall_ms(); ctx.record_action(mono_ms())
+        let sent: u64 = 0; let err_code: Option<dracua.core.RefusalCode> = .None; let dialog_opened = false
+        if elem_id is .Some(bid) {
+            let fc = dracua.core.cdp_dom_focus(1, bid)
+            match pool_dispatch_cdp(mut pool, target, active_tab_id, ctx.secrets, fc.method, fc.params) {
+                .Err { code } => { err_code = .Some(code) }
+                .DialogOpening => { dialog_opened = true }
+                .Ok { .. } => {
+                    if pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+                        dialog_opened = true
+                    }
+                }
+            }
+        }
+        if err_code.is_none() && !dialog_opened {
+            let ic = dracua.core.cdp_insert_text(2, txt)
+            match pool_dispatch_cdp(mut pool, target, active_tab_id, ctx.secrets, ic.method, ic.params) {
+                .Err { code } => { err_code = .Some(code) }
+                .DialogOpening => { sent = 1; dialog_opened = true }
+                .Ok { .. } => {
+                    sent = 1
+                    if pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+                        dialog_opened = true
+                    }
+                }
+            }
+        }
+        let d_end = wall_ms(); update_session_context_of(mut st, session_id, ctx, d_end)
+        let base = make_act_base(ctx, session_id, start_mono, eff.secret, true)
+        if err_code is .Some(c) {
+            return .Ok(std.json.encode(dracua.core.make_refused(base, c, .Dispatch, dracua.core.refusal_hint(c, ctx.session_label))))
+        }
+        let receipt = make_cdp_receipt(.CdpInput, .Delivered, sent, d_start, d_end)
+        if dialog_opened {
+            return .Ok(encode_dialog_interrupted_act(base, receipt))
+        }
+        let .Some(before_state) = before_state_opt else {
+            return .Ok(encode_unverifiable_dom(base, receipt, .None, "Input.insertText was sent, but no target element value could be read back."))
+        }
+        let deadline = mono_ms().saturating_add(BROWSER_VERIFY_SETTLE_MS)
+        let samples: u64 = 0; let prev_unchanged_val: Option<str> = .None; let stable_unchanged = false
+        while true {
+            let after_outcome: DirectProbeOutcome = match verify_elem_id {
+                .Some(bid) => match pool_resolve_element_state(mut pool, target, active_tab_id, bid, .None, ctx.secrets) {
+                    .Found { state } => .Found { state: state }, .Missing => .Missing,
+                    .Unavailable => match pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget) {
+                        .Ok(t) => match find_element_in_tree(t, bid) { .Some(e) => .Found { state: ui_element_to_direct_state(e) }, .None => .Unavailable },
+                        .Err(_) => .Unavailable,
+                    },
+                },
+                .None => pool_probe_active_element_state(mut pool, target, active_tab_id, ctx.secrets),
+            }
+            samples += 1
+            match after_outcome {
+                .Found { state: after_state } => {
+                    let verdict = evaluate_type_verdict(before_state, after_state, txt, eff.secret)
+                    if verdict == .Confirmed {
+                        let (rev_opt, diff_json) = pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, eff, true)
+                        return .Ok(encode_confirmed_dom_with_diff(base, receipt, samples, rev_opt, diff_json))
+                    }
+                    if verdict == .Unchanged {
+                        let observed = "${after_state.value_len}:${after_state.value}"
+                        stable_unchanged = prev_unchanged_val == .Some(observed.clone()); prev_unchanged_val = .Some(observed)
+                    } else { stable_unchanged = false; prev_unchanged_val = .None }
+                }
+                _ => {
+                    if pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+                        return .Ok(encode_dialog_interrupted_act(base, receipt))
+                    }
+                    stable_unchanged = false; prev_unchanged_val = .None
+                }
+            }
+            if !should_continue_verify_poll(deadline, samples) { break }
+        }
+        if stable_unchanged {
+            let (rev_opt, diff_json) = pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, eff, false)
+            return .Ok(encode_noop_dom_with_diff(base, receipt, samples, "Input.insertText was sent, and two stable post-reads show the target element value did not change.", rev_opt, diff_json))
+        }
+        return .Ok(encode_unverifiable_dom(base, receipt, .Some(samples), "Input.insertText was sent, but post-read could not confirm that the target element reflects the typed text."))
+    }
+
+    // Pooled click, key, and scroll with PR-B1 direct verification, unified destructive guard, and PR-B2 diffs.
+    let key_base = ""; let key_mods: Vec<dracua.core.Modifier> = []
+    if op == .Key {
+        let .Some(rk) = eff.key else { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
+        let (bk, ms) = match parse_browser_key_combo(rk) { .Ok(p) => p, .Err(c) => { return .Err(refused(c, .Policy, ctx.session_label, session_id)) } }
+        key_base = bk; key_mods = ms
+    }
+    let scroll_dx = 0.0; let scroll_dy = 0.0
+    if op == .Scroll {
+        scroll_dx = eff.delta_x ?? 0.0; scroll_dy = eff.delta_y ?? 300.0
+        if !scroll_dx.is_finite() || !scroll_dy.is_finite() || (scroll_dx == 0.0 && scroll_dy == 0.0) {
+            return .Err(refused(.InvalidCoordinates, .Policy, ctx.session_label, session_id))
+        }
+    }
+    let before_tree_res = pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget)
+    let before_tree_opt: Option<dracua.core.TreeRead> = .None
+    let before_tree_err: Option<dracua.core.RefusalCode> = .None
+    match before_tree_res { .Ok(t) => { before_tree_opt = .Some(t.clone()) }, .Err(c) => { before_tree_err = .Some(c) } }
+    let before_state_opt: Option<DirectElementState> = .None
+    if elem_id is .Some(bid) {
+        let state = match pool_resolve_before_target_state(mut pool, target, active_tab_id, frame_id, bid, ctx, session_id, start_mono, eff.secret, budget, before_tree_opt, before_tree_err) {
+            .Ok(s) => s, .Err(rj) => { return .Ok(rj) }
+        }
+        if op == .Click || (op == .Key && dracua.core.cdp_key_is_submit_activation(key_base)) {
+            let guard_res = pool_enforce_browser_destructive_guard(mut pool, target, active_tab_id, frame_id, bid, state, before_tree_opt, before_tree_err.is_none(), budget, ctx)
+            if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, eff.secret, op, target, active_tab_id, frame_id, bid, eff.confirm_token, guard_res) is .Err(rj) {
+                return .Ok(rj)
+            }
+        }
+        before_state_opt = .Some(state)
+    } else if op == .Key && dracua.core.cdp_key_is_submit_activation(key_base) {
+        if frame_id.is_some() || before_tree_opt.is_none() {
+            if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, eff.secret, op, target, active_tab_id, frame_id, 0, eff.confirm_token, .Err(.AxTreeUnavailable)) is .Err(rj) {
+                return .Ok(rj)
+            }
+        } else if before_tree_opt is .Some(bt) {
+            if bt.focus_element_id is .Some(fid) {
+                let focused_is_iframe = match find_element_in_tree(bt, fid) {
+                    .Some(fe) => is_iframe_tag_or_role(fe.role),
+                    .None => false,
+                }
+                let guard_res: Result<(), DestructiveGuardFailure> = if focused_is_iframe {
+                    .Err(.AxTreeUnavailable)
+                } else {
+                    match pool_resolve_element_state(mut pool, target, active_tab_id, fid, .Some(bt.clone()), ctx.secrets) {
+                        .Found { state } => if is_iframe_tag_or_role(state.tag) {
+                            .Err(.AxTreeUnavailable)
+                        } else {
+                            pool_enforce_browser_destructive_guard(mut pool, target, active_tab_id, frame_id, fid, state, before_tree_opt, false, budget, ctx)
+                        },
+                        _ => .Err(.AxTreeUnavailable),
+                    }
+                }
+                if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, eff.secret, op, target, active_tab_id, frame_id, fid, eff.confirm_token, guard_res) is .Err(rj) {
+                    return .Ok(rj)
+                }
+            } else if bt.truncated {
+                if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, eff.secret, op, target, active_tab_id, frame_id, 0, eff.confirm_token, .Err(.AxTreeUnavailable)) is .Err(rj) {
+                    return .Ok(rj)
+                }
+            } else {
+                let guard_res = evaluate_untargeted_active_element_guard(pool_probe_active_element_state(mut pool, target, active_tab_id, ctx.secrets))
+                if check_destructive_guard_with_redemption(mut st, ctx, session_id, start_mono, eff.secret, op, target, active_tab_id, frame_id, 0, eff.confirm_token, guard_res) is .Err(rj) {
+                    return .Ok(rj)
+                }
+            }
+        }
+    }
+
+    let d_start = wall_ms(); ctx.record_action(mono_ms()); let sent: u64 = 0; let err_code: Option<dracua.core.RefusalCode> = .None; let dialog_opened = false
+    if op == .Click {
+        if elem_id is .Some(bid) {
+            match pool_resolve_center(mut pool, target, active_tab_id, ctx.secrets, bid) {
+                .Some((px, py)) => {
+                    let (s, ec, dlg) = pool_send_pair(
+                        mut pool, target, active_tab_id, ctx.secrets,
+                        dracua.core.cdp_dispatch_mouse_event(1, "mousePressed", px, py, .Left, 1, 0, 0.0, 0.0),
+                        dracua.core.cdp_dispatch_mouse_event(2, "mouseReleased", px, py, .Left, 1, 0, 0.0, 0.0)
+                    )
+                    sent = s; err_code = ec; dialog_opened = dlg
+                }
+                .None => { err_code = .Some(.InvalidCoordinates) }
+            }
+        }
+    } else if op == .Key {
+        let mb = dracua.core.cdp_modifier_bits(key_mods)
+        if elem_id is .Some(bid) {
+            let fc = dracua.core.cdp_dom_focus(1, bid)
+            match pool_dispatch_cdp(mut pool, target, active_tab_id, ctx.secrets, fc.method, fc.params) {
+                .Err { code } => { err_code = .Some(code) }
+                .DialogOpening => { dialog_opened = true }
+                .Ok { .. } => {
+                    if pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+                        dialog_opened = true
+                    }
+                }
+            }
+        }
+        if err_code.is_none() && !dialog_opened {
+            let (s, ec, dlg) = pool_send_pair(
+                mut pool, target, active_tab_id, ctx.secrets,
+                dracua.core.cdp_dispatch_key_event(1, "keyDown", key_base, mb),
+                dracua.core.cdp_dispatch_key_event(2, "keyUp", key_base, mb)
+            )
+            sent = s; err_code = ec; dialog_opened = dlg
+        }
+    } else if op == .Scroll {
+        let pt: (f64, f64) = match elem_id {
+            .Some(bid) => pool_resolve_center(mut pool, target, active_tab_id, ctx.secrets, bid) ?? (100.0, 100.0),
+            .None => (100.0, 100.0),
+        }
+        let wc = dracua.core.cdp_dispatch_mouse_event(1, "mouseWheel", pt.0, pt.1, .Left, 0, 0, scroll_dx, scroll_dy)
+        match pool_dispatch_cdp(mut pool, target, active_tab_id, ctx.secrets, wc.method, wc.params) {
+            .Err { code } => { err_code = .Some(code) }
+            .DialogOpening => { sent = 1; dialog_opened = true }
+            .Ok { .. } => {
+                sent = 1
+                if pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+                    dialog_opened = true
+                }
+            }
+        }
+    }
+    let d_end = wall_ms(); update_session_context_of(mut st, session_id, ctx, d_end)
+    let base = make_act_base(ctx, session_id, start_mono, eff.secret, true)
+    if err_code is .Some(c) {
+        if sent == 0 { return .Ok(std.json.encode(dracua.core.make_refused(base, c, .Dispatch, dracua.core.refusal_hint(c, ctx.session_label)))) }
+        let rc = make_cdp_receipt(.CdpInput, .Unknown, sent, d_start, d_end)
+        return .Ok(std.json.encode(dracua.core.make_unverifiable(base, dracua.core.Evidence { kind: .DispatchOnly, trustworthy: false, changed: false, surface_kind: .Some(.Chromium) }, .Some(rc), dracua.core.unverified_hint("The CDP connection dropped during dispatch.", ctx.session_label))))
+    }
+    let receipt = make_cdp_receipt(.CdpInput, .Delivered, sent, d_start, d_end)
+    if dialog_opened {
+        return .Ok(encode_dialog_interrupted_act(base, receipt))
+    }
+    let after1_res: Result<dracua.core.TreeRead, dracua.core.RefusalCode> = .Err(.BrowserCdpUnavailable)
+    let after2_res: Result<dracua.core.TreeRead, dracua.core.RefusalCode> = .Err(.BrowserCdpUnavailable)
+    let after2_pre_allowed = false
+    for sample_num in 1..3 {
+        if elem_id is .Some(bid) {
+            if before_state_opt is .Some(b_state) {
+                let pre_el_allowed = verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
+                match pool_resolve_element_state(mut pool, target, active_tab_id, bid, .None, ctx.secrets) {
+                    .Found { state: a_state } => {
+                        let post_el_allowed = pre_el_allowed && verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
+                        if direct_element_mutated(b_state, a_state) {
+                            let (rev_opt, diff_json): (Option<u64>, str) = if post_el_allowed {
+                                pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, eff, true)
+                            } else { (.None, "") }
+                            return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
+                        }
+                    }
+                    .Missing => {
+                        if b_state.from_dom_probe {
+                            let (rev_opt, diff_json) = pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .None, eff, true)
+                            return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
+                        }
+                    }
+                    .Unavailable => {
+                        if pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+                            return .Ok(encode_dialog_interrupted_act(base, receipt))
+                        }
+                    }
+                }
+            }
+        }
+        let pre_allowed = verify_live_tab_allowed_domains(target, active_tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok()
+        let tr = pool_read_ax_tree(mut pool, target, active_tab_id, frame_id, ctx, budget)
+        if tr.is_err() && pool_target_dialog_open(pool, target.target_id, active_tab_id) {
+            return .Ok(encode_dialog_interrupted_act(base, receipt))
+        }
+        if before_tree_opt is .Some(bt) {
+            if tr is .Ok(a_tree) {
+                if a_tree.revision != bt.revision {
+                    let (rev_opt, diff_json): (Option<u64>, str) = if pre_allowed {
+                        pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, .Some(bt.clone()), .Some(a_tree.clone()), eff, true)
+                    } else { (.None, "") }
+                    return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
+                }
+            }
+        }
+        if sample_num == 1 { after1_res = tr } else { after2_res = tr; after2_pre_allowed = pre_allowed }
+    }
+    if after1_res is .Ok(a1_tree) {
+        if after2_res is .Ok(a2_tree) {
+            if a2_tree.revision == a1_tree.revision && !a2_tree.truncated && !a2_tree.elements.is_empty() {
+                let (rev_opt, diff_json): (Option<u64>, str) = if after2_pre_allowed {
+                    pool_read_post_action_diff(mut pool, target, active_tab_id, frame_id, ctx, budget, before_tree_opt, .Some(a2_tree.clone()), eff, false)
+                } else { (.None, "") }
+                return .Ok(encode_noop_dom_with_diff(base, receipt, 2, "The browser action was sent, and two reads show no DOM change.", rev_opt, diff_json))
+            }
+        }
+    }
+    .Ok(encode_unverifiable_dom(base, receipt, .Some(2), "The page was too sparse, truncated, or unreadable to confirm."))
 }

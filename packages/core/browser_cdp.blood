@@ -1017,6 +1017,21 @@ pub fn cdp_dispatch_mouse_event(
     CdpCommand { id: id, method: "Input.dispatchMouseEvent", params: std.json.encode(params) }
 }
 
+priv fn cdp_key_is_enter(key: str, lower: str) -> bool {
+    lower == "enter" || lower == "return" || lower == "kp_enter" || lower == "numpadenter"
+        || key == "\r" || key == "\n"
+}
+
+priv fn cdp_key_is_space(key: str, lower: str) -> bool {
+    lower == "space" || key == " "
+}
+
+/// Returns `true` when `key` activates a focused button, link, or form control (`Enter` or `Space`).
+pub fn cdp_key_is_submit_activation(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    cdp_key_is_enter(key, lower) || cdp_key_is_space(key, lower)
+}
+
 /// Builds an `Input.dispatchKeyEvent` command with proper virtual key codes and text for special keys.
 pub fn cdp_dispatch_key_event(id: u64, event_type: str, key: str, modifiers: u64) -> CdpCommand {
     let lower = std.text.ascii_lower_str(key)
@@ -1027,8 +1042,7 @@ pub fn cdp_dispatch_key_event(id: u64, event_type: str, key: str, modifiers: u64
     let unmodified: Option<str> = .None
     let vk: Option<u64> = .None
 
-    if lower == "enter" || lower == "return" || lower == "kp_enter" || lower == "numpadenter" || key == "\r"
-        || key == "\n" {
+    if cdp_key_is_enter(key, lower) {
         norm_key = "Enter"
         code = .Some("Enter")
         vk = .Some(13)
@@ -1048,7 +1062,7 @@ pub fn cdp_dispatch_key_event(id: u64, event_type: str, key: str, modifiers: u64
         norm_key = "Escape"
         code = .Some("Escape")
         vk = .Some(27)
-    } else if lower == "space" || key == " " {
+    } else if cdp_key_is_space(key, lower) {
         norm_key = " "
         code = .Some("Space")
         vk = .Some(32)
