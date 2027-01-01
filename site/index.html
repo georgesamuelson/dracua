@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'">
   <title>Dracua — Control Mac Apps &amp; Chrome Behind Your Active Window</title>
-  <meta name="description" content="Open-source desktop control for AI agents. Drives Messages, Outlook, Calculator, Finder, TextEdit, and isolated Chrome (with safe file uploads) behind your active window with zero focus steals, 3 compact MCP tools, and honest results. Written in the Blood programming language.">
+  <meta name="description" content="Open-source desktop control for AI agents. Drives Messages, Outlook, Calculator, TextEdit, read-only Finder, and isolated Chrome (with safe file uploads) behind your active window with zero focus steals, 3 compact MCP tools, and honest results. Written in the Blood programming language.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Dracua — Control Mac Apps &amp; Chrome Behind Your Active Window">
-  <meta property="og:description" content="Apple-notarized v0.1.3 desktop control for AI agents. Drives Messages, Outlook, Calculator, Finder, TextEdit, and isolated Chrome behind your active window with zero focus steals, 150.6 ms Finder AX reads, 75.2 ms capture, and browser file uploads.">
+  <meta property="og:description" content="Apple-notarized v0.1.3 desktop control for AI agents: 150.6 ms read-only Finder AX reads, 75.2 ms capture, and browser file uploads, building on v0.1.2-verified Messages, Outlook, Calculator, TextEdit, and isolated Chrome runs with zero focus steals.">
   <meta property="og:url" content="https://georgesamuelson.github.io/dracua/">
   <meta property="og:image" content="https://georgesamuelson.github.io/dracua/assets/dracua-og.png">
   <meta property="og:image:width" content="1200">
@@ -16,7 +16,7 @@
   <meta property="og:image:alt" content="Dracua v0.1.3 — Control everyday macOS apps and isolated Chrome behind your active window, written in the Blood programming language">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Dracua — Control Mac Apps &amp; Chrome Behind Your Active Window">
-  <meta name="twitter:description" content="Apple-notarized v0.1.3 desktop control for AI agents. Drives Messages, Outlook, Calculator, Finder, TextEdit, and isolated Chrome behind your active window with zero focus steals, 150.6 ms Finder AX reads, 75.2 ms capture, and browser file uploads.">
+  <meta name="twitter:description" content="Apple-notarized v0.1.3 desktop control for AI agents: 150.6 ms read-only Finder AX reads, 75.2 ms capture, and browser file uploads, building on v0.1.2-verified Messages, Outlook, Calculator, TextEdit, and isolated Chrome runs with zero focus steals.">
   <meta name="twitter:image" content="https://georgesamuelson.github.io/dracua/assets/dracua-og.png">
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -64,30 +64,31 @@
           <div class="hero-copy">
             <p class="eyebrow" data-mode-only="plain">
               <span class="eyebrow-fang" aria-hidden="true">//</span>
-              Background-First Desktop Control · Messages, Outlook, Calculator, Finder, TextEdit &amp; Isolated Chrome · Windows &amp; Linux in v0.2
+              Background-First Desktop Control · Messages, Outlook, Calculator, TextEdit, Read-Only Finder &amp; Isolated Chrome · Windows &amp; Linux in v0.2
             </p>
             <p class="eyebrow" data-mode-only="pro" hidden>
               <span class="eyebrow-fang" aria-hidden="true">//</span>
-              Written in Blood 0.0.26 · Apple-Notarized v0.1.3 · macOS ABI v6 · Windows &amp; Linux in v0.2
+              Written in Blood 0.0.26 · Apple-Notarized v0.1.3 · macOS ABI v8 (main) · Windows &amp; Linux in v0.2
             </p>
             <h1>
               <span data-mode-only="plain">Your AI shouldn't <span class="hero-hit">hijack your computer.</span></span>
               <span data-mode-only="pro" hidden>Background-First <span class="hero-hit">Desktop Control</span> for AI Agents</span>
             </h1>
             <p class="hero-lead" data-mode-only="plain">
-              Other desktop agents steal your mouse, jump in front of your active window, and guess whether a click worked. Dracua drives everyday Mac apps — Messages, Microsoft Outlook, Calculator, Finder, TextEdit, and isolated Chrome (including safe browser file uploads) — behind your active window with 150.6 ms Finder reads, 75.2 ms capture, zero focus steals, verified results, and a menu-bar Panic Stop. Windows and Linux land next in <code>v0.2</code>.
+              Other desktop agents steal your mouse, jump in front of your active window, and guess whether a click worked. Dracua drives everyday Mac apps — Messages, Microsoft Outlook, Calculator, TextEdit, Finder (read-only), and isolated Chrome (including safe browser file uploads) — behind your active window with 150.6 ms read-only Finder reads, 75.2 ms capture, zero focus steals, verified results, and a menu-bar Panic stop. Windows and Linux land next in <code>v0.2</code>.
             </p>
             <p class="hero-lead" data-mode-only="pro" hidden>
-              Drive everyday macOS apps (Messages, Microsoft Outlook, Calculator, Finder, and TextEdit) and isolated Chromium tabs (including <code>browser.set_input_files</code>) behind your active window without stealing focus. Guarded by a daemon-enforced <code>background_only</code> wall, single-use view tokens, and falsifiable outcomes — with Windows and Linux landing next in <code>v0.2</code>.
+              Drive everyday macOS apps (Messages, Microsoft Outlook, Calculator, TextEdit, and read-only Finder) and isolated Chromium tabs (including <code>browser.set_input_files</code>) behind your active window without stealing focus. Guarded by a daemon-enforced <code>background_only</code> wall, single-use view tokens, and falsifiable outcomes — with Windows and Linux landing next in <code>v0.2</code>.
             </p>
           </div>
           <div class="hero-actions" data-mode-only="plain">
             <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.3" rel="noopener noreferrer">Download v0.1.3 (macOS)</a>
+            <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua/issues/new" rel="noopener noreferrer">Report an issue / Request an app</a>
             <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
           </div>
           <div class="hero-actions" data-mode-only="pro" hidden>
             <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.3" rel="noopener noreferrer">Download v0.1.3 (macOS)</a>
-            <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
+            <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua/issues/new" rel="noopener noreferrer">Report an issue / Request an app</a>
             <a class="btn btn-ghost" href="#quickstart">Quickstart</a>
           </div>
         </div>
@@ -99,15 +100,15 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Deterministic Suite</span>
-            <span class="telemetry-value">583 Tier 1 Tests</span>
+            <span class="telemetry-value">635 Tier 1 Tests</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">ASan / UBSan</span>
-            <span class="telemetry-value">1,039 macOS Shim Checks</span>
+            <span class="telemetry-value">1,105 macOS Shim Checks</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Native FFI</span>
-            <span class="telemetry-value">macOS ABI v6</span>
+            <span class="telemetry-value">macOS ABI v8</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Host Embedding</span>
@@ -121,7 +122,7 @@
 
         <p class="telemetry-status-note" data-mode-only="pro" hidden>
           <span class="status-tag">Verification status</span>
-          Tier 1 deterministic tests pass (583 Blood tests, 58 Swift tests, and 1,039 macOS ABI v6 C shim checks across 17/17 gate rows at <code>FAILS: 0</code>), and 2027-01-01 live macOS 27.2.1 (<code>dracua 0.1.3</code>, <code>macos_abi=6</code>, 10/10 clean sweep) plus 2026-12-31 <code>v0.1.2</code> Tier 2 runs are logged below and in <code>docs/action-support.md</code>. Windows and Linux land next in <code>v0.2</code>: live Windows, live Linux, and untested macOS rows remain <code>Untested</code>, and production Wayland PipeWire MemFd capture and Wayland EIS input remain <code>Not implemented</code> (fail closed).
+          Tier 1 deterministic tests pass on <code>main</code> (635 Blood tests on <code>main</code> vs. 579 at tag <code>v0.1.3</code>, 62 Swift tests, and 1,105 macOS ABI v8 C shim checks across all 17 gate rows at <code>FAILS: 0</code>), and 2027-01-01 live macOS 27.2.1 (<code>dracua 0.1.3</code>, <code>macos_abi=6</code>) plus 2026-12-31 <code>v0.1.2</code> Tier 2 runs are logged below and in <code>docs/action-support.md</code>. Windows and Linux land next in <code>v0.2</code>: live Windows, live Linux, live <code>Dracua.app</code> <code>#327</code> GUI interaction, <code>apps.focus</code> / <code>human_reveal</code>, macOS Vision OCR, and untested macOS rows remain <code>Untested</code>, and production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code> (fail closed).
         </p>
 
         <section class="comparison-card" aria-labelledby="comparison-heading" data-mode-only="plain">
@@ -138,12 +139,12 @@
               <tr role="row">
                 <th scope="row" role="rowheader">Everyday Mac Apps &amp; Focus</th>
                 <td role="cell" data-column="Typical AI Agents">Hijack your mouse and jump in front of your active window.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us">Drives <strong>Messages, Microsoft Outlook, Calculator, Finder, TextEdit, and isolated Chrome</strong> behind your active window: <strong>150.6 ms</strong> Finder AX reads, <strong>75.2 ms</strong> capture, <strong>0</strong> focus steals, enforced by a background-only wall.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Drives <strong>Messages, Microsoft Outlook, Calculator, TextEdit, Finder (read-only), and isolated Chrome</strong> behind your active window: <strong>150.6 ms</strong> read-only Finder AX reads, <strong>75.2 ms</strong> capture, <strong>0</strong> focus steals, enforced by a background-only wall.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Context &amp; Speed</th>
                 <td role="cell" data-column="Typical AI Agents">Dump 60+ bloated tools (~222 KB) into context and crawl through deep app trees.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us"><strong>3</strong> compact MCP tools (<strong>16.6 KB</strong> wire / 16,588 bytes, <strong>13.8 ms</strong> cold boot, <strong>8.7 MB</strong> daemon RSS) and <strong>3.8×</strong> faster Finder AX reads (150.6 ms vs. 572.3 ms in <code>v0.1.2</code>).</td>
+                <td role="cell" data-column="Dracua" class="comparison-us"><strong>3</strong> compact MCP tools (<strong>16.6 KB</strong> wire / 16,588 bytes, <strong>13.8 ms</strong> cold boot, <strong>8.7 MB</strong> daemon RSS) and <strong>3.8×</strong> faster read-only Finder AX reads (150.6 ms vs. 572.3 ms in <code>v0.1.2</code>).</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Did the Click Work?</th>
@@ -158,25 +159,64 @@
               <tr role="row">
                 <th scope="row" role="rowheader">Human Control &amp; Platforms</th>
                 <td role="cell" data-column="Typical AI Agents">Fight you for the cursor with no clear stop switch.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us">Developer ID signed and Apple-notarized macOS menu-bar app (<code>Dracua.app</code>) with Panic Stop, <strong>Start session…</strong>, and 1-click browser approvals today — with <strong>Windows and Linux landing next in <code>v0.2</code></strong>.</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Developer ID signed and Apple-notarized macOS menu-bar app (<code>Dracua.app</code>) with Panic stop, <strong>Start session…</strong>, and 1-click browser approvals today — with <strong>Windows and Linux landing next in <code>v0.2</code></strong>.</td>
               </tr>
             </tbody>
           </table>
           <p class="comparison-footnote">
-            Live timings were measured on Apple Silicon macOS 27.2.1 (2027-01-01 <code>dracua 0.1.3</code> 10/10 clean sweep, plus 2026-12-31 <code>v0.1.2</code> runs and 2026-12-30 idle footprint), alongside 583 deterministic Blood tests and 58 Swift tests. No live Windows or live Linux runs exist on <code>v0.1.3</code> (both land next in <code>v0.2</code>), production Wayland PipeWire MemFd capture and Wayland EIS input remain <code>Not implemented</code>, and live desktop human takeover, Rung 4 foreground actions, and untested macOS apps remain <code>Untested</code>. Switch to Pro Mode for full benchmarks and limits.
+            Live timings were measured on Apple Silicon macOS 27.2.1 (2027-01-01 <code>dracua 0.1.3</code> sweep, plus 2026-12-31 <code>v0.1.2</code> runs and 2026-12-30 idle footprint), alongside 635 deterministic Blood tests on <code>main</code> (579 at tag <code>v0.1.3</code>) and 62 Swift tests. No live Windows or live Linux desktop runs exist on <code>v0.1.3</code> (both land next in <code>v0.2</code>), production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code>, and live desktop human takeover, Rung 4 foreground actions, live <code>Dracua.app</code> <code>#327</code> GUI interaction, and untested macOS apps and actions, including changes in Finder, remain <code>Untested</code>. Switch to Pro Mode for full benchmarks and limits.
+          </p>
+        </section>
+
+        <section class="setup-card" aria-labelledby="howto-heading" data-mode-only="plain">
+          <h2 id="howto-heading" class="comparison-title">How To Use <span class="comparison-hit">Dracua</span></h2>
+          <ol class="setup-steps" role="list">
+            <li class="setup-step">
+              <span class="setup-num" aria-hidden="true">A</span>
+              <h3>Background by default vs. Foreground</h3>
+              <p>
+                Every session starts with <code>background_only: true</code>: the daemon blocks focus steals and never raises windows behind your back. When an app truly needs real foreground input (Rung 4), opt in with <code>background_only: false</code> and click <strong>Approve once</strong> in <code>Dracua.app</code> — the grant expires after one action, human input always wins (<code>user_interference</code>), and <strong>Panic stop</strong> halts everything at once. On <code>main</code> (upcoming <code>v0.2.0</code>), <code>Dracua.app</code> also adds 1-click <strong>Show</strong> (in foreground) and live push approval sheets (agent-side redemption of foreground and destructive approval grants is tracked in <code>#340</code>, and live GUI interaction for <code>#327</code> remains <code>Untested</code>).
+              </p>
+            </li>
+            <li class="setup-step">
+              <span class="setup-num" aria-hidden="true">B</span>
+              <h3>Blank Chrome vs. Signed-In Chrome</h3>
+              <p>
+                By default, <code>browser.open</code> launches a throwaway isolated Chrome profile with zero access to your personal cookies, tabs, or passwords and deletes it on close. For a signed-in site, approve a named profile once in <code>Dracua.app</code> (30-minute grant with live push approval sheet on <code>main</code> / upcoming <code>v0.2.0</code>) and the agent reopens that profile without pasting a grant ID — sign in once during <code>browser.handoff</code>, click confirm, and your personal Chrome stays untouched (signed-in profile push approvals work zero-copy-paste on <code>main</code> today; live GUI interaction for <code>#327</code> remains <code>Untested</code>).
+              </p>
+            </li>
+            <li class="setup-step">
+              <span class="setup-num" aria-hidden="true">C</span>
+              <h3>Three-Step Quickstart</h3>
+              <p>Run three read-only-first commands to check your Mac, configure MCP, and open a labeled session:</p>
+              <pre id="howto-qs-code" class="code-block"><code>dracua doctor
+dracua setup
+dracua start --label demo --allow com.apple.finder,com.apple.TextEdit</code></pre>
+              <button class="copy-btn" type="button" data-copy-target="howto-qs-code">Copy</button>
+              <div class="sr-live" aria-live="polite" data-copy-status="howto-qs-code"></div>
+            </li>
+          </ol>
+          <p class="setup-footer-note">
+            Hit a bug, quirk, or unsupported app?
+            <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua/issues/new" rel="noopener noreferrer">Report an issue / Request an app</a>
           </p>
         </section>
 
         <section class="setup-card" aria-labelledby="setup-heading" data-mode-only="plain">
-          <h2 id="setup-heading" class="comparison-title">Get Started in <span class="comparison-hit">60 Seconds</span></h2>
+          <h2 id="setup-heading" class="comparison-title">Install in <span class="comparison-hit">60 Seconds</span></h2>
           <ol class="setup-steps" role="list">
             <li class="setup-step">
               <span class="setup-num" aria-hidden="true">1</span>
-              <h3>Download <code>v0.1.3</code> for macOS</h3>
-              <p>
-                Get <a href="https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/Dracua-v0.1.3-macos-arm64.zip" rel="noopener noreferrer"><code>Dracua-v0.1.3-macos-arm64.zip</code></a> (menu-bar app + bundled CLI) or <a href="https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/dracua-v0.1.3-macos-arm64.tar.gz" rel="noopener noreferrer"><code>dracua-v0.1.3-macos-arm64.tar.gz</code></a> (checksums in <a href="https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/SHA256SUMS.txt" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a>) from the <a href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.3" rel="noopener noreferrer">v0.1.3 GitHub Release</a>. Unzip, move <code>Dracua.app</code> to Applications, and launch it. Grant Accessibility and Screen Recording in System Settings when prompted.
+              <h3>Install via Homebrew or Download <code>v0.1.3</code></h3>
+              <p>Install <code>Dracua.app</code> + CLI (or CLI-only) with Homebrew:</p>
+              <pre id="setup-brew-code" class="code-block"><code>brew install --cask georgesamuelson/tap/dracua
+# Or CLI-only:
+brew install georgesamuelson/tap/dracua</code></pre>
+              <button class="copy-btn" type="button" data-copy-target="setup-brew-code">Copy</button>
+              <div class="sr-live" aria-live="polite" data-copy-status="setup-brew-code"></div>
+              <p class="setup-note">
+                Or download directly from the <a href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.3" rel="noopener noreferrer">v0.1.3 GitHub Release</a>: <a href="https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/Dracua-v0.1.3-macos-arm64.zip" rel="noopener noreferrer"><code>Dracua-v0.1.3-macos-arm64.zip</code></a> (menu-bar app + CLI), <a href="https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/dracua-v0.1.3-macos-arm64.tar.gz" rel="noopener noreferrer"><code>dracua-v0.1.3-macos-arm64.tar.gz</code></a> (CLI), and <a href="https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/SHA256SUMS.txt" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a>. Developer ID signed and Apple-notarized for Apple Silicon macOS 15+. Windows and Linux land next in <code>v0.2</code>.
               </p>
-              <p class="setup-note">Developer ID signed and Apple-notarized for Apple Silicon macOS 15+: zero Gatekeeper warnings, and persistent Accessibility and Screen Recording grants. Windows and Linux releases land next in <code>v0.2</code>.</p>
             </li>
             <li class="setup-step">
               <span class="setup-num" aria-hidden="true">2</span>
@@ -192,17 +232,17 @@
 }</code></pre>
               <button class="copy-btn" type="button" data-copy-target="setup-mcp-code">Copy</button>
               <div class="sr-live" aria-live="polite" data-copy-status="setup-mcp-code"></div>
-              <p class="setup-note">With the <code>v0.1.3</code> <code>.zip</code> (<code>Dracua.app</code>), click <strong>Start session…</strong> in the menu bar, or run <code>/Applications/Dracua.app/Contents/Helpers/dracua setup</code> and zero-friction <code>/Applications/Dracua.app/Contents/Helpers/dracua start --label demo --allow com.apple.finder,com.apple.TextEdit</code> to allowlist apps. Installed the <code>.tar.gz</code> (or added the helper folder to your PATH)? Use bare <code>dracua</code> in the MCP command and run <code>dracua setup</code> and <code>dracua start --label demo --allow com.apple.finder,com.apple.TextEdit</code>, or see the <a href="https://github.com/georgesamuelson/dracua#readme" rel="noopener noreferrer">README quickstart</a>.</p>
+              <p class="setup-note">With <code>Dracua.app</code>, open it, grant Accessibility and Screen Recording, and click <strong>Start session…</strong> in the menu bar — or use bare <code>dracua</code> if you installed via Homebrew CLI or <code>.tar.gz</code>. See the <a href="https://github.com/georgesamuelson/dracua#how-to-use-dracua" rel="noopener noreferrer">README How-To guide</a>.</p>
             </li>
             <li class="setup-step">
               <span class="setup-num" aria-hidden="true">3</span>
               <h3>Watch it work behind your window</h3>
               <p>
-                Your agent drives allowlisted Mac apps (Messages, Outlook, Calculator, Finder, and TextEdit) and isolated Chrome tabs (including safe file uploads) while you keep your active window and cursor. Panic Stop, <strong>Start session…</strong>, and 1-click browser approvals stay right in your menu bar.
+                Your agent drives allowlisted Mac apps (Messages, Outlook, Calculator, TextEdit, and read-only Finder) and isolated Chrome tabs (including safe file uploads) while you keep your active window and cursor. Panic stop, <strong>Start session…</strong>, and 1-click browser approvals stay right in your menu bar.
               </p>
             </li>
           </ol>
-          <p class="setup-footer-note">Hit a bug, quirk, or unsupported app? <a href="https://github.com/georgesamuelson/dracua/issues/new/choose" rel="noopener noreferrer">Report a Bug / Request an App</a>.</p>
+          <p class="setup-footer-note">Need another app tested or spotted an issue? <a href="https://github.com/georgesamuelson/dracua/issues/new" rel="noopener noreferrer">Report an issue / Request an app</a>.</p>
         </section>
 
         <div id="playground" class="playground-chassis" aria-label="Interactive 3D Desktop Control Playground" data-mode-only="pro" hidden>
@@ -341,20 +381,20 @@
           <p class="section-kicker">Measured on macOS 27.2.1 (26B131, arm64) · Dracua.app (v0.1.3, ABI v6) · background_only: true</p>
           <h2 id="benchmarks-heading">Live macOS 27.2.1 Stopwatch Benchmarks (2027-01-01)</h2>
           <p class="section-desc">
-            Real Tier 2 timings recorded 2027-01-01 on Apple-notarized <code>dracua 0.1.3</code> (<code>macos_abi=6</code>, 10/10 clean sweep) alongside 2026-12-31 <code>v0.1.2</code> (<code>macos_abi=5</code>) baselines and the 2026-12-30 idle footprint, with zero focus steals across every single run. Rows without a paired baseline measurement stay honestly marked <code>Pending paired run</code>.
+            Real Tier 2 timings recorded 2027-01-01 on Apple-notarized <code>dracua 0.1.3</code> (<code>macos_abi=6</code>) alongside 2026-12-31 <code>v0.1.2</code> (<code>macos_abi=5</code>) baselines and the 2026-12-30 idle footprint, with zero focus steals across every single run. Rows without a paired baseline measurement stay honestly marked <code>Pending paired run</code>.
           </p>
         </div>
 
         <div class="bench-stats" role="list" aria-label="Headline live stopwatch metrics">
           <div class="bench-stat bench-stat-crimson" role="listitem">
-            <span class="bench-stat-label">Finder AX Inspect (v0.1.3)</span>
+            <span class="bench-stat-label">Finder AX Inspect (v0.1.3, read-only)</span>
             <span class="bench-stat-val">150.6 ms</span>
             <span class="bench-stat-sub">148.5 ms min MCP · 151.6 ms CLI (147.7 ms min) · 270 elements (<code>truncated: false</code>) · <strong>3.8× faster</strong> than <code>v0.1.2</code> (572.3 ms)</span>
           </div>
           <div class="bench-stat" role="listitem">
             <span class="bench-stat-label">Screen Capture (v0.1.3)</span>
             <span class="bench-stat-val">75.2 ms</span>
-            <span class="bench-stat-sub">44.0 KB JPEG (Calculator) · 89.4 ms (104.4 KB, TextEdit) · beating <code>v0.1.2</code> (112.5 ms) · 0 focus steals</span>
+            <span class="bench-stat-sub">44.0 KB JPEG (Calculator) · 89.4 ms (104.4 KB, TextEdit vs. logged <code>v0.1.2</code> TextEdit 120.6 ms) · 0 focus steals</span>
           </div>
           <div class="bench-stat" role="listitem">
             <span class="bench-stat-label">Browser File Upload (v0.1.3)</span>
@@ -384,13 +424,13 @@
             </thead>
             <tbody>
               <tr>
-                <td>Finder AX inspect (<code>com.apple.finder</code>, <code>#285</code>)</td>
-                <td><strong>150.6 ms</strong> MCP warm median (148.5 ms min) / <strong>151.6 ms</strong> CLI median (147.7 ms min) across 270 elements (<code>truncated: false</code>) — <strong>3.8× faster</strong> than <code>v0.1.2</code> (572.3 ms), 0 focus steals (<code>v0.1.3</code>, 2027-01-01)</td>
+                <td>Finder AX inspect (<code>com.apple.finder</code>, read-only, <code>#285</code>)</td>
+                <td><strong>150.6 ms</strong> MCP warm median (148.5 ms min) / <strong>151.6 ms</strong> CLI median (147.7 ms min) across 270 elements (<code>truncated: false</code>) — <strong>3.8× faster</strong> than <code>v0.1.2</code> (572.3 ms; 2026-12-31 compact vs. verbose 9.6× smaller), 0 focus steals (<code>v0.1.3</code>, 2027-01-01; mutating actions <code>Untested</code>)</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
                 <td>Screen capture (<code>#286</code>, Calculator and TextEdit)</td>
-                <td><strong>75.2 ms</strong> warm median (44.0 KB JPEG, Calculator) / <strong>89.4 ms</strong> warm median (104.4 KB JPEG, TextEdit) — beating <code>v0.1.2</code> (112.5 ms; earlier 2026-12-31 5-run TextEdit median 120.6 ms / 23.9 KB), 0 focus steals (<code>v0.1.3</code>, 2027-01-01)</td>
+                <td><strong>75.2 ms</strong> warm median (44.0 KB JPEG, Calculator; no separate <code>v0.1.2</code> Calculator baseline logged) / <strong>89.4 ms</strong> warm median (104.4 KB JPEG, TextEdit) — beating logged <code>v0.1.2</code> (2026-12-31) TextEdit 5-run median (120.6 ms / 23.9 KB), 0 focus steals (<code>v0.1.3</code>, 2027-01-01)</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
@@ -406,6 +446,11 @@
               <tr>
                 <td>Browser file upload (<code>browser.set_input_files</code>, <code>#289</code>)</td>
                 <td>Safe PNG <strong>confirmed in 226 ms</strong> (<code>dom_diff</code>, <code>trustworthy: true</code>); <code>.env</code> path refused in <strong>0.2 ms</strong>; 0 leaked Chrome processes (<code>v0.1.3</code>, 2027-01-01)</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Rex GPU terminal (<code>com.superlogical.rex</code>, Metal/Ghostty)</td>
+                <td>Background <code>type</code> via <code>rung2_background_pixel</code> (<code>macos_pid_event</code>) delivered in <strong>252 ms</strong> (<code>activation_detected: false</code>, <code>pointer_moved: false</code>), returning honest <code>unverifiable</code> (<code>v0.1.3</code>, 2027-01-01)</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
@@ -469,7 +514,7 @@
 
         <p class="bench-footnote">
           <span class="status-tag">Honest limits</span>
-          Windows and Linux land next in <code>v0.2</code> — no live Windows or live Linux runs exist on <code>v0.1.3</code>. Production Wayland PipeWire MemFd capture and Wayland EIS input remain <code>Not implemented</code> (fail closed), and Windows, live Linux, <code>Mail</code>, <code>System Settings</code>, Electron, mutating actions on <code>Finder</code>, <code>Safari</code>, and <code>Notes</code>, Rung 2 <code>Hover</code>, <code>Scroll</code>, and <code>Drag</code>, Rung 4 foreground actions, mid-flight window move <code>window_changed</code>, and human takeover <code>user_interference</code> remain <code>Untested</code>. Full evidence lives in <code>docs/action-support.md</code>.
+          Windows and Linux land next in <code>v0.2</code> — no live Windows or live Linux desktop runs exist on <code>v0.1.3</code>. Production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code> (fail closed), and Windows, live Linux, <code>Mail</code>, <code>System Settings</code>, Electron, mutating actions on <code>Finder</code>, <code>Safari</code>, and <code>Notes</code>, Rung 2 <code>Hover</code>, <code>Scroll</code>, and <code>Drag</code>, Rung 4 foreground actions, mid-flight window move <code>window_changed</code>, and human takeover <code>user_interference</code> remain <code>Untested</code>. Full evidence lives in <code>docs/action-support.md</code>.
         </p>
       </div>
     </section>
@@ -528,7 +573,7 @@
               <h3 class="pkg-name">dracua.mcp</h3>
               <span class="pkg-cap">3 tools · 16.6 KB</span>
             </div>
-            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code> (including <code>set_input_files</code>), and <code>computer</code> flattened from <code>contract/schema.json</code> at 16,553 bytes (16,588-byte live <code>tools/list</code> response under the 18 KB ceiling).</p>
+            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code> (including <code>set_input_files</code>), and <code>computer</code> flattened from <code>contract/schema.json</code> at 16,534 bytes on <code>main</code> (16,588-byte live <code>tools/list</code> response measured on <code>v0.1.3</code>, under the 18 KB ceiling).</p>
           </article>
 
           <article class="pkg-card" role="listitem">
@@ -550,9 +595,9 @@
           <article class="pkg-card" role="listitem">
             <div class="pkg-head">
               <h3 class="pkg-name">dracua.macos</h3>
-              <span class="pkg-cap">13 symbols · ABI v6</span>
+              <span class="pkg-cap">15 symbols · ABI v8</span>
             </div>
-            <p>Isolated <code>ffi/macos</code> shim wrapping Accessibility (visible-children pruning and O(1) window lookup), per-process SkyLight events, cached ScreenCaptureKit, and one-shot foreground input, backed by 1,039 ASan/UBSan checks.</p>
+            <p>Isolated <code>ffi/macos</code> shim on <code>main</code> after <code>v0.1.3</code> wrapping Accessibility (visible-children pruning and O(1) window lookup), Apple Vision OCR fallback, per-process SkyLight events, cached ScreenCaptureKit, window-level <code>focus_window</code>, and one-shot foreground input, backed by 1,105 ASan/UBSan checks.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
@@ -560,15 +605,15 @@
               <h3 class="pkg-name">dracua.windows</h3>
               <span class="pkg-cap">12 symbols · ABI v1</span>
             </div>
-            <p>Isolated <code>ffi/windows</code> pure-C11/C++20 core and C++17 UIA worker pool (418 C11+C++20 checks + 123 C++17 worker checks under ASan/UBSan); live Win32/WGC runtime remains <code>Untested</code> (landing next in <code>v0.2</code>).</p>
+            <p>Isolated <code>ffi/windows</code> pure-C11/C++20 core and C++17 UIA worker pool (419 C11+C++20 checks + 123 C++17 worker checks under ASan/UBSan); live Win32/WGC runtime remains <code>Untested</code> and Windows local daemon IPC transport remains <code>Not implemented</code> (landing next in <code>v0.2</code>).</p>
           </article>
 
           <article class="pkg-card" role="listitem">
             <div class="pkg-head">
               <h3 class="pkg-name">dracua.linux</h3>
-              <span class="pkg-cap">14 symbols · ABI v1</span>
+              <span class="pkg-cap">16 symbols · ABI v3</span>
             </div>
-            <p>Isolated <code>ffi/linux</code> pure-C11 core and <code>dlopen</code>-only POSIX runtime (4,887 C11 checks + 5,134 POSIX mock checks under ASan/UBSan); AT-SPI2, XInput2, and X11/Xvfb capture are mock-verified and remain <code>Untested</code> on live Linux (landing next in <code>v0.2</code>), while production Wayland PipeWire MemFd capture and Wayland EIS input remain <code>Not implemented</code> (fail closed).</p>
+            <p>Isolated <code>ffi/linux</code> pure-C11 core and <code>dlopen</code>-only POSIX runtime on <code>main</code> after <code>v0.1.3</code> (4,900 macOS / 4,878 Linux C11 checks + 5,265 POSIX mock checks under ASan/UBSan); AT-SPI2, XInput2, per-session Xvfb display context, and X11/Xvfb capture are mock-verified and C-harness-tested on Ubuntu 24.04 while live Linux desktop runs remain <code>Untested</code> (landing next in <code>v0.2</code>), and production Wayland PipeWire MemFd capture, Wayland EIS input, and daemon-side <code>--substrate xvfb</code> routing remain <code>Not implemented</code> (fail closed).</p>
           </article>
         </div>
       </div>
@@ -666,7 +711,7 @@ blood build dracua.cabi --emit staticlib --emit-header dracua_emitted.h -o libdr
         <span>Written in the Blood programming language (0.0.26)</span>
       </div>
       <div class="footer-right">
-        <a href="https://github.com/georgesamuelson/dracua/issues/new/choose" rel="noopener noreferrer">Report a Bug / Request an App</a>
+        <a href="https://github.com/georgesamuelson/dracua/issues/new" rel="noopener noreferrer">Report an issue / Request an app</a>
         <span class="footer-sep" aria-hidden="true">·</span>
         <a href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">github.com/georgesamuelson/dracua</a>
       </div>
