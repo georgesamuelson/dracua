@@ -1769,8 +1769,10 @@ static int32_t build_scroll(CGEventSourceRef source, CFMutableArrayRef events, N
     uint32_t window_id = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
     CGRect bounds = window_bounds(window);
 
-    int32_t dy = clamp_scroll_i32(delta.y);
-    int32_t dx = clamp_scroll_i32(delta.x);
+    // Contract convention matches browser DevTools mouseWheel: positive delta_x scrolls right and
+    // positive delta_y scrolls down. CoreGraphics scroll wheel deltas use the opposite sign.
+    int32_t dy = clamp_scroll_i32(-delta.y);
+    int32_t dx = clamp_scroll_i32(-delta.x);
     CGEventRef event = CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitPixel, 2, dy, dx, 0);
     if (!event) return DRACUA_MACOS_ERR_INTERNAL;
     CGEventSetLocation(event, global);

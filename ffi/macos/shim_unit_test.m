@@ -646,19 +646,39 @@ static void abi5_edge_tolerance_and_symbol_keys(void) {
         CFRelease(hover);
 
         CFMutableArrayRef scroll = new_events();
-        CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(12.0, -34.0), 0, true) ==
+        // Positive contract deltas scroll content down and right (matching browser CDP),
+        // so macOS CGEvent wheel deltas are negated on both axes.
+        CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(40.0, 120.0), 0, true) ==
               DRACUA_MACOS_OK);
         CHECK(CFArrayGetCount(scroll) == 1);
         CHECK(all_marked(scroll, 0));
         CGEventRef s0 = (CGEventRef)CFArrayGetValueAtIndex(scroll, 0);
         CHECK(CGEventGetType(s0) == kCGEventScrollWheel);
-        CHECK(CGEventGetIntegerValueField(s0, kCGScrollWheelEventPointDeltaAxis1) == -34);
-        CHECK(CGEventGetIntegerValueField(s0, kCGScrollWheelEventPointDeltaAxis2) == 12);
+        CHECK(CGEventGetIntegerValueField(s0, kCGScrollWheelEventPointDeltaAxis1) == -120);
+        CHECK(CGEventGetIntegerValueField(s0, kCGScrollWheelEventPointDeltaAxis2) == -40);
+        // Negative inputs produce positive CGEvent deltas.
+        CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(-40.0, -120.0), 0, true) ==
+              DRACUA_MACOS_OK);
+        CHECK(CFArrayGetCount(scroll) == 2);
+        CGEventRef s1 = (CGEventRef)CFArrayGetValueAtIndex(scroll, 1);
+        CHECK(CGEventGetType(s1) == kCGEventScrollWheel);
+        CHECK(CGEventGetIntegerValueField(s1, kCGScrollWheelEventPointDeltaAxis1) == 120);
+        CHECK(CGEventGetIntegerValueField(s1, kCGScrollWheelEventPointDeltaAxis2) == 40);
+        // Mixed signs negate independently on each axis.
+        CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(12.0, -34.0), 0, true) ==
+              DRACUA_MACOS_OK);
+        CHECK(CFArrayGetCount(scroll) == 3);
+        CGEventRef s2 = (CGEventRef)CFArrayGetValueAtIndex(scroll, 2);
+        CHECK(CGEventGetType(s2) == kCGEventScrollWheel);
+        CHECK(CGEventGetIntegerValueField(s2, kCGScrollWheelEventPointDeltaAxis1) == 34);
+        CHECK(CGEventGetIntegerValueField(s2, kCGScrollWheelEventPointDeltaAxis2) == -12);
         CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(NAN, 0), 0, true) ==
               DRACUA_MACOS_ERR_INVALID_ARG);
         CHECK(build_scroll(source, scroll, window, CGPointMake(250, 50), CGPointMake(0, -10), 0, true) ==
               DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
         CHECK(clamp_scroll_i32(1e20) == INT32_MAX && clamp_scroll_i32(-1e20) == INT32_MIN);
+        CHECK(clamp_scroll_i32(-(double)INT32_MIN) == INT32_MAX);
+        CHECK(clamp_scroll_i32(-(double)INT32_MAX) == -INT32_MAX);
         CFRelease(scroll);
 
         CFMutableArrayRef drag = new_events();

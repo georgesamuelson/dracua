@@ -18,6 +18,7 @@ pub struct ElementIdentity {
     pub title: Option<str> = .None
     pub description: Option<str> = .None
     pub bounds: Option<NormalizedRect> = .None
+    pub value_hash: Option<u64> = .None
 }
 
 /// The live state a view was taken from.
@@ -126,6 +127,21 @@ pub fn view_id_of_element(element_token: str) -> Option<str> {
     .Some(parts[0].clone())
 }
 
+/// Deterministic 64-bit FNV-1a hash of an element's optional `value`, or `.None` when absent.
+/// Keeps raw (potentially sensitive) text off `@derive(Show)` `ElementIdentity`.
+pub fn element_value_hash(e: UIElement) -> Option<u64> {
+    match e.value {
+        .Some(v) => {
+            let h: u64 = 14_695_981_039_346_656_037u64
+            for b in std.bytes.of_str(v) {
+                h = (h ^ b.to_u64()).wrapping_mul(1_099_511_628_211u64)
+            }
+            .Some(h)
+        }
+        .None => .None,
+    }
+}
+
 /// The stable identity of an element inside a view.
 pub fn identify(view_id: str, e: UIElement) -> ElementIdentity {
     ElementIdentity {
@@ -137,6 +153,7 @@ pub fn identify(view_id: str, e: UIElement) -> ElementIdentity {
         title: e.title.clone()
         description: e.description.clone()
         bounds: if e.bounds_known { e.bounds.clone() } else { .None }
+        value_hash: element_value_hash(e)
     }
 }
 

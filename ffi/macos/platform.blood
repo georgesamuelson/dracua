@@ -250,8 +250,10 @@ priv fn can_post_background(caps: MacEventCaps, traits: dracua.core.SurfaceTrait
 ///
 /// `accepts_background_events` is enabled for general macOS surfaces so Rung 2 background events can be
 /// attempted when the host supports them (gated by `traits_for_bundle_on_host` via `MacEventCaps`).
-/// Web surfaces (`Chromium` and `Electron`) still route through Rung 3 CDP or Rung 1 AX instead of
-/// Rung 2, and `background_only: true` plus `came_forward` remain enforced.
+/// For web surfaces (`Chromium` and `Electron`), Rung 3 CDP stays preferred whenever `browser_channel` is
+/// open; when `browser_channel == false`, Rung 1 AX still handles semantic actions, and Rung 2 background
+/// events are available as a fallback when supported by the host, while `background_only: true` and
+/// `came_forward` remain enforced.
 pub fn traits_for_bundle(bundle_id: str) -> dracua.core.SurfaceTraits {
     if bundle_id == "com.apple.TextEdit"
         || bundle_id == "com.apple.finder"

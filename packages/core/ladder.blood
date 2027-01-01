@@ -87,10 +87,11 @@ priv fn element_bounds_match(a: Option<NormalizedRect>, b: Option<NormalizedRect
 
 /// Verifies keyboard focus safety across unrelated tree-revision churn: `before.focus_element_id`
 /// must match `bound.focus_element_id`, and any focused element must uniquely resolve in
-/// `before.elements` without identity or label drift.
+/// `before.elements` without identity or label drift. When focus is unknown (`.None`), fails closed
+/// unless `before.revision == bound.tree_revision`.
 priv fn keyboard_focus_safe(bound: ViewBinding, before: TreeRead) -> bool {
     if before.focus_element_id != bound.focus_element_id { return false }
-    let .Some(fid) = bound.focus_element_id else { return true }
+    let .Some(fid) = bound.focus_element_id else { return before.revision == bound.tree_revision }
     let known_opt: Option<ElementIdentity> = bound.focus_element.clone()
     if known_opt.is_none() {
         for k in bound.elements {
@@ -113,7 +114,8 @@ priv fn keyboard_focus_safe(bound: ViewBinding, before: TreeRead) -> bool {
 }
 
 /// Verifies that for every explicit coordinate point in `points`, no element covering the point
-/// appeared, disappeared, moved, or changed its identity or label between snapshot and action.
+/// appeared, disappeared, moved, or changed its identity, label, or value hash between snapshot
+/// and action.
 priv fn coordinate_cover_safe(bound: ViewBinding, live: Vec<UIElement>, points: Vec<(f64, f64)>) -> bool {
     for pt in points {
         let bound_cov: Vec<ElementIdentity> = []
@@ -134,7 +136,8 @@ priv fn coordinate_cover_safe(bound: ViewBinding, live: Vec<UIElement>, points: 
         for k in bound_cov {
             let found_count: u64 = 0
             for e in live_cov {
-                if same_labeled_element(k, e) && element_bounds_match(k.bounds, e.bounds) {
+                if same_labeled_element(k, e) && element_bounds_match(k.bounds, e.bounds)
+                    && k.value_hash == element_value_hash(e) {
                     found_count += 1
                 }
             }

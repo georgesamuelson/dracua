@@ -2505,3 +2505,69 @@ test "#240 unrelated ticking AXStaticText clock or badge does not trigger stale 
         assert FakeDesktop.load().sent.is_empty()
     }
 }
+
+test "#240 unknown focus fails closed on keyboard steps when tree revision changes" {
+    let delete_all = fake_element(95, "AXButton", "Delete all", ["AXPress"])
+
+    // 1. Raw Key Return with focus_element_id == .None refuses with StaleRevision when revision changes.
+    let w_key = world_with([check_wrap()])
+    w_key.tree.focus_element_id = .None
+    w_key.timeline = [FakeTiming { read: 2, effect: .AddElement { element: delete_all.clone() } }]
+    provide { FakeDesktop.Memory(w_key), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { op: .Key, key: .Some("Return") })
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 2. Targeted Type and targeted Key with focus_element_id == .None refuse with StaleElementToken.
+    for targeted in [
+        ActionStep { text: .Some("hello"), ..on(.Type, 2) }
+        ActionStep { key: .Some("Return"), ..on(.Key, 2) }
+    ] {
+        let w_targeted = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }])
+        w_targeted.tree.focus_element_id = .None
+        w_targeted.timeline = [FakeTiming { read: 2, effect: .AddElement { element: delete_all.clone() } }]
+        provide { FakeDesktop.Memory(w_targeted), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, targeted)
+            assert_honest(a)
+            assert a.outcome == .Refused
+            assert a.refusal_code == .Some(.StaleElementToken)
+            assert FakeDesktop.load().sent.is_empty()
+        }
+    }
+}
+
+test "#240 raw click refuses with StaleRevision when covered AXStaticText value changes" {
+    let mail_row = UIElement {
+        value: .Some("Mail from Ann")
+        bounds_known: true
+        bounds: .Some(NormalizedRect {
+            x: -1000.0, y: 320.0, width: 160.0, height: 24.0, coord_space: .LogicalScreen, display_id: "left"
+        })
+        ..fake_element(96, "AXStaticText", "Inbox row", [])
+    }
+    let w = world_with([check_wrap()])
+    w.tree.elements.push(mail_row)
+    w.timeline = [FakeTiming { read: 2, effect: .SetValue { element_id: 96, value: "Mail from Bob" } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let click_row = ActionStep {
+            op: .Click, x: .Some(-920.0), y: .Some(332.0), coord_space: .Some(.LogicalScreen)
+        }
+        let a = execute_step(mut r, mut ctx, view, click_row)
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}

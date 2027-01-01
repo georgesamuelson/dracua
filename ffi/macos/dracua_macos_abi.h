@@ -204,8 +204,9 @@ int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *
  *   extra_x and extra_y are 0. The window must be on screen, on the normal layer, and contain the
  *   point, or the call returns DRACUA_MACOS_ERR_WINDOW_NOT_FOUND.
  * mouse_hover: moves the pointer to local_x, local_y within the window. extra_x and extra_y are 0.
- * mouse_scroll: scrolls at local_x, local_y using pixel deltas extra_x (horizontal) and extra_y
- *   (vertical).
+ * mouse_scroll: scrolls at local_x, local_y using pixel deltas extra_x (horizontal, positive
+ *   scrolls right) and extra_y (vertical, positive scrolls down), matching browser DevTools
+ *   mouseWheel; the macOS shim negates both axes when posting the native scroll-wheel event.
  * mouse_drag: drags from (local_x, local_y) to (extra_x, extra_y) in window-local points using
  *   button (0 left, 1 right, or 2 middle). Both endpoints must lie within the window.
  * text_unicode: types text_utf8. modifiers must be 0. The other input arguments are ignored.
