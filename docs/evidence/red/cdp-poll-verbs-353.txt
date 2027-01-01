@@ -1,0 +1,17 @@
+# Red-First Evidence: PR-B3 Dual-Drained Persistent CDP Pool, Browser Verbs, and confirm_token (Closes #353, #340)
+# Date: 2027-01-01 | Base commit: b1352dcb05e470699be9ec050063cdc0ba305f64
+# Environment: Cloud Linux worker (schema, MCP budget, keyscan, and hygiene gates run here; Blood 0.0.26 runs on the local orchestrator)
+
+## Pre-fix defects at base commit b1352dcb
+1. Per-command WebSocket churn and 256-frame abort (`packages/daemon/browser_cdp_client.blood`, `packages/daemon/ipc.blood`):
+   - `cdp_call_loopback_with_timeout` opened and closed a fresh WebSocket per command; `cdp_ws_call_with_deadline` aborted when `frames_seen >= 256`.
+   - Unsolicited CDP events (console, network, and dialog) were dropped without ring buffering, an in-flight click triggering `Page.javascriptDialogOpening` stalled until timeout, and `ipc.blood` never registered or drained CDP descriptors in `std.sys.Poll`.
+2. Missing browser verbs and iframe targeting (`contract/schema.json`, `packages/mcp/catalog.blood`, `packages/mcp/server.blood`, `packages/daemon/browser_live.blood`):
+   - `BrowserToolRequest.action` lacked `key`, `scroll`, `back`, `wait`, `new_tab`, `close_tab`, and `switch_tab`; snapshot and action params lacked `frame_id`, `delta_x`, `delta_y`, `timeout_ms`, `gone`, and `confirm_token`.
+3. Destructive browser approvals (`packages/daemon/browser_live.blood`, `packages/daemon/ipc.blood`):
+   - `handle_browser_act` refused destructive labels without enqueuing a pending approval ticket or redeeming `confirm_token`.
+
+## Red-first tests added for pinned Blood 0.0.26 verification
+- `packages/daemon/browser_cdp_client.blood`: `#353 persistent CdpConnPool survives >256 frames, avoids mid-click dialog deadlock, and drains in Poll`
+- `packages/daemon/browser_live.blood`: `#353 #340 browser verbs, tabs, iframe targeting, and destructive confirm_token redemption`
+- `packages/mcp/server.blood`: `#353 #340 MCP browser verbs, frame_id, and confirm_token redemption`

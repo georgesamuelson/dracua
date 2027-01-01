@@ -213,6 +213,13 @@ priv fn opt_u64_field(obj: std.json.Value, key: str) -> Result<Option<u64>, str>
     }
 }
 
+priv fn opt_f64_field(obj: std.json.Value, key: str) -> Result<Option<f64>, str> {
+    match try obj.get(key) {
+        .Err(_) => .Ok(.None),
+        .Ok(val) => if val.is_null() { .Ok(.None) } else { match try std.json.decode<f64>(val.encode()) { .Ok(n) => .Ok(.Some(n)), .Err(_) => .Err("$key must be a number") } },
+    }
+}
+
 priv fn opt_bool_field(obj: std.json.Value, key: str) -> Result<Option<bool>, str> {
     match try obj.get(key) {
         .Err(_) => .Ok(.None),
@@ -461,6 +468,8 @@ priv fn dispatch_browser(
 } {
     let valid = action == "open" || action == "tabs" || action == "navigate" || action == "dom_snapshot" ||
         action == "click" || action == "type" || action == "select" || action == "pointer" ||
+        action == "key" || action == "scroll" || action == "back" || action == "wait" ||
+        action == "new_tab" || action == "close_tab" || action == "switch_tab" ||
         action == "set_input_files" || action == "eval_readonly" || action == "screenshot" ||
         action == "close" || action == "handoff" || action == "handoff_status" || action == "resume"
     if !valid {
@@ -472,6 +481,9 @@ priv fn dispatch_browser(
     }
     let .Ok(tab_id) = opt_str_field(args, "tab_id") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "tab_id must be a string" })
+    }
+    let .Ok(frame_id) = opt_str_field(args, "frame_id") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "frame_id must be a string" })
     }
 
     if action == "open" {
@@ -732,6 +744,7 @@ priv fn dispatch_browser(
             params: std.json.encode(dracua.daemon.BrowserSnapshotParams {
                 target_id: target_id
                 tab_id: tab_id
+                frame_id: frame_id
                 depth: depth
                 snapshot_format: snapshot_format
                 include_boxes: include_boxes ?? false
@@ -740,7 +753,7 @@ priv fn dispatch_browser(
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
     }
 
-    // Remaining actions: click, type, select, pointer, eval_readonly, screenshot.
+    // Remaining actions: click, type, select, pointer, key, scroll, back, wait, tabs, eval_readonly, screenshot.
     let .Ok(element_ref) = opt_str_field(args, "element_ref") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "element_ref must be a string" })
     }
@@ -774,6 +787,13 @@ priv fn dispatch_browser(
     let .Ok(files) = opt_str_vec_field(args, "files") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "files must be an array of strings" })
     }
+    let .Ok(url) = opt_str_field(args, "url") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "url must be a string" }) }
+    let .Ok(key) = opt_str_field(args, "key") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "key must be a string" }) }
+    let .Ok(delta_x) = opt_f64_field(args, "delta_x") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "delta_x must be a number" }) }
+    let .Ok(delta_y) = opt_f64_field(args, "delta_y") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "delta_y must be a number" }) }
+    let .Ok(timeout_ms) = opt_u64_field(args, "timeout_ms") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "timeout_ms must be a whole number" }) }
+    let .Ok(gone) = opt_bool_field(args, "gone") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "gone must be a boolean" }) }
+    let .Ok(confirm_token) = opt_str_field(args, "confirm_token") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "confirm_token must be a string" }) }
     if action == "set_input_files" {
         let missing_target = match target_id {
             .None => true,
@@ -800,6 +820,7 @@ priv fn dispatch_browser(
         params: std.json.encode(dracua.daemon.BrowserActParams {
             target_id: target_id
             tab_id: tab_id
+            frame_id: frame_id
             action: action.clone()
             element_ref: element_ref
             selector: selector
@@ -810,10 +831,18 @@ priv fn dispatch_browser(
             screenshot_format: screenshot_format
             screenshot_quality: screenshot_quality
             files: files
+            url: url
+            key: key
+            delta_x: delta_x
+            delta_y: delta_y
+            timeout_ms: timeout_ms
+            gone: gone ?? false
+            confirm_token: confirm_token
         })
     }
     let is_action_resp = action == "click" || action == "type" || action == "select"
-        || action == "pointer" || action == "set_input_files"
+        || action == "pointer" || action == "key" || action == "scroll" || action == "wait"
+        || action == "set_input_files"
     .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), is_action_resp))
 }
 
@@ -1320,5 +1349,34 @@ pub fn serve_stdio(
         if handle_line(cfg, mut store, line) is .Some(reply) {
             std.sys.Stdio.write_out(reply)?
         }
+    }
+}
+
+test "#353 #340 MCP browser verbs, frame_id, and confirm_token redemption" {
+    let lj = tool_list_json()
+    assert lj.contains("\"key\"") && lj.contains("\"scroll\"") && lj.contains("\"back\"") && lj.contains("\"wait\"") && lj.contains("\"new_tab\"") && lj.contains("\"close_tab\"") && lj.contains("\"switch_tab\"") && lj.contains("\"frame_id\"") && lj.contains("\"confirm_token\"")
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true }), McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        let m = dracua.core.CapabilityManifest { label: "mcp-353", mode: .Background, allow_apps: [TEST_APP], background_only: true, allow_destructive: true, rung_ceiling: .BrowserCdp }
+        let .Ok(_) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }; let cfg = local_cfg(.Some("mcp-353"))
+        let .Some(r_open) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"open\"}}}") else { fail std.NotFound {} }
+        let tid = (std.json.decode<dracua.daemon.BrowserTargetSummary>(extract_tool_text(r_open)?)?).target_id
+        let .Some(r_key) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"key\",\"target_id\":\"$tid\",\"key\":\"Control+a\"}}}") else { fail std.NotFound {} }; assert r_key.contains("\"isError\":false")
+        let .Some(r_scr) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"scroll\",\"target_id\":\"$tid\",\"delta_y\":240}}}") else { fail std.NotFound {} }; assert r_scr.contains("\"isError\":false")
+        let .Some(r_wait) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"wait\",\"target_id\":\"$tid\",\"text\":\"Name\",\"timeout_ms\":500}}}") else { fail std.NotFound {} }; assert r_wait.contains("\"isError\":false") && r_wait.contains("\"confirmed\"")
+        let .Some(r_snap) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"dom_snapshot\",\"target_id\":\"$tid\",\"frame_id\":\"frame-1\"}}}") else { fail std.NotFound {} }; assert r_snap.contains("\"isError\":false")
+        let .Some(r_ref) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"click\",\"target_id\":\"$tid\",\"element_ref\":\"cdp_dom:604\"}}}") else { fail std.NotFound {} }
+        assert r_ref.contains("\"isError\":true") && r_ref.contains("destructive_confirmation_required") && r_ref.contains("approval_request_id")
+        let pending = st.list_pending_approvals(); assert pending.len() == 1
+        let .Some(appr) = dracua.daemon.HumanApproval.record(.MenuBar, "george", dracua.daemon.wall_ms()) else { fail std.NotFound {} }
+        let .Ok(dec) = st.decide_pending_approval(pending[0].approval_request_id, true, .None, .None, .None, appr) else { fail std.NotFound {} }
+        let .Some(ctok) = dec.confirm_token else { fail std.NotFound {} }
+        let .Some(r_ok) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-353\",\"action\":\"click\",\"target_id\":\"$tid\",\"element_ref\":\"cdp_dom:604\",\"confirm_token\":\"$ctok\"}}}") else { fail std.NotFound {} }
+        assert r_ok.contains("\"isError\":false") && r_ok.contains("\"confirmed\"")
     }
 }

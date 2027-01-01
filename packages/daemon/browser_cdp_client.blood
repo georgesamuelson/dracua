@@ -575,9 +575,47 @@ priv fn ws_handshake_over_fd_with_deadline(
     .Ok(rest)
 }
 
-priv fn ws_exchange_cmd_over_fd_with_deadline(
+pub const CDP_EVENT_RING_CAP: u64 = 64
+pub const CDP_POLL_TOKEN_BASE: u64 = 1_000_000_000_000
+pub const MAX_PERSISTENT_CDP_CONNS: u64 = 32
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CdpEventKind { Console, Network, Dialog }
+@derive(Eq, Show, std.Json)
+pub struct CdpBufferedEvent { pub kind: CdpEventKind, pub method: str, @std.Json(raw) pub params_json: str = "{}", pub received_mono_ms: u64 = 0 }
+@derive(Eq, Show)
+pub struct CdpEventRing { pub console: Vec<CdpBufferedEvent> = [], pub network: Vec<CdpBufferedEvent> = [], pub dialogs: Vec<CdpBufferedEvent> = [], pub dropped: u64 = 0, pub dialog_open: bool = false }
+@derive(Eq, Show, std.Json)
+priv struct CdpEventMessage { method: str = "", @std.Json(omit_empty, raw) params: str = "{}" }
+
+priv fn ring_push_bounded(mut buf: Vec<CdpBufferedEvent>, item: CdpBufferedEvent, cap: u64) -> bool {
+    let ov = buf.len() >= cap
+    if ov { let k: Vec<CdpBufferedEvent> = []; for i in ((buf.len() + 1) - cap)..buf.len() { k.push(buf[i].clone()) }; buf = k }
+    buf.push(item); ov
+}
+
+/// Parses an unsolicited CDP event frame into `ring`, returning `.Some(method)` when an event was seen.
+pub fn record_cdp_event(mut ring: CdpEventRing, text: str, now_ms: u64) -> Option<str> {
+    let .Ok(msg) = try std.json.decode<CdpEventMessage>(text) else { return .None }
+    let m = msg.method.trim(); if m.is_empty() { return .None }
+    if m == "Page.javascriptDialogOpening" { ring.dialog_open = true } else if m == "Page.javascriptDialogClosed" { ring.dialog_open = false }
+    let kind: Option<CdpEventKind> = if m == "Runtime.consoleAPICalled" || m == "Log.entryAdded" || m == "Runtime.exceptionThrown" { .Some(.Console) }
+        else if m == "Network.requestWillBeSent" || m == "Network.responseReceived" || m == "Network.loadingFailed" || m == "Network.loadingFinished" { .Some(.Network) }
+        else if m == "Page.javascriptDialogOpening" || m == "Page.javascriptDialogClosed" { .Some(.Dialog) } else { .None }
+    if kind is .Some(k) {
+        let ev = CdpBufferedEvent { kind: k, method: m.clone(), params_json: if msg.params.is_empty() { "{}" } else { msg.params.clone() }, received_mono_ms: now_ms }
+        let dr = match k { .Console => ring_push_bounded(mut ring.console, ev, CDP_EVENT_RING_CAP), .Network => ring_push_bounded(mut ring.network, ev, CDP_EVENT_RING_CAP), .Dialog => ring_push_bounded(mut ring.dialogs, ev, CDP_EVENT_RING_CAP) }
+        if dr { ring.dropped = ring.dropped.saturating_add(1) }
+    }
+    .Some(m)
+}
+
+priv fn ws_exchange_cmd_over_conn_state(
     fd: std.os.Fd,
     mut pending: std.bytes.Bytes,
+    mut assembler: WsTextAssembler,
+    mut events: CdpEventRing,
     cmd: dracua.core.CdpCommand,
     deadline_mono_ms: u64
 ) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
@@ -587,17 +625,15 @@ priv fn ws_exchange_cmd_over_fd_with_deadline(
     let ws_bytes = encode_ws_client_text(encoded_cmd, cmd_mask)
     net_send_with_deadline(fd, ws_bytes.view_of(), deadline_mono_ms)?
 
-    // Read frames until the reply matching `cmd.id` arrives, supporting fragmented text and Ping/Pong.
-    let assembler = WsTextAssembler.new()
-    let frames_seen: u64 = 0
-    while frames_seen < 256 {
+    // Read frames until the reply matching `cmd.id` arrives, draining unsolicited events with no 256-frame abort.
+    let max_pending = MAX_WS_FRAME_BYTES.saturating_mul(2)
+    while true {
         if mono_ms() >= deadline_mono_ms { return .Err(.BrowserCdpUnavailable) }
         match decode_ws_server_frame(pending.view_of()) {
             .Ok(dec) => {
                 let tail = std.bytes.Bytes.with_capacity(pending.len() - dec.consumed)
                 tail.push_bytes(pending.view_of()[dec.consumed..pending.len()])
                 pending = tail
-                frames_seen += 1
 
                 match assembler.push(dec.frame)? {
                     .Ping { payload } => {
@@ -610,11 +646,16 @@ priv fn ws_exchange_cmd_over_fd_with_deadline(
                     .TextMessage { text } => {
                         if dracua.core.decode_cdp_reply(text) is .Ok(reply) {
                             if reply.id == cmd.id { return .Ok(reply) }
+                        } else if record_cdp_event(mut events, text, mono_ms()) is .Some(ev_method) {
+                            if ev_method == "Page.javascriptDialogOpening" && cmd.method != "Page.handleJavaScriptDialog" {
+                                return .Ok(dracua.core.CdpReply { id: cmd.id, result: "{\"dialog_opening\":true}" })
+                            }
                         }
                     }
                 }
             }
             .Err(.Incomplete) => {
+                if pending.len() >= max_pending { return .Err(.BrowserCdpUnavailable) }
                 let chunk = std.bytes.Bytes.new()
                 let n = net_recv_with_deadline(fd, mut chunk, deadline_mono_ms)?
                 if n == 0 { return .Err(.BrowserCdpUnavailable) }
@@ -638,7 +679,8 @@ pub fn cdp_exchange_over_fd_with_deadline(
     deadline_mono_ms: u64
 ) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     let pending = ws_handshake_over_fd_with_deadline(fd, host, port, path, sec_key_b64, deadline_mono_ms)?
-    ws_exchange_cmd_over_fd_with_deadline(fd, mut pending, cmd, deadline_mono_ms)
+    let assembler = WsTextAssembler.new(); let events = CdpEventRing {}
+    ws_exchange_cmd_over_conn_state(fd, mut pending, mut assembler, mut events, cmd, deadline_mono_ms)
 }
 
 /// Runs one RFC 6455 handshake + CDP command/reply exchange over `fd` using `DEFAULT_CDP_TIMEOUT_MS`.
@@ -669,7 +711,10 @@ priv fn send_close_quiet(
 pub linear struct CdpWsConn {
     fd: std.os.Fd
     pending: std.bytes.Bytes
+    assembler: WsTextAssembler
     next_id: u64
+    events: CdpEventRing
+    dead: bool
 }
 
 /// Opens a loopback-only RFC 6455 WebSocket connection and completes the HTTP 101 upgrade before `deadline_mono_ms`.
@@ -692,12 +737,45 @@ pub fn cdp_open_ws_with_deadline(
         return .Err(.BrowserCdpUnavailable)
     }
     match ws_handshake_over_fd_with_deadline(fd, host, port, path, sec_key, deadline_mono_ms) {
-        .Ok(pending) => .Ok(CdpWsConn { fd: move fd, pending: pending, next_id: 1 }),
+        .Ok(pending) => .Ok(CdpWsConn {
+            fd: move fd, pending: pending, assembler: WsTextAssembler.new()
+            next_id: 1, events: CdpEventRing {}, dead: false
+        }),
         .Err(code) => {
             std.sys.Net.close_quiet(move fd)
             .Err(code)
         }
     }
+}
+
+/// Non-blockingly drains available WebSocket frames from `conn` into its bounded `CdpEventRing`.
+pub fn cdp_ws_drain_nonblocking(mut conn: CdpWsConn) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if conn.dead { return 0 }
+    let max_pending = MAX_WS_FRAME_BYTES.saturating_mul(2)
+    while conn.pending.len() < max_pending {
+        let ch = std.bytes.Bytes.new()
+        match try std.sys.Net.recv(conn.fd, mut ch) {
+            .Ok(n) => { if n == 0 { conn.dead = true; break }; conn.pending.push_bytes(ch.view_of()) }
+            .Err(e) => { if e.kind != .WouldBlock { conn.dead = true }; break }
+        }
+    }
+    let drained: u64 = 0; let now = mono_ms()
+    while true {
+        match decode_ws_server_frame(conn.pending.view_of()) {
+            .Ok(dec) => {
+                let tail = std.bytes.Bytes.with_capacity(conn.pending.len() - dec.consumed); tail.push_bytes(conn.pending.view_of()[dec.consumed..conn.pending.len()]); conn.pending = tail; drained += 1
+                match conn.assembler.push(dec.frame) {
+                    .Ok(.Ping { payload }) => { if random_ws_mask() is .Ok(m) { let _ = net_send_with_deadline(conn.fd, encode_ws_client_pong(payload, m).view_of(), mono_ms().saturating_add(50)) } }
+                    .Ok(.Pong) | .Ok(.Pending) => {}
+                    .Ok(.Close) | .Err(_) => { conn.dead = true; break }
+                    .Ok(.TextMessage { text }) => { let _ = record_cdp_event(mut conn.events, text, now) }
+                }
+            }
+            .Err(.Incomplete) => { break }
+            .Err(_) => { conn.dead = true; break }
+        }
+    }
+    drained
 }
 
 /// Sends one CDP JSON-RPC command over an open `CdpWsConn` with monotonically increasing request IDs
@@ -708,10 +786,14 @@ pub fn cdp_ws_call_with_deadline(
     params_json: str,
     deadline_mono_ms: u64
 ) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if conn.dead { return .Err(.BrowserCdpUnavailable) }
     let id = conn.next_id
     conn.next_id = conn.next_id.saturating_add(1)
     let cmd = dracua.core.CdpCommand { id: id, method: method.clone(), params: params_json.clone() }
-    ws_exchange_cmd_over_fd_with_deadline(conn.fd, mut conn.pending, cmd, deadline_mono_ms)
+    match ws_exchange_cmd_over_conn_state(conn.fd, mut conn.pending, mut conn.assembler, mut conn.events, cmd, deadline_mono_ms) {
+        .Ok(reply) => .Ok(reply),
+        .Err(code) => { conn.dead = true; .Err(code) }
+    }
 }
 
 /// Sends a best-effort RFC 6455 Close frame and closes the underlying loopback socket.
@@ -746,6 +828,125 @@ pub fn cdp_call_loopback(
     cmd: dracua.core.CdpCommand
 ) -> Result<dracua.core.CdpReply, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     cdp_call_loopback_with_timeout(ws_url, cmd, DEFAULT_CDP_TIMEOUT_MS)
+}
+
+// ---------------------------------------------------------------- Persistent Per-Target CDP Pool
+
+pub linear struct PersistentCdpEntry { pub target_id: str, pub tab_id: str, pub ws_url: str, pub poll_token: u64, pub conn: CdpWsConn }
+@derive(Eq, Show)
+priv struct ActiveTabSlot { target_id: str, tab_id: str }
+pub linear struct CdpConnPool { entries: Vec<PersistentCdpEntry>, active_tabs: Vec<ActiveTabSlot>, next_poll_token: u64, max_conns: u64 }
+pub fn CdpConnPool.new() -> CdpConnPool { CdpConnPool { entries: Vec.new_linear<PersistentCdpEntry>(), active_tabs: [], next_poll_token: CDP_POLL_TOKEN_BASE, max_conns: MAX_PERSISTENT_CDP_CONNS } }
+pub fn cdp_pool_active_tab(pool: CdpConnPool, target_id: str) -> Option<str> { for s in pool.active_tabs { if s.target_id == target_id { return .Some(s.tab_id.clone()) } }; .None }
+pub fn cdp_pool_set_active_tab(mut pool: CdpConnPool, target_id: str, tab_id: str) {
+    if target_id.is_empty() || tab_id.is_empty() { return }
+    for i in 0..pool.active_tabs.len() { if pool.active_tabs[i].target_id == target_id { pool.active_tabs[i] = ActiveTabSlot { target_id: target_id.clone(), tab_id: tab_id.clone() }; return } }
+    pool.active_tabs.push(ActiveTabSlot { target_id: target_id.clone(), tab_id: tab_id.clone() })
+}
+pub fn cdp_pool_evict_tab(mut pool: CdpConnPool, target_id: str, tab_id: str) {
+    for i in 0..pool.entries.len_linear() { if pool.entries[i].target_id == target_id && pool.entries[i].tab_id == tab_id { pool.entries[i].conn.dead = true } }
+    let kept: Vec<ActiveTabSlot> = []; for s in pool.active_tabs { if !(s.target_id == target_id && s.tab_id == tab_id) { kept.push(s.clone()) } }; pool.active_tabs = kept
+}
+pub fn cdp_pool_events(pool: CdpConnPool, target_id: str, tab_id: Option<str>) -> Option<CdpEventRing> {
+    for i in 0..pool.entries.len_linear() {
+        if pool.entries[i].target_id != target_id { continue }
+        if tab_id is .Some(w) { if pool.entries[i].tab_id != w { continue } }
+        return .Some(pool.entries[i].conn.events.clone())
+    }
+    .None
+}
+priv fn cdp_pool_find_live(pool: CdpConnPool, target_id: str, tab_id: Option<str>, exact_ws_url: Option<str>) -> Option<u64> {
+    for i in 0..pool.entries.len_linear() {
+        if pool.entries[i].conn.dead { continue }
+        if exact_ws_url is .Some(u) { if pool.entries[i].ws_url == u { return .Some(i) }; continue }
+        if pool.entries[i].target_id != target_id { continue }
+        if tab_id is .Some(w) { if pool.entries[i].tab_id == w { return .Some(i) } } else { return .Some(i) }
+    }
+    .None
+}
+priv fn cdp_pool_ensure_conn(mut pool: CdpConnPool, target_id: str, ws_url: str, preferred_tab_id: Option<str>, dl: u64) -> Result<u64, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let eff_tab = match preferred_tab_id { .Some(t) => .Some(t.clone()), .None => cdp_pool_active_tab(pool, target_id) }
+    if cdp_pool_find_live(pool, target_id, eff_tab, .None) is .Some(idx) { return .Ok(idx) }
+    let rem_ms = dl.saturating_sub(mono_ms()); if rem_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    let page_ws_url = resolve_page_ws_url_with_timeout(ws_url, eff_tab, rem_ms)?
+    if cdp_pool_find_live(pool, target_id, .None, .Some(page_ws_url.clone())) is .Some(idx) { return .Ok(idx) }
+    let live: u64 = 0; for i in 0..pool.entries.len_linear() { if !pool.entries[i].conn.dead { live += 1 } }
+    if live >= pool.max_conns { for i in 0..pool.entries.len_linear() { if !pool.entries[i].conn.dead { pool.entries[i].conn.dead = true; break } } }
+    let conn = cdp_open_ws_with_deadline(page_ws_url, dl)?
+    let resolved_tab = match eff_tab { .Some(t) => t, .None => match try page_ws_url.find("/devtools/page/") { .Ok(pos) => if pos + 15 < page_ws_url.len() { page_ws_url[(pos + 15)..page_ws_url.len()].clone() } else { "" }, .Err(_) => "" } }
+    let idx = pool.entries.len_linear()
+    pool.entries.push_linear(PersistentCdpEntry { target_id: target_id.clone(), tab_id: resolved_tab, ws_url: page_ws_url, poll_token: 0, conn: move conn }); .Ok(idx)
+}
+pub fn cdp_pool_send_to_page(mut pool: CdpConnPool, target_id: str, ws_url: str, tab_id: Option<str>, method: str, params_json: str, timeout_ms: u64) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    let dl = mono_ms().saturating_add(timeout_ms); let idx = cdp_pool_ensure_conn(mut pool, target_id, ws_url, tab_id, dl)?
+    let reply = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, method, params_json, dl)?
+    if reply.error.is_some() { .Err(.BrowserCdpUnavailable) } else { .Ok(reply.result) }
+}
+pub fn parse_dom_frame_owner_backend_id(result_json: str) -> Result<u64, dracua.core.RefusalCode> {
+    let .Ok(v) = try std.json.Value.parse(result_json) else { return .Err(.BrowserCdpUnavailable) }
+    let .Ok(b) = try v.get("backendNodeId") else { return .Err(.StaleElementToken) }
+    match b.as_u64() { .Some(id) => if id == 0 { .Err(.StaleElementToken) } else { .Ok(id) }, .None => .Err(.StaleElementToken) }
+}
+pub fn parse_dom_frame_content_doc_node_id(result_json: str) -> Result<u64, dracua.core.RefusalCode> {
+    let .Ok(v) = try std.json.Value.parse(result_json) else { return .Err(.BrowserCdpUnavailable) }
+    let .Ok(n) = try v.get("node") else { return .Err(.StaleElementToken) }; let .Ok(d) = try n.get("contentDocument") else { return .Err(.StaleElementToken) }
+    let .Ok(nid) = try d.get("nodeId") else { return .Err(.StaleElementToken) }
+    match nid.as_u64() { .Some(id) => if id == 0 { .Err(.StaleElementToken) } else { .Ok(id) }, .None => .Err(.StaleElementToken) }
+}
+pub fn cdp_pool_resolve_selector(mut pool: CdpConnPool, target_id: str, ws_url: str, tab_id: Option<str>, frame_id: Option<str>, selector: str, timeout_ms: u64) -> Result<u64, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    let trimmed = dracua.core.validate_cdp_selector(selector)?; let dl = mono_ms().saturating_add(timeout_ms)
+    let idx = cdp_pool_ensure_conn(mut pool, target_id, ws_url, tab_id, dl)?
+    if frame_id is .Some(fid) {
+        let r1 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "DOM.getFrameOwner", "{\"frameId\":${std.json.encode(fid)}}", dl)?; if r1.error.is_some() { return .Err(.StaleElementToken) }
+        let obid = parse_dom_frame_owner_backend_id(r1.result)?
+        let r2 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, "DOM.describeNode", "{\"backendNodeId\":$obid,\"depth\":0,\"pierce\":true}", dl)?; if r2.error.is_some() { return .Err(.StaleElementToken) }
+        let qc = dracua.core.cdp_dom_query_selector(2, parse_dom_frame_content_doc_node_id(r2.result)?, trimmed)
+        let r3 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, qc.method, qc.params, dl)?; if r3.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+        let dc = dracua.core.cdp_dom_describe_node(3, dracua.core.parse_dom_query_selector_node_id(r3.result)?)
+        let r4 = cdp_ws_call_with_deadline(mut pool.entries[idx].conn, dc.method, dc.params, dl)?; if r4.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+        return dracua.core.parse_dom_describe_backend_node_id(r4.result)
+    }
+    resolve_selector_over_conn(mut pool.entries[idx].conn, trimmed, dl)
+}
+pub fn cdp_pool_fetch_boxes(mut pool: CdpConnPool, target_id: str, ws_url: str, tab_id: Option<str>, backend_ids: Vec<u64>, timeout_ms: u64) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if timeout_ms == 0 { return .Err(.BrowserCdpUnavailable) }
+    let _ = dracua.core.validate_cdp_ws_url(ws_url)?
+    if !(for bid in backend_ids { if bid > 0 && !dracua.core.is_cdp_synthetic_node_id(bid) { break true } } else { false }) { return .Ok([]) }
+    let dl = mono_ms().saturating_add(timeout_ms); let idx = cdp_pool_ensure_conn(mut pool, target_id, ws_url, tab_id, dl)?
+    .Ok(fetch_boxes_over_conn(mut pool.entries[idx].conn, backend_ids, dl))
+}
+pub fn cdp_pool_drain_by_token(mut pool: CdpConnPool, poll_token: u64) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    for i in 0..pool.entries.len_linear() { if pool.entries[i].poll_token == poll_token { return cdp_ws_drain_nonblocking(mut pool.entries[i].conn) } }; 0
+}
+pub fn cdp_pool_sync_poller(mut poller: std.sys.Poller, mut pool: CdpConnPool, live_target_ids: Vec<str>) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let sweep = pool.entries.len_linear()
+    while sweep > 0 {
+        sweep -= 1
+        let stale = !pool.entries[sweep].target_id.is_empty() && !live_target_ids.contains(pool.entries[sweep].target_id)
+        if pool.entries[sweep].conn.dead || stale {
+            if (try pool.entries.swap_remove(sweep)) is .Ok(entry) {
+                let PersistentCdpEntry { poll_token, conn, .. } = move entry
+                if poll_token != 0 { let _ = deregister_quiet(mut poller, conn.fd.borrow()) }
+                cdp_close_ws(move conn, mono_ms().saturating_add(50))
+            }
+        }
+    }
+    for i in 0..pool.entries.len_linear() {
+        if pool.entries[i].poll_token == 0 && !pool.entries[i].conn.dead {
+            let tok = pool.next_poll_token; pool.next_poll_token = pool.next_poll_token.saturating_add(1)
+            if (try std.sys.Poll.register_fd(mut poller, pool.entries[i].conn.fd.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))).is_ok() { pool.entries[i].poll_token = tok }
+        }
+    }
+}
+pub fn cdp_pool_close_all_with_poller(mut poller: std.sys.Poller, move pool: CdpConnPool) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let CdpConnPool { entries, .. } = move pool; let dl = mono_ms().saturating_add(50)
+    std.Vec.drain_with(move entries) { move entry =>
+        let PersistentCdpEntry { poll_token, conn, .. } = move entry
+        if poll_token != 0 { let _ = deregister_quiet(mut poller, conn.fd.borrow()) }
+        cdp_close_ws(move conn, dl)
+    }
 }
 
 /// One resolved viewport CSS bounding box for a DOM-backed CDP element.
@@ -1750,4 +1951,89 @@ pub fn cleanup_isolated_job_root(
     job_root: str
 ) -> ProfileCleanupReport needs { std.sys.Fs } fails { std.sys.IoError } {
     cleanup_isolated_profile(profile_dir, job_root)?
+}
+
+priv struct DualDrainSrvState { accepted: u64 = 0, done: bool = false }
+priv fn b3_send_ws_text(fd: std.os.Fd, text: str, dl: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    net_send_with_deadline(fd, encode_ws_frame(WsFrame { fin: true, opcode: .Text, payload: std.bytes.of_str(text) }, .None).view_of(), dl).is_ok()
+}
+priv fn b3_serve_dual_drain(listener: std.os.Fd, shared: std.sync.Shared<std.sync.Mutex<DualDrainSrvState>>, dl: u64) needs { std.sys.Net, std.sys.Clock } {
+    while mono_ms() < dl {
+        match try std.sys.Net.accept(listener) {
+            .Ok(cfd) => {
+                std.sync.Shared.with_mutex(shared) { mut s => s.accepted += 1 }; let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                let rx = std.bytes.Bytes.new(); let hend: Option<u64> = .None
+                while hend.is_none() && mono_ms() < dl {
+                    let ch = std.bytes.Bytes.new(); let .Ok(n) = net_recv_with_deadline(cfd, mut ch, dl) else { break }
+                    if n == 0 { break }; rx.push_bytes(ch.view_of()); hend = find_header_end(rx.view_of())
+                }
+                let .Some(he) = hend else { std.sys.Net.close_quiet(move cfd); continue }
+                let hb = std.bytes.Bytes.with_capacity(he); hb.push_bytes(rx.view_of()[0..he])
+                let .Ok(req) = try hb.to_str() else { std.sys.Net.close_quiet(move cfd); continue }
+                let key: Option<str> = for ln in req.split("\r\n") { if std.text.ascii_lower_str(ln).starts_with("sec-websocket-key:") { break .Some(ln[18..ln.len()].trim()) } } else { .None }
+                let .Some(k) = key else { std.sys.Net.close_quiet(move cfd); continue }
+                let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_compute_accept_key(k)}\r\n\r\n"
+                if net_send_with_deadline(cfd, std.bytes.of_str(hs).view_of(), dl).is_err() { std.sys.Net.close_quiet(move cfd); continue }
+                let rest = std.bytes.Bytes.with_capacity(rx.len() - he); rest.push_bytes(rx.view_of()[he..rx.len()]); rx = rest
+                while mono_ms() < dl {
+                    match decode_ws_frame(rx.view_of()) {
+                        .Ok(dec) => {
+                            let tail = std.bytes.Bytes.with_capacity(rx.len() - dec.consumed); tail.push_bytes(rx.view_of()[dec.consumed..rx.len()]); rx = tail
+                            if dec.frame.opcode == .Close { break }; if dec.frame.opcode != .Text { continue }
+                            let .Ok(txt) = try std.text.from_utf8(dec.frame.payload) else { break }
+                            let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(txt) else { break }
+                            if cmd.method == "Runtime.enable" {
+                                for n in 0..270 { if !b3_send_ws_text(cfd, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"n\":$n}}", dl) { break } }
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                            } else if cmd.method == "Input.dispatchMouseEvent" {
+                                if !b3_send_ws_text(cfd, "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"Confirm\"}}", dl) { break }
+                            } else if cmd.method == "Page.handleJavaScriptDialog" {
+                                if !b3_send_ws_text(cfd, "{\"method\":\"Page.javascriptDialogClosed\",\"params\":{\"result\":true}}", dl) { break }
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                                std.sys.Clock.sleep(std.time.millis(25))
+                                let _ = b3_send_ws_text(cfd, "{\"method\":\"Network.responseReceived\",\"params\":{\"status\":200}}", dl)
+                            } else { if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break } }
+                        }
+                        .Err(.Incomplete) => {
+                            if std.sync.Shared.with_mutex(shared) { mut s => s.done } { break }
+                            let ch = std.bytes.Bytes.new()
+                            match try std.sys.Net.recv(cfd, mut ch) { .Ok(n) => { if n == 0 { break }; rx.push_bytes(ch.view_of()) }, .Err(e) => { if e.kind == .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)) } else { break } } }
+                        }
+                        .Err(_) => { break }
+                    }
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e) => { if e.kind == .WouldBlock { if std.sync.Shared.with_mutex(shared) { mut s => s.done } { break }; std.sys.Clock.sleep(std.time.millis(1)) } else { break } }
+        }
+    }
+}
+
+test "#353 persistent CdpConnPool survives >256 frames, avoids mid-click dialog deadlock, and drains in Poll" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }, std.sys.ListenOptions {}) { .Ok(l) => move l, .Err(e) => { let _ = close_poller_quiet(mut poller); fail e } }
+        let port = match try std.sys.Net.local_port(listener) { .Ok(p) => p, .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e } }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab1"
+        let shared = std.sync.Shared.new_mutex(DualDrainSrvState {}); let dl = mono_ms().saturating_add(4_000)
+        let ok_burst = false; let ok_dialog = false; let ok_handle = false; let ring_after_poll: Option<CdpEventRing> = .None
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { b3_serve_dual_drain(listener, shared, dl) }
+            ok_burst = cdp_pool_send_to_page(mut pool, "b1", page_url, .Some("tab1"), "Runtime.enable", "{}", 2_000).is_ok()
+            if cdp_pool_send_to_page(mut pool, "b1", page_url, .Some("tab1"), "Input.dispatchMouseEvent", "{}", 2_000) is .Ok(r) { ok_dialog = r.contains("dialog_opening") }
+            ok_handle = cdp_pool_send_to_page(mut pool, "b1", page_url, .Some("tab1"), "Page.handleJavaScriptDialog", "{\"accept\":true}", 2_000).is_ok()
+            cdp_pool_sync_poller(mut poller, mut pool, ["b1"])
+            let evs: Vec<std.sys.PollEvent> = []
+            if (try std.sys.Poll.wait(mut poller, mut evs, .Some(500_000_000))).is_ok() { for ev in evs { if ev.token.raw >= CDP_POLL_TOKEN_BASE { let _ = cdp_pool_drain_by_token(mut pool, ev.token.raw) } } }
+            ring_after_poll = cdp_pool_events(pool, "b1", .Some("tab1"))
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }; cdp_pool_close_all_with_poller(mut poller, move pool); std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller); std.sys.Net.close_quiet(move listener)
+        let accepted = std.sync.Shared.with_mutex(shared) { mut s => s.accepted }; std.sync.Shared.release_mutex(move shared)
+        assert ok_burst && ok_dialog && ok_handle && accepted == 1
+        let .Some(ring) = ring_after_poll else { fail std.NotFound {} }
+        assert ring.console.len() == CDP_EVENT_RING_CAP && ring.dropped >= 206 && ring.dialogs.len() == 2 && !ring.dialog_open && ring.network.len() == 1
+    }
 }

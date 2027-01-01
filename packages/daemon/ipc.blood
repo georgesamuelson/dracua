@@ -766,10 +766,8 @@ pub fn dispatch_ipc_with_policy_and_xvfb(
             .Ok(found) => found,
             .Err(env) => { return env_err(id, env) }
         }
-        return match handle_browser_act(mut st, sid, req.caller_token ?? "", act_params) {
-            .Ok(body) => ok_resp(id, body),
-            .Err(env) => env_err(id, env),
-        }
+        let before = destructive_approval_ids(mut st, sid)
+        return wrap_browser_act_resp(id, sid, before, mut st, handle_browser_act(mut st, sid, req.caller_token ?? "", act_params))
     }
     if m == "browser_handoff" {
         let .Ok(ho_params) = try std.json.decode<BrowserHandoffParams>(req.params) else {
@@ -1827,15 +1825,71 @@ priv fn sync_client_interest(mut poller: std.sys.Poller, mut c: ClientConn) need
     }
 }
 
+priv fn destructive_approval_ids(mut st: SessionStore, sid: str) -> Vec<str> needs { std.sys.Clock } {
+    let ids: Vec<str> = []; for p in st.list_pending_approvals() { if p.session_id == sid && p.kind == .Destructive { ids.push(p.approval_request_id.clone()) } }; ids
+}
+
+priv fn wrap_browser_act_resp(id: u64, sid: str, before: Vec<str>, mut st: SessionStore, res: Result<str, dracua.core.ErrorEnvelope>) -> IpcResponse needs { std.sys.Clock } {
+    let body = match res { .Ok(b) => b, .Err(env) => { return env_err(id, env) } }
+    let new_rid: Option<str> = .None
+    for p in st.list_pending_approvals() { if p.session_id == sid && p.kind == .Destructive && !before.contains(p.approval_request_id) { new_rid = .Some(p.approval_request_id.clone()) } }
+    if new_rid is .Some(rid) {
+        if (try std.json.decode<dracua.core.ActionResponse>(body)) is .Ok(ans) {
+            if ans.outcome == .Refused {
+                if ans.refusal_code is .Some(code) {
+                    let base_env = refused(code, ans.failure_stage ?? .Policy, ans.session_label, sid)
+                    return env_err(id, dracua.core.ErrorEnvelope { hint: ans.escalation ?? base_env.hint, details: approval_details_json(rid), ..base_env })
+                }
+            }
+        }
+    }
+    ok_resp(id, body)
+}
+
+priv fn live_browser_target_ids(st: SessionStore) -> Vec<str> {
+    let ids: Vec<str> = []; for t in st.browsers.list() { ids.push(t.target_id.clone()) }; ids
+}
+
+priv fn dispatch_ipc_with_pool(
+    mut st: SessionStore, mut cdp_pool: CdpConnPool, line: str, policy: IpcAuthPolicy
+) -> IpcResponse needs {
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays, dracua.core.Input, dracua.core.Browser
+} {
+    if line.len() <= MAX_IPC_FRAME_BYTES {
+        if (try std.json.decode<IpcRequest>(line)) is .Ok(req) {
+            let id = req.id; let m = req.method.clone()
+            if m == "browser_navigate" || m == "browser_snapshot" || m == "browser_act" {
+                let _ = st.tick_reap_idle_browsers()
+                let sid = match resolve_session_id(st, req) { .Ok(f) => f, .Err(env) => { return env_err(id, env) } }
+                let tok = req.caller_token ?? ""
+                if m == "browser_navigate" {
+                    let .Ok(p) = try std.json.decode<BrowserNavigateParams>(req.params) else { return msg_err(id, "invalid browser_navigate parameters") }
+                    return match handle_browser_navigate_pooled(mut st, mut cdp_pool, sid, tok, p) { .Ok(r) => ok_resp(id, std.json.encode(r)), .Err(e) => env_err(id, e) }
+                }
+                if m == "browser_snapshot" {
+                    let p = if req.params.is_empty() { BrowserSnapshotParams {} } else { let .Ok(q) = try std.json.decode<BrowserSnapshotParams>(req.params) else { return msg_err(id, "invalid browser_snapshot parameters") }; q }
+                    return match handle_browser_snapshot_pooled(mut st, mut cdp_pool, sid, tok, p) { .Ok(s) => ok_resp(id, std.json.encode(s)), .Err(e) => env_err(id, e) }
+                }
+                let .Ok(p) = try std.json.decode<BrowserActParams>(req.params) else { return msg_err(id, "invalid browser_act parameters") }
+                let before = destructive_approval_ids(mut st, sid)
+                return wrap_browser_act_resp(id, sid, before, mut st, handle_browser_act_pooled(mut st, mut cdp_pool, sid, tok, p))
+            }
+        }
+    }
+    dispatch_ipc_with_policy_and_xvfb(mut st, line, policy)
+}
+
 priv fn handle_client_line(
     mut st: SessionStore,
+    mut cdp_pool: CdpConnPool,
     mut c: ClientConn,
     line: str,
     now: u64,
     cfg: IpcServerConfig,
     human_token_hash: Option<[u8; 32]>
 ) -> bool needs {
-    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -1857,8 +1911,9 @@ priv fn handle_client_line(
         }
         return false
     }
-    let resp = dispatch_ipc_with_policy_and_xvfb(
+    let resp = dispatch_ipc_with_pool(
         mut st,
+        mut cdp_pool,
         trimmed,
         IpcAuthPolicy {
             require_operator_auth: human_token_hash.is_some()
@@ -1879,6 +1934,7 @@ priv fn handle_client_line(
 
 priv fn service_client_readable(
     mut st: SessionStore,
+    mut cdp_pool: CdpConnPool,
     mut c: ClientConn,
     now: u64,
     cfg: IpcServerConfig,
@@ -1923,7 +1979,7 @@ priv fn service_client_readable(
             }
             .Some(.Ok(line)) => {
                 c.read_deadline_mono_ms = now.saturating_add(cfg.read_timeout_ms)
-                if handle_client_line(mut st, mut c, line, now, cfg, human_token_hash) {
+                if handle_client_line(mut st, mut cdp_pool, mut c, line, now, cfg, human_token_hash) {
                     shutdown_seen = true
                     break
                 }
@@ -1940,7 +1996,7 @@ priv fn service_client_readable(
         if !c.close_after_write && c.rx.len() > 0 {
             match try c.rx.to_str() {
                 .Ok(line) => {
-                    if handle_client_line(mut st, mut c, line, now, cfg, human_token_hash) { shutdown_seen = true }
+                    if handle_client_line(mut st, mut cdp_pool, mut c, line, now, cfg, human_token_hash) { shutdown_seen = true }
                 }
                 .Err(_) => {
                     enqueue_response(mut c, msg_err(0, "invalid IPC request JSON"), now, cfg)
@@ -2128,6 +2184,7 @@ pub fn serve_unix_socket_with_xvfb(
     let _ = st.reap_orphaned_substrates()
     let expected_uid = std.os.current_euid()
     let conns: Vec<ClientConn> = Vec.new_linear<ClientConn>()
+    let cdp_pool = CdpConnPool.new()
     let next_conn_id: u64 = 2
     let shutdown_requested = false
     let events: Vec<std.sys.PollEvent> = []
@@ -2163,6 +2220,8 @@ pub fn serve_unix_socket_with_xvfb(
         }
 
         if shutdown_requested && !pending_shutdown_writes { break }
+
+        cdp_pool_sync_poller(mut poller, mut cdp_pool, live_browser_target_ids(st))
 
         let timeout_ns: Option<u64> = match earliest {
             .None => .None,
@@ -2203,6 +2262,10 @@ pub fn serve_unix_socket_with_xvfb(
                 }
                 continue
             }
+            if ev.token.raw >= CDP_POLL_TOKEN_BASE {
+                let _ = cdp_pool_drain_by_token(mut cdp_pool, ev.token.raw)
+                continue
+            }
 
             let found: Option<u64> = .None
             for i in 0..conns.len_linear() {
@@ -2220,7 +2283,7 @@ pub fn serve_unix_socket_with_xvfb(
                 flush_client_tx(mut conns[idx], event_now, cfg)
             }
             if (ev.readable || ev.hangup) && !conns[idx].dead && !shutdown_requested {
-                if service_client_readable(mut st, mut conns[idx], event_now, cfg, human_token_hash) {
+                if service_client_readable(mut st, mut cdp_pool, mut conns[idx], event_now, cfg, human_token_hash) {
                     shutdown_requested = true
                 }
                 if !conns[idx].dead && conns[idx].tx_offset < conns[idx].tx.len() {
@@ -2245,6 +2308,7 @@ pub fn serve_unix_socket_with_xvfb(
         if accept_failed { break }
     }
 
+    cdp_pool_close_all_with_poller(mut poller, move cdp_pool)
     std.Vec.drain_with(move conns) { move c => close_client(mut poller, move c) }
     if human_sockets.len_linear() > 0 {
         let _ = deregister_quiet(mut poller, human_sockets[0].listener.borrow())
