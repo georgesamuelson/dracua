@@ -21,25 +21,38 @@ if hits=$(grep -nE '^[[:space:]]*#[[:space:]]*include' "$HDR" | grep -vE '<std(i
 fi
 
 clang -x c -fsyntax-only -std=c11 -Wall -Wextra -Werror "$HDR"
-clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only -I"$DIR" "$SHIM"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-clang -fobjc-arc -c -I"$DIR" "$SHIM" -o "$TMP/shim.o"
 
 { grep -oE 'dracua_macos_[a-z0-9_]+[[:space:]]*\(' "$HDR" || true; } | tr -d ' (' | sort -u > "$TMP/header"
-nm -gU "$TMP/shim.o" | awk '{print $NF}' | sed 's/^_//' | sort -u > "$TMP/object"
 { grep -oE '"dracua_macos_[a-z0-9_]+"' "$DIR/package.blood" || true; } | tr -d '"' | sort -u > "$TMP/manifest"
 { grep -oE '= *"dracua_macos_[a-z0-9_]+"' "$DIR/native.blood" || true; } | tr -d '= "' | sort -u > "$TMP/service"
-
 [ -s "$TMP/header" ] || fail "$HDR declares no dracua_macos_* function"
-for side in object manifest service; do
-  diff "$TMP/header" "$TMP/$side" > "$TMP/diff" || { cat "$TMP/diff"; fail "header and $side disagree on ABI symbols"; }
-done
 
 c_version=$(sed -nE 's/^#define DRACUA_MACOS_ABI_VERSION ([0-9]+)$/\1/p' "$HDR")
 blood_version=$(sed -nE 's/^pub const EXPECTED_ABI_VERSION: i32 = ([0-9]+)$/\1/p' "$DIR/native.blood")
 [ -n "$c_version" ] && [ "$c_version" = "$blood_version" ] || fail "ABI version differs: header '$c_version', native.blood '$blood_version'"
+
+if [ "$(uname -s 2>/dev/null || echo unknown)" != "Darwin" ]; then
+  STUBS=$DIR/dracua_macos_stubs.c
+  [ -f "$STUBS" ] || fail "missing $STUBS"
+  clang -std=c11 -Wall -Wextra -Werror -c -I"$DIR" "$STUBS" -o "$TMP/stubs.o"
+  nm -g --defined-only "$TMP/stubs.o" | awk '{print $NF}' | grep -E '^dracua_macos_[a-z0-9_]+$' | sort -u > "$TMP/object"
+  for side in object manifest service; do
+    diff "$TMP/header" "$TMP/$side" > "$TMP/diff" || { cat "$TMP/diff"; fail "header and $side disagree on ABI symbols"; }
+  done
+  echo "pure C11 header, stubs compile (non-Darwin), $(wc -l < "$TMP/header" | tr -d ' ') ABI symbol(s) agree, ABI version $c_version"
+  exit 0
+fi
+
+clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only -I"$DIR" "$SHIM"
+clang -fobjc-arc -c -I"$DIR" "$SHIM" -o "$TMP/shim.o"
+nm -gU "$TMP/shim.o" | awk '{print $NF}' | sed 's/^_//' | sort -u > "$TMP/object"
+
+for side in object manifest service; do
+  diff "$TMP/header" "$TMP/$side" > "$TMP/diff" || { cat "$TMP/diff"; fail "header and $side disagree on ABI symbols"; }
+done
 
 # The frameworks are the ones the package links.
 FRAMEWORKS=$(sed -n '/frameworks: \[/,/\]/p' "$DIR/package.blood" | grep -oE '"[A-Za-z]+"' | tr -d '"' | sed 's/^/-framework /')

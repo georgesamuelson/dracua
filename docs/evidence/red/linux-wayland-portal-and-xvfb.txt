@@ -1,0 +1,27 @@
+# Red-first baseline for Linux #195 (Wayland RemoteDesktop/ScreenCast portal, EIS, restore-token vault, Xvfb lifecycle, and OS-aware gates)
+# Date: 2026-12-31, host: Linux x86_64, base: 3beb031
+
+## 1. ABI version and missing dracua_linux_portal_open
+34:#define DRACUA_LINUX_ABI_VERSION 1
+224:/* 1. Returns DRACUA_LINUX_ABI_VERSION. Reads no OS state and raises no prompt. */
+FAIL: dracua_linux_portal_open missing from dracua_linux_abi.h
+
+## 2. Missing CLI flags --grant-portal and --substrate
+FAIL: --grant-portal missing from CLI
+FAIL: --substrate missing from CLI
+
+## 3. sessions.blood rejects non-HostDesktop substrates
+129-    if dracua.core.manifest_problem(manifest) is .Some(field) { return .Err(.BadManifest { field: field.clone() }) }
+130-    // Fail closed until a live leased substrate and guest-routed platform layers are explicitly bound.
+131:    if manifest.execution_substrate != .HostDesktop {
+132-        return .Err(.SubstrateUnavailable { substrate: manifest.execution_substrate })
+133-    }
+
+## 4. Linux gate script incompatibilities
+error: -fobjc-arc is not supported on platforms using the legacy runtime
+FAIL: scripts/gate/ffi-macos.sh exited non-zero on Linux
+apps/Dracua/Resources/Info.plist: CFBundleIdentifier must be com.dracua.app
+FAIL: scripts/gate/app-bundle.sh exited non-zero on Linux
+73:fresh; sed -i '' 's/if (slot->used) g_epoch++;//' ffi/macos/dracua_macos_shim.m
+79:fresh; sed -i '' 's|#include <stdint.h>|#include <stdint.h>\n#include <windows.h>|' ffi/windows/dracua_windows_abi.h
+85:fresh; sed -i '' 's/if (!separated) return 0;/if (!separated) return 1;/' ffi/windows/dracua_windows_core.c

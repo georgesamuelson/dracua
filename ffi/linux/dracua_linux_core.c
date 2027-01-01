@@ -1054,4 +1054,23 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_close(uint64_t session_handle) {
     }
     return DRACUA_LINUX_ERR_UNSUPPORTED;
 }
+
+DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32_t persist_mode,
+                                                     uint32_t timeout_ms,
+                                                     uint64_t *out_session_handle,
+                                                     dracua_linux_portal_state_t *out_state) {
+    if (out_session_handle == NULL || out_state == NULL) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    *out_session_handle = 0u;
+    memset(out_state, 0, sizeof(*out_state));
+    out_state->session_kind = DRACUA_LINUX_SESSION_UNKNOWN;
+    out_state->portal_grant_state = DRACUA_LINUX_PORTAL_NOT_APPLICABLE;
+    uint32_t allowed = DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP | DRACUA_LINUX_PORTAL_WANT_SCREENCAST;
+    if (want_flags == 0u || (want_flags & ~allowed) != 0u || persist_mode > 2u ||
+        timeout_ms == 0u || timeout_ms > 120000u) {
+        return DRACUA_LINUX_ERR_INVALID_ARG;
+    }
+    return DRACUA_LINUX_ERR_UNSUPPORTED;
+}
 #endif /* !__linux__ && !DRACUA_LINUX_TEST_POSIX_MOCK */

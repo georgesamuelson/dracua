@@ -113,13 +113,20 @@ EOF
       diff "$TMP/header" "$TMP/$side" > "$TMP/diff" || { cat "$TMP/diff"; fail "header and $side disagree on ABI symbols"; }
     done
 
-    clang -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+    SAN_CC=clang
+    SAN_CXX=clang++
+    if ! printf 'int main(void){return 0;}\n' | clang -x c - -fsanitize=address,undefined -o "$TMP/san_probe" >/dev/null 2>&1; then
+      if command -v gcc >/dev/null 2>&1; then SAN_CC=gcc; fi
+      if command -v g++ >/dev/null 2>&1; then SAN_CXX=g++; fi
+    fi
+
+    "$SAN_CC" -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
       -I"$DIR" "$UNIT" "$CORE" -lm -o "$TMP/unit" || fail "$UNIT does not build"
     "$TMP/unit" > "$TMP/unit.log" 2>&1 || { cat "$TMP/unit.log"; fail "shim unit tests failed"; }
     units=$(tail -1 "$TMP/unit.log")
     [[ "$units" =~ ^[1-9][0-9]*\ shim\ checks,\ 0\ failed$ ]] || fail "shim unit tests printed no result: $units"
 
-    clang++ -std=c++17 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+    "$SAN_CXX" -std=c++17 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
       "${CXX_SDK_FLAGS[@]}" -I"$DIR" "$WORKER_UNIT" -pthread -o "$TMP/worker_unit" || fail "$WORKER_UNIT does not build"
     ASAN_OPTIONS=detect_stack_use_after_return=1 "$TMP/worker_unit" > "$TMP/worker_unit.log" 2>&1 || { cat "$TMP/worker_unit.log"; fail "worker unit tests failed"; }
     worker_units=$(tail -1 "$TMP/worker_unit.log")

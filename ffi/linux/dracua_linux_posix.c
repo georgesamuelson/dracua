@@ -453,6 +453,21 @@ static void dracua_load_libs_once(void) {
         *(void **)&g_dbus.message_iter_next = dracua_sym(g_dbus.handle, "dbus_message_iter_next");
         *(void **)&g_dbus.message_iter_get_fixed_array =
             dracua_sym(g_dbus.handle, "dbus_message_iter_get_fixed_array");
+        *(void **)&g_dbus.bus_add_match = dracua_sym(g_dbus.handle, "dbus_bus_add_match");
+        *(void **)&g_dbus.connection_read_write =
+            dracua_sym(g_dbus.handle, "dbus_connection_read_write");
+        *(void **)&g_dbus.connection_pop_message =
+            dracua_sym(g_dbus.handle, "dbus_connection_pop_message");
+        *(void **)&g_dbus.message_is_signal = dracua_sym(g_dbus.handle, "dbus_message_is_signal");
+        *(void **)&g_dbus.message_get_path = dracua_sym(g_dbus.handle, "dbus_message_get_path");
+        *(void **)&g_dbus.message_iter_init_append =
+            dracua_sym(g_dbus.handle, "dbus_message_iter_init_append");
+        *(void **)&g_dbus.message_iter_open_container =
+            dracua_sym(g_dbus.handle, "dbus_message_iter_open_container");
+        *(void **)&g_dbus.message_iter_close_container =
+            dracua_sym(g_dbus.handle, "dbus_message_iter_close_container");
+        *(void **)&g_dbus.message_iter_append_basic =
+            dracua_sym(g_dbus.handle, "dbus_message_iter_append_basic");
 
         if (g_dbus.error_init && g_dbus.error_free && g_dbus.error_is_set &&
             g_dbus.bus_get_private && g_dbus.connection_set_exit_on_disconnect &&
@@ -2164,26 +2179,21 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_foreground_event(const dracua_linux_eve
     if (rrc != DRACUA_LINUX_OK) {
         return rrc;
     }
+    if (route == DRACUA_LINUX_ROUTE_PORTAL_EIS) {
+        return dracua_portal_dispatch_eis(event, text_utf8, text_len);
+    }
     if (route == DRACUA_LINUX_ROUTE_X11_XTEST) {
         int32_t start_rc = dracua_ensure_human_monitor_started();
         if (start_rc != DRACUA_LINUX_OK) {
             return start_rc;
         }
-    }
-    pthread_mutex_lock(&g_state_mu);
-    int32_t monitor_active = g_human_monitor_active;
-    pthread_mutex_unlock(&g_state_mu);
-    int32_t mrc = dracua_linux_check_human_monitor(monitor_active);
-    if (mrc != DRACUA_LINUX_OK) {
-        return mrc;
-    }
-    if (route == DRACUA_LINUX_ROUTE_PORTAL_EIS) {
-        if (!g_pw.loaded_ei) {
-            return DRACUA_LINUX_ERR_DLOPEN_MISSING;
+        pthread_mutex_lock(&g_state_mu);
+        int32_t monitor_active = g_human_monitor_active;
+        pthread_mutex_unlock(&g_state_mu);
+        int32_t mrc = dracua_linux_check_human_monitor(monitor_active);
+        if (mrc != DRACUA_LINUX_OK) {
+            return mrc;
         }
-        return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED;
-    }
-    if (route == DRACUA_LINUX_ROUTE_X11_XTEST) {
         return dracua_x11_dispatch_xtest(event, text_utf8, text_len);
     }
     return DRACUA_LINUX_ERR_UNSUPPORTED;
@@ -2359,6 +2369,13 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_human_events(uint64_t window_id, uint64
         return (start_rc != DRACUA_LINUX_OK) ? start_rc : DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
     }
 
+    if (session_kind == DRACUA_LINUX_SESSION_WAYLAND ||
+        session_kind == DRACUA_LINUX_SESSION_HEADLESS_WAYLAND) {
+        if (dracua_portal_poll_human_events(out_count) == DRACUA_LINUX_OK) {
+            return DRACUA_LINUX_OK;
+        }
+    }
+
     pthread_mutex_lock(&g_state_mu);
     int32_t monitor_active = g_human_monitor_active;
     uint64_t count = dracua_read_human_event_count_locked(window_id);
@@ -2386,7 +2403,11 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_close(uint64_t session_handle) {
     dracua_ensure_runtime_init();
     pthread_mutex_lock(&g_state_mu);
     int32_t rc = dracua_linux_portal_lifecycle_close(&g_portal_lc, session_handle);
+    void (*ei_close_fn)(void) = (rc == DRACUA_LINUX_OK) ? g_pw.ei_close : NULL;
     pthread_mutex_unlock(&g_state_mu);
+    if (ei_close_fn != NULL) {
+        ei_close_fn();
+    }
     return rc;
 }
 
@@ -2394,6 +2415,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_close(uint64_t session_handle) {
 static void dracua_posix_test_reset(void) {
     dracua_stop_human_monitor();
     dracua_atspi_reset_cache();
+    dracua_portal_reset_state();
     g_dl_once = (pthread_once_t)PTHREAD_ONCE_INIT;
     pthread_mutex_lock(&g_state_mu);
     memset(&g_dbus, 0, sizeof(g_dbus));

@@ -233,7 +233,7 @@ test "CLI handoffs and approve-profile round-trip over the separate human contro
     provide {
         std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.tasks.PoolTasks
-        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform
+        dracua.daemon.NoopBrowserLauncher, dracua.daemon.NoopXvfbRunner, dracua.core.FakePlatform
         dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
     } {
@@ -306,7 +306,7 @@ test "CLI handoffs derives per-socket human socket filename from --socket when -
     provide {
         std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.tasks.PoolTasks
-        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform
+        dracua.daemon.NoopBrowserLauncher, dracua.daemon.NoopXvfbRunner, dracua.core.FakePlatform
         dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
     } {
@@ -355,7 +355,7 @@ test "CLI start, ps, and daemon stop round-trip over --human-socket and --human-
     provide {
         std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.tasks.PoolTasks
-        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform
+        dracua.daemon.NoopBrowserLauncher, dracua.daemon.NoopXvfbRunner, dracua.core.FakePlatform
         dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
     } {
@@ -449,7 +449,7 @@ test "CLI start succeeds on dracua.sock in default human-control mode while daem
     provide {
         std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Fixed
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.tasks.PoolTasks
-        dracua.daemon.NoopBrowserLauncher, dracua.core.FakePlatform
+        dracua.daemon.NoopBrowserLauncher, dracua.daemon.NoopXvfbRunner, dracua.core.FakePlatform
         dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
         dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
     } {

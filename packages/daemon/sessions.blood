@@ -53,6 +53,8 @@ pub struct SessionStore {
     pub tokens: dracua.core.TokenRegistry
     pub leases: DesktopLeaseManager
     pub browsers: BrowserSessionManager
+    priv substrates: SubstrateManager
+    priv xvfb_enabled: bool = false
 }
 
 /// The core's clock, read from the host's.
@@ -77,6 +79,8 @@ pub fn SessionStore.new(hash_key: std.crypto.SipKey) -> SessionStore {
         tokens: dracua.core.TokenRegistry.new(hash_key)
         leases: DesktopLeaseManager.new(hash_key)
         browsers: BrowserSessionManager.new()
+        substrates: SubstrateManager.new(hash_key, SubstrateManagerConfig { wal_path: "" })
+        xvfb_enabled: false
     }
 }
 
@@ -685,6 +689,107 @@ pub fn SessionStore.panic_stop_and_reap(
     let report = st.panic_stop()
     let reaped = st.browsers.reap_pending()
     PanicReport { browsers: std.num.max(report.browsers, reaped.targets_closed), ..report }
+}
+
+/// Explicitly enables the leased `.Xvfb` execution substrate on `st` backed by `wal_path`.
+/// When left uncalled, `SessionStore.create_session` and `create_session_with_xvfb` fail closed
+/// with `SubstrateUnavailable` for every non-`HostDesktop` substrate.
+pub fn SessionStore.enable_xvfb_substrate(
+    mut st: SessionStore,
+    hash_key: std.crypto.SipKey,
+    wal_path: str,
+    owner_pid: u64
+) {
+    st.substrates = SubstrateManager.new(
+        hash_key,
+        SubstrateManagerConfig {
+            wal_path: wal_path.clone()
+            owner_pid: owner_pid
+        }
+    )
+    st.xvfb_enabled = true
+}
+
+/// Startup WAL crash-reaper: cleans orphaned or expired `.Xvfb` leases when the substrate manager
+/// is enabled.
+pub fn SessionStore.reap_orphaned_substrates(
+    mut st: SessionStore
+) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Clock, std.sys.Fs, XvfbRunner } {
+    if !st.xvfb_enabled { return .Ok(SubstrateReapReport {}) }
+    st.substrates.reap_orphaned_xvfb()
+}
+
+/// Opens a labeled session, acquiring a leased isolated `.Xvfb` server when explicitly enabled.
+/// Fails closed with `SubstrateUnavailable` for unbacked substrates or runner failures.
+pub fn SessionStore.create_session_with_xvfb(
+    mut st: SessionStore,
+    manifest: dracua.core.CapabilityManifest,
+    caller_token: str
+) -> Result<SessionSummary, OpenError> needs { std.sys.Clock, std.sys.Fs, XvfbRunner } {
+    if manifest.execution_substrate != .Xvfb {
+        return st.create_session(manifest, caller_token)
+    }
+    if dracua.core.manifest_problem(manifest) is .Some(field) {
+        return .Err(.BadManifest { field: field.clone() })
+    }
+    if caller_token.is_empty() { return .Err(.MissingCallerToken) }
+    expire_idle(mut st)
+    for s in st.sessions.values_view() {
+        if s.state == .Active && s.context.session_label == manifest.label { return .Err(.LabelInUse) }
+    }
+    if !st.xvfb_enabled {
+        return .Err(.SubstrateUnavailable { substrate: .Xvfb })
+    }
+    st.serial += 1
+    let created = wall_ms()
+    let session_id = "sess_${created}_${st.serial}"
+    let lease_res = st.substrates.acquire_xvfb_lease(manifest, session_id, DEFAULT_SUBSTRATE_LEASE_MS)
+    if lease_res.is_err() {
+        return .Err(.SubstrateUnavailable { substrate: .Xvfb })
+    }
+    let session = Session {
+        context: dracua.core.SessionContext {
+            session_label: manifest.label.clone()
+            session_id: session_id.clone()
+            manifest: manifest.clone()
+            last_activity_mono_ms: mono_ms()
+        }
+        caller_hash: std.crypto.sha256(caller_token)
+        state: .Active
+        created_at_ms: created
+        last_activity_ms: created
+    }
+    let line = summary(session)
+    st.sessions.insert(session_id, session)
+    .Ok(line)
+}
+
+/// Ends a session on its owner's word and immediately reaps its browsers and any `.Xvfb` lease.
+pub fn SessionStore.end_session_with_xvfb(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str
+) -> Result<BrowserReapReport, dracua.core.RefusalCode> needs { std.sys.Clock, BrowserLauncher, std.sys.Fs, XvfbRunner } {
+    st.end_session(session_id, caller_token)?
+    if st.xvfb_enabled {
+        let _ = st.substrates.reap_session_xvfb(session_id)
+    }
+    .Ok(st.browsers.reap_pending())
+}
+
+/// Stops every session, revokes every token and lease, kills every spawned browser, and stops every
+/// leased `.Xvfb` server immediately.
+pub fn SessionStore.panic_stop_with_xvfb(
+    mut st: SessionStore
+) -> PanicReport needs { BrowserLauncher, std.sys.Fs, XvfbRunner } {
+    let report = st.panic_stop_and_reap()
+    let xvfb_reaped: u64 = 0
+    if st.xvfb_enabled {
+        if st.substrates.reap_all_xvfb() is .Ok(r) {
+            xvfb_reaped = r.reaped_total
+        }
+    }
+    PanicReport { leases: report.leases.saturating_add(xvfb_reaped), ..report }
 }
 
 /// Returns a refusal envelope omitting `session_id` and `session_label` so unauthenticated callers

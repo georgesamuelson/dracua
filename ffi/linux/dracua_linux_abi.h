@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_LINUX_ABI_VERSION 1
+#define DRACUA_LINUX_ABI_VERSION 2
 
 /* Frozen core status codes (0..-16). */
 #define DRACUA_LINUX_OK 0
@@ -322,6 +322,21 @@ int32_t dracua_linux_portal_query(dracua_linux_portal_state_t *out);
 
 /* 14. Cleanly closes an active Wayland portal session handle and releases its FDs. */
 int32_t dracua_linux_portal_close(uint64_t session_handle);
+
+/* Flags for dracua_linux_portal_open. */
+#define DRACUA_LINUX_PORTAL_WANT_REMOTE_DESKTOP (1u << 0)
+#define DRACUA_LINUX_PORTAL_WANT_SCREENCAST (1u << 1)
+
+/*
+ * 15. Opens an operator-initiated Wayland RemoteDesktop/ScreenCast portal session,
+ * attaches EIS where supported, and persists opaque restore tokens under 0700/0600 storage.
+ * Raw restore token bytes never cross this ABI boundary.
+ * Must only be called from operator-explicit `dracua setup --grant-portal`, never from
+ * doctor, read, or MCP tool calls.
+ */
+int32_t dracua_linux_portal_open(uint32_t want_flags, uint32_t persist_mode, uint32_t timeout_ms,
+                                 uint64_t *out_session_handle,
+                                 dracua_linux_portal_state_t *out_state);
 
 #ifdef __cplusplus
 }

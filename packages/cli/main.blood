@@ -38,15 +38,17 @@ priv const USAGE: str = """
       mcp     [--session <label>] [--socket <path>] [--token <token>]
               Run the stdio JSON-RPC 2.0 MCP server (apps, browser, and computer).
       start   --label <label> --allow <bundle_id[,bundle_id...]> [--mode background|observed|interactive]
+              [--substrate host_desktop|xvfb]
               [--socket <path>] [--human-socket <path>] [--human-token-stdin] [--json]
               Open a labeled session in the running daemon and print its caller token once.
       stop    --session <label> [--token <token>] [--panic] [--socket <path>] [--json]
               End a session in the running daemon, or panic-stop every session.
       doctor  [--json]
               Report permissions, signing, and displays. It never raises a prompt.
-      setup   [--json]
+      setup   [--grant-portal] [--json]
               List what is left to do on this machine, and print the text that an
-              MCP client needs. It changes nothing.
+              MCP client needs. Plain setup changes nothing; --grant-portal runs the
+              operator-initiated Wayland portal consent prompt on Linux.
       ps      [--socket <path>] [--human-socket <path>] [--human-token-stdin]
               [--session <label>] [--token <token>] [--json]
               List live sessions from the daemon or this process.
@@ -152,6 +154,8 @@ priv struct Options {
     allow_domains: Vec<str> = []
     allow_visible: bool = false
     ttl_ms: Option<u64> = .None
+    grant_portal: bool = false
+    substrate: dracua.core.ExecutionSubstrate = .HostDesktop
     body: Option<str> = .None
 }
 
@@ -202,6 +206,10 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
             o.json = true
             continue
         }
+        if flag == "--grant-portal" {
+            o.grant_portal = true
+            continue
+        }
         if flag == "--secret-stdin" {
             o.secret_stdin = true
             continue
@@ -244,6 +252,14 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
                 return .Err("--mode must be a valid session mode")
             }
             o.mode = parsed_mode
+        } else if flag == "--substrate" {
+            if value == "host_desktop" {
+                o.substrate = .HostDesktop
+            } else if value == "xvfb" {
+                o.substrate = .Xvfb
+            } else {
+                return .Err("--substrate must be host_desktop or xvfb")
+            }
         } else if flag == "--socket" {
             o.socket = .Some(value)
         } else if flag == "--human-socket" {
@@ -612,7 +628,7 @@ priv fn daemon_cmd(
     mut store: dracua.daemon.SessionStore
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs
-    std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher
+    std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -695,14 +711,14 @@ priv fn daemon_cmd(
         store.browsers.set_persistent_profiles_root(dracua.daemon.persistent_profiles_root_from_env())
     }
     try {
-        dracua.daemon.serve_unix_socket_with_human_control(
+        dracua.daemon.serve_unix_socket_with_xvfb(
             mut store, path, dracua.daemon.IpcServerConfig { require_human_start: o.require_human_start }, human_cfg
         )?
-        let _ = store.reap_all_browsers()
+        let _ = store.panic_stop_with_xvfb()
         EXIT_OK
     } catch {
         std.sys.IoError { .. } => {
-            let _ = store.reap_all_browsers()
+            let _ = store.panic_stop_with_xvfb()
             command_error("daemon", "could not bind local Unix socket at $path")
         }
     }
@@ -878,6 +894,7 @@ priv fn start_cmd(
     let manifest = dracua.core.CapabilityManifest {
         label: label.clone()
         mode: o.mode
+        execution_substrate: o.substrate
         allow_apps: o.allow.clone()
         background_only: true
     }
@@ -1391,7 +1408,8 @@ priv fn run_with_mode(
     prefer_local: bool
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
-    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native, dracua.daemon.BrowserLauncher
+    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+    dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -1406,11 +1424,13 @@ priv fn run_with_mode(
     } else if verb == "mcp" {
         ["--session", "--socket", "--token"]
     } else if verb == "start" {
-        ["--label", "--allow", "--mode", "--socket", "--human-socket", "--human-token-stdin", "--json"]
+        ["--label", "--allow", "--mode", "--substrate", "--socket", "--human-socket", "--human-token-stdin", "--json"]
     } else if verb == "stop" {
         ["--session", "--token", "--panic", "--socket", "--json"]
-    } else if verb == "doctor" || verb == "setup" {
+    } else if verb == "doctor" {
         ["--json"]
+    } else if verb == "setup" {
+        ["--json", "--grant-portal"]
     } else if verb == "ps" {
         ["--socket", "--human-socket", "--human-token-stdin", "--session", "--token", "--json"]
     } else if verb == "apps" {
@@ -1448,7 +1468,13 @@ priv fn run_with_mode(
             if verb == "start" { return start_cmd(o)? }
             if verb == "stop" { return stop_cmd(o, caller)? }
             if verb == "doctor" { return run_doctor_for_os(std.os.target(), o.json)? }
-            if verb == "setup" { return run_setup_for_os(std.os.target(), o.json)? }
+            if verb == "setup" {
+                return if o.grant_portal {
+                    grant_linux_portal(std.os.target(), o.json)?
+                } else {
+                    run_setup_for_os(std.os.target(), o.json)?
+                }
+            }
             if verb == "ps" { return ps(o, mut store, prefer_local)? }
             if verb == "apps" { return apps_cmd(o, mut store, caller, prefer_local)? }
             if verb == "windows" { return windows_cmd(o, mut store, caller, prefer_local)? }
@@ -1476,7 +1502,8 @@ priv fn run_cli(
     caller: str
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
-    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native, dracua.daemon.BrowserLauncher
+    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+    dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -1490,7 +1517,8 @@ priv fn run(
     caller: str
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
-    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native, dracua.daemon.BrowserLauncher
+    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+    dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -1513,19 +1541,25 @@ pub fn main() -> u8 needs {
             dracua.daemon.LiveBrowserLauncher
         } {
             match std.os.target() {
-                .MacOs => provide { dracua.macos.MacPlatform } {
+                .MacOs => provide { dracua.macos.MacPlatform, dracua.daemon.NoopXvfbRunner } {
                     provide { dracua.daemon.DaemonBrowser } {
                         run_cli(std.os.args(), mut store, caller)?
                     }
                 },
-                .Windows => provide { dracua.windows.WinPlatform } {
+                .Windows => provide { dracua.windows.WinPlatform, dracua.daemon.NoopXvfbRunner } {
                     provide { dracua.daemon.DaemonBrowser } {
                         run_cli(std.os.args(), mut store, caller)?
                     }
                 },
-                .Linux => provide { dracua.linux.LinuxPlatform } {
-                    provide { dracua.daemon.DaemonBrowser } {
-                        run_cli(std.os.args(), mut store, caller)?
+                .Linux => {
+                    let wal_path = "${dracua.daemon.default_socket_path()}.substrates.wal"
+                    store.enable_xvfb_substrate(
+                        std.crypto.SipKey.random()?, wal_path, dracua.daemon.current_linux_pid()
+                    )
+                    provide { dracua.linux.LinuxPlatform, dracua.daemon.LiveXvfbRunner } {
+                        provide { dracua.daemon.DaemonBrowser } {
+                            run_cli(std.os.args(), mut store, caller)?
+                        }
                     }
                 },
                 .Wasm => {
