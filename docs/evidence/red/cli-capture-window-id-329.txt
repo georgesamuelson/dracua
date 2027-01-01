@@ -1,0 +1,15 @@
+# Red-First Evidence: CLI `dracua capture --window-id` (Closes #329)
+# Date: 2027-01-01
+# Command: blood test dracua.cli
+
+query-v2 test scope=reaching
+dracua.cli.#329 capture accepts --window-id, refuses unknown or mismatched --window-id, and documents it in USAGE (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.cli:dracua.cli.#329 capture accepts --window-id, refuses unknown or mismatched --window-id, and documents it in USAGE (packages/cli/cli_tests.blood:650)
+
+  rerun: blood test 'dracua.cli.#329 capture accepts --window-id, refuses unknown or mismatched --window-id, and documents it in USAGE' --engine native
+dracua.cli.#329 capture forwards --window-id over daemon IPC socket (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.cli:dracua.cli.#329 capture forwards --window-id over daemon IPC socket (packages/cli/cli_tests.blood:759)
+1 != 0
+
+  rerun: blood test 'dracua.cli.#329 capture forwards --window-id over daemon IPC socket' --engine native
+listed=0 picked=55 executed=55 passed=53 failed=2 skipped=0 refused=0

@@ -4,7 +4,8 @@
     Interactive Windows 11 Tier 2 live verification harness for dracua.
 
 .DESCRIPTION
-    STATUS NOTE (Blood 0.0.26): Live Windows local daemon IPC transport (Named Pipe or
+    STATUS NOTE (Untested on Windows 11; Blood 0.0.26): Live execution of this script on
+    Windows 11 is Untested. Live Windows local daemon IPC transport (Named Pipe or
     ACL-protected AF_UNIX) and Windows ACL enforcement are currently `Not implemented` on
     Blood 0.0.26 (`std.sys.Unix` returns `ENOSYS` with `UNIX_PATH_MAX == 0`, and
     `std.os.current_euid()` returns `.None` on Windows). Today dracua implements Windows
@@ -17,10 +18,12 @@
       1. Zero-friction default local `dracua start` and opt-in `--require-human-start`.
       2. Classic Win32 UIA snapshot (`windows` -> `inspect --app --window-id --elements`)
          and background Rung 1 action (`act` with positional flat `ActionStep` JSON).
-      3. Windows.Graphics.Capture (WGC) JPEG window capture (`capture --app`).
-      4. Background `PostMessageW` refusal on XAML/WPF surfaces (requiring structured JSON
-         refusal and explicitly failing on exit code 1 CLI usage errors).
-      5. UIPI elevated-window refusal via `dracua windows --pid` (interactive; optional
+      3. Windows.Graphics.Capture (WGC) JPEG window capture (`capture --app --window-id`).
+      4. Background `PostMessageW` refusal on XAML/WPF surfaces (requiring exact contract
+         refusal codes and explicitly failing on exit code 1 CLI usage errors).
+      5. Explicit non-allowlisted app refusal (`app_not_allowlisted`) separated from the
+         allowlisted elevated-window UIPI refusal check (`integrity_level_mismatch`,
+         `permission_missing`, or `ax_not_authorized_for_target`; interactive; optional
          `-SkipElevated`).
       6. Five-cycle isolated Chrome/Edge CDP open (`profile_strategy: "isolated_new"`),
          snapshot, and close churn.
@@ -93,14 +96,14 @@ function New-RandomHex {
 
 function Format-Win32Argv {
     param([string[]]$Arguments)
-    $escaped = $Arguments | ForEach-Object {
+    $escaped = @($Arguments | ForEach-Object {
         if ($_ -eq "" -or $_ -match '[\s"]') {
             $inner = ($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
             '"' + $inner + '"'
         } else {
             $_
         }
-    }
+    })
     return ($escaped -join " ")
 }
 
@@ -208,6 +211,24 @@ function Stop-ManagedDaemon {
     }
 }
 
+function ConvertFrom-JsonArray {
+    param([string]$Json)
+    if ([string]::IsNullOrWhiteSpace($Json)) {
+        return ,@()
+    }
+    # Assign ConvertFrom-Json to a variable before wrapping so Windows PowerShell 5.1 does not
+    # turn an empty JSON array `[]` into a 1-element array, while PowerShell 7+ single-element
+    # unrolling is normalized cleanly with `@(...)`.
+    $parsed = $Json | ConvertFrom-Json
+    if ($null -eq $parsed) {
+        return ,@()
+    }
+    if ($parsed -is [System.Array]) {
+        return ,$parsed
+    }
+    return ,@($parsed)
+}
+
 function Find-FixtureWindow {
     param(
         [string]$SocketPath,
@@ -229,7 +250,17 @@ function Find-FixtureWindow {
             Window   = $null
         }
     }
-    $wins = @($winRes.StdOut | ConvertFrom-Json)
+    try {
+        $wins = ConvertFrom-JsonArray -Json $winRes.StdOut
+    } catch {
+        return [PSCustomObject]@{
+            Ok       = $false
+            ExitCode = 0
+            StdOut   = $winRes.StdOut
+            StdErr   = "invalid JSON from windows --pid: $($_.Exception.Message)"
+            Window   = $null
+        }
+    }
     if ($wins.Count -eq 0) {
         return [PSCustomObject]@{
             Ok       = $false
@@ -250,50 +281,54 @@ function Find-FixtureWindow {
 
 function Test-StructuredRefusal {
     param(
+        [Parameter(Mandatory = $true)]
         [PSCustomObject]$Result,
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
         [string[]]$AllowedCodes
     )
     # Exit code 1 is a CLI usage or parse error and MUST NEVER count as a valid refusal.
     if ($Result.ExitCode -eq 1) {
-        return [PSCustomObject]@{
-            IsRefusal = $false
-            Reason    = "CLI usage/parse error (exit 1): $($Result.StdErr)"
-        }
+        return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = ""; Reason = "CLI usage/parse error (exit 1): $($Result.StdErr)" }
+    }
+    # dracua CLI exits 2 for every structured refusal (ErrorEnvelope or ActionResponse refused).
+    if ($Result.ExitCode -ne 2) {
+        return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = ""; Reason = "expected refusal exit 2, got exit=$($Result.ExitCode) out=$($Result.StdOut) err=$($Result.StdErr)" }
     }
     if ([string]::IsNullOrWhiteSpace($Result.StdOut)) {
-        return [PSCustomObject]@{
-            IsRefusal = $false
-            Reason    = "empty JSON stdout (exit=$($Result.ExitCode) err=$($Result.StdErr))"
-        }
+        return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = ""; Reason = "empty JSON stdout (exit=$($Result.ExitCode) err=$($Result.StdErr))" }
     }
     try {
         $parsed = $Result.StdOut | ConvertFrom-Json
     } catch {
-        return [PSCustomObject]@{
-            IsRefusal = $false
-            Reason    = "non-JSON stdout (exit=$($Result.ExitCode)): $($Result.StdOut)"
+        return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = ""; Reason = "non-JSON stdout (exit=$($Result.ExitCode)): $($Result.StdOut)" }
+    }
+    if ($null -eq $parsed -or -not ($parsed -is [PSCustomObject])) {
+        return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = ""; Reason = "non-object JSON refusal (exit=$($Result.ExitCode)): $($Result.StdOut)" }
+    }
+    $expectedList = $AllowedCodes -join ", "
+    if ($null -ne $parsed.PSObject.Properties["outcome"]) {
+        $outcome = if ($null -ne $parsed.outcome) { [string]$parsed.outcome } else { "" }
+        $refCode = if ($null -ne $parsed.PSObject.Properties["refusal_code"] -and $null -ne $parsed.refusal_code) { [string]$parsed.refusal_code } else { "" }
+        if ($outcome -cne "refused") {
+            return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = $refCode; Reason = "expected outcome=refused, got outcome=$outcome refusal_code=$refCode" }
         }
-    }
-    $outcome = if ($parsed.PSObject.Properties["outcome"]) { [string]$parsed.outcome } else { "" }
-    $refCode = if ($parsed.PSObject.Properties["refusal_code"]) { [string]$parsed.refusal_code } elseif ($parsed.PSObject.Properties["code"]) { [string]$parsed.code } else { "" }
-    if ($outcome -eq "refused") {
-        if ($AllowedCodes.Count -eq 0 -or ($AllowedCodes -contains $refCode) -or [string]::IsNullOrWhiteSpace($refCode)) {
-            return [PSCustomObject]@{
-                IsRefusal = $true
-                Reason    = "outcome=refused refusal_code=$refCode"
-            }
+        if ([string]::IsNullOrWhiteSpace($refCode)) {
+            return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = ""; Reason = "outcome=refused missing required refusal_code (expected: $expectedList)" }
         }
-    }
-    if (-not [string]::IsNullOrWhiteSpace($refCode) -and ($AllowedCodes -contains $refCode)) {
-        return [PSCustomObject]@{
-            IsRefusal = $true
-            Reason    = "code=$refCode"
+        if ($AllowedCodes -ccontains $refCode) {
+            return [PSCustomObject]@{ IsRefusal = $true; RefusalCode = $refCode; Reason = "outcome=refused refusal_code=$refCode" }
         }
+        return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = $refCode; Reason = "unexpected refusal_code=$refCode (expected: $expectedList)" }
     }
-    return [PSCustomObject]@{
-        IsRefusal = $false
-        Reason    = "unexpected JSON response (exit=$($Result.ExitCode)): $($Result.StdOut)"
+    $envCode = if ($null -ne $parsed.PSObject.Properties["code"] -and $null -ne $parsed.code) { [string]$parsed.code } else { "" }
+    if ([string]::IsNullOrWhiteSpace($envCode)) {
+        return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = ""; Reason = "error envelope missing required code (expected: $expectedList)" }
     }
+    if ($AllowedCodes -ccontains $envCode) {
+        return [PSCustomObject]@{ IsRefusal = $true; RefusalCode = $envCode; Reason = "code=$envCode" }
+    }
+    return [PSCustomObject]@{ IsRefusal = $false; RefusalCode = $envCode; Reason = "unexpected error code=$envCode (expected: $expectedList)" }
 }
 
 function Start-DisposableWin32Fixture {
@@ -378,23 +413,45 @@ $wpfProc = $null
 
 try {
     Write-Host "=== Dracua Windows 11 Tier 2 Verification ($runId) ==="
-    Write-Host "NOTE: Live Windows local daemon transport (Named Pipe or ACL-protected AF_UNIX) is"
-    Write-Host "      Not implemented on Blood 0.0.26; this harness is ready once Windows transport lands."
+    Write-Host "NOTE (Untested on Windows 11): Live Windows local daemon transport (Named Pipe or"
+    Write-Host "      ACL-protected AF_UNIX) is Not implemented on Blood 0.0.26; this harness is ready"
+    Write-Host "      once live Windows local daemon transport lands."
 
     # 0. Doctor sanity check (ABI v1, zero prompts).
     $doc = Invoke-Dracua -Arguments @("doctor", "--json")
-    if ($doc.ExitCode -eq 0 -and $doc.StdOut -match '"abi_version"\s*:\s*1') {
+    $docAbiOk = $false
+    if ($doc.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($doc.StdOut)) {
+        try {
+            $docJson = $doc.StdOut | ConvertFrom-Json
+            if ($null -ne $docJson -and $null -ne $docJson.PSObject.Properties["abi_version"] -and [int]$docJson.abi_version -eq 1) {
+                $docAbiOk = $true
+            }
+        } catch {
+            $docAbiOk = $false
+        }
+    }
+    if ($docAbiOk) {
         Record-Result -Name "doctor" -Status "PASS" -Detail "dracua doctor --json reported Windows ABI v1"
     } else {
         Record-Result -Name "doctor" -Status "FAIL" -Detail "exit=$($doc.ExitCode) out=$($doc.StdOut) err=$($doc.StdErr)"
     }
+
+    # Resolve the full executable path for powershell.exe so both basename and QueryFullProcessImageNameW
+    # bundle IDs match the session allowlist deterministically for Win32, WPF, and elevated UIPI checks.
+    $psExeCmd = Get-Command "powershell.exe" -ErrorAction SilentlyContinue
+    $psExePath = if ($null -ne $psExeCmd -and $null -ne $psExeCmd.PSObject.Properties["Source"] -and -not [string]::IsNullOrWhiteSpace([string]$psExeCmd.Source)) { [string]$psExeCmd.Source } else { "" }
+    $allowApps = @("powershell.exe", "chrome.exe", "msedge.exe")
+    if (-not [string]::IsNullOrWhiteSpace($psExePath) -and ($allowApps -notcontains $psExePath)) {
+        $allowApps = @($psExePath) + $allowApps
+    }
+    $allowAppsArg = $allowApps -join ","
 
     # 1a. Default zero-friction `dracua start` alongside operator auth (`--human-socket`).
     $daemonProc = Start-ManagedDaemon -SocketPath $mainSocket -HumanSocketPath $humanSocket -HumanAuthValue $humanAuth
     $startRes = Invoke-Dracua -Arguments @(
         "start", "--socket", $mainSocket,
         "--label", "win-tier2",
-        "--allow", "powershell.exe,chrome.exe,msedge.exe",
+        "--allow", $allowAppsArg,
         "--json"
     )
     if ($startRes.ExitCode -ne 0) {
@@ -402,7 +459,7 @@ try {
         throw "Default dracua start failed; cannot proceed with live session checks."
     }
     $startJson = $startRes.StdOut | ConvertFrom-Json
-    $callerAuth = $startJson.caller_token
+    $callerAuth = if ($null -ne $startJson -and $null -ne $startJson.PSObject.Properties["caller_token"]) { [string]$startJson.caller_token } else { "" }
     if ([string]::IsNullOrWhiteSpace($callerAuth)) {
         Record-Result -Name "zero-friction-start" -Status "FAIL" -Detail "missing session credential in start response"
         throw "Start response lacked session credential."
@@ -423,11 +480,11 @@ try {
     $strictStart = Invoke-Dracua -Arguments @(
         "start", "--socket", $strictSocket,
         "--label", "win-strict",
-        "--allow", "powershell.exe",
+        "--allow", $allowAppsArg,
         "--json"
     )
     $strictCheck = Test-StructuredRefusal -Result $strictStart -AllowedCodes @("unauthorized_caller")
-    if ($strictStart.ExitCode -eq 2 -and $strictCheck.IsRefusal) {
+    if ($strictCheck.IsRefusal) {
         Record-Result -Name "opt-in-require-human-start" -Status "PASS" -Detail "refused main-socket start ($($strictCheck.Reason))"
     } else {
         Record-Result -Name "opt-in-require-human-start" -Status "FAIL" -Detail $strictCheck.Reason
@@ -442,6 +499,7 @@ try {
 
     $win32Lookup = Find-FixtureWindow -SocketPath $mainSocket -SessionLabel "win-tier2" -TargetPid $win32Proc.Id
     $win32AppId = $null
+    $win32WinId = $null
     if (-not $win32Lookup.Ok) {
         Record-Result -Name "win32-uia-snapshot" -Status "FAIL" -Detail "windows --pid lookup failed: exit=$($win32Lookup.ExitCode) err=$($win32Lookup.StdErr)"
     } else {
@@ -458,23 +516,29 @@ try {
         if ($inspectRes.ExitCode -eq 0) {
             $view = $inspectRes.StdOut | ConvertFrom-Json
             $applyElem = $null
-            if ($view.PSObject.Properties["elements"] -and $null -ne $view.elements) {
-                $applyElem = @($view.elements | Where-Object {
-                    ($_.PSObject.Properties["title"] -and $_.title -match "Apply") -or
-                    ($_.PSObject.Properties["ax_identifier"] -and $_.ax_identifier -eq "DracuaTier2Button")
-                }) | Select-Object -First 1
+            if ($null -ne $view -and $null -ne $view.PSObject.Properties["elements"] -and $null -ne $view.elements) {
+                $viewElements = if ($view.elements -is [System.Array]) { $view.elements } else { @($view.elements) }
+                $applyMatches = @($viewElements | Where-Object {
+                    ($null -ne $_.PSObject.Properties["title"] -and $_.title -match "Apply") -or
+                    ($null -ne $_.PSObject.Properties["ax_identifier"] -and $_.ax_identifier -eq "DracuaTier2Button")
+                })
+                if ($applyMatches.Count -gt 0) {
+                    $applyElem = $applyMatches[0]
+                }
             }
-            if ($view.view_id -and ($null -ne $applyElem -or ($view.tree_text -match "Apply"))) {
+            $hasViewId = $null -ne $view -and $null -ne $view.PSObject.Properties["view_id"] -and -not [string]::IsNullOrWhiteSpace([string]$view.view_id)
+            $treeText = if ($null -ne $view -and $null -ne $view.PSObject.Properties["tree_text"] -and $null -ne $view.tree_text) { [string]$view.tree_text } else { "" }
+            if ($hasViewId -and ($null -ne $applyElem -or ($treeText -match "Apply"))) {
                 Record-Result -Name "win32-uia-snapshot" -Status "PASS" -Detail "view_id=$($view.view_id) captured classic Win32 controls (window_id=$win32WinId)"
                 $stepJson = $null
-                if ($null -ne $applyElem -and $applyElem.PSObject.Properties["element_token"] -and -not [string]::IsNullOrWhiteSpace($applyElem.element_token)) {
+                if ($null -ne $applyElem -and $null -ne $applyElem.PSObject.Properties["element_token"] -and -not [string]::IsNullOrWhiteSpace([string]$applyElem.element_token)) {
                     $stepObj = [ordered]@{
                         op            = "ax_press"
                         element_token = [string]$applyElem.element_token
                         view_id       = [string]$view.view_id
                     }
                     $stepJson = $stepObj | ConvertTo-Json -Compress
-                } elseif ($null -ne $applyElem -and $applyElem.PSObject.Properties["element_id"]) {
+                } elseif ($null -ne $applyElem -and $null -ne $applyElem.PSObject.Properties["element_id"]) {
                     $stepObj = [ordered]@{
                         op         = "ax_press"
                         element_id = [int64]$applyElem.element_id
@@ -482,7 +546,7 @@ try {
                     }
                     $stepJson = $stepObj | ConvertTo-Json -Compress
                 } else {
-                    $applyMatch = [regex]::Match([string]$view.tree_text, '\[(\d+)\][^\r\n]*Apply')
+                    $applyMatch = [regex]::Match($treeText, '\[(\d+)\][^\r\n]*Apply')
                     if ($applyMatch.Success) {
                         $stepObj = [ordered]@{
                             op         = "ax_press"
@@ -499,7 +563,20 @@ try {
                         $stepJson,
                         "--json"
                     )
-                    if ($actRes.ExitCode -eq 0 -and $actRes.StdOut -match '"outcome"\s*:\s*"confirmed"' -and $actRes.StdOut -match '"activation_detected"\s*:\s*false') {
+                    $actConfirmed = $false
+                    if ($actRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($actRes.StdOut)) {
+                        try {
+                            $actJson = $actRes.StdOut | ConvertFrom-Json
+                            $hasOutcome = $null -ne $actJson -and $null -ne $actJson.PSObject.Properties["outcome"] -and ([string]$actJson.outcome -ceq "confirmed")
+                            $hasReceipt = $null -ne $actJson -and $null -ne $actJson.PSObject.Properties["delivery_receipt"] -and $null -ne $actJson.delivery_receipt -and $null -ne $actJson.delivery_receipt.PSObject.Properties["activation_detected"]
+                            if ($hasOutcome -and $hasReceipt -and ($actJson.delivery_receipt.activation_detected -eq $false)) {
+                                $actConfirmed = $true
+                            }
+                        } catch {
+                            $actConfirmed = $false
+                        }
+                    }
+                    if ($actConfirmed) {
                         Record-Result -Name "win32-uia-background-act" -Status "PASS" -Detail "background ax_press confirmed without focus steal"
                     } else {
                         Record-Result -Name "win32-uia-background-act" -Status "FAIL" -Detail "exit=$($actRes.ExitCode) out=$($actRes.StdOut) err=$($actRes.StdErr)"
@@ -515,24 +592,32 @@ try {
         }
     }
 
-    # 3. WGC JPEG capture checks.
-    if ([string]::IsNullOrWhiteSpace($win32AppId)) {
-        Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "skipped capture because win32 app_bundle_id was not discovered"
+    # 3. WGC JPEG capture checks (target exact disposable window with --window-id).
+    if ([string]::IsNullOrWhiteSpace($win32AppId) -or [string]::IsNullOrWhiteSpace($win32WinId)) {
+        Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "skipped capture because win32 app_bundle_id or window_id was not discovered"
     } else {
         $capRes = Invoke-Dracua -Arguments @(
             "capture", "--socket", $mainSocket,
             "--session", "win-tier2",
             "--app", $win32AppId,
+            "--window-id", $win32WinId,
             "--json"
         )
         if ($capRes.ExitCode -eq 0) {
-            $cap = $capRes.StdOut | ConvertFrom-Json
-            $hasHash = $cap.PSObject.Properties["image_sha256"] -and -not [string]::IsNullOrWhiteSpace([string]$cap.image_sha256)
-            $b64Len = if ($cap.PSObject.Properties["data_base64"] -and $null -ne $cap.data_base64) { ([string]$cap.data_base64).Length } else { 0 }
-            if ($cap.capture_id -and $cap.width -gt 0 -and $cap.height -gt 0 -and $hasHash) {
-                Record-Result -Name "wgc-jpeg-capture" -Status "PASS" -Detail ("capture_id={0} {1}x{2} sha256={3} b64_len={4}" -f $cap.capture_id, $cap.width, $cap.height, ([string]$cap.image_sha256).Substring(0, [Math]::Min(12, ([string]$cap.image_sha256).Length)), $b64Len)
-            } else {
-                Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "incomplete capture metadata: $($capRes.StdOut)"
+            try {
+                $cap = $capRes.StdOut | ConvertFrom-Json
+                $hasCapId = $null -ne $cap -and $null -ne $cap.PSObject.Properties["capture_id"] -and -not [string]::IsNullOrWhiteSpace([string]$cap.capture_id)
+                $hasDims = $null -ne $cap -and $null -ne $cap.PSObject.Properties["width"] -and $null -ne $cap.PSObject.Properties["height"] -and ([int]$cap.width -gt 0) -and ([int]$cap.height -gt 0)
+                $hasHash = $null -ne $cap -and $null -ne $cap.PSObject.Properties["image_sha256"] -and -not [string]::IsNullOrWhiteSpace([string]$cap.image_sha256)
+                $b64Len = if ($null -ne $cap -and $null -ne $cap.PSObject.Properties["data_base64"] -and $null -ne $cap.data_base64) { ([string]$cap.data_base64).Length } else { 0 }
+                if ($hasCapId -and $hasDims -and $hasHash) {
+                    $hashPrefix = ([string]$cap.image_sha256).Substring(0, [Math]::Min(12, ([string]$cap.image_sha256).Length))
+                    Record-Result -Name "wgc-jpeg-capture" -Status "PASS" -Detail ("capture_id={0} window_id={1} {2}x{3} sha256={4} b64_len={5}" -f $cap.capture_id, $win32WinId, $cap.width, $cap.height, $hashPrefix, $b64Len)
+                } else {
+                    Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "incomplete capture metadata: $($capRes.StdOut)"
+                }
+            } catch {
+                Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "invalid JSON from capture: $($_.Exception.Message)"
             }
         } else {
             Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "exit=$($capRes.ExitCode) err=$($capRes.StdErr)"
@@ -573,12 +658,8 @@ try {
                 "--json"
             )
             $wpfRefusal = Test-StructuredRefusal -Result $wpfAct -AllowedCodes @(
-                "background_only_violation",
-                "unsupported_surface",
-                "unsupported",
-                "action_unsupported",
-                "unsupported_action",
-                "background_unavailable"
+                "background_unavailable",
+                "background_only_violation"
             )
             if ($wpfRefusal.IsRefusal) {
                 Record-Result -Name "postmessage-xaml-wpf-refusal" -Status "PASS" -Detail "background PostMessageW refused cleanly on WPF surface ($($wpfRefusal.Reason))"
@@ -590,68 +671,86 @@ try {
         }
     }
 
-    # 5. UIPI elevated-window refusal (interactive).
+    # 5a. Non-allowlisted app refusal (explicitly verified and kept separate from UIPI).
+    $nonAllowRes = Invoke-Dracua -Arguments @(
+        "inspect", "--socket", $mainSocket,
+        "--session", "win-tier2",
+        "--app", "cmd.exe",
+        "--json"
+    )
+    $nonAllowCheck = Test-StructuredRefusal -Result $nonAllowRes -AllowedCodes @("app_not_allowlisted")
+    if ($nonAllowCheck.IsRefusal) {
+        Record-Result -Name "non-allowlisted-app-refusal" -Status "PASS" -Detail "non-allowlisted target refused cleanly ($($nonAllowCheck.Reason))"
+    } else {
+        Record-Result -Name "non-allowlisted-app-refusal" -Status "FAIL" -Detail $nonAllowCheck.Reason
+    }
+
+    # 5b. UIPI elevated-window refusal against an allowlisted executable (interactive).
     if ($SkipElevated) {
         Record-Result -Name "uipi-elevated-refusal" -Status "SKIP" -Detail "skipped by -SkipElevated"
     } else {
+        $uipiExpectedCodes = @(
+            "integrity_level_mismatch",
+            "permission_missing",
+            "ax_not_authorized_for_target"
+        )
         Write-Host ""
-        Write-Host "UIPI check: open one elevated Administrator window (for example an elevated Command Prompt), enter its PID, or press Enter to skip:"
-        $elevPidInput = Read-Host "Elevated PID"
+        Write-Host "UIPI check: open one elevated Administrator Windows PowerShell (powershell.exe) window (allowlisted in this session), enter its PID, or press Enter to skip:"
+        $elevPidInput = Read-Host "Elevated powershell.exe PID"
         if ([string]::IsNullOrWhiteSpace($elevPidInput)) {
             Record-Result -Name "uipi-elevated-refusal" -Status "SKIP" -Detail "no elevated PID entered by operator"
         } else {
             $elevPid = $elevPidInput.Trim()
-            $elevWinsRes = Invoke-Dracua -Arguments @(
-                "windows", "--socket", $mainSocket,
-                "--session", "win-tier2",
-                "--pid", $elevPid,
-                "--json"
-            )
-            if ($elevWinsRes.ExitCode -eq 1) {
-                Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "CLI usage/parse error (exit 1): $($elevWinsRes.StdErr)"
-            } elseif ($elevWinsRes.ExitCode -eq 0) {
-                $elevWins = @($elevWinsRes.StdOut | ConvertFrom-Json)
-                if ($elevWins.Count -eq 0) {
-                    Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "windows --pid returned 0 accessible allowlisted windows for elevated PID $elevPid"
-                } else {
-                    $ew = $elevWins[0]
-                    $elevInsp = Invoke-Dracua -Arguments @(
-                        "inspect", "--socket", $mainSocket,
-                        "--session", "win-tier2",
-                        "--app", [string]$ew.app_bundle_id,
-                        "--window-id", [string]$ew.window_id,
-                        "--json"
-                    )
-                    $elevCheck = Test-StructuredRefusal -Result $elevInsp -AllowedCodes @(
-                        "integrity_level_mismatch",
-                        "permission_missing",
-                        "permission_denied",
-                        "ax_tree_unavailable",
-                        "unsupported_surface",
-                        "unsupported_action",
-                        "unsupported",
-                        "window_not_found",
-                        "app_not_allowlisted"
-                    )
-                    if ($elevCheck.IsRefusal) {
-                        Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "Medium-integrity daemon failed closed against elevated PID $elevPid ($($elevCheck.Reason))"
-                    } else {
-                        Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail $elevCheck.Reason
-                    }
-                }
+            $elevPidNum = 0
+            if (-not [int]::TryParse($elevPid, [ref]$elevPidNum) -or $elevPidNum -le 0) {
+                Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "invalid elevated PID '$elevPid'; expected a positive integer PID"
             } else {
-                $elevWinCheck = Test-StructuredRefusal -Result $elevWinsRes -AllowedCodes @(
-                    "integrity_level_mismatch",
-                    "permission_missing",
-                    "permission_denied",
-                    "app_not_allowlisted",
-                    "window_not_found",
-                    "unsupported"
+                $elevWinsRes = Invoke-Dracua -Arguments @(
+                    "windows", "--socket", $mainSocket,
+                    "--session", "win-tier2",
+                    "--pid", $elevPid,
+                    "--json"
                 )
-                if ($elevWinCheck.IsRefusal) {
-                    Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "Medium-integrity daemon refused elevated PID $elevPid ($($elevWinCheck.Reason))"
+                if ($elevWinsRes.ExitCode -eq 1) {
+                    Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "CLI usage/parse error (exit 1): $($elevWinsRes.StdErr)"
+                } elseif ($elevWinsRes.ExitCode -eq 0) {
+                    try {
+                        $elevWins = ConvertFrom-JsonArray -Json $elevWinsRes.StdOut
+                    } catch {
+                        $elevWins = $null
+                        Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "invalid JSON from windows --pid: $($_.Exception.Message)"
+                    }
+                    if ($null -ne $elevWins) {
+                        if ($elevWins.Count -eq 0) {
+                            Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "windows --pid returned 0 allowlisted windows for elevated PID $elevPid; target an allowlisted elevated powershell.exe window so UIPI refusal is verified instead of masked by allowlist filtering"
+                        } else {
+                            $ew = $elevWins[0]
+                            $elevInsp = Invoke-Dracua -Arguments @(
+                                "inspect", "--socket", $mainSocket,
+                                "--session", "win-tier2",
+                                "--app", [string]$ew.app_bundle_id,
+                                "--window-id", [string]$ew.window_id,
+                                "--json"
+                            )
+                            $elevCheck = Test-StructuredRefusal -Result $elevInsp -AllowedCodes $uipiExpectedCodes
+                            if ($elevCheck.IsRefusal) {
+                                Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "Medium-integrity daemon failed closed against allowlisted elevated PID $elevPid ($($elevCheck.Reason))"
+                            } elseif ($elevCheck.RefusalCode -ceq "app_not_allowlisted") {
+                                Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "elevated PID $elevPid returned app_not_allowlisted instead of a UIPI integrity/permission refusal; use an allowlisted elevated powershell.exe window"
+                            } else {
+                                Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail $elevCheck.Reason
+                            }
+                        }
+                    }
                 } else {
-                    Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail $elevWinCheck.Reason
+                    $elevWinCheck = Test-StructuredRefusal -Result $elevWinsRes -AllowedCodes $uipiExpectedCodes
+                    if ($elevWinCheck.IsRefusal) {
+                        Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "Medium-integrity daemon refused allowlisted elevated PID $elevPid ($($elevWinCheck.Reason))"
+                    } elseif ($elevWinCheck.RefusalCode -ceq "app_not_allowlisted") {
+                        Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "elevated PID $elevPid returned app_not_allowlisted instead of a UIPI integrity/permission refusal; use an allowlisted elevated powershell.exe window"
+                    } else {
+                        Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail $elevWinCheck.Reason
+                    }
                 }
             }
         }
@@ -671,7 +770,38 @@ try {
             "mcp", "--socket", $mainSocket,
             "--session", "win-tier2"
         ) -StdinText ($mcpLines + "`n")
-        if ($mcpRes.ExitCode -eq 0 -and $mcpRes.StdOut -match '"id":4' -and $mcpRes.StdOut -notmatch '"isError"\s*:\s*true' -and $mcpRes.StdOut -notmatch '"error"\s*:') {
+        $cyclePassed = $false
+        if ($mcpRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($mcpRes.StdOut)) {
+            try {
+                $rpcLines = @($mcpRes.StdOut -split '\r?\n' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                $seenIds = @{}
+                $hadRpcError = $false
+                foreach ($line in $rpcLines) {
+                    $msg = $line | ConvertFrom-Json
+                    if ($null -eq $msg) {
+                        $hadRpcError = $true
+                        break
+                    }
+                    if ($null -ne $msg.PSObject.Properties["error"] -and $null -ne $msg.error) {
+                        $hadRpcError = $true
+                        break
+                    }
+                    if ($null -ne $msg.PSObject.Properties["result"] -and $null -ne $msg.result -and $null -ne $msg.result.PSObject.Properties["isError"] -and $msg.result.isError -eq $true) {
+                        $hadRpcError = $true
+                        break
+                    }
+                    if ($null -ne $msg.PSObject.Properties["id"] -and $null -ne $msg.id) {
+                        $seenIds[[string]$msg.id] = $true
+                    }
+                }
+                if (-not $hadRpcError -and $seenIds.ContainsKey("1") -and $seenIds.ContainsKey("2") -and $seenIds.ContainsKey("3") -and $seenIds.ContainsKey("4")) {
+                    $cyclePassed = $true
+                }
+            } catch {
+                $cyclePassed = $false
+            }
+        }
+        if ($cyclePassed) {
             $cyclesOk++
         } else {
             Write-Host ("  cycle {0} failed: exit={1} out={2} err={3}" -f $cycle, $mcpRes.ExitCode, $mcpRes.StdOut, $mcpRes.StdErr)

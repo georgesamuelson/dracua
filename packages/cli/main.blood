@@ -63,7 +63,7 @@ priv const USAGE: str = """
               [--max-chars <n>] [--query <text>]
               [--screenshot never|auto|always] [--token <token>] [--socket <path>] [--json]
               Read one window as a short list of elements.
-      capture --session <label> --app <bundle_id> [--max-edge 1280]
+      capture --session <label> --app <bundle_id> [--window-id <id>] [--max-edge 1280]
               [--token <token>] [--socket <path>] [--json]
               Take a picture of one window. The image itself is in the JSON.
       act     --session <label> '<step JSON>' [--secret-stdin]
@@ -1264,7 +1264,7 @@ priv fn capture(
             session_label: .Some(label.clone())
             caller_token: .Some(resolve_token(o, caller))
             params: std.json.encode(dracua.daemon.CaptureParams {
-                target: window_target(app, .None), max_image_edge: o.max_edge
+                target: window_target(app, o.window_id), max_image_edge: o.max_edge
             })
         }
         return match dracua.daemon.ipc_call(target.path, req) {
@@ -1281,7 +1281,7 @@ priv fn capture(
     }
     match bind_session(store, label, .None) {
         .Err(e) => print_refusal(e, o.json)?,
-        .Ok(id) => match dracua.daemon.handle_capture(mut store, id, caller, window_target(app, .None), o.max_edge) {
+        .Ok(id) => match dracua.daemon.handle_capture(mut store, id, caller, window_target(app, o.window_id), o.max_edge) {
             .Err(e) => print_refusal(e, o.json)?,
             .Ok(image) => {
                 if o.json { print_json(std.json.encode(image))? } else { std.sys.Stdio.write_out(capture_text(image))? }
@@ -1457,7 +1457,7 @@ priv fn run_with_mode(
             "--screenshot", "--token", "--socket", "--json"
         ]
     } else if verb == "capture" {
-        ["--session", "--app", "--max-edge", "--token", "--socket", "--json"]
+        ["--session", "--app", "--window-id", "--max-edge", "--token", "--socket", "--json"]
     } else if verb == "act" {
         ["--session", BODY, "--secret-stdin", "--token", "--socket", "--json"]
     } else if verb == "handoffs" {
