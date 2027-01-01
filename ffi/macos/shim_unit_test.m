@@ -774,24 +774,77 @@ static void v013_ax_speed_and_abi6(void) {
 
     NSArray *vis = @[ @"row1", @"row2" ];
     NSArray *all = @[ @"row1", @"row2", @"row3", @"row4" ];
-    CHECK(select_children_array(vis, kAXErrorSuccess, all) == vis);
-    CHECK(select_children_array(vis, kAXErrorAttributeUnsupported, all) == all);
-    CHECK(select_children_array(vis, kAXErrorNoValue, all) == all);
-    CHECK(select_children_array(@"not-an-array", kAXErrorSuccess, all) == all);
-    CHECK(select_children_array(nil, kAXErrorSuccess, all) == all);
-    CHECK(select_children_array(nil, kAXErrorAttributeUnsupported, @"not-an-array") == nil);
+    bool used_visible = false;
+    CHECK(select_children_array(vis, kAXErrorSuccess, all, &used_visible) == vis);
+    CHECK(used_visible);
+    // Empty AXVisibleChildren array is treated as no answer and falls back to all children (#285).
+    used_visible = true;
+    CHECK(select_children_array(@[], kAXErrorSuccess, all, &used_visible) == all);
+    CHECK(!used_visible);
+    used_visible = true;
+    CHECK(select_children_array(vis, kAXErrorAttributeUnsupported, all, &used_visible) == all);
+    CHECK(!used_visible);
+    used_visible = true;
+    CHECK(select_children_array(vis, kAXErrorNoValue, all, &used_visible) == all);
+    CHECK(!used_visible);
+    used_visible = true;
+    CHECK(select_children_array(@"not-an-array", kAXErrorSuccess, all, &used_visible) == all);
+    CHECK(!used_visible);
+    used_visible = true;
+    CHECK(select_children_array(nil, kAXErrorSuccess, all, &used_visible) == all);
+    CHECK(!used_visible);
+    used_visible = true;
+    CHECK(select_children_array(nil, kAXErrorAttributeUnsupported, @"not-an-array", &used_visible) == nil);
+    CHECK(!used_visible);
 
-    // Passive non-collapsible roles skip AXUIElementCopyActionNames; interactive roles and AXGroup keep it (#262).
+    // Partial visible children must mark truncation and count omitted off-screen children (#285).
+    uint32_t omitted_skipped = 0;
+    uint32_t omitted_reason = DRACUA_MACOS_TRUNCATED_NONE;
+    CHECK(visible_children_omitted(7, 52, kAXErrorSuccess, &omitted_skipped, &omitted_reason) == 45);
+    CHECK(omitted_skipped == 45);
+    CHECK(omitted_reason == DRACUA_MACOS_TRUNCATED_NODES);
+
+    // Equal visible and full child counts record no truncation.
+    omitted_skipped = 0;
+    omitted_reason = DRACUA_MACOS_TRUNCATED_NONE;
+    CHECK(visible_children_omitted(7, 7, kAXErrorSuccess, &omitted_skipped, &omitted_reason) == 0);
+    CHECK(omitted_skipped == 0);
+    CHECK(omitted_reason == DRACUA_MACOS_TRUNCATED_NONE);
+
+    // Shrunk full count or unsupported/no-value full count does not mark truncation or underflow.
+    CHECK(visible_children_omitted(7, 5, kAXErrorSuccess, &omitted_skipped, &omitted_reason) == 0);
+    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE);
+    CHECK(visible_children_omitted(7, 0, kAXErrorNoValue, &omitted_skipped, &omitted_reason) == 0);
+    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE);
+    CHECK(visible_children_omitted(7, 0, kAXErrorAttributeUnsupported, &omitted_skipped, &omitted_reason) == 0);
+    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE);
+
+    // Unknown/transient count errors fail closed as unresponsive truncation.
+    CHECK(visible_children_omitted(7, 0, kAXErrorCannotComplete, &omitted_skipped, &omitted_reason) == 1);
+    CHECK(omitted_skipped == 1);
+    CHECK(omitted_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+
+    // Existing non-NONE reason is preserved while omitted counts still accumulate.
+    omitted_skipped = 2;
+    omitted_reason = DRACUA_MACOS_TRUNCATED_DEPTH;
+    CHECK(visible_children_omitted(7, 52, kAXErrorSuccess, &omitted_skipped, &omitted_reason) == 45);
+    CHECK(omitted_skipped == 47);
+    CHECK(omitted_reason == DRACUA_MACOS_TRUNCATED_DEPTH);
+
+    // Passive non-collapsible roles skip AXUIElementCopyActionNames; interactive roles, clickable
+    // image/heading/unknown roles, and AXGroup keep it (#262, #285).
     CHECK(!role_needs_actions(@"AXWindow"));
     CHECK(!role_needs_actions(@"AXScrollArea"));
     CHECK(!role_needs_actions(@"AXSplitGroup"));
     CHECK(!role_needs_actions(@"AXTable"));
     CHECK(!role_needs_actions(@"AXOutline"));
     CHECK(!role_needs_actions(@"AXColumn"));
-    CHECK(!role_needs_actions(@"AXImage"));
     CHECK(!role_needs_actions(@"AXStaticText"));
     CHECK(!role_needs_actions(@"AXToolbar"));
     CHECK(!role_needs_actions(@"AXSplitter"));
+    CHECK(role_needs_actions(@"AXImage"));
+    CHECK(role_needs_actions(@"AXHeading"));
+    CHECK(role_needs_actions(@"AXUnknown"));
     CHECK(role_needs_actions(@"AXButton"));
     CHECK(role_needs_actions(@"AXCheckBox"));
     CHECK(role_needs_actions(@"AXTextField"));
@@ -867,56 +920,67 @@ static void forget_filter_cache(void) {
 }
 
 static void v013_capture_filter_cache(void) {
-    // Deliverable 2 (#286): filter cache hit, bounds-change invalidation, TTL expiry, LRU eviction,
-    // and single error-retry invalidation.
+    // Deliverable 2 (#286): filter cache hit, owner PID invalidation, bounds-change invalidation,
+    // TTL expiry, LRU eviction, and single error-retry invalidation.
     forget_filter_cache();
     CGRect b1 = CGRectMake(10, 20, 800, 600);
     CGRect b1_moved = CGRectMake(11, 20, 800, 600);
     CGRect b1_resized = CGRectMake(10, 20, 801, 600);
+    int32_t owner_pid = 4242;
+    int32_t other_pid = 9001;
     id f1 = [NSObject new];
     id f2 = [NSObject new];
 
-    // Miss on empty cache, then store and hit with identical bounds within TTL.
-    CHECK(filter_cache_lookup(101, b1, 1000) == nil);
-    filter_cache_store(101, f1, b1, 1000);
-    CHECK(filter_cache_lookup(101, b1, 1000) == f1);
-    CHECK(filter_cache_lookup(101, b1, 1000 + CAPTURE_FILTER_TTL_MS - 1) == f1);
+    // Miss on empty cache, then store and hit with identical PID and bounds within TTL.
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 1000) == nil);
+    filter_cache_store(101, owner_pid, f1, b1, 1000);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 1000) == f1);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 1000 + CAPTURE_FILTER_TTL_MS - 1) == f1);
+
+    // Owner PID change invalidates immediately even when window_id and bounds match.
+    CHECK(filter_cache_lookup(101, other_pid, b1, 1500) == nil);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 1500) == nil);
+    filter_cache_store(101, owner_pid, f1, b1, 1600);
+    CHECK(filter_cache_lookup(101, 0, b1, 1700) == nil);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 1700) == nil);
 
     // Bounds move or resize invalidates immediately.
-    CHECK(filter_cache_lookup(101, b1_moved, 2000) == nil);
-    CHECK(filter_cache_lookup(101, b1, 2000) == nil);
-    filter_cache_store(101, f1, b1, 2000);
-    CHECK(filter_cache_lookup(101, b1_resized, 2500) == nil);
-    CHECK(filter_cache_lookup(101, b1, 2500) == nil);
+    filter_cache_store(101, owner_pid, f1, b1, 1800);
+    CHECK(filter_cache_lookup(101, owner_pid, b1_moved, 2000) == nil);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 2000) == nil);
+    filter_cache_store(101, owner_pid, f1, b1, 2000);
+    CHECK(filter_cache_lookup(101, owner_pid, b1_resized, 2500) == nil);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 2500) == nil);
 
     // TTL expiry invalidates cleanly.
-    filter_cache_store(101, f1, b1, 5000);
-    CHECK(filter_cache_lookup(101, b1, 5000 + CAPTURE_FILTER_TTL_MS) == nil);
-    CHECK(filter_cache_lookup(101, b1, 5000 + CAPTURE_FILTER_TTL_MS + 1) == nil);
+    filter_cache_store(101, owner_pid, f1, b1, 5000);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 5000 + CAPTURE_FILTER_TTL_MS) == nil);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 5000 + CAPTURE_FILTER_TTL_MS + 1) == nil);
 
     // Explicit error invalidation removes only the target window, and retry guard fires at most once.
-    filter_cache_store(101, f1, b1, 10000);
-    filter_cache_store(202, f2, b1, 10000);
+    filter_cache_store(101, owner_pid, f1, b1, 10000);
+    filter_cache_store(202, owner_pid, f2, b1, 10000);
     bool used_cached = true;
     CHECK(should_retry_cached_capture(&used_cached));
     CHECK(!used_cached);
     CHECK(!should_retry_cached_capture(&used_cached));
     filter_cache_invalidate(101);
-    CHECK(filter_cache_lookup(101, b1, 10050) == nil);
-    CHECK(filter_cache_lookup(202, b1, 10050) == f2);
+    CHECK(filter_cache_lookup(101, owner_pid, b1, 10050) == nil);
+    CHECK(filter_cache_lookup(202, owner_pid, b1, 10050) == f2);
 
     // Bounded LRU eviction: fill all 16 slots, touch slot 1 so slot 2 becomes LRU, insert 17th entry.
     forget_filter_cache();
     NSArray *filters = new_objects(CAPTURE_FILTER_CACHE_CAP + 1);
     for (uint32_t i = 0; i < CAPTURE_FILTER_CACHE_CAP; i++) {
-        filter_cache_store(1000 + i, filters[i], b1, 20000);
+        filter_cache_store(1000 + i, owner_pid, filters[i], b1, 20000);
     }
     // Touch window 1000 so window 1001 is least recently used.
-    CHECK(filter_cache_lookup(1000, b1, 20010) == filters[0]);
-    filter_cache_store(1000 + CAPTURE_FILTER_CACHE_CAP, filters[CAPTURE_FILTER_CACHE_CAP], b1, 20020);
-    CHECK(filter_cache_lookup(1000, b1, 20030) == filters[0]);
-    CHECK(filter_cache_lookup(1001, b1, 20030) == nil);
-    CHECK(filter_cache_lookup(1000 + CAPTURE_FILTER_CACHE_CAP, b1, 20030) == filters[CAPTURE_FILTER_CACHE_CAP]);
+    CHECK(filter_cache_lookup(1000, owner_pid, b1, 20010) == filters[0]);
+    filter_cache_store(1000 + CAPTURE_FILTER_CACHE_CAP, owner_pid, filters[CAPTURE_FILTER_CACHE_CAP], b1, 20020);
+    CHECK(filter_cache_lookup(1000, owner_pid, b1, 20030) == filters[0]);
+    CHECK(filter_cache_lookup(1001, owner_pid, b1, 20030) == nil);
+    CHECK(filter_cache_lookup(1000 + CAPTURE_FILTER_CACHE_CAP, owner_pid, b1, 20030) ==
+          filters[CAPTURE_FILTER_CACHE_CAP]);
     forget_filter_cache();
 }
 

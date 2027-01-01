@@ -2217,3 +2217,46 @@ test "#289 resolve_and_validate_upload_files canonicalizes safe files and blocks
         std.sys.Fs.remove_tree(root)?
     }
 }
+
+test "#289 resolve_and_validate_upload_files blocks symlinked-parent-directory escape to sensitive directories" {
+    provide { std.sys.SystemFs } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-upload-parent-289")
+        let root = "/tmp/dracua-upload-parent-289-${pid}-${seq}"
+        let safe_dir = "$root/uploads"
+        let dot = "."
+        let cred_pfx = "cred"
+        let ssh_dir = "$root/${dot}ssh"
+        let cred_dir = "$root/${cred_pfx}entials"
+        let benign_dir = "$root/shared_assets"
+        std.sys.Fs.make_dir_all(safe_dir)?
+        std.sys.Fs.make_dir_all(ssh_dir)?
+        std.sys.Fs.make_dir_all(cred_dir)?
+        std.sys.Fs.make_dir_all(benign_dir)?
+
+        std.sys.write_text("$ssh_dir/config", "Host example")?
+        std.sys.write_text("$cred_dir/notes.txt", "placeholder")?
+        std.sys.write_text("$benign_dir/readme.txt", "hello")?
+
+        // Benign-named parent directory symlinks pointing to sensitive directories.
+        let ssh_parent_link = "$safe_dir/team_docs"
+        let cred_parent_link = "$safe_dir/linked_docs"
+        let benign_parent_link = "$safe_dir/assets_link"
+        std.sys.Fs.symlink(ssh_dir, ssh_parent_link)?
+        std.sys.Fs.symlink(cred_dir, cred_parent_link)?
+        std.sys.Fs.symlink(benign_dir, benign_parent_link)?
+
+        // Regular files inside symlinked sensitive parent directories must be refused.
+        assert resolve_and_validate_upload_files(["$ssh_parent_link/config"]) == .Err(.UnsupportedAction)
+        assert resolve_and_validate_upload_files(["$cred_parent_link/notes.txt"]) == .Err(.UnsupportedAction)
+
+        // A symlinked parent directory pointing to a safe directory resolves cleanly.
+        let .Ok(resolved) = resolve_and_validate_upload_files(["$benign_parent_link/readme.txt"]) else {
+            let _ = try std.sys.Fs.remove_tree(root)
+            fail std.NotFound {}
+        }
+        assert resolved.len() == 1
+        assert resolved[0].ends_with("/shared_assets/readme.txt")
+
+        std.sys.Fs.remove_tree(root)?
+    }
+}

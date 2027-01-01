@@ -203,7 +203,8 @@ priv fn is_sensitive_upload_segment(seg: str) -> bool {
 }
 
 priv fn is_sensitive_upload_basename(base: str) -> bool {
-    if base == ".env" || base.starts_with(".env.")
+    if base == ".env" || base.starts_with(".env.") || base.ends_with(".env")
+        || base == ".envrc" || base.starts_with(".envrc.")
         || base == ".dev.vars" || base.starts_with(".dev.vars.")
         || base == ".netrc" || base == ".npmrc" || base == ".pypirc"
         || base == ".pgpass" || base == ".my.cnf" || base == ".git-credentials"
