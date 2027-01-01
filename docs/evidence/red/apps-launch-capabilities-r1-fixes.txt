@@ -1,0 +1,38 @@
+query-v2 test scope=workspace
+dracua.core.#345 R1 validate_launch_urls rejects empty-host URLs and accepts valid hosts, ports, and IPv6 (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#345 R1 validate_launch_urls rejects empty-host URLs and accepts valid hosts, ports, and IPv6 (packages/core/policy.blood:467)
+
+blood failure: assert failed in dracua.core:dracua.core.#345 R1 validate_launch_urls rejects empty-host URLs and accepts valid hosts, ports, and IPv6 (packages/core/policy.blood:467)
+
+  rerun: blood test 'dracua.core.#345 R1 validate_launch_urls rejects empty-host URLs and accepts valid hosts, ports, and IPv6' --engine native
+dracua.daemon.#345 R1 already-running app with new_instance false returns unverifiable with existing pid and window_id (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#345 R1 already-running app with new_instance false returns unverifiable with existing pid and window_id (packages/daemon/sessions.blood:2981)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#345 R1 already-running app with new_instance false returns unverifiable with existing pid and window_id (packages/daemon/sessions.blood:2981)
+
+  rerun: blood test 'dracua.daemon.#345 R1 already-running app with new_instance false returns unverifiable with existing pid and window_id' --engine native
+dracua.daemon.#345 R1 apps.launch targeting running app paused for human handoff refuses before dispatch (depth 0, Direct) native
+  fail cases=1: blood failure: test dracua.daemon.#345 R1 apps.launch targeting running app paused for human handoff refuses before dispatch returned error std.NotFound (tag 1), propagated by '?' or 'fail'
+
+blood failure: test dracua.daemon.#345 R1 apps.launch targeting running app paused for human handoff refuses before dispatch returned error std.NotFound (tag 1), propagated by '?' or 'fail'
+
+  rerun: blood test 'dracua.daemon.#345 R1 apps.launch targeting running app paused for human handoff refuses before dispatch' --engine native
+dracua.daemon.#345 R1 apps.launch with urls targeting browser bundle IDs refuses before dispatch (depth 0, Direct) native
+  fail cases=1: blood failure: test dracua.daemon.#345 R1 apps.launch with urls targeting browser bundle IDs refuses before dispatch returned error std.NotFound (tag 1), propagated by '?' or 'fail'
+
+blood failure: test dracua.daemon.#345 R1 apps.launch with urls targeting browser bundle IDs refuses before dispatch returned error std.NotFound (tag 1), propagated by '?' or 'fail'
+
+  rerun: blood test 'dracua.daemon.#345 R1 apps.launch with urls targeting browser bundle IDs refuses before dispatch' --engine native
+dracua.daemon.#345 R1 failed pre-launch window list with new_instance false returns unverifiable (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#345 R1 failed pre-launch window list with new_instance false returns unverifiable (packages/daemon/sessions.blood:3029)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#345 R1 failed pre-launch window list with new_instance false returns unverifiable (packages/daemon/sessions.blood:3029)
+
+  rerun: blood test 'dracua.daemon.#345 R1 failed pre-launch window list with new_instance false returns unverifiable' --engine native
+dracua.daemon.#345 R1 launch with urls warns that URL delivery was not verified for existing and new windows (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#345 R1 launch with urls warns that URL delivery was not verified for existing and new windows (packages/daemon/sessions.blood:3002)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#345 R1 launch with urls warns that URL delivery was not verified for existing and new windows (packages/daemon/sessions.blood:3002)
+
+  rerun: blood test 'dracua.daemon.#345 R1 launch with urls warns that URL delivery was not verified for existing and new windows' --engine native
+listed=0 picked=6 executed=6 passed=0 failed=6 skipped=0 refused=0

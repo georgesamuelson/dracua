@@ -2474,3 +2474,666 @@ pub fn handle_run_script_live(
     }
     handle_run_script(mut st, session_id, caller_token, req)
 }
+
+/// Target selector accepted by `handle_app_capabilities`.
+@derive(Eq, Show, std.Json)
+pub struct AppCapabilitiesFilter {
+    @std.Json(omit_empty) pub bundle_id: Option<str> = .None
+    @std.Json(omit_empty) pub pid: Option<u64> = .None
+    @std.Json(omit_empty) pub window_id: Option<u64> = .None
+}
+
+/// Request accepted by `handle_launch_app` and `handle_launch_app_with_launcher`.
+@derive(Eq, Show, std.Json)
+pub struct LaunchAppRequest {
+    pub bundle_id: str, pub new_instance: bool = false, pub activate: bool = false
+    @std.Json(omit_empty) pub urls: Vec<str> = []
+    @std.Json(omit_empty) pub foreground_grant_id: Option<str> = .None
+    @std.Json(omit_empty) pub timeout_ms: Option<u64> = .None
+}
+
+/// Abstract background application launcher. Production macOS uses `LiveMacAppLauncher`; default
+/// IPC delegates to `dracua.core.Windows.launch_app` via `WindowsAppLauncher`; Tier 1 tests use
+/// `FakeAppLauncher` or `LaunchRecordingWindows`.
+pub service AppLauncher {
+    fn launch_background(bundle_id: str, new_instance: bool, urls: Vec<str>) -> Result<dracua.core.AppLaunchDispatch, dracua.core.RefusalCode>;
+}
+
+/// Bridges `AppLauncher` onto `dracua.core.Windows.launch_app`.
+pub layer WindowsAppLauncher: AppLauncher needs { dracua.core.Windows } {
+    fn launch_background(bundle_id: str, new_instance: bool, urls: Vec<str>) -> Result<dracua.core.AppLaunchDispatch, dracua.core.RefusalCode> {
+        dracua.core.Windows.launch_app(bundle_id, new_instance, urls)
+    }
+}
+
+priv fn app_launch_exit_is_zero(status: std.sys.Exit) -> bool {
+    match status { .Code { code } => code == 0u8, _ => false }
+}
+
+/// Safe non-shell macOS background app launcher using `/usr/bin/open -g -b <bundle_id>`.
+pub layer LiveMacAppLauncher: AppLauncher needs { std.sys.Process } {
+    fn launch_background(bundle_id: str, new_instance: bool, urls: Vec<str>) -> Result<dracua.core.AppLaunchDispatch, dracua.core.RefusalCode> {
+        if std.os.target() != .MacOs { return .Err(.UnsupportedAction) }
+        let args = dracua.core.macos_background_launch_args(bundle_id, new_instance, urls)?
+        let cmd = std.sys.command("/usr/bin/open")
+        for a in args { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => if !out.timed_out && app_launch_exit_is_zero(out.status) {
+                .Ok(dracua.core.AppLaunchDispatch { launched: true, route: "macos_open_background" })
+            } else { .Err(.BackgroundUnavailable) },
+            .Err(_) => .Err(.BackgroundUnavailable),
+        }
+    }
+}
+
+priv fn os_capability_note(os: std.os.Os, ocr_avail: bool) -> str {
+    match os {
+        .MacOs => if ocr_avail {
+            "macOS Vision OCR fallback is available when ax_coverage is below 0.15 or on sparse or canvas surfaces (OCR elements carry echo_risk)."
+        } else {
+            "macOS Vision OCR fallback is unavailable until Screen Recording permission is granted."
+        },
+        .Windows => "Windows OCR fallback and live local IPC transport remain not implemented; live Windows runs are untested.",
+        .Linux => "Linux OCR fallback is not implemented; live Wayland PipeWire capture and EIS input remain not implemented.",
+        .Wasm => "Host desktop automation is not supported on wasm.",
+    }
+}
+
+/// Reports upfront capabilities for an allowlisted, non-denied app using `os` for platform notes
+/// and OCR availability inference. Checks allowlist and hard-deny policy before touching windows.
+pub fn handle_app_capabilities_for_os(
+    mut st: SessionStore, session_id: str, caller_token: str, filter: AppCapabilitiesFilter, os: std.os.Os
+) -> Result<dracua.core.AppCapabilitiesReport, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(refused_anonymous(.UnknownSession, .Policy)) }
+    let ctx = s.context.clone()
+    let label = ctx.session_label.clone()
+    let req_bundle: Option<str> = match filter.bundle_id {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { return .Err(refused(.UnsupportedAction, .Policy, label, session_id)) }
+            if dracua.core.check_app(ctx.manifest, trimmed) is .Err(code) { return .Err(refused(code, .Policy, label, session_id)) }
+            .Some(trimmed)
+        }
+        .None => .None,
+    }
+    if req_bundle.is_none() && filter.pid.is_none() && filter.window_id.is_none() {
+        return .Err(refused(.UnsupportedAction, .Policy, label, session_id))
+    }
+    let matched_win: Option<dracua.core.WindowMeta> = .None
+    if filter.window_id is .Some(wid) {
+        if dracua.core.Windows.find(wid) is .Some(w) {
+            if dracua.core.check_app(ctx.manifest, w.app_bundle_id) is .Err(code) { return .Err(refused(code, .Policy, label, session_id)) }
+            if req_bundle is .Some(rb) {
+                if !std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), rb) { return .Err(refused(.WindowChanged, .WindowWatch, label, session_id)) }
+            }
+            if filter.pid is .Some(p) { if w.pid != p { return .Err(refused(.WindowChanged, .WindowWatch, label, session_id)) } }
+            matched_win = .Some(w.clone())
+        } else {
+            return .Err(refused(.WindowChanged, .WindowWatch, label, session_id))
+        }
+    } else {
+        let cands: Vec<dracua.core.WindowMeta> = []
+        for w in dracua.core.Windows.list_windows() {
+            if req_bundle.is_none() && filter.pid == .Some(w.pid) {
+                if dracua.core.check_app(ctx.manifest, w.app_bundle_id) is .Err(code) { return .Err(refused(code, .Policy, label, session_id)) }
+            }
+            if !ctx.manifest.allows_app(w.app_bundle_id) || dracua.core.is_hard_denied_app(w.app_bundle_id) { continue }
+            if req_bundle is .Some(rb) { if !std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), rb) { continue } }
+            if filter.pid is .Some(p) { if w.pid != p { continue } }
+            cands.push(w.clone())
+        }
+        matched_win = dracua.core.pick_preferred_window(cands)
+    }
+    let matched_app: Option<dracua.core.AppInfo> = .None
+    if matched_win.is_none() {
+        for app in dracua.core.Windows.list_apps() {
+            if req_bundle.is_none() && filter.pid == .Some(app.pid) {
+                if dracua.core.check_app(ctx.manifest, app.app_bundle_id) is .Err(code) { return .Err(refused(code, .Policy, label, session_id)) }
+            }
+            if !ctx.manifest.allows_app(app.app_bundle_id) || dracua.core.is_hard_denied_app(app.app_bundle_id) { continue }
+            if req_bundle is .Some(rb) { if !std.text.eq_ignore_ascii_case(app.app_bundle_id.trim(), rb) { continue } }
+            if filter.pid is .Some(p) { if app.pid != p { continue } }
+            matched_app = .Some(app.clone())
+            break
+        }
+    }
+    let bundle_id = ""
+    let running = false
+    let pid_opt: Option<u64> = .None
+    let win_opt: Option<u64> = .None
+    let traits = dracua.core.SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
+    let ax_cov: Option<f64> = .None
+    let extra: Vec<str> = []
+    if matched_win is .Some(w) {
+        bundle_id = w.app_bundle_id.clone()
+        running = true
+        pid_opt = .Some(w.pid)
+        win_opt = .Some(w.window_id)
+        traits = dracua.core.Windows.traits_of(w.window_id)
+        let paused = st.live_browser_handoffs() > 0 && paused_handoff_refusal_for_pid(st, session_id, label, w.pid).is_some()
+        if paused {
+            extra.push("Browser target is paused for human handoff; ax_coverage is omitted.")
+        } else {
+            match dracua.core.Accessibility.read_tree(w.window_id, dracua.core.SnapshotOptions {}.budget()) {
+                .Ok(tree) => { ax_cov = .Some(tree.ax_coverage) }
+                .Err(code) => { extra.push("Live accessibility probe failed (${dracua.core.refusal_code_name(code)}); ax_coverage is omitted.") }
+            }
+        }
+    } else if matched_app is .Some(a) {
+        bundle_id = a.app_bundle_id.clone()
+        running = true
+        pid_opt = .Some(a.pid)
+        traits = dracua.core.SurfaceTraits { surface_kind: a.surface_kind, ..dracua.core.inferred_surface_traits(a.app_bundle_id) }
+    } else if req_bundle is .Some(rb) {
+        bundle_id = rb.clone()
+        traits = dracua.core.inferred_surface_traits(rb)
+    } else {
+        return .Err(refused(.WindowChanged, .WindowWatch, label, session_id))
+    }
+    let perms = dracua.core.Accessibility.permissions()
+    let ocr_avail = match dracua.core.Accessibility.ocr_fallback_available() {
+        .Some(v) => v, .None => os == .MacOs && perms.screen_recording == .Granted
+    }
+    let rungs = dracua.core.supported_rungs_for(traits, ctx.manifest, ctx.has_active_guest_hid_lease(mono_ms()))
+    let notes = dracua.core.app_capability_notes(win_opt.is_some(), traits, ctx.manifest, perms)
+    notes.push(os_capability_note(os, ocr_avail))
+    for n in extra { notes.push(n.clone()) }
+    .Ok(dracua.core.AppCapabilitiesReport {
+        session_label: label, session_id: session_id.clone(), app_bundle_id: bundle_id, running: running
+        pid: pid_opt, window_id: win_opt, surface_kind: traits.surface_kind, supported_rungs: rungs
+        echo_risk: traits.echo_risk, accepts_background_events: traits.accepts_background_events
+        pointer_reading: traits.pointer_reading, browser_channel: traits.browser_channel
+        ax_coverage: ax_cov, ocr_fallback_available: ocr_avail
+        background_only: ctx.manifest.background_only, platform_notes: notes
+    })
+}
+
+/// Reports upfront capabilities for an allowlisted, non-denied app on the current host OS.
+pub fn handle_app_capabilities(
+    mut st: SessionStore, session_id: str, caller_token: str, filter: AppCapabilitiesFilter
+) -> Result<dracua.core.AppCapabilitiesReport, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility
+} { handle_app_capabilities_for_os(mut st, session_id, caller_token, filter, std.os.target()) }
+
+/// Launches an allowlisted, non-denied app strictly in the background via `AppLauncher`,
+/// then verifies via state-driven polling whether a matching window appeared.
+pub fn handle_launch_app_with_launcher(
+    mut st: SessionStore, session_id: str, caller_token: str, req: LaunchAppRequest
+) -> Result<dracua.core.AppLaunchResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, AppLauncher, dracua.core.Windows, dracua.core.Accessibility
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(found) = st.sessions.get_view_str(session_id) else { return .Err(refused_anonymous(.UnknownSession, .Policy)) }
+    let label = found.context.session_label.clone()
+    if found.takeover_paused { return .Err(refused(.UserInterference, .Policy, label, session_id)) }
+    let ctx = found.context.clone()
+    let trimmed_id = req.bundle_id.trim()
+    if dracua.core.check_app(ctx.manifest, trimmed_id) is .Err(code) { return .Err(refused(code, .Policy, label, session_id)) }
+    let .Ok(safe_id) = dracua.core.validate_launch_bundle_id(trimmed_id) else { return .Err(refused(.UnsupportedAction, .Policy, label, session_id)) }
+    let .Ok(safe_urls) = dracua.core.validate_launch_urls(req.urls) else { return .Err(refused(.UnsupportedAction, .Policy, label, session_id)) }
+    if !safe_urls.is_empty() && dracua.core.is_browser_bundle_id(safe_id) {
+        let next_args = "{\"session_label\":${std.json.encode(label.clone())},\"action\":\"open\"}"
+        return .Err(dracua.core.ErrorEnvelope {
+            code: .UnsupportedAction
+            message: "Launching a browser with URLs via apps.launch is refused to protect personal signed-in browser profiles; use the browser tool instead."
+            hint: dracua.core.EscalationHint {
+                recommended_action: .SwitchToBrowserCdp
+                reason: "Use the browser tool with an isolated profile or a human-approved profile grant instead of passing URLs to a browser via apps.launch."
+                reason_code: .Some(dracua.core.refusal_code_name(.UnsupportedAction))
+                next_call: .Some(dracua.core.NextCall { tool: .Browser, args: next_args })
+            }
+            failure_stage: .Policy
+            session_label: .Some(label)
+            session_id: .Some(session_id.clone())
+        })
+    }
+    let now_mono = mono_ms()
+    let now_wall = wall_ms()
+    if req.activate {
+        let fg_grant: Option<dracua.core.OneShotGrant> = match req.foreground_grant_id { .Some(gid) => st.tokens.peek_grant(gid), .None => .None }
+        let fg_req = dracua.core.PolicyRequest { app_bundle_id: safe_id.clone(), op: .FocusWindow, rung: .Some(.ForegroundHid), foreground_grant: fg_grant }
+        if dracua.core.evaluate_policy(ctx.manifest, fg_req, ctx.usage(now_mono), now_wall) is .Err(code) {
+            return .Err(refused(code, .Policy, label, session_id))
+        }
+        return .Err(refused(.UnsupportedAction, .Policy, label, session_id))
+    }
+    let bg_req = dracua.core.PolicyRequest { app_bundle_id: safe_id.clone(), op: .WaitForWindow, rung: .Some(.Accessibility) }
+    if dracua.core.evaluate_policy(ctx.manifest, bg_req, ctx.usage(now_mono), now_wall) is .Err(code) {
+        return .Err(refused(code, .Policy, label, session_id))
+    }
+    if st.live_browser_handoffs() > 0 {
+        for w in dracua.core.Windows.list_windows() {
+            if std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), safe_id) {
+                if paused_handoff_refusal_for_pid(st, session_id, label, w.pid) is .Some(env) {
+                    return .Err(env)
+                }
+            }
+        }
+        for app in dracua.core.Windows.list_apps() {
+            if std.text.eq_ignore_ascii_case(app.app_bundle_id.trim(), safe_id) {
+                if paused_handoff_refusal_for_pid(st, session_id, label, app.pid) is .Some(env) {
+                    return .Err(env)
+                }
+            }
+        }
+    }
+    let before_front = dracua.core.Windows.frontmost_pid()
+    let pre_list_ok = false
+    let pre_wids: Vec<u64> = []
+    if dracua.core.Windows.list_windows_checked() is .Ok(pre) {
+        pre_list_ok = true
+        for w in pre { if std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), safe_id) { pre_wids.push(w.window_id) } }
+    }
+    let dispatch = match AppLauncher.launch_background(safe_id, req.new_instance, safe_urls) {
+        .Ok(d) => d, .Err(code) => { return .Err(refused(code, .Dispatch, label, session_id)) }
+    }
+    ctx.record_action(mono_ms())
+    let post_wall = wall_ms()
+    if st.sessions.index_of_str_opt(session_id) is .Some(i) {
+        st.sessions.with_value_mut(i) { mut s =>
+            s.context = ctx.clone()
+            s.last_activity_ms = post_wall
+        }
+    }
+    let deadline = now_mono.saturating_add(std.num.clamp(req.timeout_ms ?? 2_000, 10, 10_000))
+    let polls: u64 = 0
+    let stalled: u64 = 0
+    let last_mono = mono_ms()
+    let new_win: Option<dracua.core.WindowMeta> = .None
+    let existing_win: Option<dracua.core.WindowMeta> = .None
+    let matched_pid: Option<u64> = .None
+    let list_ok = false
+    while polls < 250 {
+        polls += 1
+        if dracua.core.Windows.list_windows_checked() is .Ok(wins) {
+            list_ok = true
+            let new_c: Vec<dracua.core.WindowMeta> = []
+            let any_c: Vec<dracua.core.WindowMeta> = []
+            for w in wins {
+                if std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), safe_id) {
+                    any_c.push(w.clone())
+                    if pre_list_ok && !pre_wids.contains(w.window_id) { new_c.push(w.clone()) }
+                }
+            }
+            if !new_c.is_empty() {
+                new_win = dracua.core.pick_preferred_window(new_c)
+                break
+            }
+            if !any_c.is_empty() {
+                existing_win = dracua.core.pick_preferred_window(any_c)
+            }
+        }
+        for app in dracua.core.Windows.list_apps() {
+            if std.text.eq_ignore_ascii_case(app.app_bundle_id.trim(), safe_id) {
+                matched_pid = .Some(app.pid)
+                break
+            }
+        }
+        let cur = mono_ms()
+        if cur >= deadline { break }
+        if cur <= last_mono { stalled += 1 } else { stalled = 0 }
+        last_mono = cur
+        if stalled >= 4 { break }
+        dracua.core.Accessibility.wait_settled(0, std.num.min(deadline.saturating_sub(cur), 50))
+    }
+    let end_mono = mono_ms()
+    let end_wall = wall_ms()
+    let final_pid: Option<u64> = match new_win {
+        .Some(w) => .Some(w.pid),
+        .None => match existing_win { .Some(ew) => .Some(ew.pid), .None => matched_pid },
+    }
+    let came_front = match (final_pid, dracua.core.Windows.frontmost_pid()) {
+        (.Some(p), .Some(fp)) => fp == p && before_front != .Some(p), _ => false
+    }
+    let activated = dispatch.activation_detected || came_front
+    let warnings: Vec<str> = []
+    if activated { warnings.push("Target app became frontmost despite background launch request.") }
+    if !safe_urls.is_empty() && dispatch.launched {
+        warnings.push("Launch URLs were passed to the app, but URL delivery was not verified.")
+    }
+    let route_opt: Option<str> = if dispatch.route.is_empty() { .None } else { .Some(dispatch.route.clone()) }
+    if new_win is .Some(w) && pre_list_ok && list_ok && dispatch.launched {
+        return .Ok(dracua.core.AppLaunchResult {
+            session_label: label, session_id: session_id.clone(), app_bundle_id: w.app_bundle_id.clone()
+            outcome: .Confirmed, background_only: ctx.manifest.background_only, activation_detected: activated
+            duration_ms: end_mono.saturating_sub(now_mono), pid: .Some(w.pid), window_id: .Some(w.window_id), route: route_opt
+            evidence: dracua.core.Evidence { kind: .WindowGeometry, trustworthy: true, changed: true, checked_at_ms: .Some(end_wall), surface_kind: .Some(w.surface_kind) }
+            safe_to_retry: false, warnings: warnings
+        })
+    }
+    let existing_wid: Option<u64> = match existing_win { .Some(ew) => .Some(ew.window_id), .None => .None }
+    let reason = if !pre_list_ok {
+        "Pre-launch window list failed, so no baseline existed to confirm a new window. Check apps.windows before retrying."
+    } else if existing_win.is_some() {
+        "App was already running and no new window appeared before the deadline. Check apps.windows before retrying."
+    } else if matched_pid.is_some() {
+        "App process is running, but no matching on-screen window appeared before the deadline. Check apps.windows before retrying."
+    } else {
+        "Background launch was dispatched, but no matching window was observed before the deadline. Check apps.windows before retrying."
+    }
+    let next_args = "{\"session_label\":${std.json.encode(label.clone())},\"action\":\"windows\",\"bundle_id\":${std.json.encode(safe_id.clone())}}"
+    .Ok(dracua.core.AppLaunchResult {
+        session_label: label, session_id: session_id.clone(), app_bundle_id: safe_id
+        outcome: .Unverifiable, background_only: ctx.manifest.background_only, activation_detected: activated
+        duration_ms: end_mono.saturating_sub(now_mono), pid: final_pid, window_id: existing_wid, route: route_opt
+        evidence: dracua.core.Evidence { kind: .DispatchOnly, trustworthy: false, changed: false, checked_at_ms: .Some(end_wall) }
+        escalation: .Some(dracua.core.EscalationHint {
+            recommended_action: .VerifyPostcondition, reason: reason
+            next_call: .Some(dracua.core.NextCall { tool: .Apps, args: next_args })
+        })
+        safe_to_retry: false, warnings: warnings
+    })
+}
+
+/// Launches an allowlisted, non-denied app strictly in the background via `Windows.launch_app`.
+pub fn handle_launch_app(
+    mut st: SessionStore, session_id: str, caller_token: str, req: LaunchAppRequest
+) -> Result<dracua.core.AppLaunchResult, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility
+} { provide { WindowsAppLauncher } { handle_launch_app_with_launcher(mut st, session_id, caller_token, req) } }
+
+@derive(Eq, Show)
+pub struct FakeAppLaunchCall { pub bundle_id: str, pub new_instance: bool, pub urls: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub struct FakeAppLauncherState {
+    pub calls: Vec<FakeAppLaunchCall> = [], pub spawn_window: Option<dracua.core.WindowMeta> = .None
+    pub fail_with: Option<dracua.core.RefusalCode> = .None, pub activation_detected: bool = false
+}
+
+pub shareable service FakeAppLauncherStore {
+    fn load() -> FakeAppLauncherState;
+    fn store(state: FakeAppLauncherState);
+}
+
+pub layer FakeAppLauncherStore.Memory(move initial: FakeAppLauncherState): FakeAppLauncherStore {
+    let cell: std.sync.Mutex<FakeAppLauncherState> = std.sync.Mutex.new(move initial)
+    fn load() -> FakeAppLauncherState { cell.with { mut s => s.clone() } }
+    fn store(state: FakeAppLauncherState) { cell.with { mut s => s = state.clone() } }
+}
+
+/// Deterministic Tier 1 `AppLauncher` that records launches and optionally spawns a window in `FakeDesktop`.
+pub layer FakeAppLauncher: AppLauncher needs { FakeAppLauncherStore, dracua.core.FakeDesktop } {
+    fn launch_background(bundle_id: str, new_instance: bool, urls: Vec<str>) -> Result<dracua.core.AppLaunchDispatch, dracua.core.RefusalCode> {
+        let st = FakeAppLauncherStore.load()
+        st.calls.push(FakeAppLaunchCall { bundle_id: bundle_id.clone(), new_instance: new_instance, urls: urls.clone() })
+        FakeAppLauncherStore.store(st)
+        if st.fail_with is .Some(code) { return .Err(code) }
+        if st.spawn_window is .Some(win) {
+            let w = dracua.core.FakeDesktop.load()
+            w.window = .Some(win.clone())
+            dracua.core.FakeDesktop.store(w)
+        }
+        .Ok(dracua.core.AppLaunchDispatch { launched: true, route: "fake_background_launch", activation_detected: st.activation_detected })
+    }
+}
+
+/// Deterministic Tier 1 `Windows` layer backed by `FakeDesktop` whose `launch_app` delegates to `FakeAppLauncher`.
+pub layer LaunchRecordingWindows: dracua.core.Windows needs { dracua.core.FakeDesktop, FakeAppLauncherStore } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> {
+        let .Some(w) = dracua.core.FakeDesktop.load().window else { return [] }
+        [dracua.core.AppInfo { pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind }]
+    }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> {
+        let w = dracua.core.FakeDesktop.load()
+        if w.window_list_error.is_some() { return [] }
+        let .Some(win) = w.window else { return [] }
+        [win.clone()]
+    }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        let w = dracua.core.FakeDesktop.load()
+        if w.window_list_error is .Some(code) { return .Err(code) }
+        let .Some(win) = w.window else { return .Ok([]) }
+        .Ok([win.clone()])
+    }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
+        let .Some(w) = dracua.core.FakeDesktop.load().window else { return .None }
+        if w.window_id == window_id { .Some(w.clone()) } else { .None }
+    }
+    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { dracua.core.FakeDesktop.load().traits_known }
+    fn frontmost_pid() -> Option<u64> { dracua.core.FakeDesktop.load().frontmost_pid }
+    fn set_frame(_window_id: u64, _frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        dracua.core.Dispatch { route: .AxValue, delivered: .NotDelivered, refusal: .Some(.UnsupportedAction) }
+    }
+    fn launch_app(bundle_id: str, new_instance: bool, urls: Vec<str>) -> Result<dracua.core.AppLaunchDispatch, dracua.core.RefusalCode> {
+        provide { FakeAppLauncher } { AppLauncher.launch_background(bundle_id, new_instance, urls) }
+    }
+}
+
+test "handle_app_capabilities_for_os enforces allowlist/hard-deny and reports traits, rungs, coverage, and OCR" {
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        let fixed: [u8; 16] = b"sess-caps-test!!"
+        let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+        let m = dracua.core.CapabilityManifest { allow_apps: ["com.apple.TextEdit", "com.apple.calculator"], ..dracua.core.fake_manifest("qa") }
+        let .Ok(summary) = st.create_session(m, "tok-caps") else { fail std.NotFound {} }
+        let sid = summary.session_id
+        let .Ok(mac_rep) = handle_app_capabilities_for_os(mut st, sid, "tok-caps", AppCapabilitiesFilter { bundle_id: .Some("com.apple.TextEdit") }, .MacOs) else { fail std.NotFound {} }
+        assert mac_rep.running && mac_rep.surface_kind == .NativeAppkit && !mac_rep.echo_risk
+        assert mac_rep.supported_rungs == [.Accessibility, .BackgroundPixel] && mac_rep.ax_coverage == .Some(1.0) && mac_rep.ocr_fallback_available
+        let .Ok(lin_rep) = handle_app_capabilities_for_os(mut st, sid, "tok-caps", AppCapabilitiesFilter { bundle_id: .Some("com.apple.TextEdit") }, .Linux) else { fail std.NotFound {} }
+        assert !lin_rep.ocr_fallback_available
+        let .Ok(cold) = handle_app_capabilities_for_os(mut st, sid, "tok-caps", AppCapabilitiesFilter { bundle_id: .Some("com.apple.calculator") }, .MacOs) else { fail std.NotFound {} }
+        assert !cold.running && cold.ax_coverage.is_none() && cold.surface_kind == .NativeAppkit
+        let .Err(e_other) = handle_app_capabilities_for_os(mut st, sid, "tok-caps", AppCapabilitiesFilter { bundle_id: .Some("com.apple.Notes") }, .MacOs) else { fail std.NotFound {} }
+        assert e_other.code == .AppNotAllowlisted
+        let .Err(e_pw) = handle_app_capabilities_for_os(mut st, sid, "tok-caps", AppCapabilitiesFilter { bundle_id: .Some("com.1password.1password") }, .MacOs) else { fail std.NotFound {} }
+        assert e_pw.code == .AppDenylisted
+        let .Err(e_missing) = handle_app_capabilities_for_os(mut st, sid, "tok-caps", AppCapabilitiesFilter { bundle_id: .Some("com.apple.TextEdit"), window_id: .Some(999_999) }, .MacOs) else { fail std.NotFound {} }
+        assert e_missing.code == .WindowChanged
+    }
+}
+
+test "handle_launch_app enforces allowlist, hard-deny, background_only, takeover, and returns confirmed or unverifiable" {
+    let base_win = dracua.core.fake_textedit().window
+    let cold_world = dracua.core.FakeWorld { window: .None, ..dracua.core.fake_textedit() }
+    let lstate = FakeAppLauncherState { spawn_window: base_win.clone() }
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(cold_world), dracua.core.FakePlatform, FakeAppLauncherStore.Memory(move lstate) } {
+        provide { LaunchRecordingWindows } {
+            let fixed: [u8; 16] = b"sess-launch-tst!"
+            let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+            let .Ok(summary) = st.create_session(dracua.core.fake_manifest("qa"), "tok-l") else { fail std.NotFound {} }
+            let sid = summary.session_id
+            let .Err(e1) = handle_launch_app(mut st, sid, "tok-l", LaunchAppRequest { bundle_id: "com.apple.Notes" }) else { fail std.NotFound {} }
+            assert e1.code == .AppNotAllowlisted
+            let .Err(e2) = handle_launch_app(mut st, sid, "tok-l", LaunchAppRequest { bundle_id: "com.1password.1password" }) else { fail std.NotFound {} }
+            assert e2.code == .AppDenylisted
+            let .Err(e3) = handle_launch_app(mut st, sid, "tok-l", LaunchAppRequest { bundle_id: "com.apple.TextEdit", activate: true }) else { fail std.NotFound {} }
+            assert e3.code == .BackgroundOnlyViolation && FakeAppLauncherStore.load().calls.is_empty()
+            let .Ok(ok_res) = handle_launch_app(mut st, sid, "tok-l", LaunchAppRequest { bundle_id: "com.apple.TextEdit" }) else { fail std.NotFound {} }
+            assert ok_res.outcome == .Confirmed && ok_res.evidence.trustworthy && ok_res.evidence.changed
+            assert ok_res.window_id == .Some(dracua.core.FAKE_WINDOW) && !ok_res.activation_detected && FakeAppLauncherStore.load().calls.len() == 1
+            FakeAppLauncherStore.store(FakeAppLauncherState { spawn_window: .None, calls: FakeAppLauncherStore.load().calls })
+            let .Ok(unv) = handle_launch_app(mut st, sid, "tok-l", LaunchAppRequest { bundle_id: "com.apple.TextEdit", new_instance: true, timeout_ms: .Some(50) }) else { fail std.NotFound {} }
+            assert unv.outcome == .Unverifiable && !unv.evidence.trustworthy && unv.escalation.is_some() && !unv.safe_to_retry
+            // If pre-launch window listing fails, new_instance must not falsely confirm a pre-existing window.
+            let err_world = dracua.core.FakeWorld { window_list_error: .Some(.SubstrateUnavailable), ..dracua.core.FakeDesktop.load() }
+            dracua.core.FakeDesktop.store(err_world)
+            FakeAppLauncherStore.store(FakeAppLauncherState { spawn_window: base_win.clone(), calls: FakeAppLauncherStore.load().calls })
+            let .Ok(unv_pre) = handle_launch_app(mut st, sid, "tok-l", LaunchAppRequest { bundle_id: "com.apple.TextEdit", new_instance: true, timeout_ms: .Some(50) }) else { fail std.NotFound {} }
+            assert unv_pre.outcome == .Unverifiable && !unv_pre.evidence.trustworthy
+            // Activation detection surfaces a warning even on background launch.
+            let clean_world = dracua.core.FakeWorld { window: .None, window_list_error: .None, ..dracua.core.fake_textedit() }
+            dracua.core.FakeDesktop.store(clean_world)
+            FakeAppLauncherStore.store(FakeAppLauncherState { spawn_window: base_win.clone(), activation_detected: true, calls: FakeAppLauncherStore.load().calls })
+            let .Ok(act_res) = handle_launch_app(mut st, sid, "tok-l", LaunchAppRequest { bundle_id: "com.apple.TextEdit" }) else { fail std.NotFound {} }
+            assert act_res.outcome == .Confirmed && act_res.activation_detected && !act_res.warnings.is_empty()
+            // Human takeover pauses launch_app with UserInterference without dispatching a launch.
+            let calls_before = FakeAppLauncherStore.load().calls.len()
+            assert st.human_takeover(sid).is_ok()
+            let .Err(e_takeover) = handle_launch_app(mut st, sid, "tok-l", LaunchAppRequest { bundle_id: "com.apple.TextEdit" }) else { fail std.NotFound {} }
+            assert e_takeover.code == .UserInterference && FakeAppLauncherStore.load().calls.len() == calls_before
+        }
+    }
+}
+
+priv layer PreListFailOnceWindows: dracua.core.Windows needs { dracua.core.FakeDesktop, FakeAppLauncherStore } {
+    let first_failed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn list_apps() -> Vec<dracua.core.AppInfo> {
+        let .Some(w) = dracua.core.FakeDesktop.load().window else { return [] }
+        [dracua.core.AppInfo { pid: w.pid, app_bundle_id: w.app_bundle_id.clone(), surface_kind: w.surface_kind }]
+    }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> {
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return [] }
+        [win.clone()]
+    }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        let fail_now = first_failed.with { mut done =>
+            if !done { done = true; true } else { false }
+        }
+        if fail_now { return .Err(.SubstrateUnavailable) }
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return .Ok([]) }
+        .Ok([win.clone()])
+    }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
+        let .Some(w) = dracua.core.FakeDesktop.load().window else { return .None }
+        if w.window_id == window_id { .Some(w.clone()) } else { .None }
+    }
+    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { dracua.core.FakeDesktop.load().traits_known }
+    fn frontmost_pid() -> Option<u64> { dracua.core.FakeDesktop.load().frontmost_pid }
+    fn set_frame(_window_id: u64, _frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        dracua.core.Dispatch { route: .AxValue, delivered: .NotDelivered, refusal: .Some(.UnsupportedAction) }
+    }
+    fn launch_app(bundle_id: str, new_instance: bool, urls: Vec<str>) -> Result<dracua.core.AppLaunchDispatch, dracua.core.RefusalCode> {
+        provide { FakeAppLauncher } { AppLauncher.launch_background(bundle_id, new_instance, urls) }
+    }
+}
+
+priv fn warnings_mention(warnings: Vec<str>, needle: str) -> bool {
+    for w in warnings {
+        if w.contains(needle) { return true }
+    }
+    false
+}
+
+test "#345 R1 already-running app with new_instance false returns unverifiable with existing pid and window_id" {
+    let lstate = FakeAppLauncherState { spawn_window: .None }
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform, FakeAppLauncherStore.Memory(move lstate) } {
+        provide { LaunchRecordingWindows } {
+            let fixed: [u8; 16] = b"r1-already-run!!"
+            let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+            let .Ok(summary) = st.create_session(dracua.core.fake_manifest("qa"), "tok-r1-1") else { fail std.NotFound {} }
+            let .Ok(res) = handle_launch_app(mut st, summary.session_id, "tok-r1-1", LaunchAppRequest {
+                bundle_id: "com.apple.TextEdit", new_instance: false, timeout_ms: .Some(50)
+            }) else { fail std.NotFound {} }
+            assert res.outcome == .Unverifiable && !res.evidence.changed && !res.evidence.trustworthy
+            assert res.pid == .Some(dracua.core.FAKE_PID) && res.window_id == .Some(dracua.core.FAKE_WINDOW)
+            let .Some(esc) = res.escalation else { fail std.NotFound {} }
+            assert std.text.ascii_lower_str(esc.reason).contains("already running")
+        }
+    }
+}
+
+test "#345 R1 launch with urls warns that URL delivery was not verified for existing and new windows" {
+    let base_win = dracua.core.fake_textedit().window
+    let lstate = FakeAppLauncherState { spawn_window: .None }
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform, FakeAppLauncherStore.Memory(move lstate) } {
+        provide { LaunchRecordingWindows } {
+            let fixed: [u8; 16] = b"r1-url-warn-tst!"
+            let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+            let .Ok(summary) = st.create_session(dracua.core.fake_manifest("qa"), "tok-r1-2") else { fail std.NotFound {} }
+            let sid = summary.session_id
+            // Already-running app with URLs: unverifiable, changed == false, and URL-delivery-unverified warning.
+            let .Ok(existing_res) = handle_launch_app(mut st, sid, "tok-r1-2", LaunchAppRequest {
+                bundle_id: "com.apple.TextEdit", new_instance: false, urls: ["https://example.com"], timeout_ms: .Some(50)
+            }) else { fail std.NotFound {} }
+            assert existing_res.outcome == .Unverifiable && !existing_res.evidence.changed && !existing_res.evidence.trustworthy
+            assert existing_res.pid == .Some(dracua.core.FAKE_PID) && existing_res.window_id == .Some(dracua.core.FAKE_WINDOW)
+            assert warnings_mention(existing_res.warnings, "URL delivery was not verified")
+            // Cold non-browser app spawning a genuinely new window with URLs: confirmed, yet still warns URL delivery was not verified.
+            let cold_world = dracua.core.FakeWorld { window: .None, ..dracua.core.fake_textedit() }
+            dracua.core.FakeDesktop.store(cold_world)
+            FakeAppLauncherStore.store(FakeAppLauncherState { spawn_window: base_win.clone(), calls: FakeAppLauncherStore.load().calls })
+            let .Ok(new_res) = handle_launch_app(mut st, sid, "tok-r1-2", LaunchAppRequest {
+                bundle_id: "com.apple.TextEdit", new_instance: false, urls: ["https://example.com"], timeout_ms: .Some(50)
+            }) else { fail std.NotFound {} }
+            assert new_res.outcome == .Confirmed && new_res.evidence.changed && new_res.evidence.trustworthy
+            assert new_res.window_id == .Some(dracua.core.FAKE_WINDOW)
+            assert warnings_mention(new_res.warnings, "URL delivery was not verified")
+        }
+    }
+}
+
+test "#345 R1 failed pre-launch window list with new_instance false returns unverifiable" {
+    let lstate = FakeAppLauncherState { spawn_window: .None }
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform, FakeAppLauncherStore.Memory(move lstate) } {
+        provide { PreListFailOnceWindows } {
+            let fixed: [u8; 16] = b"r1-prelist-fail!"
+            let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+            let .Ok(summary) = st.create_session(dracua.core.fake_manifest("qa"), "tok-r1-3") else { fail std.NotFound {} }
+            let .Ok(res) = handle_launch_app(mut st, summary.session_id, "tok-r1-3", LaunchAppRequest {
+                bundle_id: "com.apple.TextEdit", new_instance: false, timeout_ms: .Some(50)
+            }) else { fail std.NotFound {} }
+            assert res.outcome == .Unverifiable && !res.evidence.changed && !res.evidence.trustworthy
+            assert res.pid == .Some(dracua.core.FAKE_PID) && res.window_id == .Some(dracua.core.FAKE_WINDOW)
+            assert res.escalation.is_some()
+        }
+    }
+}
+
+test "#345 R1 apps.launch with urls targeting browser bundle IDs refuses before dispatch" {
+    let cold_world = dracua.core.FakeWorld { window: .None, ..dracua.core.fake_textedit() }
+    let lstate = FakeAppLauncherState { spawn_window: .None }
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(cold_world), dracua.core.FakePlatform, FakeAppLauncherStore.Memory(move lstate) } {
+        provide { LaunchRecordingWindows } {
+            let fixed: [u8; 16] = b"r1-browser-wall!"
+            let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+            let m = dracua.core.CapabilityManifest {
+                allow_apps: ["com.google.Chrome", "com.apple.Safari"], ..dracua.core.fake_manifest("qa")
+            }
+            let .Ok(summary) = st.create_session(m, "tok-r1-4") else { fail std.NotFound {} }
+            let sid = summary.session_id
+            for bid in ["com.google.Chrome", "com.apple.Safari"] {
+                let .Err(env) = handle_launch_app(mut st, sid, "tok-r1-4", LaunchAppRequest {
+                    bundle_id: bid.clone(), urls: ["https://example.com"]
+                }) else { fail std.NotFound {} }
+                assert env.code == .UnsupportedAction
+                assert env.hint.recommended_action == .SwitchToBrowserCdp
+                let .Some(nc) = env.hint.next_call else { fail std.NotFound {} }
+                assert nc.tool == .Browser
+            }
+            assert FakeAppLauncherStore.load().calls.is_empty()
+        }
+    }
+}
+
+test "#345 R1 apps.launch targeting running app paused for human handoff refuses before dispatch" {
+    let .Some(base_w) = dracua.core.fake_textedit().window else { fail std.NotFound {} }
+    let chrome_w = dracua.core.WindowMeta {
+        pid: 7777, window_id: 77770, app_bundle_id: "com.google.Chrome", window_title: "Sign in"
+        surface_kind: .Chromium, ..base_w
+    }
+    let world = dracua.core.FakeWorld { window: .Some(chrome_w), ..dracua.core.fake_textedit() }
+    let lstate = FakeAppLauncherState { spawn_window: .None }
+    provide { std.sys.Clock.Test, dracua.core.FakeDesktop.Memory(world), dracua.core.FakePlatform, FakeAppLauncherStore.Memory(move lstate) } {
+        provide { LaunchRecordingWindows } {
+            let fixed: [u8; 16] = b"r1-handoff-paus!"
+            let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+            let m = dracua.core.CapabilityManifest {
+                allow_apps: ["com.google.Chrome"], ..dracua.core.fake_manifest("qa")
+            }
+            let .Ok(summary) = st.create_session(m, "tok-r1-5") else { fail std.NotFound {} }
+            let sid = summary.session_id
+            st.browsers.register(BrowserTarget {
+                target_id: "bt_r1_handoff", session_id: sid.clone(), pid: 7777
+                ws_url: "ws://127.0.0.1:9222/devtools/browser/r1", profile_mode: .Isolated
+                profile_dir: "/tmp/dracua-r1-handoff", started_at_ms: 1_000
+            })
+            set_active_browser_handoff(mut st, dracua.core.BrowserHandoff {
+                handoff_id: "ho1.r1.1", session_id: sid.clone(), target_id: "bt_r1_handoff"
+                reason: .Login, status: .WaitingForHuman, started_at_ms: 1_000
+            })
+            let .Err(env) = handle_launch_app(mut st, sid, "tok-r1-5", LaunchAppRequest {
+                bundle_id: "com.google.Chrome", new_instance: false
+            }) else { fail std.NotFound {} }
+            assert env.code == .UserInterference
+            assert FakeAppLauncherStore.load().calls.is_empty()
+        }
+    }
+}
+
