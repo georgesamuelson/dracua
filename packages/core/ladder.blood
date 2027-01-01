@@ -146,8 +146,8 @@ priv fn keyboard_focus_safe(bound: ViewBinding, before: TreeRead) -> bool {
 }
 
 /// Verifies that for every explicit coordinate point in `points`, no element covering the point
-/// appeared, disappeared, moved, or changed its identity, label, or value hash between snapshot
-/// and action.
+/// appeared, disappeared, moved, or changed its identity, label, value hash, `value_chars`, or
+/// `value_truncated` state between snapshot and action.
 priv fn coordinate_cover_safe(bound: ViewBinding, live: Vec<UIElement>, points: Vec<(f64, f64)>) -> bool {
     for pt in points {
         let bound_cov: Vec<ElementIdentity> = []
@@ -169,7 +169,9 @@ priv fn coordinate_cover_safe(bound: ViewBinding, live: Vec<UIElement>, points: 
             let found_count: u64 = 0
             for e in live_cov {
                 if same_labeled_element(k, e) && element_bounds_match(k.bounds, e.bounds)
-                    && k.value_hash == element_value_hash(e) {
+                    && k.value_hash == element_value_hash(e)
+                    && k.value_chars == e.value_chars
+                    && k.value_truncated == e.value_truncated {
                     found_count += 1
                 }
             }
@@ -430,6 +432,62 @@ priv fn count_occurrences(haystack: str, needle: str) -> u64 {
     count
 }
 
+/// Counts UTF-16 code units for a UTF-8 string (matching macOS `AXNumberOfCharacters`):
+/// BMP scalars count as 1 unit and non-BMP 4-byte UTF-8 scalars (such as emoji) count as 2.
+priv fn count_utf16_units(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        let v = b.to_u64()
+        if v >= 240 {
+            n += 2
+        } else if v < 128 || v >= 192 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// True when `reported` matches either the Unicode scalar count or the UTF-16 code-unit count
+/// of `sent` (supporting both UTF-16 macOS `AXNumberOfCharacters` and Unicode scalar backends).
+priv fn value_chars_matches_sent(reported: Option<u64>, sent: str) -> bool {
+    let .Some(n) = reported else { return false }
+    n == count_chars(sent) || n == count_utf16_units(sent)
+}
+
+/// Returns true when the minimal byte edit transforming `before_val` into `after_val` either
+/// replaced part of `before_val` with `sent` verbatim (`after_val == sent`, `matched < b.len()`,
+/// and `min_ins > 0`) or inserted at least `sent.len()` bytes containing `sent` within the inserted
+/// span. Rejects accidental suffix or prefix completion (for example, `"a"` -> `"aa"` when typing
+/// `"aa"` with a dropped character) and pure deletions (`"blood!"` -> `"blood"`).
+priv fn inserted_span_contains(before_val: str, after_val: str, sent: str) -> bool {
+    let b_bytes = std.bytes.of_str(before_val)
+    let a_bytes = std.bytes.of_str(after_val)
+    let s_bytes = std.bytes.of_str(sent)
+    let b = b_bytes.view_of()
+    let a = a_bytes.view_of()
+    let s = s_bytes.view_of()
+    let s_len = s.len()
+    if s_len == 0 || a.len() < s_len { return false }
+    let min_len = std.num.min(b.len(), a.len())
+    let max_lcp: u64 = 0
+    while max_lcp < min_len && b[max_lcp] == a[max_lcp] { max_lcp += 1 }
+    let max_lcs: u64 = 0
+    while max_lcs < min_len && b[b.len() - 1 - max_lcs] == a[a.len() - 1 - max_lcs] { max_lcs += 1 }
+    let matched = std.num.min(max_lcp + max_lcs, min_len)
+    let min_ins = a.len().saturating_sub(matched)
+    if std.slice.eq(a, s) && matched < b.len() && min_ins > 0 { return true }
+    if min_ins < s_len { return false }
+    let min_p = matched.saturating_sub(max_lcs)
+    let end = std.num.min(max_lcp + min_ins, a.len())
+    if end < min_p + s_len { return false }
+    let i = min_p
+    while i + s_len <= end {
+        if std.slice.eq(a[i..i + s_len], s) { return true }
+        i += 1
+    }
+    false
+}
+
 /// True when an element's value equals its non-empty placeholder text.
 priv fn is_placeholder_echo(e: UIElement) -> bool {
     if e.placeholder is .Some(ph) {
@@ -442,7 +500,7 @@ priv fn is_placeholder_echo(e: UIElement) -> bool {
 
 /// Verifies that a written value actually landed on the target element: the value (or its
 /// character count) changed, it does not merely echo a non-empty placeholder, and either the
-/// full value equals `sent` or a truncated prefix matches `sent` with an exact `value_chars`.
+/// full value equals `sent` or a truncated prefix matches `sent` with a matching `value_chars`.
 priv fn value_landed(before_elem: UIElement, after_elem: UIElement, sent: str) -> bool {
     let .Some(after_val) = after_elem.value else { return false }
     let changed = after_elem.value != before_elem.value
@@ -453,11 +511,12 @@ priv fn value_landed(before_elem: UIElement, after_elem: UIElement, sent: str) -
     after_elem.value_truncated == .Some(true)
         && !after_val.is_empty()
         && sent.starts_with(after_val)
-        && after_elem.value_chars == .Some(count_chars(sent))
+        && value_chars_matches_sent(after_elem.value_chars, sent)
 }
 
-/// Verifies that typed text actually landed in an element's value (full replacement, increased
-/// occurrence count for append/insert, or truncated prefix with exact `value_chars`).
+/// Verifies that typed text actually landed in an element's value (non-ambiguous edit inserting at
+/// least `sent` without accidental prefix or suffix completion and increasing non-overlapping
+/// occurrences of `sent`, or a truncated prefix with matching `value_chars`).
 priv fn typed_text_landed(before_elem: UIElement, after_elem: UIElement, sent: str) -> bool {
     if sent.is_empty() { return false }
     let .Some(after_val) = after_elem.value else { return false }
@@ -465,13 +524,16 @@ priv fn typed_text_landed(before_elem: UIElement, after_elem: UIElement, sent: s
         || (after_elem.value_chars.is_some() && after_elem.value_chars != before_elem.value_chars)
     if !changed { return false }
     if is_placeholder_echo(after_elem) { return false }
-    if after_val == sent { return true }
     let before_val = before_elem.value ?? ""
-    if count_occurrences(after_val, sent) > count_occurrences(before_val, sent) { return true }
+    if inserted_span_contains(before_val, after_val, sent)
+        && count_occurrences(after_val, sent) > count_occurrences(before_val, sent) {
+        return true
+    }
     after_elem.value_truncated == .Some(true)
         && !after_val.is_empty()
+        && (before_val.is_empty() || !sent.starts_with(before_val))
         && sent.starts_with(after_val)
-        && after_elem.value_chars == .Some(count_chars(sent))
+        && value_chars_matches_sent(after_elem.value_chars, sent)
 }
 
 /// Whether two reads of an element differ in nothing but the value and its truncation metadata.
@@ -481,21 +543,30 @@ priv fn only_value_differs(a: UIElement, b: UIElement) -> bool {
             == UIElement { value: .None, value_truncated: .None, value_chars: .None, ..b.clone() }
 }
 
+/// Whether two reads of an element differ in nothing but the per-element `focused` flag.
+priv fn only_focus_differs(a: UIElement, b: UIElement) -> bool {
+    a.focused != b.focused
+        && UIElement { focused: .None, ..a.clone() } == UIElement { focused: .None, ..b.clone() }
+}
+
 /// Whether a sibling element changed an interactive UI state attribute.
-priv fn sibling_state_changed(a: UIElement, b: UIElement) -> bool {
+/// Per-element `focused` flips only count when `trust_focus_flip` is true (never on truncated trees
+/// when focus moved to or from a non-shared node).
+priv fn sibling_state_changed(a: UIElement, b: UIElement, trust_focus_flip: bool) -> bool {
     a.selected != b.selected
         || a.checked != b.checked
         || a.expanded != b.expanded
         || a.enabled != b.enabled
-        || a.focused != b.focused
+        || (trust_focus_flip && a.focused != b.focused)
 }
 
 /// Compares a read from before an action with one from after it.
 ///
 /// `sent` is the text or value that went out. When `echo` is true, a value that only repeats what was sent
 /// is not proof. Under `.SetValue` or `.TypeText` (without explicit `expect`), confirmation requires the
-/// sent value or typed text to land. When either tree read is truncated, added or removed tail nodes and
-/// focus changes outside elements present in both reads do not count as proof.
+/// sent value or typed text to land (and for untargeted `.TypeText`, only on the focused element). When
+/// either tree read is truncated, added or removed tail nodes and focus changes (including per-element
+/// `focused` flips) outside elements present in both reads do not count as proof.
 priv fn observe(
     before: TreeRead,
     after: TreeRead,
@@ -511,6 +582,19 @@ priv fn observe(
     let proof = false
     let landed = false
     let tree_truncated = before.truncated || after.truncated
+    let focus_in_common = if before.focus_element_id is .Some(bf) {
+        if after.focus_element_id is .Some(af) {
+            find_element(before, bf).is_some()
+                && find_element(after, bf).is_some()
+                && find_element(before, af).is_some()
+                && find_element(after, af).is_some()
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let trust_focus_change = !tree_truncated || focus_in_common
     for b in after.elements {
         let old: Option<UIElement> = .None
         for a in before.elements { if a.element_id == b.element_id { old = .Some(a.clone()) } }
@@ -524,7 +608,7 @@ priv fn observe(
                 let repeats = if sent is .Some(s) { (b.value ?? "").contains(s) } else { false }
                 if target.is_some() && !is_target && !has_expect {
                     // A sibling element changed during a targeted action.
-                    if mode == .General && sibling_state_changed(a, b) {
+                    if mode == .General && sibling_state_changed(a, b, trust_focus_change) {
                         proof = true
                     }
                 } else if mode == .SetValue && !has_expect {
@@ -535,16 +619,24 @@ priv fn observe(
                         }
                     }
                 } else if mode == .TypeText && !has_expect {
-                    if sent is .Some(s) {
-                        if typed_text_landed(a, b, s) {
-                            landed = true
-                            if !echo { proof = true }
+                    let type_recipient = is_target
+                        || (target.is_none()
+                            && (after.focus_element_id == .Some(b.element_id)
+                                || (after.focus_element_id.is_none() && b.focused == .Some(true))))
+                    if type_recipient {
+                        if sent is .Some(s) {
+                            if typed_text_landed(a, b, s) {
+                                landed = true
+                                if !echo { proof = true }
+                            }
                         }
                     }
                 } else if val_only && (is_target || repeats) {
                     if !echo && !is_placeholder_echo(b) { proof = true }
                 } else if val_only && sent.is_some() && is_placeholder_echo(b) {
                     // Placeholder text echoed back proves nothing.
+                } else if !trust_focus_change && only_focus_differs(a, b) {
+                    // Per-element focus flip on a truncated tree when focus moved outside shared nodes.
                 } else {
                     proof = true
                 }
@@ -564,19 +656,7 @@ priv fn observe(
     }
     if before.focus_element_id != after.focus_element_id {
         seen.updated += 1
-        let focus_in_common = if before.focus_element_id is .Some(bf) {
-            if after.focus_element_id is .Some(af) {
-                find_element(before, bf).is_some()
-                    && find_element(after, bf).is_some()
-                    && find_element(before, af).is_some()
-                    && find_element(after, af).is_some()
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-        if !tree_truncated || focus_in_common { proof = true }
+        if trust_focus_change { proof = true }
     }
     if before_title != after_title {
         seen.updated += 1
@@ -1841,20 +1921,9 @@ priv fn execute_batch_inner(
         completed += 1
         proven = .Some(run.evidence.clone())
         // The change was ours and it was read back, so the view moves forward with it. Elements keep their
-        // tokens, and `resolve_element` still demands the very same element.
+        // tokens and identities, while bounds and value metadata refresh for uniquely matched nodes.
         if run.after is .Some(t) {
-            scope.bound.tree_revision = t.revision
-            scope.bound.focus_element_id = t.focus_element_id
-            let next_focus: Option<ElementIdentity> = .None
-            if t.focus_element_id is .Some(fid) {
-                for e in t.elements {
-                    if e.element_id == fid {
-                        next_focus = .Some(identify(scope.bound.view_id, e))
-                        break
-                    }
-                }
-            }
-            scope.bound.focus_element = next_focus
+            refresh_bound_from_after(mut scope.bound, t)
         }
         if step.op == .SetWindowFrame {
             if Windows.find(scope.bound.window.window_id) is .Some(w) { scope.bound.window = w.clone() }
@@ -1903,6 +1972,53 @@ priv fn execute_batch_inner(
     response
 }
 
+/// Advances a `ViewBinding` after a confirmed batch or script step: updates `tree_revision`,
+/// `focus_element_id`, `focus_element`, and the bounds and value metadata of any existing bound
+/// element that still uniquely matches by `same_labeled_element` in `after`. Never rewrites an
+/// element's identity (`element_id`, `role`, `parent_id`, `ax_identifier`, `title`, `description`)
+/// so a recycled or relabeled node can never spoof an existing token.
+priv fn refresh_bound_from_after(mut bound: ViewBinding, after: TreeRead) {
+    bound.tree_revision = after.revision
+    bound.focus_element_id = after.focus_element_id
+    let next_focus: Option<ElementIdentity> = .None
+    if after.focus_element_id is .Some(fid) {
+        for e in after.elements {
+            if e.element_id == fid {
+                next_focus = .Some(identify(bound.view_id, e))
+                break
+            }
+        }
+    }
+    bound.focus_element = next_focus
+    let updated: Vec<ElementIdentity> = []
+    for k in bound.elements {
+        let matched: Option<UIElement> = .None
+        let count: u64 = 0
+        for e in after.elements {
+            if same_labeled_element(k, e) {
+                count += 1
+                matched = .Some(e.clone())
+            }
+        }
+        if count == 1 {
+            if matched is .Some(live) {
+                updated.push(ElementIdentity {
+                    bounds: if live.bounds_known { live.bounds.clone() } else { .None }
+                    value_hash: element_value_hash(live)
+                    value_chars: live.value_chars
+                    value_truncated: live.value_truncated
+                    ..k.clone()
+                })
+            } else {
+                updated.push(k.clone())
+            }
+        } else {
+            updated.push(k.clone())
+        }
+    }
+    bound.elements = updated
+}
+
 /// Runs one step.
 pub fn execute_step(
     mut r: TokenRegistry,
@@ -1912,3 +2028,234 @@ pub fn execute_step(
 ) -> ActionResponse needs { Ticker, Accessibility, Windows, Input, Displays, Browser } {
     execute_batch(mut r, mut ctx, ActionCall { steps: [step.clone()], view_id: view_id.clone() })
 }
+
+priv fn lp_registry() -> TokenRegistry {
+    let seed: [u8; 16] = b"ladder-polish-k1"
+    TokenRegistry.new(std.crypto.SipKey.from_bytes(seed))
+}
+
+priv fn lp_ctx() -> SessionContext {
+    SessionContext {
+        session_label: "qa", session_id: "s1", manifest: fake_manifest("qa"), last_activity_mono_ms: 5_000
+    }
+}
+
+priv fn lp_look(mut r: TokenRegistry, ctx: SessionContext) -> Option<str> needs { Ticker, Windows, Accessibility, Displays } {
+    let sel = TargetSelector { kind: .Window, window_id: .Some(FAKE_WINDOW) }
+    match take_snapshot(mut r, ctx, sel, SnapshotOptions {}) {
+        .Ok(snap) => .Some(snap.view_id),
+        .Err(_) => .None,
+    }
+}
+
+priv fn lp_on(op: ActionOp, id: u64) -> ActionStep {
+    ActionStep { op: op, element_id: .Some(id) }
+}
+
+priv fn lp_run(w: FakeWorld, step: ActionStep) -> ActionResponse {
+    provide { FakeDesktop.Memory(w.clone()), FakePlatform } {
+        let r = lp_registry()
+        let ctx = lp_ctx()
+        let view = lp_look(mut r, ctx)
+        execute_step(mut r, mut ctx, view, step)
+    }
+}
+
+test "#255 truncated value_chars accepts both Unicode scalar and UTF-16 code-unit counts" {
+    let sent = "${std.text.repeat("a", 590)}${std.text.repeat("😀", 10)}"
+    assert count_chars(sent) == 600 && count_utf16_units(sent) == 610
+    let prefix = std.text.repeat("a", 512)
+
+    for step in [
+        ActionStep { value: .Some(sent.clone()), ..lp_on(.AxSetValue, 2) }
+        ActionStep { text: .Some(sent.clone()), ..lp_on(.Type, 2) }
+    ] {
+        let w = FakeWorld {
+            script: [FakeStep { effect: .SetTruncatedValue { element_id: 2, value: prefix.clone(), value_chars: .Some(610) } }]
+            ..fake_textedit()
+        }
+        assert lp_run(w, step).outcome == .Confirmed
+    }
+
+    let w_scalar = FakeWorld {
+        script: [FakeStep { effect: .SetTruncatedValue { element_id: 2, value: prefix.clone(), value_chars: .Some(600) } }]
+        ..fake_textedit()
+    }
+    assert lp_run(w_scalar, ActionStep { value: .Some(sent.clone()), ..lp_on(.AxSetValue, 2) }).outcome == .Confirmed
+
+    let w_bad = FakeWorld {
+        script: [FakeStep { effect: .SetTruncatedValue { element_id: 2, value: prefix, value_chars: .Some(605) } }]
+        ..fake_textedit()
+    }
+    let bad = lp_run(w_bad, ActionStep { value: .Some(sent), ..lp_on(.AxSetValue, 2) })
+    assert bad.outcome == .Unverifiable && !bad.evidence.trustworthy
+}
+
+test "#258 truncated tree ignores per-element focused flips to non-shared tail and AddFocused syncs flags" {
+    let tail_elem = fake_element(99, "AXTextField", "Tail field", [])
+    let w_sync = fake_textedit()
+    w_sync.tree.elements[1].focused = .Some(true)
+    w_sync.tree.focus_element_id = .Some(2)
+    w_sync.apply(.AddFocused { element: tail_elem.clone() })
+    assert w_sync.tree.focus_element_id == .Some(99)
+    assert w_sync.tree.elements[1].focused == .Some(false) && w_sync.tree.elements[5].focused == .Some(true)
+
+    for target_id in [1u64, 2u64] {
+        let w = fake_textedit()
+        w.tree.truncated = true
+        w.tree.truncation_reason = .Some(.NodeBudget)
+        w.tree.elements[1].focused = .Some(true)
+        w.tree.elements[1].actions = ["AXPress"]
+        w.tree.focus_element_id = .Some(2)
+        w.script = [FakeStep { effect: .AddFocused { element: tail_elem.clone() } }]
+        let a = lp_run(w, lp_on(.AxPress, target_id))
+        assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+    }
+}
+
+test "#259 typed_text_landed rejects accidental suffix and prefix completion while confirming full typing" {
+    let rejected: Vec<(str, str, str)> = [
+        ("a", "aa", "aa"), ("Draft a", "aa", "Draft aa"), ("Draft ab", "bc", "Draft abc"), ("a", "ba", "ba"),
+        ("blood!", "blood", "blood")
+    ]
+    for case in rejected {
+        let w = fake_textedit()
+        w.tree.elements[1].value = .Some(case.0.clone())
+        w.script = [FakeStep { effect: .SetValue { element_id: 2, value: case.2.clone() } }]
+        let a = lp_run(w, ActionStep { text: .Some(case.1.clone()), ..lp_on(.Type, 2) })
+        assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+    }
+    let accepted: Vec<(str, str, str)> = [
+        ("a", "aa", "aaa"), ("ab", "ba", "abab"), ("Draft note", "hello", "hello"),
+        ("Draft note", "hello", "Draft notehello"), ("clicked", "blood", "blood")
+    ]
+    for case in accepted {
+        let w = fake_textedit()
+        w.tree.elements[1].value = .Some(case.0.clone())
+        w.script = [FakeStep { effect: .SetValue { element_id: 2, value: case.2.clone() } }]
+        assert lp_run(w, ActionStep { text: .Some(case.1.clone()), ..lp_on(.Type, 2) }).outcome == .Confirmed
+    }
+}
+
+test "#259 r1 targeted Type rejects unrelated outer edits around existing hello" {
+    let w = fake_textedit()
+    w.tree.elements[1].value = .Some("x hello y")
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "X hello Y" } }]
+    let a = lp_run(w, ActionStep { text: .Some("hello"), ..lp_on(.Type, 2) })
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+}
+
+test "#259 r1 untargeted Type rejects unrelated outer edits around existing hello" {
+    let w = fake_textedit()
+    w.tree.focus_element_id = .Some(2)
+    w.tree.elements[1].focused = .Some(true)
+    w.tree.elements[1].value = .Some("x hello y")
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "X hello Y" } }]
+    let a = lp_run(w, ActionStep { op: .Type, text: .Some("hello") })
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+}
+
+test "#259 r1 targeted Type rejects unrelated outer edits around existing single character" {
+    let w = fake_textedit()
+    w.tree.elements[1].value = .Some("1 apple")
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "2 apples" } }]
+    let a = lp_run(w, ActionStep { text: .Some("a"), ..lp_on(.Type, 2) })
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+}
+
+test "#259 r1 scrolling log Type rejects shifted existing ls without occurrence increase" {
+    let w = fake_textedit()
+    w.tree.elements[1].value = .Some("ls\nfile1\nls\nfile2")
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "file1\nls\nfile2\ndone" } }]
+    let a = lp_run(w, ActionStep { text: .Some("ls"), ..lp_on(.Type, 2) })
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+}
+
+test "#260 untargeted Type verifies landing only on the focused element" {
+    let type_hello = ActionStep { op: .Type, text: .Some("hello") }
+    let w_unfocused = fake_textedit()
+    w_unfocused.tree.elements.push(UIElement { value: .Some("Other"), ..fake_element(9, "AXTextField", "Other", []) })
+    w_unfocused.tree.focus_element_id = .Some(2)
+    w_unfocused.tree.elements[1].focused = .Some(true)
+    w_unfocused.script = [FakeStep { effect: .SetValue { element_id: 9, value: "Otherhello" } }]
+    let a = lp_run(w_unfocused, type_hello)
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+
+    let w_no_focus = fake_textedit()
+    w_no_focus.tree.focus_element_id = .None
+    w_no_focus.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Draft notehello" } }]
+    let b = lp_run(w_no_focus, type_hello)
+    assert b.outcome == .Unverifiable && !b.evidence.trustworthy
+
+    let w_focused = fake_textedit()
+    w_focused.tree.focus_element_id = .Some(2)
+    w_focused.tree.elements[1].focused = .Some(true)
+    w_focused.script = [FakeStep { effect: .SetValue { element_id: 2, value: "Draft notehello" } }]
+    assert lp_run(w_focused, type_hello).outcome == .Confirmed
+}
+
+test "#270 execute_batch refreshes bound element bounds between confirmed steps" {
+    let shifted_canvas = UIElement {
+        bounds: .Some(NormalizedRect { x: -1000.0, y: 280.0, width: 100.0, height: 20.0, coord_space: .LogicalScreen, display_id: "left" })
+        ..fake_element(5, "AXGroup", "Canvas", [])
+    }
+    let clock = UIElement {
+        bounds: .Some(NormalizedRect { x: -500.0, y: 60.0, width: 60.0, height: 18.0, coord_space: .LogicalScreen, display_id: "left" })
+        ..fake_element(99, "AXStaticText", "12:01", [])
+    }
+    let w = fake_textedit()
+    w.script = [
+        FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+        FakeStep { effect: .SetTitle { element_id: 5, title: "Canvas active" } }
+    ]
+    w.timeline = [
+        FakeTiming { read: 3, effect: .RemoveElement { element_id: 5 } }
+        FakeTiming { read: 3, effect: .AddElement { element: shifted_canvas } }
+        FakeTiming { read: 4, effect: .AddElement { element: clock } }
+    ]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = lp_registry()
+        let ctx = lp_ctx()
+        let view = lp_look(mut r, ctx)
+        let click_shifted = ActionStep { x: .Some(-950.0), y: .Some(290.0), coord_space: .Some(.LogicalScreen), ..lp_on(.Click, 5) }
+        let a = execute_batch(mut r, mut ctx, ActionCall { steps: [lp_on(.AxPress, 3), click_shifted], view_id: view })
+        assert a.outcome == .Confirmed && a.completed_steps == .Some(2)
+    }
+}
+
+test "#272 coordinate_cover_safe detects value_chars and value_truncated drift beyond truncation cutoff" {
+    let prefix = std.text.repeat("x", 512)
+    let row_bounds = NormalizedRect { x: -1000.0, y: 320.0, width: 160.0, height: 24.0, coord_space: .LogicalScreen, display_id: "left" }
+    let click_row = ActionStep { op: .Click, x: .Some(-920.0), y: .Some(332.0), coord_space: .Some(.LogicalScreen) }
+
+    let w_chars = fake_textedit()
+    w_chars.tree.elements.push(UIElement {
+        value: .Some(prefix.clone()), value_truncated: .Some(true), value_chars: .Some(600)
+        bounds_known: true, bounds: .Some(row_bounds.clone()), ..fake_element(96, "AXStaticText", "Inbox row", [])
+    })
+    w_chars.script = [FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }]
+    w_chars.timeline = [FakeTiming { read: 2, effect: .SetTruncatedValue { element_id: 96, value: prefix.clone(), value_chars: .Some(605) } }]
+    provide { FakeDesktop.Memory(w_chars), FakePlatform } {
+        let r = lp_registry()
+        let ctx = lp_ctx()
+        let view = lp_look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, click_row)
+        assert a.outcome == .Refused && a.refusal_code == .Some(.StaleRevision) && FakeDesktop.load().sent.is_empty()
+    }
+
+    let w_trunc = fake_textedit()
+    w_trunc.tree.elements.push(UIElement {
+        value: .Some(prefix.clone()), value_truncated: .Some(false), value_chars: .Some(512)
+        bounds_known: true, bounds: .Some(row_bounds), ..fake_element(96, "AXStaticText", "Inbox row", [])
+    })
+    w_trunc.script = [FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }]
+    w_trunc.timeline = [FakeTiming { read: 2, effect: .SetTruncatedValue { element_id: 96, value: prefix, value_chars: .Some(512) } }]
+    provide { FakeDesktop.Memory(w_trunc), FakePlatform } {
+        let r = lp_registry()
+        let ctx = lp_ctx()
+        let view = lp_look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, click_row)
+        assert a.outcome == .Refused && a.refusal_code == .Some(.StaleRevision) && FakeDesktop.load().sent.is_empty()
+    }
+}
+

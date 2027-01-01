@@ -61,7 +61,7 @@ pub fn validate_snapshot_params(
         }
     }
     if query is .Some(q) {
-        if q.len() > MAX_QUERY_LEN {
+        if char_count(q) > MAX_QUERY_LEN {
             return .Err("query must be at most 256 characters")
         }
     }
@@ -613,4 +613,12 @@ test "#291 pick_preferred_window ranks front dialogs and inset sheets ahead of l
     assert pick_preferred_window([main_win.clone(), save_dialog]) == .Some(main_win.clone())
     assert pick_preferred_window([blank_strip, palette, main_win.clone()]) == .Some(main_win)
 }
+
+test "#264 validate_snapshot_params counts Unicode characters instead of UTF-8 bytes for query" {
+    assert validate_snapshot_params(.None, .None, .None, .None, .Some(std.text.repeat("é", 256))).is_ok()
+    assert validate_snapshot_params(.None, .None, .None, .None, .Some(std.text.repeat("é", 257))).is_err()
+    assert validate_snapshot_params(.None, .None, .None, .None, .Some(std.text.repeat("😀", 256))).is_ok()
+    assert validate_snapshot_params(.None, .None, .None, .None, .Some(std.text.repeat("😀", 257))).is_err()
+}
+
 
