@@ -166,6 +166,30 @@ static void test_monotonic_element_ids(void) {
         uint64_t eid = dracua_linux_id_table_intern(tbl, ":1.42", path, 1u, 43u, root_id);
         CHECK(eid != 0u);
     }
+
+    /* Verify LRU interning evicts oldest active entries past 4,096 without reusing old IDs. */
+    dracua_linux_id_table_init(tbl);
+    uint64_t first_id = 0u;
+    uint64_t prev_id = 0u;
+    for (uint32_t i = 0u; i < DRACUA_LINUX_ID_TABLE_CAP; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/org/lru/%u", i);
+        uint64_t evicted = 99u;
+        uint64_t eid = dracua_linux_id_table_intern_lru(tbl, ":1.42", path, 1u, 43u, 0u, &evicted);
+        CHECK(eid > prev_id && evicted == 0u);
+        if (i == 0u) first_id = eid;
+        prev_id = eid;
+    }
+    /* Touch entry 0 so entry 1 becomes the oldest unseen entry. */
+    uint64_t evicted = 99u;
+    CHECK(dracua_linux_id_table_intern_lru(tbl, ":1.42", "/org/lru/0", 1u, 43u, 0u, &evicted) == first_id);
+    CHECK(evicted == 0u);
+    uint64_t next_id = dracua_linux_id_table_intern_lru(tbl, ":1.42", "/org/lru/overflow", 1u, 43u, 0u, &evicted);
+    CHECK(next_id > prev_id && next_id <= DRACUA_LINUX_JSON_SAFE_MASK);
+    CHECK(evicted == first_id + 1u);
+    CHECK(dracua_linux_id_table_revalidate(tbl, first_id, 43u, 0u) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_id_table_revalidate(tbl, evicted, 43u, 0u) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    CHECK(dracua_linux_id_table_revalidate(tbl, next_id, 43u, 0u) == DRACUA_LINUX_OK);
     free(tbl);
 }
 

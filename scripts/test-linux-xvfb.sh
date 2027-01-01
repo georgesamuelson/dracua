@@ -251,7 +251,7 @@ P_BTN = "/org/a11y/atspi/accessible/btn1"
 P_PW = "/org/a11y/atspi/accessible/pw1"
 P_ENTRY = "/org/a11y/atspi/accessible/entry1"
 ALL_IFACES = ["org.a11y.atspi.Action", "org.a11y.atspi.Component", "org.a11y.atspi.Text", "org.a11y.atspi.EditableText"]
-STATE_OK = dbus.Array([dbus.UInt32((1 << 7) | (1 << 23) | (1 << 25)), dbus.UInt32(0)], signature="u")
+STATE_OK = dbus.Array([dbus.UInt32((1 << 8) | (1 << 24) | (1 << 25)), dbus.UInt32(0)], signature="u")
 
 state = {"text": "initial-wire-text", "clicks": 0, "btn_role": 43, "cache_enabled": True}
 
@@ -275,10 +275,10 @@ class CacheObj(dbus.service.Object):
                 ifaces, name, dbus.UInt32(role), desc, STATE_OK
             )
         return [
-            item(P_FRAME, P_APP, [P_BTN, P_PW, P_ENTRY], ["org.a11y.atspi.Component"], "Wire Window", 22, ""),
+            item(P_FRAME, P_APP, [P_BTN, P_PW, P_ENTRY], ["org.a11y.atspi.Component"], "Wire Window", 23, ""),
             item(P_BTN, P_FRAME, [], ["org.a11y.atspi.Action", "org.a11y.atspi.Component"], "Apply", state["btn_role"], "Apply btn"),
             item(P_PW, P_FRAME, [], ALL_IFACES, "Secret Field", 40, "secret-desc"),
-            item(P_ENTRY, P_FRAME, [], ALL_IFACES, "Notes", 77, "notes-desc"),
+            item(P_ENTRY, P_FRAME, [], ALL_IFACES, "Notes", 79, "notes-desc"),
         ]
 
 class NodeObj(dbus.service.Object):
@@ -377,10 +377,10 @@ a11y_obj = A11yBus(bus, "/org/a11y/bus")
 cache_obj = CacheObj(bus, "/org/a11y/atspi/cache")
 root_obj = NodeObj(P_ROOT, "desktop", 15, P_ROOT, [P_APP])
 app_obj = NodeObj(P_APP, "org.example.WireApp", 75, P_ROOT, [P_FRAME])
-frame_obj = NodeObj(P_FRAME, "Wire Window", 22, P_APP, [P_BTN, P_PW, P_ENTRY])
+frame_obj = NodeObj(P_FRAME, "Wire Window", 23, P_APP, [P_BTN, P_PW, P_ENTRY])
 btn_obj = NodeObj(P_BTN, "Apply", 43, P_FRAME, [])
 pw_obj = NodeObj(P_PW, "Secret Field", 40, P_FRAME, [])
-entry_obj = NodeObj(P_ENTRY, "Notes", 77, P_FRAME, [])
+entry_obj = NodeObj(P_ENTRY, "Notes", 79, P_FRAME, [])
 ctrl_obj = CtrlObj(bus, "/org/dracua/Test")
 
 print(f"READY {os.getpid()}", flush=True)

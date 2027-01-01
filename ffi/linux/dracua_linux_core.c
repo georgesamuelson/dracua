@@ -739,6 +739,7 @@ DRACUA_LINUX_INTERNAL uint64_t dracua_linux_id_table_intern(dracua_linux_id_tabl
         if (e->active && e->key_hash == h && e->generation == generation) {
             e->role_id = role_id;
             e->parent_id = parent_id;
+            e->last_used = ++tbl->use_clock;
             return e->element_id;
         }
     }
@@ -763,6 +764,7 @@ DRACUA_LINUX_INTERNAL uint64_t dracua_linux_id_table_intern(dracua_linux_id_tabl
         e->key_hash = h;
         e->element_id = id;
         e->parent_id = parent_id;
+        e->last_used = ++tbl->use_clock;
         e->role_id = role_id;
         e->generation = generation;
         e->active = 1;
@@ -777,6 +779,78 @@ DRACUA_LINUX_INTERNAL uint64_t dracua_linux_id_table_intern(dracua_linux_id_tabl
     e->key_hash = h;
     e->element_id = id;
     e->parent_id = parent_id;
+    e->last_used = ++tbl->use_clock;
+    e->role_id = role_id;
+    e->generation = generation;
+    e->active = 1;
+    return id;
+}
+
+DRACUA_LINUX_INTERNAL uint64_t dracua_linux_id_table_intern_lru(dracua_linux_id_table_t *tbl,
+                                                                const char *bus_name,
+                                                                const char *object_path,
+                                                                uint32_t generation,
+                                                                uint32_t role_id,
+                                                                uint64_t parent_id,
+                                                                uint64_t *out_evicted_id) {
+    if (out_evicted_id != NULL) {
+        *out_evicted_id = 0u;
+    }
+    if (tbl == NULL || !dracua_non_empty(bus_name) || !dracua_non_empty(object_path)) {
+        return 0u;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    h = dracua_fnv1a64(h, (const uint8_t *)bus_name, strlen(bus_name));
+    uint8_t sep = 0x1Fu;
+    h = dracua_fnv1a64(h, &sep, 1u);
+    h = dracua_fnv1a64(h, (const uint8_t *)object_path, strlen(object_path));
+    h = dracua_fnv1a64(h, (const uint8_t *)&generation, sizeof(generation));
+
+    for (uint32_t i = 0; i < tbl->count; i++) {
+        dracua_linux_id_entry_t *e = &tbl->entries[i];
+        if (e->active && e->key_hash == h && e->generation == generation) {
+            e->role_id = role_id;
+            e->parent_id = parent_id;
+            e->last_used = ++tbl->use_clock;
+            return e->element_id;
+        }
+    }
+
+    if (tbl->next_id == 0u || tbl->next_id > DRACUA_LINUX_JSON_SAFE_MASK) {
+        return 0u;
+    }
+
+    uint32_t slot = DRACUA_LINUX_ID_TABLE_CAP;
+    if (tbl->count < DRACUA_LINUX_ID_TABLE_CAP) {
+        slot = tbl->count++;
+    } else {
+        for (uint32_t i = 0; i < tbl->count; i++) {
+            if (!tbl->entries[i].active) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == DRACUA_LINUX_ID_TABLE_CAP) {
+            uint64_t oldest = UINT64_MAX;
+            slot = 0u;
+            for (uint32_t i = 0; i < tbl->count; i++) {
+                if (tbl->entries[i].last_used < oldest) {
+                    oldest = tbl->entries[i].last_used;
+                    slot = i;
+                }
+            }
+            if (out_evicted_id != NULL) {
+                *out_evicted_id = tbl->entries[slot].element_id;
+            }
+        }
+    }
+
+    uint64_t id = tbl->next_id++;
+    dracua_linux_id_entry_t *e = &tbl->entries[slot];
+    e->key_hash = h;
+    e->element_id = id;
+    e->parent_id = parent_id;
+    e->last_used = ++tbl->use_clock;
     e->role_id = role_id;
     e->generation = generation;
     e->active = 1;

@@ -730,6 +730,62 @@ static size_t dracua_x11_read_text_prop(X11Display *dpy, X11Window win, const ch
     return len;
 }
 
+DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_window_info(uint64_t window_id, long *out_pid, int *ox,
+                                                         int *oy, int *ow, int *oh, char *title,
+                                                         size_t title_cap) {
+    if (out_pid != NULL) *out_pid = 0;
+    if (ox != NULL) *ox = 0;
+    if (oy != NULL) *oy = 0;
+    if (ow != NULL) *ow = 0;
+    if (oh != NULL) *oh = 0;
+    if (title != NULL && title_cap > 0u) title[0] = '\0';
+
+    if (window_id == 0u || !g_x11.loaded_x11) {
+        return 0;
+    }
+    X11Display *dpy = g_x11.open_display(NULL);
+    if (dpy == NULL) {
+        return 0;
+    }
+    g_x11.set_error_handler(dracua_x11_nonfatal_error_handler);
+
+    X11Window win = (X11Window)window_id;
+    X11Window root = g_x11.default_root_window(dpy);
+    X11WindowAttributes attrs;
+    memset(&attrs, 0, sizeof(attrs));
+    g_x11_last_error = 0;
+    if (g_x11.get_window_attributes(dpy, win, &attrs) == 0 || g_x11_last_error != 0) {
+        g_x11.close_display(dpy);
+        return 0;
+    }
+
+    int rx = 0;
+    int ry = 0;
+    X11Window child = 0ul;
+    g_x11_last_error = 0;
+    if (g_x11.translate_coordinates(dpy, win, root, 0, 0, &rx, &ry, &child) == 0 ||
+        g_x11_last_error != 0) {
+        g_x11.close_display(dpy);
+        return 0;
+    }
+
+    long pid_val = dracua_x11_window_pid(dpy, win);
+    if (title != NULL && title_cap > 0u) {
+        size_t tlen = dracua_x11_read_text_prop(dpy, win, "_NET_WM_NAME", title, title_cap);
+        if (tlen == 0u) {
+            (void)dracua_x11_read_text_prop(dpy, win, "WM_NAME", title, title_cap);
+        }
+    }
+    g_x11.close_display(dpy);
+
+    if (out_pid != NULL) *out_pid = pid_val;
+    if (ox != NULL) *ox = rx;
+    if (oy != NULL) *oy = ry;
+    if (ow != NULL) *ow = attrs.width;
+    if (oh != NULL) *oh = attrs.height;
+    return 1;
+}
+
 static size_t dracua_x11_read_wm_class(X11Display *dpy, X11Window win, char *out, size_t cap) {
     if (out == NULL || cap == 0u) {
         return 0u;

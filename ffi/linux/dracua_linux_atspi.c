@@ -40,19 +40,21 @@
 #define DRACUA_ATSPI_CACHE_PATH "/org/a11y/atspi/cache"
 #define DRACUA_ATSPI_BUS_REGISTRY "org.a11y.atspi.Registry"
 
+/* GNOME atspi-constants.h AtspiStateType bit positions. */
 #define DRACUA_ATSPI_STATE_CHECKED (1u << 4)
-#define DRACUA_ATSPI_STATE_ENABLED (1u << 7)
-#define DRACUA_ATSPI_STATE_EXPANDED (1u << 9)
-#define DRACUA_ATSPI_STATE_FOCUSED (1u << 11)
-#define DRACUA_ATSPI_STATE_SELECTED (1u << 22)
-/* Word 1 bit 1 == AT-SPI2 state 33 (ATSPI_STATE_INDETERMINATE). */
-#define DRACUA_ATSPI_STATE1_INDETERMINATE (1u << 1)
+#define DRACUA_ATSPI_STATE_ENABLED (1u << 8)
+#define DRACUA_ATSPI_STATE_EXPANDED (1u << 10)
+#define DRACUA_ATSPI_STATE_FOCUSED (1u << 12)
+#define DRACUA_ATSPI_STATE_SELECTED (1u << 23)
+/* Word 1 bit 0 == AT-SPI2 state 32 (ATSPI_STATE_INDETERMINATE). */
+#define DRACUA_ATSPI_STATE1_INDETERMINATE (1u << 0)
 
-#define DRACUA_ATSPI_ROLE_FRAME 22u
-#define DRACUA_ATSPI_ROLE_DIALOG 16u
-#define DRACUA_ATSPI_ROLE_WINDOW 68u
+/* GNOME atspi-constants.h AtspiRole enum values. */
 #define DRACUA_ATSPI_ROLE_ALERT 2u
+#define DRACUA_ATSPI_ROLE_DIALOG 16u
+#define DRACUA_ATSPI_ROLE_FRAME 23u
 #define DRACUA_ATSPI_ROLE_PASSWORD_TEXT 40u
+#define DRACUA_ATSPI_ROLE_WINDOW 69u
 
 #define DRACUA_ATSPI_DEFAULT_TIMEOUT_MS 250
 #define DRACUA_ATSPI_MIN_TIMEOUT_MS 20
@@ -93,6 +95,9 @@ typedef struct dracua_atspi_cache_item {
     dracua_atspi_ref_t parent;
     dracua_atspi_ref_t *children;
     size_t child_count;
+    size_t child_omitted;
+    int has_expected_child_count;
+    int32_t expected_child_count;
     char name[192];
     char description[192];
     uint32_t role_id;
@@ -216,38 +221,49 @@ static const char *dracua_atspi_role_name(uint32_t role_id) {
     switch (role_id) {
         case 2u: return "alert";
         case 7u: return "check_box";
+        case 8u: return "check_menu_item";
         case 11u: return "combo_box";
         case 16u: return "dialog";
-        case 18u: return "document_web";
-        case 22u: return "frame";
-        case 25u: return "heading";
-        case 28u: return "image";
+        case 20u: return "filler";
+        case 23u: return "frame";
+        case 27u: return "image";
         case 29u: return "label";
-        case 31u: return "link";
-        case 32u: return "list";
-        case 33u: return "list_item";
-        case 34u: return "menu";
-        case 35u: return "menu_bar";
-        case 36u: return "menu_item";
-        case 38u: return "page_tab";
-        case 39u: return "page_tab_list";
+        case 31u: return "list";
+        case 32u: return "list_item";
+        case 33u: return "menu";
+        case 34u: return "menu_bar";
+        case 35u: return "menu_item";
+        case 37u: return "page_tab";
+        case 38u: return "page_tab_list";
+        case 39u: return "panel";
         case 40u: return "password_text";
         case 41u: return "popup_menu";
         case 43u: return "push_button";
         case 44u: return "radio_button";
+        case 45u: return "radio_menu_item";
         case 48u: return "scroll_bar";
-        case 50u: return "scroll_pane";
-        case 54u: return "slider";
-        case 55u: return "spin_button";
-        case 59u: return "table";
-        case 60u: return "table_cell";
-        case 62u: return "text";
-        case 63u: return "toggle_button";
-        case 64u: return "tool_bar";
-        case 67u: return "tree";
-        case 68u: return "window";
+        case 49u: return "scroll_pane";
+        case 51u: return "slider";
+        case 52u: return "spin_button";
+        case 53u: return "split_pane";
+        case 55u: return "table";
+        case 56u: return "table_cell";
+        case 61u: return "text";
+        case 62u: return "toggle_button";
+        case 63u: return "tool_bar";
+        case 65u: return "tree";
+        case 66u: return "tree_table";
+        case 69u: return "window";
         case 75u: return "application";
-        case 77u: return "entry";
+        case 79u: return "entry";
+        case 83u: return "heading";
+        case 88u: return "link";
+        case 90u: return "table_row";
+        case 91u: return "tree_item";
+        case 95u: return "document_web";
+        case 98u: return "list_box";
+        case 99u: return "grouping";
+        case 130u: return "switch";
         default: return "unknown";
     }
 }
@@ -527,52 +543,55 @@ static uint32_t dracua_atspi_get_interfaces(DBusConnection *conn, const char *bu
     return mask;
 }
 
-/* Returns 1 when GetAttributes reveals password/pin/secret input-purpose or protection flags. */
+/* Returns 1 when GetAttributes reveals password/pin/secret input-purpose or protection flags,
+ * 0 on a clean non-sensitive dictionary, and -1 on D-Bus error or malformed reply (fail closed). */
 static int dracua_atspi_has_sensitive_attr(DBusConnection *conn, const char *bus, const char *path,
                                            int timeout_ms) {
     DBusMessage *reply = dracua_dbus_call(conn, bus, path, DRACUA_ATSPI_IFACE_ACCESSIBLE,
                                           "GetAttributes", timeout_ms);
     if (reply == NULL) {
-        return 0;
+        return -1;
     }
     int sensitive = 0;
     DBusMessageIter it;
-    if (g_dbus.message_iter_init(reply, &it) &&
-        g_dbus.message_iter_get_arg_type(&it) == DRACUA_DBUS_TYPE_ARRAY) {
-        DBusMessageIter entry;
-        g_dbus.message_iter_recurse(&it, &entry);
-        while (g_dbus.message_iter_get_arg_type(&entry) == DRACUA_DBUS_TYPE_DICT_ENTRY) {
-            DBusMessageIter kv;
-            g_dbus.message_iter_recurse(&entry, &kv);
-            const char *k = NULL;
-            const char *v = NULL;
-            if (g_dbus.message_iter_get_arg_type(&kv) == DRACUA_DBUS_TYPE_STRING) {
-                g_dbus.message_iter_get_basic(&kv, &k);
-                if (g_dbus.message_iter_next(&kv) &&
-                    g_dbus.message_iter_get_arg_type(&kv) == DRACUA_DBUS_TYPE_STRING) {
-                    g_dbus.message_iter_get_basic(&kv, &v);
-                }
+    if (!g_dbus.message_iter_init(reply, &it) ||
+        g_dbus.message_iter_get_arg_type(&it) != DRACUA_DBUS_TYPE_ARRAY) {
+        g_dbus.message_unref(reply);
+        return -1;
+    }
+    DBusMessageIter entry;
+    g_dbus.message_iter_recurse(&it, &entry);
+    while (g_dbus.message_iter_get_arg_type(&entry) == DRACUA_DBUS_TYPE_DICT_ENTRY) {
+        DBusMessageIter kv;
+        g_dbus.message_iter_recurse(&entry, &kv);
+        const char *k = NULL;
+        const char *v = NULL;
+        if (g_dbus.message_iter_get_arg_type(&kv) == DRACUA_DBUS_TYPE_STRING) {
+            g_dbus.message_iter_get_basic(&kv, &k);
+            if (g_dbus.message_iter_next(&kv) &&
+                g_dbus.message_iter_get_arg_type(&kv) == DRACUA_DBUS_TYPE_STRING) {
+                g_dbus.message_iter_get_basic(&kv, &v);
             }
-            if (k != NULL && v != NULL) {
-                if (dracua_atspi_eq_ci(k, "input-purpose") &&
-                    (dracua_atspi_eq_ci(v, "password") || dracua_atspi_eq_ci(v, "pin"))) {
-                    sensitive = 1;
-                    break;
-                }
-                if (dracua_atspi_eq_ci(k, "text-input-type") &&
-                    (dracua_atspi_eq_ci(v, "password") || dracua_atspi_eq_ci(v, "pin"))) {
-                    sensitive = 1;
-                    break;
-                }
-                if (dracua_atspi_eq_ci(k, "protected") &&
-                    (dracua_atspi_eq_ci(v, "true") || strcmp(v, "1") == 0)) {
-                    sensitive = 1;
-                    break;
-                }
-            }
-            if (!g_dbus.message_iter_next(&entry)) {
+        }
+        if (k != NULL && v != NULL) {
+            if (dracua_atspi_eq_ci(k, "input-purpose") &&
+                (dracua_atspi_eq_ci(v, "password") || dracua_atspi_eq_ci(v, "pin"))) {
+                sensitive = 1;
                 break;
             }
+            if (dracua_atspi_eq_ci(k, "text-input-type") &&
+                (dracua_atspi_eq_ci(v, "password") || dracua_atspi_eq_ci(v, "pin"))) {
+                sensitive = 1;
+                break;
+            }
+            if (dracua_atspi_eq_ci(k, "protected") &&
+                (dracua_atspi_eq_ci(v, "true") || strcmp(v, "1") == 0)) {
+                sensitive = 1;
+                break;
+            }
+        }
+        if (!g_dbus.message_iter_next(&entry)) {
+            break;
         }
     }
     g_dbus.message_unref(reply);
@@ -580,27 +599,44 @@ static int dracua_atspi_has_sensitive_attr(DBusConnection *conn, const char *bus
 }
 
 static size_t dracua_atspi_get_children(DBusConnection *conn, const char *bus, const char *path,
-                                        dracua_atspi_ref_t *out, size_t max_out, int timeout_ms) {
+                                        dracua_atspi_ref_t *out, size_t max_out, int timeout_ms,
+                                        int *out_ok, size_t *out_omitted) {
+    if (out_ok != NULL) {
+        *out_ok = 0;
+    }
+    if (out_omitted != NULL) {
+        *out_omitted = 0u;
+    }
     DBusMessage *reply = dracua_dbus_call(conn, bus, path, DRACUA_ATSPI_IFACE_ACCESSIBLE,
                                           "GetChildren", timeout_ms);
     if (reply == NULL) {
         return 0u;
     }
     size_t count = 0u;
+    size_t omitted = 0u;
     DBusMessageIter it;
     if (g_dbus.message_iter_init(reply, &it) &&
         g_dbus.message_iter_get_arg_type(&it) == DRACUA_DBUS_TYPE_ARRAY) {
+        if (out_ok != NULL) {
+            *out_ok = 1;
+        }
         DBusMessageIter sub;
         g_dbus.message_iter_recurse(&it, &sub);
-        while (count < max_out &&
-               g_dbus.message_iter_get_arg_type(&sub) == DRACUA_DBUS_TYPE_STRUCT) {
-            if (dracua_read_ref_from_iter(&sub, &out[count])) {
-                count++;
+        while (g_dbus.message_iter_get_arg_type(&sub) == DRACUA_DBUS_TYPE_STRUCT) {
+            if (count < max_out) {
+                if (dracua_read_ref_from_iter(&sub, &out[count])) {
+                    count++;
+                }
+            } else {
+                omitted++;
             }
             if (!g_dbus.message_iter_next(&sub)) {
                 break;
             }
         }
+    }
+    if (out_omitted != NULL) {
+        *out_omitted = omitted;
     }
     g_dbus.message_unref(reply);
     return count;
@@ -959,7 +995,7 @@ DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_atspi_list_wayland_windows_json(
     dracua_atspi_ref_t apps[64];
     size_t app_count = dracua_atspi_get_children(a11y, DRACUA_ATSPI_BUS_REGISTRY,
                                                  DRACUA_ATSPI_ROOT_PATH, apps, 64u,
-                                                 DRACUA_ATSPI_DEFAULT_TIMEOUT_MS);
+                                                 DRACUA_ATSPI_DEFAULT_TIMEOUT_MS, NULL, NULL);
 
     dracua_strbuf_t sb;
     memset(&sb, 0, sizeof(sb));
@@ -986,7 +1022,8 @@ DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_atspi_list_wayland_windows_json(
 
         dracua_atspi_ref_t kids[32];
         size_t kid_count = dracua_atspi_get_children(a11y, apps[i].bus_name, apps[i].object_path,
-                                                     kids, 32u, DRACUA_ATSPI_DEFAULT_TIMEOUT_MS);
+                                                     kids, 32u, DRACUA_ATSPI_DEFAULT_TIMEOUT_MS,
+                                                     NULL, NULL);
         for (size_t k = 0u; k < kid_count && !sb.oom; k++) {
             uint32_t role_id = 0u;
             if (!dracua_atspi_get_role(a11y, kids[k].bus_name, kids[k].object_path, &role_id,
@@ -1041,13 +1078,29 @@ DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_atspi_list_wayland_windows_json(
 
 /* ---------------------------------------------------------------- node metadata interning */
 
+static void dracua_atspi_retire_meta_locked(uint64_t element_id) {
+    if (element_id == 0u || g_atspi_meta == NULL) {
+        return;
+    }
+    for (size_t i = 0u; i < DRACUA_LINUX_ID_TABLE_CAP; i++) {
+        if (g_atspi_meta[i].active && g_atspi_meta[i].element_id == element_id) {
+            memset(&g_atspi_meta[i], 0, sizeof(g_atspi_meta[i]));
+            return;
+        }
+    }
+}
+
 static uint64_t dracua_atspi_intern_node(const char *bus, const char *path, int32_t pid,
                                          uint64_t window_id, uint32_t role_id, uint64_t parent_id,
                                          const char *parent_path) {
     pthread_mutex_lock(&g_state_mu);
     dracua_atspi_ensure_meta_locked();
-    uint64_t eid = dracua_linux_id_table_intern(&g_id_table, bus, path, g_atspi_generation, role_id,
-                                                parent_id);
+    uint64_t evicted_id = 0u;
+    uint64_t eid = dracua_linux_id_table_intern_lru(
+        &g_id_table, bus, path, g_atspi_generation, role_id, parent_id, &evicted_id);
+    if (evicted_id != 0u) {
+        dracua_atspi_retire_meta_locked(evicted_id);
+    }
     if (eid != 0u && g_atspi_meta != NULL) {
         size_t slot = DRACUA_LINUX_ID_TABLE_CAP;
         size_t empty = DRACUA_LINUX_ID_TABLE_CAP;
@@ -1111,8 +1164,12 @@ static void dracua_free_cache_items(dracua_atspi_cache_item_t *items, size_t cou
 }
 
 static size_t dracua_atspi_fetch_cache(DBusConnection *conn, const char *target_bus,
-                                       dracua_atspi_cache_item_t **out_items, int timeout_ms) {
+                                       dracua_atspi_cache_item_t **out_items,
+                                       size_t *out_cache_omitted, int timeout_ms) {
     *out_items = NULL;
+    if (out_cache_omitted != NULL) {
+        *out_cache_omitted = 0u;
+    }
     DBusMessage *reply = dracua_dbus_call(conn, target_bus, DRACUA_ATSPI_CACHE_PATH,
                                           DRACUA_ATSPI_IFACE_CACHE, "GetItems", timeout_ms);
     if (reply == NULL) {
@@ -1121,14 +1178,21 @@ static size_t dracua_atspi_fetch_cache(DBusConnection *conn, const char *target_
     dracua_atspi_cache_item_t *items = NULL;
     size_t count = 0u;
     size_t cap = 0u;
+    size_t cache_omitted = 0u;
 
     DBusMessageIter it;
     if (g_dbus.message_iter_init(reply, &it) &&
         g_dbus.message_iter_get_arg_type(&it) == DRACUA_DBUS_TYPE_ARRAY) {
         DBusMessageIter elem;
         g_dbus.message_iter_recurse(&it, &elem);
-        while (count < DRACUA_ATSPI_CACHE_CAP &&
-               g_dbus.message_iter_get_arg_type(&elem) == DRACUA_DBUS_TYPE_STRUCT) {
+        while (g_dbus.message_iter_get_arg_type(&elem) == DRACUA_DBUS_TYPE_STRUCT) {
+            if (count >= DRACUA_ATSPI_CACHE_CAP) {
+                cache_omitted++;
+                if (!g_dbus.message_iter_next(&elem)) {
+                    break;
+                }
+                continue;
+            }
             dracua_atspi_cache_item_t cur;
             memset(&cur, 0, sizeof(cur));
 
@@ -1153,21 +1217,29 @@ static size_t dracua_atspi_fetch_cache(DBusConnection *conn, const char *target_
                 DBusMessageIter cit;
                 g_dbus.message_iter_recurse(&f, &cit);
                 size_t ccap = 0u;
-                while (cur.child_count < DRACUA_ATSPI_MAX_CHILDREN &&
-                       g_dbus.message_iter_get_arg_type(&cit) == DRACUA_DBUS_TYPE_STRUCT) {
-                    dracua_atspi_ref_t cref;
-                    if (dracua_read_ref_from_iter(&cit, &cref)) {
-                        if (cur.child_count == ccap) {
-                            size_t ncap = (ccap == 0u) ? 8u : ccap * 2u;
-                            dracua_atspi_ref_t *nc = (dracua_atspi_ref_t *)realloc(
-                                cur.children, ncap * sizeof(dracua_atspi_ref_t));
-                            if (nc == NULL) {
-                                break;
+                int child_oom = 0;
+                while (g_dbus.message_iter_get_arg_type(&cit) == DRACUA_DBUS_TYPE_STRUCT) {
+                    if (child_oom || cur.child_count >= DRACUA_ATSPI_MAX_CHILDREN) {
+                        cur.child_omitted++;
+                    } else {
+                        dracua_atspi_ref_t cref;
+                        if (dracua_read_ref_from_iter(&cit, &cref)) {
+                            if (cur.child_count == ccap) {
+                                size_t ncap = (ccap == 0u) ? 8u : ccap * 2u;
+                                dracua_atspi_ref_t *nc = (dracua_atspi_ref_t *)realloc(
+                                    cur.children, ncap * sizeof(dracua_atspi_ref_t));
+                                if (nc == NULL) {
+                                    child_oom = 1;
+                                    cur.child_omitted++;
+                                } else {
+                                    cur.children = nc;
+                                    ccap = ncap;
+                                    cur.children[cur.child_count++] = cref;
+                                }
+                            } else {
+                                cur.children[cur.child_count++] = cref;
                             }
-                            cur.children = nc;
-                            ccap = ncap;
                         }
-                        cur.children[cur.child_count++] = cref;
                     }
                     if (!g_dbus.message_iter_next(&cit)) {
                         break;
@@ -1180,9 +1252,14 @@ static size_t dracua_atspi_fetch_cache(DBusConnection *conn, const char *target_
                 if (!g_dbus.message_iter_next(&f)) {
                     goto next_item;
                 }
-                if (g_dbus.message_iter_get_arg_type(&f) == DRACUA_DBUS_TYPE_INT32 &&
-                    !g_dbus.message_iter_next(&f)) {
-                    goto next_item;
+                if (g_dbus.message_iter_get_arg_type(&f) == DRACUA_DBUS_TYPE_INT32) {
+                    int32_t expected_cc = 0;
+                    g_dbus.message_iter_get_basic(&f, &expected_cc);
+                    cur.has_expected_child_count = 1;
+                    cur.expected_child_count = (expected_cc > 0) ? expected_cc : 0;
+                    if (!g_dbus.message_iter_next(&f)) {
+                        goto next_item;
+                    }
                 }
             } else {
                 goto next_item;
@@ -1246,6 +1323,12 @@ static size_t dracua_atspi_fetch_cache(DBusConnection *conn, const char *target_
                     items, ncap * sizeof(dracua_atspi_cache_item_t));
                 if (ni == NULL) {
                     free(cur.children);
+                    cache_omitted++;
+                    while (g_dbus.message_iter_next(&elem)) {
+                        if (g_dbus.message_iter_get_arg_type(&elem) == DRACUA_DBUS_TYPE_STRUCT) {
+                            cache_omitted++;
+                        }
+                    }
                     break;
                 }
                 items = ni;
@@ -1262,6 +1345,9 @@ static size_t dracua_atspi_fetch_cache(DBusConnection *conn, const char *target_
         }
     }
     g_dbus.message_unref(reply);
+    if (out_cache_omitted != NULL) {
+        *out_cache_omitted = cache_omitted;
+    }
     *out_items = items;
     return count;
 }
@@ -1326,7 +1412,8 @@ static void dracua_emit_node_json(dracua_strbuf_t *sb, int *first, uint64_t inde
         dracua_sb_append(sb, ",\"checked\":\"mixed\"");
     } else if (state0 & DRACUA_ATSPI_STATE_CHECKED) {
         dracua_sb_append(sb, ",\"checked\":\"checked\"");
-    } else if (role_id == 7u || role_id == 44u || role_id == 63u) {
+    } else if (role_id == 7u || role_id == 8u || role_id == 44u || role_id == 45u ||
+               role_id == 62u || role_id == 130u) {
         dracua_sb_append(sb, ",\"checked\":\"unchecked\"");
     }
     if (state0 & DRACUA_ATSPI_STATE_EXPANDED) {
@@ -1367,6 +1454,11 @@ typedef struct dracua_bfs_entry {
     int within_sensitive;
 } dracua_bfs_entry_t;
 
+static int dracua_i32_abs_diff_le2(int32_t a, int b) {
+    int64_t diff = (int64_t)a - (int64_t)b;
+    return (diff >= -2 && diff <= 2);
+}
+
 DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_req_t *req,
                                                           dracua_linux_ax_stats_t *stats,
                                                           uint8_t *json_buf, size_t json_cap) {
@@ -1397,28 +1489,126 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
         return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
     }
 
-    /* Locate target application bus_name and root object path. */
+    int32_t session_kind = dracua_detect_session_kind();
+    int is_wayland = (session_kind == DRACUA_LINUX_SESSION_WAYLAND ||
+                      session_kind == DRACUA_LINUX_SESSION_HEADLESS_WAYLAND);
+
+    /* Locate target application bus_name and root object path without unsafe kids[0] fallback. */
     dracua_atspi_ref_t root_ref;
     memset(&root_ref, 0, sizeof(root_ref));
-    if (!dracua_atspi_lookup_wl_frame(req->window_id, req->pid, &root_ref)) {
+
+    if (is_wayland && req->window_id != 0u) {
+        if (!dracua_atspi_lookup_wl_frame(req->window_id, req->pid, &root_ref)) {
+            dracua_atspi_close_bus(a11y);
+            return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+        }
+    } else {
         dracua_atspi_ref_t apps[64];
         size_t app_count = dracua_atspi_get_children(a11y, DRACUA_ATSPI_BUS_REGISTRY,
                                                      DRACUA_ATSPI_ROOT_PATH, apps, 64u,
-                                                     dracua_remaining_timeout_ms(deadline_ms));
+                                                     dracua_remaining_timeout_ms(deadline_ms),
+                                                     NULL, NULL);
+        dracua_atspi_ref_t app_ref;
+        memset(&app_ref, 0, sizeof(app_ref));
         for (size_t i = 0u; i < app_count; i++) {
             int32_t apid =
                 dracua_atspi_get_pid(a11y, apps[i].bus_name, dracua_remaining_timeout_ms(deadline_ms));
             if (apid == req->pid) {
-                dracua_atspi_ref_t kids[16];
-                size_t kc = dracua_atspi_get_children(
-                    a11y, apps[i].bus_name, apps[i].object_path, kids, 16u,
-                    dracua_remaining_timeout_ms(deadline_ms));
-                if (kc > 0u) {
-                    root_ref = kids[0];
-                } else {
-                    root_ref = apps[i];
-                }
+                app_ref = apps[i];
                 break;
+            }
+        }
+        if (app_ref.bus_name[0] == '\0' || app_ref.object_path[0] == '\0') {
+            dracua_atspi_close_bus(a11y);
+            return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
+        }
+        if (req->window_id == 0u) {
+            root_ref = app_ref;
+        } else {
+            long x_pid = 0;
+            int xx = 0, xy = 0, xw = 0, xh = 0;
+            char x_title[1024];
+            if (!dracua_x11_window_info(req->window_id, &x_pid, &xx, &xy, &xw, &xh, x_title,
+                                        sizeof(x_title)) ||
+                x_pid != (long)req->pid) {
+                dracua_atspi_close_bus(a11y);
+                return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+            }
+            dracua_atspi_ref_t kids[64];
+            size_t kc = dracua_atspi_get_children(a11y, app_ref.bus_name, app_ref.object_path,
+                                                  kids, 64u,
+                                                  dracua_remaining_timeout_ms(deadline_ms), NULL,
+                                                  NULL);
+            if (kc == 0u) {
+                dracua_atspi_close_bus(a11y);
+                return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+            }
+
+            size_t both_count = 0u, both_idx = 0u;
+            size_t frame_count = 0u, frame_idx = 0u;
+            size_t title_count = 0u, title_idx = 0u;
+            int k0_contradicts = 0;
+
+            for (size_t k = 0u; k < kc; k++) {
+                char k_title[256];
+                k_title[0] = '\0';
+                (void)dracua_atspi_get_str_prop(a11y, kids[k].bus_name, kids[k].object_path,
+                                                DRACUA_ATSPI_IFACE_ACCESSIBLE, "Name", k_title,
+                                                sizeof(k_title),
+                                                dracua_remaining_timeout_ms(deadline_ms));
+                int32_t kx = 0, ky = 0, kw = 0, kh = 0;
+                int has_k_ext = dracua_atspi_get_extents(
+                    a11y, kids[k].bus_name, kids[k].object_path, &kx, &ky, &kw, &kh,
+                    dracua_remaining_timeout_ms(deadline_ms));
+
+                int have_both_geom = (has_k_ext && kw > 0 && kh > 0 && xw > 0 && xh > 0);
+                int geom_match = have_both_geom && dracua_i32_abs_diff_le2(kx, xx) &&
+                                 dracua_i32_abs_diff_le2(ky, xy) &&
+                                 dracua_i32_abs_diff_le2(kw, xw) &&
+                                 dracua_i32_abs_diff_le2(kh, xh);
+                int geom_contradicts = have_both_geom && !geom_match;
+
+                int have_both_title = (x_title[0] != '\0' && k_title[0] != '\0');
+                int title_match = have_both_title && (strcmp(x_title, k_title) == 0);
+                int title_contradicts = have_both_title && !title_match;
+
+                if (geom_match && title_match) {
+                    both_count++;
+                    both_idx = k;
+                }
+                if (geom_match && !title_contradicts) {
+                    frame_count++;
+                    frame_idx = k;
+                }
+                if (title_match) {
+                    title_count++;
+                    title_idx = k;
+                }
+                if (k == 0u && (title_contradicts || geom_contradicts)) {
+                    k0_contradicts = 1;
+                }
+            }
+
+            if (both_count == 1u) {
+                root_ref = kids[both_idx];
+            } else if (both_count > 1u) {
+                dracua_atspi_close_bus(a11y);
+                return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+            } else if (frame_count == 1u) {
+                root_ref = kids[frame_idx];
+            } else if (frame_count > 1u) {
+                dracua_atspi_close_bus(a11y);
+                return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+            } else if (title_count == 1u) {
+                root_ref = kids[title_idx];
+            } else if (title_count > 1u) {
+                dracua_atspi_close_bus(a11y);
+                return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
+            } else if (kc == 1u && !k0_contradicts) {
+                root_ref = kids[0];
+            } else {
+                dracua_atspi_close_bus(a11y);
+                return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
             }
         }
     }
@@ -1439,8 +1629,10 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
 
     dracua_atspi_cache_item_t *cache_items = NULL;
     size_t cache_count = 0u;
+    size_t cache_omitted = 0u;
     if (!skip_cache) {
         cache_count = dracua_atspi_fetch_cache(a11y, root_ref.bus_name, &cache_items,
+                                               &cache_omitted,
                                                dracua_remaining_timeout_ms(deadline_ms));
     }
 
@@ -1468,6 +1660,13 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
 
     int use_cache = (cache_count > 0u &&
                      dracua_cache_find(cache_items, cache_count, root_ref.object_path) != NULL);
+    if (use_cache && cache_omitted > 0u) {
+        budget.nodes_pending += (uint32_t)cache_omitted;
+        budget.truncated = 1u;
+        if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+            budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+        }
+    }
 
     while (qhead < qtail && !sb.oom) {
         dracua_bfs_entry_t cur = queue[qhead++];
@@ -1493,6 +1692,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
         uint32_t ifaces = 0u;
         int has_extents = 0;
         int32_t ex = 0, ey = 0, ew = 0, eh = 0;
+        int role_ok = 1;
 
         const dracua_atspi_cache_item_t *ci =
             use_cache ? dracua_cache_find(cache_items, cache_count, cur.ref.object_path) : NULL;
@@ -1510,18 +1710,26 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
             (void)dracua_atspi_get_str_prop(a11y, cur.ref.bus_name, cur.ref.object_path,
                                             DRACUA_ATSPI_IFACE_ACCESSIBLE, "Description", desc,
                                             sizeof(desc), tmo);
-            (void)dracua_atspi_get_role(a11y, cur.ref.bus_name, cur.ref.object_path, &role_id, tmo);
+            role_ok = dracua_atspi_get_role(a11y, cur.ref.bus_name, cur.ref.object_path, &role_id,
+                                            tmo);
             (void)dracua_atspi_get_state(a11y, cur.ref.bus_name, cur.ref.object_path, &state0,
                                          &state1, tmo);
             ifaces = dracua_atspi_get_interfaces(a11y, cur.ref.bus_name, cur.ref.object_path, tmo);
         }
 
-        /* Redact strictly from role 40, GetAttributes, name heuristic, or sensitive ancestor.
-         * Never trigger redaction from ATSPI_STATE_SENSITIVE (interactive/not-grayed-out). */
-        int sensitive = dracua_linux_should_redact_node(role_id, state0, name, cur.within_sensitive);
+        /* Redact strictly from role 40, GetAttributes, name heuristic, sensitive ancestor,
+         * or fail closed on GetRole / GetAttributes D-Bus errors.
+         * Never trigger redaction from ATSPI_STATE_SENSITIVE (bit 24) or raw state0 flags. */
+        int sensitive = (!role_ok)
+                            ? 1
+                            : dracua_linux_should_redact_node(role_id, 0u, name,
+                                                              cur.within_sensitive);
         if (!sensitive) {
-            sensitive =
+            int attr_rc =
                 dracua_atspi_has_sensitive_attr(a11y, cur.ref.bus_name, cur.ref.object_path, tmo);
+            if (attr_rc != 0) {
+                sensitive = 1;
+            }
         }
 
         if (ifaces == 0u || (ifaces & DRACUA_IFACE_COMPONENT)) {
@@ -1542,8 +1750,11 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
             cur.has_parent ? cur.parent_eid : 0u, cur.has_parent ? cur.parent_path : "");
         if (eid == 0u) {
             dracua_secure_zero(val_buf, sizeof(val_buf));
+            budget.nodes_pending += (uint32_t)(qtail - qhead + 1u);
             budget.truncated = 1u;
-            budget.truncation_reason = 1u;
+            if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+            }
             break;
         }
 
@@ -1555,11 +1766,22 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
 
         /* Enqueue children (chunk-capped on live BFS fallback). */
         if (ci != NULL) {
+            if (ci->child_omitted > 0u) {
+                budget.nodes_pending += (uint32_t)ci->child_omitted;
+                budget.truncated = 1u;
+                if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                    budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+                }
+            }
             size_t enqueued = 0u;
             if (ci->child_count > 0u) {
                 for (size_t c = 0u; c < ci->child_count; c++) {
                     if (qtail >= qcap) {
                         budget.nodes_pending++;
+                        budget.truncated = 1u;
+                        if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                            budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+                        }
                         continue;
                     }
                     queue[qtail].ref = ci->children[c];
@@ -1580,11 +1802,17 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
             }
             if (enqueued == 0u) {
                 /* Handle older ii-layout cache entries by matching parent object_path. */
+                size_t found_children = 0u;
                 for (size_t c = 0u; c < cache_count; c++) {
                     if (strcmp(cache_items[c].parent.object_path, cur.ref.object_path) == 0 &&
                         strcmp(cache_items[c].self.object_path, cur.ref.object_path) != 0) {
+                        found_children++;
                         if (qtail >= qcap) {
                             budget.nodes_pending++;
+                            budget.truncated = 1u;
+                            if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                                budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+                            }
                             continue;
                         }
                         queue[qtail].ref = cache_items[c].self;
@@ -1598,11 +1826,36 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
                         qtail++;
                     }
                 }
+                if (ci->has_expected_child_count && ci->expected_child_count > 0 &&
+                    (size_t)ci->expected_child_count > found_children) {
+                    size_t missing = (size_t)ci->expected_child_count - found_children;
+                    budget.nodes_pending += (uint32_t)missing;
+                    budget.truncated = 1u;
+                    if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                        budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+                    }
+                }
             }
         } else {
             dracua_atspi_ref_t kids[DRACUA_ATSPI_MAX_CHILDREN];
+            int children_ok = 0;
+            size_t children_omitted = 0u;
             size_t kc = dracua_atspi_get_children(a11y, cur.ref.bus_name, cur.ref.object_path, kids,
-                                                  DRACUA_ATSPI_MAX_CHILDREN, tmo);
+                                                  DRACUA_ATSPI_MAX_CHILDREN, tmo, &children_ok,
+                                                  &children_omitted);
+            if (!children_ok) {
+                budget.nodes_pending += 1u;
+                budget.truncated = 1u;
+                if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                    budget.truncation_reason = DRACUA_LINUX_TRUNCATED_UNRESPONSIVE;
+                }
+            } else if (children_omitted > 0u) {
+                budget.nodes_pending += (uint32_t)children_omitted;
+                budget.truncated = 1u;
+                if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                    budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+                }
+            }
             size_t offset = 0u;
             while (offset < kc) {
                 uint32_t take =
@@ -1610,6 +1863,10 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
                 for (uint32_t j = 0u; j < take; j++) {
                     if (qtail >= qcap) {
                         budget.nodes_pending++;
+                        budget.truncated = 1u;
+                        if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                            budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+                        }
                         continue;
                     }
                     queue[qtail].ref = kids[offset + j];
@@ -1628,6 +1885,13 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
                 }
                 offset += take;
             }
+        }
+    }
+
+    if (budget.nodes_pending > 0u) {
+        budget.truncated = 1u;
+        if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+            budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
         }
     }
 
@@ -1722,6 +1986,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_perform(int32_t pid, uint64_t window
     if (!got_role || !got_parent || strcmp(live_parent.object_path, meta.parent_path) != 0) {
         pthread_mutex_lock(&g_state_mu);
         dracua_linux_id_table_retire(&g_id_table, element_id);
+        dracua_atspi_retire_meta_locked(element_id);
         pthread_mutex_unlock(&g_state_mu);
         dracua_atspi_close_bus(a11y);
         return DRACUA_LINUX_ERR_ELEMENT_STALE;
@@ -1732,6 +1997,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_perform(int32_t pid, uint64_t window
         dracua_linux_id_table_revalidate(&g_id_table, element_id, live_role, meta.parent_id);
     if (stale != DRACUA_LINUX_OK) {
         dracua_linux_id_table_retire(&g_id_table, element_id);
+        dracua_atspi_retire_meta_locked(element_id);
     }
     pthread_mutex_unlock(&g_state_mu);
     if (stale != DRACUA_LINUX_OK) {

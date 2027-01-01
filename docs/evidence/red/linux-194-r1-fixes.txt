@@ -1,0 +1,79 @@
+FAIL ffi/linux/posix_mock_test.c:3749 test_194_atspi_cache_bfs_redaction_and_perform: strstr((const char *)wbuf, "\"bundle_id\":\"org.example.App\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3750 test_194_atspi_cache_bfs_redaction_and_perform: strstr((const char *)wbuf, "\"title\":\"Demo Window\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3751 test_194_atspi_cache_bfs_redaction_and_perform: strstr((const char *)wbuf, "\"toolkit\":\"gtk4\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3753 test_194_atspi_cache_bfs_redaction_and_perform: wid_p != NULL
+FAIL ffi/linux/posix_mock_test.c:3755 test_194_atspi_cache_bfs_redaction_and_perform: wid != 0u
+FAIL ffi/linux/posix_mock_test.c:3780 test_194_atspi_cache_bfs_redaction_and_perform: btn_id != 0u && entry_id != 0u
+FAIL ffi/linux/posix_mock_test.c:3783 test_194_atspi_cache_bfs_redaction_and_perform: dracua_linux_ax_perform(4242, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn_id, &ax_err) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:3784 test_194_atspi_cache_bfs_redaction_and_perform: g_mock.atspi_do_action_calls == 1 && g_mock.atspi_last_do_action_idx == 0
+FAIL ffi/linux/posix_mock_test.c:3787 test_194_atspi_cache_bfs_redaction_and_perform: dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u, (const uint8_t *)"updated", 7u, entry_id, &ax_err) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:3789 test_194_atspi_cache_bfs_redaction_and_perform: g_mock.atspi_set_text_calls == 1 && strcmp(g_mock.atspi_last_text_value, "updated") == 0
+FAIL ffi/linux/posix_mock_test.c:3794 test_194_atspi_cache_bfs_redaction_and_perform: dracua_linux_ax_perform(4242, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn_id, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE
+FAIL ffi/linux/posix_mock_test.c:3797 test_194_atspi_cache_bfs_redaction_and_perform: dracua_linux_ax_perform(4242, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn_id, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE
+FAIL ffi/linux/posix_mock_test.c:3803 test_194_atspi_cache_bfs_redaction_and_perform: dracua_linux_ax_perform(4242, wid, (const uint8_t *)"set_value", 9u, (const uint8_t *)"nope", 4u, entry_id, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE
+FAIL ffi/linux/posix_mock_test.c:3879 test_194_r1_b1_gnome_atspi_constants: strstr((const char *)wbuf, "\"title\":\"Main Frame\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3880 test_194_r1_b1_gnome_atspi_constants: strstr((const char *)wbuf, "\"title\":\"Aux Window\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3883 test_194_r1_b1_gnome_atspi_constants: wid_p != NULL
+FAIL ffi/linux/posix_mock_test.c:3885 test_194_r1_b1_gnome_atspi_constants: wid != 0u
+FAIL ffi/linux/posix_mock_test.c:3898 test_194_r1_b1_gnome_atspi_constants: strstr(json, "\"role\":\"frame\",\"title\":\"Main Frame\",\"enabled\":true") != NULL
+FAIL ffi/linux/posix_mock_test.c:3899 test_194_r1_b1_gnome_atspi_constants: strstr(json, "\"role\":\"entry\",\"title\":\"B1Entry\",\"enabled\":true,\"focused\":true") != NULL
+FAIL ffi/linux/posix_mock_test.c:3900 test_194_r1_b1_gnome_atspi_constants: strstr(json, "\"role\":\"text\",\"title\":\"B1Text\",\"enabled\":true,\"selected\":true") != NULL
+FAIL ffi/linux/posix_mock_test.c:3901 test_194_r1_b1_gnome_atspi_constants: strstr(json, "\"role\":\"link\",\"title\":\"B1Link\",\"enabled\":true,\"expanded\":true") != NULL
+FAIL ffi/linux/posix_mock_test.c:3902 test_194_r1_b1_gnome_atspi_constants: strstr(json, "\"role\":\"check_box\",\"title\":\"B1Indet\",\"enabled\":true,\"checked\":\"mixed\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3903 test_194_r1_b1_gnome_atspi_constants: strstr(json, "\"role\":\"toggle_button\",\"title\":\"B1Toggle\",\"enabled\":true,\"checked\":\"unchecked\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3908 test_194_r1_b1_gnome_atspi_constants: strstr(json, "\"role\":\"tool_bar\",\"title\":\"B1ToolBar\",\"enabled\":false") != NULL
+FAIL ffi/linux/posix_mock_test.c:3918 test_194_r1_b1_gnome_atspi_constants: strstr(slice, "\"enabled\":true") == NULL
+FAIL ffi/linux/posix_mock_test.c:3919 test_194_r1_b1_gnome_atspi_constants: strstr(slice, "\"selected\":true") == NULL
+FAIL ffi/linux/posix_mock_test.c:3920 test_194_r1_b1_gnome_atspi_constants: strstr(slice, "\"checked\":") == NULL
+FAIL ffi/linux/posix_mock_test.c:3953 test_194_r1_b2_multi_window_matching: strstr((const char *)jbuf, "\"title\":\"Compose\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3954 test_194_r1_b2_multi_window_matching: strstr((const char *)jbuf, "\"title\":\"Send Draft\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:3955 test_194_r1_b2_multi_window_matching: strstr((const char *)jbuf, "\"title\":\"Inbox\"") == NULL
+FAIL ffi/linux/posix_mock_test.c:3956 test_194_r1_b2_multi_window_matching: strstr((const char *)jbuf, "\"title\":\"Inbox Item\"") == NULL
+FAIL ffi/linux/posix_mock_test.c:3961 test_194_r1_b2_multi_window_matching: dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND
+FAIL ffi/linux/posix_mock_test.c:3968 test_194_r1_b2_multi_window_matching: dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND
+FAIL ffi/linux/posix_mock_test.c:3974 test_194_r1_b2_multi_window_matching: dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND
+FAIL ffi/linux/posix_mock_test.c:3987 test_194_r1_b2_multi_window_matching: dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND
+FAIL ffi/linux/posix_mock_test.c:4021 test_194_r1_b3_id_table_lru_eviction: st.nodes_visited == 100u
+FAIL ffi/linux/posix_mock_test.c:4022 test_194_r1_b3_id_table_lru_eviction: st.truncated == 0u
+FAIL ffi/linux/posix_mock_test.c:4041 test_194_r1_b3_id_table_lru_eviction: seen_in_batch == 100
+FAIL ffi/linux/posix_mock_test.c:4021 test_194_r1_b3_id_table_lru_eviction: st.nodes_visited == 100u
+FAIL ffi/linux/posix_mock_test.c:4022 test_194_r1_b3_id_table_lru_eviction: st.truncated == 0u
+FAIL ffi/linux/posix_mock_test.c:4041 test_194_r1_b3_id_table_lru_eviction: seen_in_batch == 100
+FAIL ffi/linux/posix_mock_test.c:4021 test_194_r1_b3_id_table_lru_eviction: st.nodes_visited == 100u
+FAIL ffi/linux/posix_mock_test.c:4022 test_194_r1_b3_id_table_lru_eviction: st.truncated == 0u
+FAIL ffi/linux/posix_mock_test.c:4041 test_194_r1_b3_id_table_lru_eviction: seen_in_batch == 100
+FAIL ffi/linux/posix_mock_test.c:4021 test_194_r1_b3_id_table_lru_eviction: st.nodes_visited == 100u
+FAIL ffi/linux/posix_mock_test.c:4022 test_194_r1_b3_id_table_lru_eviction: st.truncated == 0u
+FAIL ffi/linux/posix_mock_test.c:4041 test_194_r1_b3_id_table_lru_eviction: seen_in_batch == 100
+FAIL ffi/linux/posix_mock_test.c:4021 test_194_r1_b3_id_table_lru_eviction: st.nodes_visited == 100u
+FAIL ffi/linux/posix_mock_test.c:4022 test_194_r1_b3_id_table_lru_eviction: st.truncated == 0u
+FAIL ffi/linux/posix_mock_test.c:4041 test_194_r1_b3_id_table_lru_eviction: seen_in_batch == 100
+FAIL ffi/linux/posix_mock_test.c:4043 test_194_r1_b3_id_table_lru_eviction: total_nodes == 4500u
+FAIL ffi/linux/posix_mock_test.c:4044 test_194_r1_b3_id_table_lru_eviction: first_btn_eid != 0u && last_btn_eid > first_btn_eid
+FAIL ffi/linux/posix_mock_test.c:4053 test_194_r1_b3_id_table_lru_eviction: dracua_linux_ax_perform(4242, g_mock.target_win, (const uint8_t *)"press", 5u, NULL, 0u, last_btn_eid, &ax_err) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:4054 test_194_r1_b3_id_table_lru_eviction: g_mock.atspi_do_action_calls == 1
+FAIL ffi/linux/posix_mock_test.c:4081 test_194_r1_b4_fail_closed_redaction_on_dbus_error: g_mock.atspi_b4_text_calls == 0
+FAIL ffi/linux/posix_mock_test.c:4082 test_194_r1_b4_fail_closed_redaction_on_dbus_error: strstr((const char *)jbuf, "secret-pw-123") == NULL
+FAIL ffi/linux/posix_mock_test.c:4083 test_194_r1_b4_fail_closed_redaction_on_dbus_error: strstr((const char *)jbuf, "\"value\":\"[redacted]\",\"value_redacted\":true") != NULL
+FAIL ffi/linux/posix_mock_test.c:4100 test_194_r1_b4_fail_closed_redaction_on_dbus_error: g_mock.atspi_b4_text_calls == 0
+FAIL ffi/linux/posix_mock_test.c:4101 test_194_r1_b4_fail_closed_redaction_on_dbus_error: strstr((const char *)jbuf, "secret-pw-123") == NULL
+FAIL ffi/linux/posix_mock_test.c:4102 test_194_r1_b4_fail_closed_redaction_on_dbus_error: strstr((const char *)jbuf, "\"value\":\"[redacted]\",\"value_redacted\":true") != NULL
+FAIL ffi/linux/posix_mock_test.c:4125 test_194_r1_b5_honest_truncation_and_pending: st.truncated == 1u
+FAIL ffi/linux/posix_mock_test.c:4126 test_194_r1_b5_honest_truncation_and_pending: st.nodes_pending >= 1u
+FAIL ffi/linux/posix_mock_test.c:4127 test_194_r1_b5_honest_truncation_and_pending: st.truncation_reason != DRACUA_LINUX_TRUNCATED_NONE
+FAIL ffi/linux/posix_mock_test.c:4139 test_194_r1_b5_honest_truncation_and_pending: st.truncated == 1u
+FAIL ffi/linux/posix_mock_test.c:4140 test_194_r1_b5_honest_truncation_and_pending: st.nodes_pending >= 14u
+FAIL ffi/linux/posix_mock_test.c:4141 test_194_r1_b5_honest_truncation_and_pending: st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES
+FAIL ffi/linux/posix_mock_test.c:4153 test_194_r1_b5_honest_truncation_and_pending: st.truncated == 1u
+FAIL ffi/linux/posix_mock_test.c:4154 test_194_r1_b5_honest_truncation_and_pending: st.nodes_pending >= 14u
+FAIL ffi/linux/posix_mock_test.c:4155 test_194_r1_b5_honest_truncation_and_pending: st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES
+FAIL ffi/linux/posix_mock_test.c:4167 test_194_r1_b5_honest_truncation_and_pending: st.truncated == 1u
+FAIL ffi/linux/posix_mock_test.c:4168 test_194_r1_b5_honest_truncation_and_pending: st.nodes_pending >= 7u
+FAIL ffi/linux/posix_mock_test.c:4169 test_194_r1_b5_honest_truncation_and_pending: st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES
+FAIL ffi/linux/posix_mock_test.c:4181 test_194_r1_b5_honest_truncation_and_pending: st.truncated == 1u
+FAIL ffi/linux/posix_mock_test.c:4182 test_194_r1_b5_honest_truncation_and_pending: st.nodes_pending >= 9u
+FAIL ffi/linux/posix_mock_test.c:4183 test_194_r1_b5_honest_truncation_and_pending: st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES
+FAIL ffi/linux/posix_mock_test.c:4197 test_194_r1_b5_honest_truncation_and_pending: st.truncated == 1u
+FAIL ffi/linux/posix_mock_test.c:4199 test_194_r1_b5_honest_truncation_and_pending: st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES
+4687 posix mock checks, 77 failed
+posix mock tests failed

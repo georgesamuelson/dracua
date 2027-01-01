@@ -2,10 +2,12 @@
  * dracua Linux window capture backend & pure-C11 baseline sRGB JPEG encoder.
  *
  * - X11 / Xvfb: XComposite + XShm offscreen pixmap capture, with clean fallback to XGetImage
- *   on bare Xvfb. Always destroys XImage via img->f.destroy_image(img).
- * - Wayland: checks portal ScreenCast grant first, then negotiates PipeWire MemFd frames
- *   (BGRx/RGBx/BGRA/RGBA). Refuses DMA-BUF-only streams honestly with
- *   DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE (-8) without linking GBM/EGL.
+ *   on bare Xvfb (implemented and mock-verified; Untested on live macOS host). Always destroys
+ *   XImage via img->f.destroy_image(img).
+ * - Wayland: live PipeWire MemFd capture is Not implemented in production (only portal grant
+ *   enforcement, DMA-BUF-only refusal without GBM/EGL, and mock MemFd decoder/encoder tests
+ *   exist today; production Wayland capture fails closed with
+ *   DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE (-8)).
  * - Pure-C11 baseline JPEG encoder avoids libjpeg struct-ABI mismatches and keeps zero extra links.
  * - Reports meta->pixel_to_logical_x/y as logical_size / out_size (points per pixel, matching macOS).
  */
@@ -780,7 +782,7 @@ static int32_t dracua_capture_wayland(uint32_t max_edge, uint32_t quality, uint3
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
     if (g_pw.grab_memfd_frame == NULL) {
-        return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
+        return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
     }
 
     int64_t start_ms = dracua_mono_ms();

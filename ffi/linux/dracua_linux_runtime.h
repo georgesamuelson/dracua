@@ -380,6 +380,9 @@ DRACUA_LINUX_RUNTIME_INTERNAL void dracua_sb_append_json_str(dracua_strbuf_t *sb
                                                              size_t n);
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_sb_free(dracua_strbuf_t *sb);
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_secure_zero(void *ptr, size_t len);
+DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_window_info(uint64_t window_id, long *out_pid, int *ox,
+                                                         int *oy, int *ow, int *oh, char *title,
+                                                         size_t title_cap);
 #endif
 
 DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_atspi_list_wayland_windows_json(
