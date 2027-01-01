@@ -1,0 +1,39 @@
+# Red-first evidence for Linux polish issues #300, #301, #302, #303, #306, #310, #311, #312, and #313
+# Captured before production fixes on Ubuntu 24.04 Linux x86_64 (gcc ASan+UBSan and TSan, plus live Xvfb).
+
+== 1. shim_unit_test (ASan+UBSan): 4883 shim checks, 2 failed ==
+FAIL ffi/linux/shim_unit_test.c:402 test_hover_scroll_drag_and_defaults: dracua_linux_validate_event(&scroll, diag_ok, sizeof(diag_ok) - 1u) == DRACUA_LINUX_OK
+FAIL ffi/linux/shim_unit_test.c:471 test_jpeg_encoder_and_downscale: dracua_jpeg_encode_rgb24(wide, 65536u, 1u, 80u, &jpeg, &jlen) == DRACUA_LINUX_ERR_INVALID_ARG
+
+== 2. posix_mock_test (ASan+UBSan): 5308 posix mock checks, 27 failed ==
+#301 XI 2.1 request and XI 2.0 fail-closed:
+FAIL ffi/linux/posix_mock_test.c:5550 test_300_301_302_x11_polish: g_mock.xi_req_major == 2 && g_mock.xi_req_minor >= 1
+FAIL ffi/linux/posix_mock_test.c:5555 test_300_301_302_x11_polish: dracua_linux_human_events(0u, &h0) == DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE
+#300 diagonal scroll XTest emission:
+FAIL ffi/linux/posix_mock_test.c:5566 test_300_301_302_x11_polish: dracua_linux_foreground_event(&dscroll, sec, sizeof(sec) - 1u) == DRACUA_LINUX_OK
+#302 AltGr ISO_Level3_Shift and Mode_switch shift levels:
+FAIL ffi/linux/posix_mock_test.c:5582 test_300_301_302_x11_polish: dracua_linux_foreground_event(&tev, at_utf8, 1u) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:5593 test_300_301_302_x11_polish: dracua_linux_foreground_event(&tev, omega_utf8, sizeof(omega_utf8)) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:5600 test_300_301_302_x11_polish: dracua_linux_foreground_event(&tev, euro_utf8, sizeof(euro_utf8)) == DRACUA_LINUX_OK
+#310 D-Bus bus/path validation and root-element ax_perform:
+FAIL ffi/linux/posix_mock_test.c:5622 test_310_311_312_313_atspi_capture_polish: g_mock.dbus_invalid_name_or_path_calls == 0
+FAIL ffi/linux/posix_mock_test.c:5627 test_310_311_312_313_atspi_capture_polish: dracua_linux_ax_perform(..., root_eid, &ax_err) == DRACUA_LINUX_OK
+#311 per-call timeout recomputation, unreadable child ref, and exact full-queue pending count:
+FAIL ffi/linux/posix_mock_test.c:5646 test_310_311_312_313_atspi_capture_polish: g_mock.atspi_s7_tmo_children < g_mock.atspi_s7_tmo_role
+FAIL ffi/linux/posix_mock_test.c:5647 test_310_311_312_313_atspi_capture_polish: st.truncated == 1u && st.nodes_pending >= 1u
+FAIL ffi/linux/posix_mock_test.c:5666 test_310_311_312_313_atspi_capture_polish: st.nodes_visited == 1u && st.nodes_pending == 2u
+#312 ATSPI_STATE_PRESSED toggle button, title-only geometry mismatch, and >64 children ambiguity:
+FAIL ffi/linux/posix_mock_test.c:5678 test_310_311_312_313_atspi_capture_polish: strstr(..., "toggle_button" ... "checked":"checked") != NULL
+FAIL ffi/linux/posix_mock_test.c:5690 test_310_311_312_313_atspi_capture_polish: dracua_linux_ax_snapshot_json(...) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND
+FAIL ffi/linux/posix_mock_test.c:5694 test_310_311_312_313_atspi_capture_polish: dracua_linux_ax_snapshot_json(...) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND
+#313 PipeWire MemFd fstat backing-file size check before mmap:
+FAIL ffi/linux/posix_mock_test.c:5712 test_310_311_312_313_atspi_capture_polish: dracua_linux_capture_window_jpeg(...) == DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE
+
+== 3. posix_mock_test (ThreadSanitizer): #313 data race on JPEG cosine table ==
+WARNING: ThreadSanitizer: data race in dracua_encode_block (ffi/linux/dracua_linux_capture.c:217, 223) on cos_ready
+WARNING: ThreadSanitizer: data race in dracua_encode_block (ffi/linux/dracua_linux_capture.c:231, 220) on cos_tbl
+
+== 4. Tier 2 live Xvfb covered-window capture probe (#313) ==
+Blue bottom window (0x0000FF) covered by red top window (0xFF0000), no compositor:
+- Default Xvfb (+Composite): rc=0, 128x128 JPEG center RGB=(0, 0, 254) (offscreen backing pixmap isolated).
+- Xvfb (-extension Composite, unredirected XGetImage fallback): rc=0, 128x128 JPEG center RGB=(0, 0, 0) (occluded fallback pixels, not window contents).

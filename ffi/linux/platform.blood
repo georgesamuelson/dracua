@@ -182,7 +182,7 @@ pub fn redact_portal_restore_token(raw_token: str) -> str {
 pub fn linux_surface_kind(toolkit: Option<str>) -> dracua.core.SurfaceKind {
     let raw = std.text.lower(toolkit ?? "")
     if raw == "gtk3" || raw == "atspi_gtk3" { return .AtspiGtk3 }
-    if raw == "gtk4" || raw == "atspi_gtk4" { return .AtspiGtk4 }
+    if raw == "gtk" || raw == "gtk4" || raw == "atspi_gtk" || raw == "atspi_gtk4" { return .AtspiGtk4 }
     if raw == "qt" || raw == "qt5" || raw == "qt6" || raw == "atspi_qt" { return .AtspiQt }
     if raw == "portal" { return .Portal }
     if raw == "chromium" { return .Chromium }
@@ -500,7 +500,10 @@ pub fn shim_action(action: str) -> Result<str, dracua.core.RefusalCode> {
     if action == "AXPress" { return .Ok("press") }
     if action == "AXPick" { return .Ok("select") }
     let name = std.text.lower(action)
-    if name == "focus" || name == "axfocus" { return .Err(.BackgroundOnlyViolation) }
+    if name == "focus" || name == "axfocus" || name == "setfocus" || name == "set_focus"
+        || name == "set focus" || name == "grabfocus" || name == "grab_focus" || name == "grab focus" {
+        return .Err(.BackgroundOnlyViolation)
+    }
     if name == "set_value" { return .Err(.UnsupportedAction) }
     .Ok(action.clone())
 }
@@ -831,6 +834,16 @@ pub fn modifier_mask(held: Vec<dracua.core.Modifier>) -> u32 {
     mask
 }
 
+priv const SCROLL_PIXELS_PER_NOTCH: f64 = 120.0
+
+priv fn scroll_notches(delta: f64) -> u32 {
+    let mag = if delta < 0.0 { 0.0 - delta } else { delta }
+    if mag == 0.0 { return 0 }
+    let scaled = (mag + (SCROLL_PIXELS_PER_NOTCH / 2.0)) / SCROLL_PIXELS_PER_NOTCH
+    if scaled >= 100.0 { return 100 }
+    std.num.clamp(scaled.to_u64(), 1, 100).to_u32()
+}
+
 /// Converts a core `InputAction` into a validated `InputEvent` for `dracua_linux_bg_event` or
 /// `dracua_linux_foreground_event`.
 pub fn plan_event(
@@ -900,23 +913,32 @@ pub fn plan_event(
         }
         .Scroll => {
             let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
+            if !a.delta_x.is_finite() || !a.delta_y.is_finite() { return .Err(.InvalidCoordinates) }
             let (x, y) = dracua.core.logical_screen_to_window_local(at.0, at.1, window)
-            let dx = a.delta_x
-            let dy = a.delta_y
-            if dx == 0.0 && dy == 0.0 { return .Err(.InvalidCoordinates) }
-            let abs_x = if dx < 0.0 { 0.0 - dx } else { dx }
-            let abs_y = if dy < 0.0 { 0.0 - dy } else { dy }
-            let dir: u32 = if abs_y >= abs_x {
-                if dy < 0.0 { 0 } else { 1 }
-            } else {
-                if dx < 0.0 { 2 } else { 3 }
+            let nx = scroll_notches(a.delta_x)
+            let ny = scroll_notches(a.delta_y)
+            if nx == 0 && ny == 0 { return .Err(.InvalidCoordinates) }
+            if ny > 0 {
+                let vdir: u32 = if a.delta_y < 0.0 { 0 } else { 1 }
+                let sec = if nx > 0 {
+                    let hdir: u32 = if a.delta_x < 0.0 { 2 } else { 3 }
+                    "$hdir,$nx"
+                } else {
+                    ""
+                }
+                return .Ok(PlannedLinuxEvent {
+                    event: InputEvent {
+                        pid: pid.to_i32(), kind: EVENT_MOUSE_SCROLL, window_id: window_id
+                        local_x: x, local_y: y, button: vdir, click_count: ny, modifiers: mask, flags: 0
+                    }
+                    text: sec
+                })
             }
-            let raw_mag = if abs_y >= abs_x { abs_y } else { abs_x }
-            let notches: u32 = std.num.clamp(raw_mag.to_u64(), 1, 100).to_u32()
+            let hdir: u32 = if a.delta_x < 0.0 { 2 } else { 3 }
             .Ok(PlannedLinuxEvent {
                 event: InputEvent {
                     pid: pid.to_i32(), kind: EVENT_MOUSE_SCROLL, window_id: window_id
-                    local_x: x, local_y: y, button: dir, click_count: notches, modifiers: mask, flags: 0
+                    local_x: x, local_y: y, button: hdir, click_count: nx, modifiers: mask, flags: 0
                 }
             })
         }

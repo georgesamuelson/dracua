@@ -301,11 +301,32 @@ test "linux input planning supports Hover, Scroll, and Drag" {
     assert hover.event.local_y == 40.0
 
     let .Ok(scroll) = plan_event(
-        1234, 4096, dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_y: 3.0 }, w
+        1234, 4096, dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_y: 360.0 }, w
     ) else { fail std.NotFound {} }
     assert scroll.event.kind == EVENT_MOUSE_SCROLL
     assert scroll.event.button == 1
     assert scroll.event.click_count == 3
+    assert scroll.text == ""
+
+    let .Ok(scroll_one) = plan_event(
+        1234, 4096, dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_y: 120.0 }, w
+    ) else { fail std.NotFound {} }
+    assert scroll_one.event.click_count == 1
+
+    let .Ok(scroll_small) = plan_event(
+        1234, 4096, dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_y: 3.0 }, w
+    ) else { fail std.NotFound {} }
+    assert scroll_small.event.click_count == 1
+
+    let .Ok(diag) = plan_event(
+        1234, 4096,
+        dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_x: 240.0, delta_y: -360.0 },
+        w
+    ) else { fail std.NotFound {} }
+    assert diag.event.kind == EVENT_MOUSE_SCROLL
+    assert diag.event.button == 0
+    assert diag.event.click_count == 3
+    assert diag.text == "3,2"
 
     let .Ok(drag) = plan_event(
         1234, 4096,
@@ -523,6 +544,8 @@ test "AT-SPI2 core_actions and shim_action map semantic actions and refuse focus
     assert shim_action("custom") == .Ok("custom")
     assert shim_action("focus") == .Err(.BackgroundOnlyViolation)
     assert shim_action("AXFocus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("SetFocus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("set_focus") == .Err(.BackgroundOnlyViolation)
     assert shim_action("set_value") == .Err(.UnsupportedAction)
 }
 
@@ -572,4 +595,33 @@ test "#324 apply_display_route rejects invalid Xvfb display :0 and traversal pat
             assert apply_display_route(.None) == .Ok(())
         }
     }
+}
+
+test "#303 and #306 gtk toolkit hint and non-ASCII X11 JSON round-trip through text_of" {
+    // Valid UTF-8 from _NET_WM_NAME ("Café 日本語") plus a STRING-typed WM_NAME fallback where
+    // mislabeled UTF-8 bytes decode validly as Latin-1 ("cafÃ©") when _NET_WM_NAME is absent.
+    let sample = r#"[{"window_id":5001,"pid":2020,"layer":0,"display_id":1,"is_on_screen":true,"x":10,"y":20,"width":640,"height":480,"bundle_id":"org.example.Tool","title":"Café 日本語","toolkit":"gtk"},{"window_id":5002,"pid":2020,"layer":0,"display_id":1,"is_on_screen":true,"x":30,"y":40,"width":640,"height":480,"bundle_id":"org.example.Legacy","title":"cafÃ©"}]"#
+    let raw = std.bytes.of_str(sample)
+    let decoded: Result<str, i32> = try {
+        .Ok(text_of(raw, raw.len())?)
+    } catch {
+        NativeError { status } => .Err(status),
+    }
+    let .Ok(json) = decoded else { fail std.NotFound {} }
+    let wins = decode_windows(json)
+    assert wins.len() == 2
+    assert wins[0].window_title == "Café 日本語"
+    assert wins[0].surface_kind == .AtspiGtk4
+    assert !traits_for_window(wins[0], .X11, true).echo_risk
+    assert wins[1].window_title == "cafÃ©"
+    assert linux_surface_kind(.Some("gtk")) == .AtspiGtk4
+
+    // Malformed UTF-8 bytes fail closed inside text_of with ERR_INTERNAL.
+    let bad: Vec<u8> = [91, 123, 195, 125, 93]
+    let bad_res: Result<str, i32> = try {
+        .Ok(text_of(bad, bad.len())?)
+    } catch {
+        NativeError { status } => .Err(status),
+    }
+    assert bad_res == .Err(ERR_INTERNAL)
 }

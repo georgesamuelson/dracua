@@ -337,6 +337,7 @@ typedef struct dracua_x11_api {
 #define DRACUA_PW_FMT_RGBA 4u
 
 typedef struct dracua_pw_frame_info {
+    uint64_t window_id; /* Stream-bound window_id verified before capture */
     uint32_t data_type; /* DRACUA_PW_DATA_* */
     uint32_t pixel_fmt; /* DRACUA_PW_FMT_* */
     int fd;
@@ -366,7 +367,8 @@ typedef struct dracua_pw_api {
     void (*pw_init)(int *, char ***);
     const char *(*pw_get_library_version)(void);
     /* Mock-only single-frame grab hook (production PipeWire MemFd capture is Not implemented and fails closed). */
-    int32_t (*grab_memfd_frame)(uint32_t timeout_ms, dracua_pw_frame_info_t *out_frame);
+    int32_t (*grab_memfd_frame)(uint64_t window_id, uint32_t timeout_ms,
+                                dracua_pw_frame_info_t *out_frame);
     /* Mock-only EIS hooks; production libei EIS input sending is Not implemented (dlopen checks library presence only and fails closed). */
     int32_t (*ei_attach_fd)(int fd);
     int32_t (*ei_poll_event)(void);
