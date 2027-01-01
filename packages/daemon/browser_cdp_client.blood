@@ -593,6 +593,7 @@ pub struct CdpBufferedEvent {
     @std.Json(raw) pub params_json: str = "{}"
     pub received_mono_ms: u64 = 0
     @std.Json(omit_empty) pub page_url: str = ""
+    @std.Json(omit_empty) pub document_url: str = ""
 }
 
 @derive(Eq, Show)
@@ -629,6 +630,16 @@ priv struct CdpFrameNavigatedParams {
 }
 
 @derive(Eq, Show, std.Json)
+priv struct CdpFrameTreeNode {
+    @std.Json(omit_empty) frame: Option<CdpFrameObj> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CdpFrameTreeReply {
+    @std.Json(omit_empty) frameTree: Option<CdpFrameTreeNode> = .None
+}
+
+@derive(Eq, Show, std.Json)
 priv struct CdpWithinDocNavParams {
     @std.Json(omit_empty) frameId: Option<str> = .None
     url: str = ""
@@ -648,11 +659,7 @@ priv struct ScrubNetRespObj {
 
 @derive(Eq, Show, std.Json)
 priv struct CdpNetOriginParams {
-    @std.Json(omit_empty) frameId: Option<str> = .None
     @std.Json(omit_empty) documentURL: Option<str> = .None
-    @std.Json(omit_empty, rename: "type") resource_type: Option<str> = .None
-    @std.Json(omit_empty) request: Option<ScrubNetReqObj> = .None
-    @std.Json(omit_empty) response: Option<ScrubNetRespObj> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -962,12 +969,46 @@ priv fn is_url_scheme_char_b(b: u8) -> bool {
 }
 
 priv fn is_embedded_url_stop_b(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\'' || b == '"'
-        || b == '<' || b == '>' || b == ')' || b == ']' || b == '}' || b == ',' || b == ';'
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b < 32u8 || b == 127u8
+        || b == '\'' || b == '"' || b == '`' || b == '<' || b == '>'
+        || b == '{' || b == '}' || b == '\\'
 }
 
 priv fn is_percent_token_stop_b(b: u8) -> bool {
-    is_embedded_url_stop_b(b) || b == '(' || b == '[' || b == '{'
+    is_embedded_url_stop_b(b)
+}
+
+priv fn count_byte_in_range(raw: [u8], start: u64, end: u64, target: u8) -> u64 {
+    let n: u64 = 0
+    for i in start..end {
+        if raw[i] == target { n += 1 }
+    }
+    n
+}
+
+priv fn trim_embedded_url_tail(raw: [u8], start: u64, end: u64) -> u64 {
+    let cur = end
+    while cur > start {
+        let last = raw[cur - 1]
+        if last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' {
+            cur -= 1
+            continue
+        }
+        if last == ')' {
+            if count_byte_in_range(raw, start, cur, ')') > count_byte_in_range(raw, start, cur, '(') {
+                cur -= 1
+                continue
+            }
+        }
+        if last == ']' {
+            if count_byte_in_range(raw, start, cur, ']') > count_byte_in_range(raw, start, cur, '[') {
+                cur -= 1
+                continue
+            }
+        }
+        break
+    }
+    cur
 }
 
 priv fn redact_embedded_urls_depth(text: str, raw_secrets: [str], depth: u64) -> str {
@@ -985,17 +1026,18 @@ priv fn redact_embedded_urls_depth(text: str, raw_secrets: [str], depth: u64) ->
             if valid_scheme {
                 let uend = i + 3
                 while uend < raw.len() && !is_embedded_url_stop_b(raw[uend]) { uend += 1 }
+                let trimmed_end = trim_embedded_url_tail(raw, sstart, uend)
                 out.push_bytes(raw[emitted..sstart])
-                let span_buf = std.bytes.Bytes.with_capacity(uend - sstart)
-                span_buf.push_bytes(raw[sstart..uend])
+                let span_buf = std.bytes.Bytes.with_capacity(trimmed_end - sstart)
+                span_buf.push_bytes(raw[sstart..trimmed_end])
                 if (try span_buf.to_str()) is .Ok(span) {
                     let (red_u, _) = redact_browser_url_depth(span, raw_secrets, depth)
                     out.push_str(red_u)
                 } else {
                     out.push_str(dracua.core.REDACTED)
                 }
-                emitted = uend
-                i = uend
+                emitted = trimmed_end
+                i = trimmed_end
                 continue
             }
         }
@@ -1011,25 +1053,26 @@ priv fn redact_percent_encoded_spans_depth(text: str, raw_secrets: [str], depth:
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let i: u64 = 0
     while i < raw.len() {
-        if is_percent_token_stop_b(raw[i]) {
+        if is_percent_token_stop_b(raw[i]) || raw[i] == '(' || raw[i] == '[' {
             out.push_byte(raw[i])
             i += 1
             continue
         }
         let start = i
-        let has_pct = false
         while i < raw.len() && !is_percent_token_stop_b(raw[i]) {
-            if raw[i] == '%' { has_pct = true }
             i += 1
         }
-        if !has_pct {
+        let end = trim_embedded_url_tail(raw, start, i)
+        let has_pct = for k in start..end { if raw[k] == '%' { break true } } else { false }
+        if !has_pct || end <= start {
             out.push_bytes(raw[start..i])
             continue
         }
-        let tok_buf = std.bytes.Bytes.with_capacity(i - start)
-        tok_buf.push_bytes(raw[start..i])
+        let tok_buf = std.bytes.Bytes.with_capacity(end - start)
+        tok_buf.push_bytes(raw[start..end])
         let .Ok(tok) = try tok_buf.to_str() else {
             out.push_str(dracua.core.REDACTED)
+            if end < i { out.push_bytes(raw[end..i]) }
             continue
         }
         let replaced: Option<str> = .None
@@ -1052,8 +1095,9 @@ priv fn redact_percent_encoded_spans_depth(text: str, raw_secrets: [str], depth:
         }
         match replaced {
             .Some(r) => out.push_str(r),
-            .None => out.push_bytes(raw[start..i]),
+            .None => out.push_bytes(raw[start..end]),
         }
+        if end < i { out.push_bytes(raw[end..i]) }
     }
     out.to_str() ?? dracua.core.REDACTED
 }
@@ -1547,6 +1591,7 @@ pub fn record_cdp_event_with_secrets(
     let .Ok(msg) = try std.json.decode<CdpEventMessage>(text) else { return .None }
     let m = msg.method.trim()
     if m.is_empty() { return .None }
+    let ev_doc_url = ""
     if m == "Page.frameNavigated" {
         if (try std.json.decode<CdpFrameNavigatedParams>(msg.params)) is .Ok(p) {
             if p.frame is .Some(f) {
@@ -1571,35 +1616,8 @@ pub fn record_cdp_event_with_secrets(
         }
     } else if m == "Network.requestWillBeSent" {
         if (try std.json.decode<CdpNetOriginParams>(msg.params)) is .Ok(p) {
-            if cdp_matches_main_frame(ring, p.frameId) {
-                let is_doc = match p.resource_type {
-                    .Some(rt) => std.text.eq_ignore_ascii_case(rt.trim(), "document"),
-                    .None => false,
-                }
-                if is_doc {
-                    if p.request is .Some(req) {
-                        let su = sanitize_page_url_for_origin(req.url)
-                        if !su.is_empty() { ring.page_url = su }
-                    }
-                } else if p.documentURL is .Some(du) {
-                    let su = sanitize_page_url_for_origin(du)
-                    if !su.is_empty() { ring.page_url = su }
-                }
-            }
-        }
-    } else if m == "Network.responseReceived" {
-        if (try std.json.decode<CdpNetOriginParams>(msg.params)) is .Ok(p) {
-            if cdp_matches_main_frame(ring, p.frameId) {
-                let is_doc = match p.resource_type {
-                    .Some(rt) => std.text.eq_ignore_ascii_case(rt.trim(), "document"),
-                    .None => false,
-                }
-                if is_doc {
-                    if p.response is .Some(resp) {
-                        let su = sanitize_page_url_for_origin(resp.url)
-                        if !su.is_empty() { ring.page_url = su }
-                    }
-                }
+            if p.documentURL is .Some(du) {
+                ev_doc_url = sanitize_page_url_for_origin(du)
             }
         }
     }
@@ -1627,6 +1645,7 @@ pub fn record_cdp_event_with_secrets(
             params_json: safe_params
             received_mono_ms: now_ms
             page_url: ring.page_url.clone()
+            document_url: ev_doc_url
         }
         let dr = match k {
             .Console => ring_push_bounded(mut ring.console, ev, CDP_EVENT_RING_CAP),
@@ -2215,6 +2234,28 @@ priv fn cdp_enable_pool_domains(
     if network_reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
     let log_reply = cdp_ws_call_with_deadline(mut conn, "Log.enable", "{}", dl)?
     if log_reply.error.is_some() { return .Err(.BrowserCdpUnavailable) }
+    match cdp_ws_call_outcome_with_deadline(mut conn, "Page.getFrameTree", "{}", dl) {
+        .Reply { reply } => {
+            if reply.error.is_none() {
+                if (try std.json.decode<CdpFrameTreeReply>(reply.result)) is .Ok(ft) {
+                    if ft.frameTree is .Some(node) {
+                        if node.frame is .Some(f) {
+                            let fid = f.id.trim()
+                            if !fid.is_empty() {
+                                conn.events.main_frame_id = .Some(fid)
+                                let su = sanitize_page_url_for_origin(f.url)
+                                if !su.is_empty() { conn.events.page_url = su }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .DialogOpening => {}
+        .Failed { code } => {
+            if conn.dead { return .Err(code) }
+        }
+    }
     .Ok(())
 }
 
@@ -4008,14 +4049,15 @@ test "PR-B3 R1 B5 cdp_pool_ensure_conn automatically enables Page, Runtime, Netw
         let methods = std.sync.Shared.with_mutex(shared) { mut s => s.methods.clone() }
         std.sync.Shared.release_mutex(move shared)
         assert first_ok
-        assert methods.len() >= 5
+        assert methods.len() >= 6
         assert methods[0] == "Page.enable"
         assert methods[1] == "Runtime.enable"
         assert methods[2] == "Network.enable"
         assert methods[3] == "Log.enable"
         assert methods[4] == "Page.getFrameTree"
+        assert methods[5] == "Page.getFrameTree"
         assert fail_res == .Err(.BrowserCdpUnavailable)
-        assert methods.len() == 6 && methods[5] == "Page.enable"
+        assert methods.len() == 7 && methods[6] == "Page.enable"
     }
 }
 

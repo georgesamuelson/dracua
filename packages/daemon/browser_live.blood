@@ -2409,8 +2409,8 @@ pub fn summarize_console_ring(
 }
 
 /// Summarizes and redacts bounded network events from `ring.network` with zero cookies, headers,
-/// or bodies, dropping events captured on off-list or untagged main-frame origins and off-list
-/// Document requests when `allowed_domains` is non-empty.
+/// or bodies, dropping events captured on off-list or untagged main-frame origins, off-list
+/// `document_url` initiators, and off-list Document requests when `allowed_domains` is non-empty.
 pub fn summarize_network_ring(
     ring: CdpEventRing,
     limit: u64,
@@ -2430,6 +2430,10 @@ pub fn summarize_network_ring(
         if rid.is_empty() { continue }
         if !doms.is_empty() {
             if ev.page_url.is_empty() || !dracua.core.url_matches_allowed_domains(ev.page_url, doms) {
+                if !dropped_rids.contains(rid) { dropped_rids.push(rid.clone()) }
+                continue
+            }
+            if !ev.document_url.is_empty() && !dracua.core.url_matches_allowed_domains(ev.document_url, doms) {
                 if !dropped_rids.contains(rid) { dropped_rids.push(rid.clone()) }
                 continue
             }

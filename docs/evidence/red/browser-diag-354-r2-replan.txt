@@ -1,0 +1,25 @@
+# Red-First Evidence: PR-B4 Round 2 Structural Re-Plan (B1-R2, B1 Follow-Up #1, B2-R2, and Idempotency; Closes #354)
+# Date: 2027-01-01
+# Base commit: c2c912cafa776292e8adc0e5546549545f87c92d
+# Command: blood test --no-color -k "PR-B4 R2 Replan"
+# Result: exit 1 (executed=4, passed=0, failed=4)
+
+query-v2 test scope=workspace
+dracua.daemon.PR-B4 R2 Replan 1 B1-R2 pending return navigation Document request does not untag off-list console logs before Page.frameNavigated commits (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R2 Replan 1 B1-R2 pending return navigation Document request does not untag off-list console logs before Page.frameNavigated commits (packages/daemon/browser_live_tests.blood:6142)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R2 Replan 1 B1-R2 pending return navigation Document request does not untag off-list console logs before Page.frameNavigated commits' --engine native
+dracua.daemon.PR-B4 R2 Replan 2 B1 Follow-up #1 off-list iframe Document and Fetch requests do not mistag allowed main frame while off-list network events are dropped (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R2 Replan 2 B1 Follow-up #1 off-list iframe Document and Fetch requests do not mistag allowed main frame while off-list network events are dropped (packages/daemon/browser_live_tests.blood:6208)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R2 Replan 2 B1 Follow-up #1 off-list iframe Document and Fetch requests do not mistag allowed main frame while off-list network events are dropped' --engine native
+dracua.daemon.PR-B4 R2 Replan 3 B2-R2 RFC 3986 embedded URLs with commas, semicolons, parentheses, and brackets redact secrets and preserve outer prose delimiters (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R2 Replan 3 B2-R2 RFC 3986 embedded URLs with commas, semicolons, parentheses, and brackets redact secrets and preserve outer prose delimiters (packages/daemon/browser_live_tests.blood:6231)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R2 Replan 3 B2-R2 RFC 3986 embedded URLs with commas, semicolons, parentheses, and brackets redact secrets and preserve outer prose delimiters' --engine native
+dracua.daemon.PR-B4 R2 Replan 4 idempotent double redaction never emits [redacted]] across direct calls and full console ring summarization (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R2 Replan 4 idempotent double redaction never emits [redacted]] across direct calls and full console ring summarization (packages/daemon/browser_live_tests.blood:6269)
+"https://api.example.com/v1?session=[redacted]]&keep=1" != "https://api.example.com/v1?session=[redacted]&keep=1"
+
+  rerun: blood test 'dracua.daemon.PR-B4 R2 Replan 4 idempotent double redaction never emits [redacted]] across direct calls and full console ring summarization' --engine native
+listed=0 picked=4 executed=4 passed=0 failed=4 skipped=0 refused=0
