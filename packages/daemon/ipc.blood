@@ -163,6 +163,43 @@ pub struct ActParams {
     @std.Json(omit_empty) pub capture_id: Option<str> = .None
 }
 
+/// Parameters for the `list_windows` method.
+@derive(Eq, Show, std.Json)
+pub struct ListWindowsParams {
+    @std.Json(omit_empty) pub bundle_id: Option<str> = .None
+    @std.Json(omit_empty) pub pid: Option<u64> = .None
+    @std.Json(omit_empty) pub window_id: Option<u64> = .None
+}
+
+/// Parameters for the `wait` method.
+@derive(Eq, Show, std.Json)
+pub struct WaitParams {
+    @std.Json(omit_empty) pub target: Option<dracua.core.TargetSelector> = .None
+    @std.Json(omit_empty) pub view_id: Option<str> = .None
+    @std.Json(omit_empty) pub capture_id: Option<str> = .None
+    @std.Json(omit_empty) pub step: Option<dracua.core.ActionStep> = .None
+    @std.Json(omit_empty) pub predicates: Vec<dracua.core.VerifyPredicate> = []
+    @std.Json(omit_empty) pub timeout_ms: Option<u64> = .None
+}
+
+/// Parameters for the `verify` method.
+@derive(Eq, Show, std.Json)
+pub struct VerifyParams {
+    @std.Json(omit_empty) pub target: Option<dracua.core.TargetSelector> = .None
+    @std.Json(omit_empty) pub view_id: Option<str> = .None
+    @std.Json(omit_empty) pub step: Option<dracua.core.ActionStep> = .None
+    @std.Json(omit_empty) pub predicates: Vec<dracua.core.VerifyPredicate> = []
+}
+
+/// Parameters for the `run_script` method.
+@derive(Eq, Show, std.Json)
+pub struct RunScriptParams {
+    pub script: dracua.core.ScriptSpec
+    @std.Json(omit_empty) pub view_id: Option<str> = .None
+    @std.Json(omit_empty) pub capture_id: Option<str> = .None
+    @std.Json(omit_empty) pub target: Option<dracua.core.TargetSelector> = .None
+}
+
 /// Resolves the default local Unix socket path from `DRACUA_SOCKET`, `TMPDIR`, or `HOME`.
 pub fn default_socket_path() -> str needs { std.sys.Env } {
     if std.sys.Env.var("DRACUA_SOCKET") is .Some(explicit) {
@@ -667,6 +704,153 @@ pub fn dispatch_ipc_with_policy(
             steps: params.steps, view_id: params.view_id, capture_id: params.capture_id
         }
         return match handle_act_live(mut st, sid, req.caller_token ?? "", call) {
+            .Ok(ans) => ok_resp(id, std.json.encode(ans)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "list_apps" {
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_list_apps(mut st, sid, req.caller_token ?? "") {
+            .Ok(apps) => ok_resp(id, std.json.encode(apps)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "list_windows" {
+        let params = if req.params.is_empty() {
+            ListWindowsParams {}
+        } else {
+            let .Ok(parsed) = try std.json.decode<ListWindowsParams>(req.params) else {
+                return msg_err(id, "invalid list_windows parameters")
+            }
+            parsed
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let filter = ListWindowsFilter {
+            bundle_id: params.bundle_id, pid: params.pid, window_id: params.window_id
+        }
+        return match handle_list_windows(mut st, sid, req.caller_token ?? "", filter) {
+            .Ok(wins) => ok_resp(id, std.json.encode(wins)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "wait" {
+        let .Ok(params) = try std.json.decode<WaitParams>(req.params) else {
+            return msg_err(id, "invalid wait parameters")
+        }
+        let step: dracua.core.ActionStep = match params.step {
+            .Some(s) => {
+                if !dracua.core.is_wait_op(s.op) {
+                    return msg_err(id, "wait step op must be wait_for_element, wait_for_settle, or wait_for_window")
+                }
+                let merged = s.clone()
+                if merged.expect.is_empty() && !params.predicates.is_empty() {
+                    merged.expect = params.predicates.clone()
+                }
+                if merged.timeout_ms.is_none() && params.timeout_ms.is_some() {
+                    merged.timeout_ms = params.timeout_ms
+                }
+                merged
+            }
+            .None => {
+                if params.predicates.is_empty() {
+                    return msg_err(id, "wait requires step or non-empty predicates")
+                }
+                let op: dracua.core.ActionOp = if params.view_id.is_none()
+                    && params.capture_id.is_none()
+                    && params.target.is_some() {
+                    .WaitForWindow
+                } else {
+                    .WaitForElement
+                }
+                dracua.core.ActionStep {
+                    op: op
+                    expect: params.predicates.clone()
+                    timeout_ms: params.timeout_ms
+                }
+            }
+        }
+        if dracua.core.validate_wait_verify_params(
+            step.expect, step.timeout_ms, step.stable_ms, step.stable_samples
+        ) is .Err(why) {
+            return msg_err(id, why)
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let wreq = WaitRequest {
+            step: step
+            target: params.target
+            view_id: params.view_id
+            capture_id: params.capture_id
+        }
+        return match handle_wait_live(mut st, sid, req.caller_token ?? "", wreq) {
+            .Ok(ans) => ok_resp(id, std.json.encode(ans)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "verify" {
+        let .Ok(params) = try std.json.decode<VerifyParams>(req.params) else {
+            return msg_err(id, "invalid verify parameters")
+        }
+        let preds: Vec<dracua.core.VerifyPredicate> = params.predicates.clone()
+        let eff_view = params.view_id.clone()
+        let elem_tok: Option<str> = .None
+        let elem_id: Option<u64> = .None
+        if params.step is .Some(s) {
+            if s.op != .Verify {
+                return msg_err(id, "verify step op must be verify")
+            }
+            if preds.is_empty() { preds = s.expect.clone() }
+            if eff_view.is_none() { eff_view = s.view_id.clone() }
+            elem_tok = s.element_token.clone()
+            elem_id = s.element_id
+            if dracua.core.validate_wait_verify_params(preds, s.timeout_ms, s.stable_ms, s.stable_samples) is .Err(why) {
+                return msg_err(id, why)
+            }
+        } else if dracua.core.validate_wait_verify_params(preds, .None, .None, .None) is .Err(why) {
+            return msg_err(id, why)
+        }
+        if preds.is_empty() {
+            return msg_err(id, "verify requires non-empty predicates")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let vcall = dracua.core.VerifyCall {
+            predicates: preds
+            target: params.target
+            view_id: eff_view
+            element_token: elem_tok
+            element_id: elem_id
+        }
+        return match handle_verify_live(mut st, sid, req.caller_token ?? "", vcall) {
+            .Ok(vr) => ok_resp(id, std.json.encode(vr)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "run_script" {
+        let .Ok(params) = try std.json.decode<RunScriptParams>(req.params) else {
+            return msg_err(id, "invalid run_script parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        let sreq = RunScriptRequest {
+            spec: params.script
+            view_id: params.view_id
+            capture_id: params.capture_id
+            target: params.target
+        }
+        return match handle_run_script_live(mut st, sid, req.caller_token ?? "", sreq) {
             .Ok(ans) => ok_resp(id, std.json.encode(ans)),
             .Err(env) => env_err(id, env),
         }

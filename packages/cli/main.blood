@@ -18,9 +18,9 @@ priv const MAX_SECRET_BYTES: u64 = 65_536
 priv const BODY: str = "<json>"
 
 /// Every command this build has. A name that is not here is refused before anything runs.
-priv const COMMANDS: [str; 15] = [
-    "daemon", "mcp", "start", "stop", "doctor", "setup", "ps", "inspect", "capture", "act"
-    "handoffs", "confirm-handoff", "approve-profile", "version", "help"
+priv const COMMANDS: [str; 17] = [
+    "daemon", "mcp", "start", "stop", "doctor", "setup", "ps", "apps", "windows", "inspect"
+    "capture", "act", "handoffs", "confirm-handoff", "approve-profile", "version", "help"
 ]
 
 priv fn is_command(name: str) -> bool {
@@ -50,6 +50,11 @@ priv const USAGE: str = """
       ps      [--socket <path>] [--human-socket <path>] [--human-token-stdin]
               [--session <label>] [--token <token>] [--json]
               List live sessions from the daemon or this process.
+      apps    --session <label> [--token <token>] [--socket <path>] [--json]
+              List running apps allowlisted for this session.
+      windows --session <label> [--app <bundle_id>] [--pid <pid>] [--window-id <id>]
+              [--token <token>] [--socket <path>] [--json]
+              List allowlisted on-screen windows with redacted titles.
       inspect --session <label> --app <bundle_id> [--window-id <id>]
               [--tree-format compact|json] [--elements] [--include-bounds]
               [--node-budget <n>] [--depth-budget <n>] [--time-budget-ms <ms>]
@@ -123,6 +128,7 @@ priv struct Options {
     token: Option<str> = .None
     panic: bool = false
     app: Option<str> = .None
+    pid: Option<u64> = .None
     window_id: Option<u64> = .None
     tree_format: dracua.core.TreeFormat = .Compact
     tree_format_explicit: bool = false
@@ -256,6 +262,8 @@ priv fn parse_options(args: [str], allowed: Vec<str>) -> Result<Options, str> {
             o.token = .Some(value)
         } else if flag == "--app" {
             o.app = .Some(value)
+        } else if flag == "--pid" {
+            o.pid = .Some(whole_number(flag, value)?)
         } else if flag == "--window-id" {
             o.window_id = .Some(whole_number(flag, value)?)
         } else if flag == "--tree-format" {
@@ -385,6 +393,26 @@ priv fn sessions_text(lines: Vec<dracua.daemon.SessionSummary>) -> str {
     for s in lines {
         let limits = "${plain(s.state)}  ${plain(s.mode)}  ${if s.background_only { "yes" } else { "no" }}"
         out.push("${s.session_label}  $limits  ${s.session_id}\n")
+    }
+    out
+}
+
+priv fn apps_text(apps: Vec<dracua.core.AppInfo>) -> str {
+    if apps.is_empty() { return "no allowlisted apps\n" }
+    let out = "PID  BUNDLE_ID  SURFACE\n"
+    for a in apps {
+        out.push("${a.pid}  ${a.app_bundle_id}  ${plain(a.surface_kind)}\n")
+    }
+    out
+}
+
+priv fn windows_text(wins: Vec<dracua.core.WindowMeta>) -> str {
+    if wins.is_empty() { return "no allowlisted windows\n" }
+    let out = "WINDOW_ID  PID  BUNDLE_ID  SURFACE  TITLE\n"
+    for w in wins {
+        out.push(
+            "${w.window_id}  ${w.pid}  ${w.app_bundle_id}  ${plain(w.surface_kind)}  ${std.json.encode(w.window_title.clone())}\n"
+        )
     }
     out
 }
@@ -1018,6 +1046,98 @@ priv fn window_target(app: str, window_id: Option<u64>) -> dracua.core.TargetSel
     dracua.core.TargetSelector { kind: .Window, window_id: window_id, app_bundle_id: .Some(app.clone()) }
 }
 
+priv fn apps_cmd(
+    o: Options,
+    mut store: dracua.daemon.SessionStore,
+    caller: str,
+    prefer_local: bool
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs
+    dracua.core.Windows
+} fails { std.sys.IoError } {
+    let .Some(label) = o.session else { return command_error("apps", "--session is required") }
+    let target = resolve_socket(o)
+    if !prefer_local || target.explicit {
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "list_apps"
+            session_label: .Some(label.clone())
+            caller_token: .Some(resolve_token(o, caller))
+        }
+        return match dracua.daemon.ipc_call(target.path, req) {
+            .Err(msg) => command_error("apps", msg),
+            .Ok(resp) => {
+                if !resp.ok { return remote_error("apps", resp, o.json)? }
+                let .Ok(apps) = try std.json.decode<Vec<dracua.core.AppInfo>>(resp.result) else {
+                    return command_error("apps", "daemon returned invalid app list")
+                }
+                if o.json { print_json(std.json.encode(apps))? } else { std.sys.Stdio.write_out(apps_text(apps))? }
+                EXIT_OK
+            }
+        }
+    }
+    match bind_session(store, label, .None) {
+        .Err(e) => print_refusal(e, o.json)?,
+        .Ok(id) => match dracua.daemon.handle_list_apps(mut store, id, resolve_token(o, caller)) {
+            .Err(e) => print_refusal(e, o.json)?,
+            .Ok(apps) => {
+                if o.json { print_json(std.json.encode(apps))? } else { std.sys.Stdio.write_out(apps_text(apps))? }
+                EXIT_OK
+            }
+        }
+    }
+}
+
+priv fn windows_cmd(
+    o: Options,
+    mut store: dracua.daemon.SessionStore,
+    caller: str,
+    prefer_local: bool
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Fs
+    dracua.core.Windows
+} fails { std.sys.IoError } {
+    let .Some(label) = o.session else { return command_error("windows", "--session is required") }
+    let target = resolve_socket(o)
+    if !prefer_local || target.explicit {
+        let req = dracua.daemon.IpcRequest {
+            id: 1
+            method: "list_windows"
+            session_label: .Some(label.clone())
+            caller_token: .Some(resolve_token(o, caller))
+            params: std.json.encode(dracua.daemon.ListWindowsParams {
+                bundle_id: o.app.clone(), pid: o.pid, window_id: o.window_id
+            })
+        }
+        return match dracua.daemon.ipc_call(target.path, req) {
+            .Err(msg) => command_error("windows", msg),
+            .Ok(resp) => {
+                if !resp.ok { return remote_error("windows", resp, o.json)? }
+                let .Ok(wins) = try std.json.decode<Vec<dracua.core.WindowMeta>>(resp.result) else {
+                    return command_error("windows", "daemon returned invalid window list")
+                }
+                if o.json { print_json(std.json.encode(wins))? } else { std.sys.Stdio.write_out(windows_text(wins))? }
+                EXIT_OK
+            }
+        }
+    }
+    match bind_session(store, label, .None) {
+        .Err(e) => print_refusal(e, o.json)?,
+        .Ok(id) => {
+            let filter = dracua.daemon.ListWindowsFilter {
+                bundle_id: o.app.clone(), pid: o.pid, window_id: o.window_id
+            }
+            match dracua.daemon.handle_list_windows(mut store, id, resolve_token(o, caller), filter) {
+                .Err(e) => print_refusal(e, o.json)?,
+                .Ok(wins) => {
+                    if o.json { print_json(std.json.encode(wins))? } else { std.sys.Stdio.write_out(windows_text(wins))? }
+                    EXIT_OK
+                }
+            }
+        }
+    }
+}
+
 priv fn inspect(
     o: Options,
     mut store: dracua.daemon.SessionStore,
@@ -1293,6 +1413,10 @@ priv fn run_with_mode(
         ["--json"]
     } else if verb == "ps" {
         ["--socket", "--human-socket", "--human-token-stdin", "--session", "--token", "--json"]
+    } else if verb == "apps" {
+        ["--session", "--token", "--socket", "--json"]
+    } else if verb == "windows" {
+        ["--session", "--app", "--pid", "--window-id", "--token", "--socket", "--json"]
     } else if verb == "inspect" {
         [
             "--session", "--app", "--window-id", "--tree-format", "--elements", "--include-bounds"
@@ -1326,6 +1450,8 @@ priv fn run_with_mode(
             if verb == "doctor" { return run_doctor_for_os(std.os.target(), o.json)? }
             if verb == "setup" { return run_setup_for_os(std.os.target(), o.json)? }
             if verb == "ps" { return ps(o, mut store, prefer_local)? }
+            if verb == "apps" { return apps_cmd(o, mut store, caller, prefer_local)? }
+            if verb == "windows" { return windows_cmd(o, mut store, caller, prefer_local)? }
             if verb == "inspect" { return inspect(o, mut store, caller, prefer_local)? }
             if verb == "capture" { return capture(o, mut store, caller, prefer_local)? }
             if verb == "act" { return act(o, mut store, caller, prefer_local)? }

@@ -1019,3 +1019,110 @@ test "Windows and Linux setup formatters report platform steps and MCP config" {
         }
     }
 }
+
+priv layer CliMultiAppWindows: dracua.core.Windows needs { dracua.core.FakeDesktop } {
+    fn list_apps() -> Vec<dracua.core.AppInfo> {
+        let out: Vec<dracua.core.AppInfo> = []
+        if dracua.core.FakeDesktop.load().window is .Some(win) {
+            out.push(dracua.core.AppInfo {
+                pid: win.pid, app_bundle_id: win.app_bundle_id.clone(), surface_kind: win.surface_kind
+            })
+        }
+        out.push(dracua.core.AppInfo { pid: 8101, app_bundle_id: "com.apple.Notes", surface_kind: .NativeAppkit })
+        out.push(dracua.core.AppInfo { pid: 8102, app_bundle_id: "com.1password.1password", surface_kind: .NativeAppkit })
+        out
+    }
+    fn list_windows() -> Vec<dracua.core.WindowMeta> {
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return [] }
+        [
+            dracua.core.WindowMeta { window_title: "Budget cli-secret-val.txt", ..win.clone() }
+            dracua.core.WindowMeta {
+                pid: 8101, window_id: 811, app_bundle_id: "com.apple.Notes", window_title: "Secret Note"
+                ..win.clone()
+            }
+            dracua.core.WindowMeta {
+                pid: 8102, window_id: 812, app_bundle_id: "com.1password.1password", window_title: "Vault"
+                ..win.clone()
+            }
+        ]
+    }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return .Ok([]) }
+        .Ok([
+            dracua.core.WindowMeta { window_title: "Budget cli-secret-val.txt", ..win.clone() }
+            dracua.core.WindowMeta {
+                pid: 8101, window_id: 811, app_bundle_id: "com.apple.Notes", window_title: "Secret Note"
+                ..win.clone()
+            }
+            dracua.core.WindowMeta {
+                pid: 8102, window_id: 812, app_bundle_id: "com.1password.1password", window_title: "Vault"
+                ..win.clone()
+            }
+        ])
+    }
+    fn find(window_id: u64) -> Option<dracua.core.WindowMeta> {
+        let .Some(win) = dracua.core.FakeDesktop.load().window else { return .None }
+        if win.window_id == window_id { .Some(win.clone()) } else { .None }
+    }
+    fn traits_of(_window_id: u64) -> dracua.core.SurfaceTraits { dracua.core.FakeDesktop.load().traits_known }
+    fn frontmost_pid() -> Option<u64> { dracua.core.FakeDesktop.load().frontmost_pid }
+    fn set_frame(_window_id: u64, _frame: dracua.core.NormalizedRect) -> dracua.core.Dispatch {
+        dracua.core.Dispatch { route: .AxValue, delivered: .NotDelivered }
+    }
+}
+
+test "#241 CLI apps and windows commands list allowlisted apps and redacted windows" {
+    let typed = dracua.core.FakeStep { effect: .SetValue { element_id: 2, value: "cli-secret-val" } }
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(desk_with([typed])) } {
+        provide { CliMultiAppWindows } {
+            let st = test_store()
+            let at = address_of(mut st, 2)?
+            std.sys.Stdio.Capture.feed_text("cli-secret-val\n")
+            assert run(["act", "--session", "qa", step_json("set_value", at, ""), "--secret-stdin"], mut st, MINE)? == 0
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // dracua apps returns ONLY allowlisted non-denied apps (both JSON and text).
+            assert run(["apps", "--session", "qa", "--json"], mut st, MINE)? == 0
+            let apps_json = printed()
+            let apps: Vec<dracua.core.AppInfo> = std.json.decode(apps_json)?
+            assert apps.len() == 1
+            assert apps[0].app_bundle_id == APP
+            assert !apps_json.contains("Notes") && !apps_json.contains("1password")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run(["apps", "--session", "qa"], mut st, MINE)? == 0
+            assert printed().contains(APP)
+            assert !printed().contains("Notes")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // dracua windows filters by --app (case-insensitive), --pid, --window-id, and redacts window titles.
+            assert run(
+                ["windows", "--session", "qa", "--app", "COM.APPLE.TEXTEDIT", "--pid", "${dracua.core.FAKE_PID}", "--window-id", "${dracua.core.FAKE_WINDOW}", "--json"],
+                mut st, MINE
+            )? == 0
+            let wins_json = printed()
+            let wins: Vec<dracua.core.WindowMeta> = std.json.decode(wins_json)?
+            assert wins.len() == 1
+            assert wins[0].window_id == dracua.core.FAKE_WINDOW
+            assert !wins_json.contains("cli-secret-val")
+            assert wins_json.contains("[redacted]")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run(["windows", "--session", "qa"], mut st, MINE)? == 0
+            assert printed().contains("[redacted]")
+            assert !printed().contains("cli-secret-val")
+            assert !printed().contains("Notes") && !printed().contains("1password")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // Explicit non-allowlisted or hard-denied --app refuses with exit code 2 (app_not_allowlisted).
+            assert run(["windows", "--session", "qa", "--app", "com.apple.Notes", "--json"], mut st, MINE)? == 2
+            let ref_notes: dracua.core.ErrorEnvelope = std.json.decode(printed())?
+            assert ref_notes.code == .AppNotAllowlisted
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert run(["windows", "--session", "qa", "--app", "com.1password.1password", "--json"], mut st, MINE)? == 2
+            let ref_pw: dracua.core.ErrorEnvelope = std.json.decode(printed())?
+            assert ref_pw.code == .AppNotAllowlisted
+        }
+    }
+}

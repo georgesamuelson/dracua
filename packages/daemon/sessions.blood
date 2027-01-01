@@ -1247,3 +1247,670 @@ pub fn handle_act_live(
     }
     handle_act(mut st, session_id, caller_token, call)
 }
+
+/// Optional filters accepted by `handle_list_windows`.
+@derive(Eq, Show, std.Json)
+pub struct ListWindowsFilter {
+    @std.Json(omit_empty) pub bundle_id: Option<str> = .None
+    @std.Json(omit_empty) pub pid: Option<u64> = .None
+    @std.Json(omit_empty) pub window_id: Option<u64> = .None
+}
+
+/// Lists running apps strictly filtered to the session's allowlist and excluding `HARD_DENY_APPS`.
+pub fn handle_list_apps(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str
+) -> Result<Vec<dracua.core.AppInfo>, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(s) = st.sessions.get_view_str(session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let ctx = s.context.clone()
+    let out: Vec<dracua.core.AppInfo> = []
+    for app in dracua.core.Windows.list_apps() {
+        if ctx.manifest.allows_app(app.app_bundle_id) && !dracua.core.is_hard_denied_app(app.app_bundle_id) {
+            out.push(app.clone())
+        }
+    }
+    .Ok(out)
+}
+
+/// Lists on-screen windows strictly filtered to allowlisted non-denied apps plus optional
+/// `bundle_id` (case-insensitive), `pid`, and `window_id` filters, redacting every `window_title`.
+/// Refuses with `.AppNotAllowlisted` if an explicit `bundle_id` is not allowlisted or is hard-denied.
+pub fn handle_list_windows(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    filter: ListWindowsFilter
+) -> Result<Vec<dracua.core.WindowMeta>, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(s) = st.sessions.get_view_str(session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let ctx = s.context.clone()
+    if filter.bundle_id is .Some(bid) {
+        let trimmed = bid.trim()
+        if !ctx.manifest.allows_app(trimmed) || dracua.core.is_hard_denied_app(trimmed) {
+            return .Err(refused(.AppNotAllowlisted, .Policy, ctx.session_label, session_id))
+        }
+    }
+    let out: Vec<dracua.core.WindowMeta> = []
+    for w in dracua.core.Windows.list_windows() {
+        if !ctx.manifest.allows_app(w.app_bundle_id) || dracua.core.is_hard_denied_app(w.app_bundle_id) {
+            continue
+        }
+        if filter.bundle_id is .Some(bid) {
+            if !std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), bid.trim()) { continue }
+        }
+        if filter.pid is .Some(pid) {
+            if w.pid != pid { continue }
+        }
+        if filter.window_id is .Some(wid) {
+            if w.window_id != wid { continue }
+        }
+        let paused_handoff = st.live_browser_handoffs() > 0
+            && paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, w.pid).is_some()
+        let title = if paused_handoff { "[handoff_paused]" } else { ctx.redact(w.window_title) }
+        out.push(dracua.core.WindowMeta {
+            window_title: title
+            ..w.clone()
+        })
+    }
+    .Ok(out)
+}
+
+/// Request passed to `handle_wait` / `handle_wait_live`.
+@derive(Eq, Show)
+pub struct WaitRequest {
+    pub step: dracua.core.ActionStep
+    pub target: Option<dracua.core.TargetSelector> = .None
+    pub view_id: Option<str> = .None
+    pub capture_id: Option<str> = .None
+}
+
+priv fn verify_stage(code: dracua.core.RefusalCode) -> dracua.core.FailureStage {
+    match code {
+        .StaleViewId | .StaleElementToken | .StaleRevision | .StaleCaptureId => .Token,
+        .AppNotAllowlisted | .AppDenylisted | .UnsupportedSurface | .UnsupportedAction
+            | .UnauthorizedCaller | .UnknownSession | .SessionEnded | .SessionIdleExpired
+            | .SessionLabelMismatch | .RateLimitExceeded | .ProfileGrantRequired => .Policy,
+        .WindowChanged | .BoundsMismatch | .DisplayLayoutChanged | .UserInterference => .WindowWatch,
+        .ScriptLimitExceeded | .BatchLimitExceeded => .Budget,
+        _ => .Readback,
+    }
+}
+
+priv fn pids_matching_target(
+    manifest: dracua.core.CapabilityManifest,
+    target: dracua.core.TargetSelector
+) -> Vec<u64> needs { dracua.core.Windows } {
+    let pids: Vec<u64> = []
+    if target.pid is .Some(p) { pids.push(p) }
+    for w in dracua.core.Windows.list_windows() {
+        if !manifest.allows_app(w.app_bundle_id) || dracua.core.is_hard_denied_app(w.app_bundle_id) {
+            continue
+        }
+        let app_ok = match target.app_bundle_id {
+            .None => true,
+            .Some(want) => std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), want.trim()),
+        }
+        let pid_ok = target.pid.is_none() || target.pid == .Some(w.pid)
+        let wid_ok = target.window_id.is_none() || target.window_id == .Some(w.window_id)
+        if app_ok && pid_ok && wid_ok && !pids.contains(w.pid) {
+            pids.push(w.pid)
+        }
+    }
+    pids
+}
+
+priv fn resolve_effective_view_id(
+    explicit_view: Option<str>,
+    step_view: Option<str>,
+    step_token: Option<str>
+) -> Option<str> {
+    let vid = if explicit_view.is_some() { explicit_view.clone() } else { step_view.clone() }
+    if vid.is_none() {
+        if step_token is .Some(t) { vid = dracua.core.view_id_of_element(t) }
+    }
+    vid
+}
+
+priv fn peek_view_pid(
+    st: SessionStore,
+    session_id: str,
+    view_id: Option<str>
+) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(vid) = view_id else { return .None }
+    match st.tokens.peek_view(vid, session_id, wall_ms()) {
+        .Ok(v) => .Some(v.window.pid),
+        .Err(_) => .None,
+    }
+}
+
+priv fn redact_action_response(
+    ctx: dracua.core.SessionContext,
+    resp: dracua.core.ActionResponse
+) -> dracua.core.ActionResponse {
+    let out = resp.clone()
+    let clean_warnings: Vec<str> = []
+    for w in out.warnings { clean_warnings.push(ctx.redact(w)) }
+    out.warnings = clean_warnings
+    if out.escalation is .Some(h) {
+        out.escalation = .Some(dracua.core.EscalationHint { reason: ctx.redact(h.reason), ..h.clone() })
+    }
+    out
+}
+
+/// Runs a state-driven wait (`wait_for_element`, `wait_for_settle`, or `wait_for_window`) for an
+/// authorized session, enforcing allowlists, single-use `view_id` when supplied, paused browser
+/// handoff barriers, and redaction. Supports `wait_for_window` with `target` before a `view_id` exists.
+pub fn handle_wait(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    req: WaitRequest
+) -> Result<dracua.core.ActionResponse, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
+    dracua.core.Browser
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(found) = st.sessions.get_view_str(session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let ctx = found.context.clone()
+    if !dracua.core.is_wait_op(req.step.op) {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+    if dracua.core.validate_wait_verify_params(
+        req.step.expect, req.step.timeout_ms, req.step.stable_ms, req.step.stable_samples
+    ).is_err() {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+
+    let eff_view = resolve_effective_view_id(req.view_id, req.step.view_id, req.step.element_token)
+    let eff_capture = if req.capture_id.is_some() { req.capture_id.clone() } else { req.step.capture_id.clone() }
+    let call = dracua.core.ActionCall {
+        steps: [req.step.clone()]
+        view_id: eff_view.clone()
+        capture_id: eff_capture.clone()
+    }
+    if st.live_browser_handoffs() > 0 {
+        for pid in call_window_pids(st, session_id, call) {
+            if paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, pid) is .Some(env) {
+                return .Err(env)
+            }
+        }
+    }
+    if eff_view.is_some() || eff_capture.is_some() {
+        let ans = provide { HostTicker } { dracua.core.execute_batch(mut st.tokens, mut ctx, call) }
+        let clean = redact_action_response(ctx, ans)
+        update_session_context_of(mut st, session_id, ctx, wall_ms())
+        return .Ok(clean)
+    }
+
+    if req.step.op == .WaitForWindow {
+        if req.target is .Some(target) {
+            if target.app_bundle_id is .Some(app) {
+                if dracua.core.check_app(ctx.manifest, app) is .Err(code) {
+                    return .Err(refused(code, .Policy, ctx.session_label, session_id))
+                }
+            }
+            if st.live_browser_handoffs() > 0 {
+                for pid in pids_matching_target(ctx.manifest, target) {
+                    if paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, pid) is .Some(env) {
+                        return .Err(env)
+                    }
+                }
+            }
+            let ans = provide { HostTicker } {
+                dracua.core.execute_wait_for_window(mut st.tokens, mut ctx, target, req.step)
+            }
+            let clean = redact_action_response(ctx, ans)
+            update_session_context_of(mut st, session_id, ctx, wall_ms())
+            return .Ok(clean)
+        }
+    }
+
+    let ans = provide { HostTicker } { dracua.core.execute_batch(mut st.tokens, mut ctx, call) }
+    let clean = redact_action_response(ctx, ans)
+    update_session_context_of(mut st, session_id, ctx, wall_ms())
+    .Ok(clean)
+}
+
+/// Production `handle_wait` entry point that reaps expired grants and binds `PausedBrowserLayer`,
+/// `ExpiredGrantBrowserLayer`, or `LiveCdpBrowser` when a browser target is active.
+pub fn handle_wait_live(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    req: WaitRequest
+) -> Result<dracua.core.ActionResponse, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
+    dracua.core.Browser
+} {
+    let now = wall_ms()
+    let expired = st.browsers.reap_expired_grants_no_fs(now)
+    for pair in expired { clear_browser_handoff_for_target(mut st, pair.0, pair.1) }
+    st.profile_grants.retain { _, g => now < g.expires_at_ms }
+
+    let eff_view = resolve_effective_view_id(req.view_id, req.step.view_id, req.step.element_token)
+    let eff_capture = if req.capture_id.is_some() { req.capture_id.clone() } else { req.step.capture_id.clone() }
+    let probe_call = dracua.core.ActionCall {
+        steps: [req.step.clone()]
+        view_id: eff_view
+        capture_id: eff_capture
+    }
+    let bound_pid: Option<u64> = call_window_pids(st, session_id, probe_call).get_cloned(0)
+    if bound_pid.is_none() {
+        if req.target is .Some(t) { bound_pid = t.pid }
+    }
+    if bound_pid is .Some(bpid) {
+        if st.browsers.has_expired_grant_for_pid(session_id, bpid) {
+            return provide { ExpiredGrantBrowserLayer } {
+                handle_wait(mut st, session_id, caller_token, req)
+            }
+        }
+    }
+    if st.browsers.find_for_session(session_id, .None, bound_pid) is .Some(bt) {
+        if active_browser_handoff_for_target(st, session_id, bt.target_id) is .Some(h) {
+            if dracua.core.is_handoff_blocking(h) {
+                return provide { PausedBrowserLayer } {
+                    handle_wait(mut st, session_id, caller_token, req)
+                }
+            }
+        }
+        let secrets = match session_context_of(st, session_id) {
+            .Some(ctx) => ctx.secrets.clone(),
+            .None => [],
+        }
+        return provide { LiveCdpBrowser(.Some(bt), .None, DEFAULT_CDP_TIMEOUT_MS, secrets) } {
+            handle_wait(mut st, session_id, caller_token, req)
+        }
+    }
+    if st.browsers.has_expired_grant_target(session_id, .None) {
+        return provide { ExpiredGrantBrowserLayer } {
+            handle_wait(mut st, session_id, caller_token, req)
+        }
+    }
+    handle_wait(mut st, session_id, caller_token, req)
+}
+
+/// Evaluates declarative postconditions read-only for an authorized session, enforcing allowlists,
+/// single-use `view_id` when supplied, paused browser handoff barriers, and redaction.
+pub fn handle_verify(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    call: dracua.core.VerifyCall
+) -> Result<dracua.core.VerifyResponse, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
+    dracua.core.Browser
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(found) = st.sessions.get_view_str(session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let ctx = found.context.clone()
+    if call.predicates.is_empty()
+        || dracua.core.validate_wait_verify_params(call.predicates, .None, .None, .None).is_err() {
+        return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id))
+    }
+
+    let eff_view = resolve_effective_view_id(call.view_id, .None, call.element_token)
+    if st.live_browser_handoffs() > 0 {
+        if eff_view is .Some(vid) {
+            if peek_view_pid(st, session_id, .Some(vid)) is .Some(pid) {
+                if paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, pid) is .Some(env) {
+                    return .Err(env)
+                }
+            }
+        } else if call.target is .Some(target) {
+            let w = match dracua.core.resolve_target(ctx.manifest, target) {
+                .Ok(win) => win,
+                .Err(code) => { return .Err(refused(code, verify_stage(code), ctx.session_label, session_id)) }
+            }
+            if paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, w.pid) is .Some(env) {
+                return .Err(env)
+            }
+        }
+    }
+
+    let res = provide { HostTicker } { dracua.core.execute_verify(mut st.tokens, mut ctx, call) }
+    update_session_context_of(mut st, session_id, ctx, wall_ms())
+    match res {
+        .Ok(vr) => .Ok(vr),
+        .Err(code) => .Err(refused(code, verify_stage(code), ctx.session_label, session_id)),
+    }
+}
+
+/// Production `handle_verify` entry point binding browser CDP / paused-handoff layers when active.
+pub fn handle_verify_live(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    call: dracua.core.VerifyCall
+) -> Result<dracua.core.VerifyResponse, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
+    dracua.core.Browser
+} {
+    let now = wall_ms()
+    let expired = st.browsers.reap_expired_grants_no_fs(now)
+    for pair in expired { clear_browser_handoff_for_target(mut st, pair.0, pair.1) }
+    st.profile_grants.retain { _, g => now < g.expires_at_ms }
+
+    let eff_view = resolve_effective_view_id(call.view_id, .None, call.element_token)
+    let bound_pid: Option<u64> = peek_view_pid(st, session_id, eff_view)
+    if bound_pid.is_none() {
+        if call.target is .Some(t) { bound_pid = t.pid }
+    }
+    if bound_pid is .Some(bpid) {
+        if st.browsers.has_expired_grant_for_pid(session_id, bpid) {
+            return provide { ExpiredGrantBrowserLayer } {
+                handle_verify(mut st, session_id, caller_token, call)
+            }
+        }
+    }
+    if st.browsers.find_for_session(session_id, .None, bound_pid) is .Some(bt) {
+        if active_browser_handoff_for_target(st, session_id, bt.target_id) is .Some(h) {
+            if dracua.core.is_handoff_blocking(h) {
+                return provide { PausedBrowserLayer } {
+                    handle_verify(mut st, session_id, caller_token, call)
+                }
+            }
+        }
+        let secrets = match session_context_of(st, session_id) {
+            .Some(ctx) => ctx.secrets.clone(),
+            .None => [],
+        }
+        return provide { LiveCdpBrowser(.Some(bt), .None, DEFAULT_CDP_TIMEOUT_MS, secrets) } {
+            handle_verify(mut st, session_id, caller_token, call)
+        }
+    }
+    if st.browsers.has_expired_grant_target(session_id, .None) {
+        return provide { ExpiredGrantBrowserLayer } {
+            handle_verify(mut st, session_id, caller_token, call)
+        }
+    }
+    handle_verify(mut st, session_id, caller_token, call)
+}
+
+/// Request passed to `handle_run_script` / `handle_run_script_live`.
+@derive(Eq, Show)
+pub struct RunScriptRequest {
+    pub spec: dracua.core.ScriptSpec
+    pub view_id: Option<str> = .None
+    pub capture_id: Option<str> = .None
+    pub target: Option<dracua.core.TargetSelector> = .None
+}
+
+priv fn peek_script_pids_and_display(
+    st: SessionStore,
+    session_id: str,
+    view_id: Option<str>,
+    capture_id: Option<str>
+) -> (Vec<u64>, Option<str>) needs { std.sys.Clock } {
+    let pids: Vec<u64> = []
+    let disp: Option<str> = .None
+    let now = wall_ms()
+    if view_id is .Some(vid) {
+        if st.tokens.peek_view(vid, session_id, now) is .Ok(v) {
+            if !pids.contains(v.window.pid) { pids.push(v.window.pid) }
+            disp = .Some(v.window.display_id.clone())
+        }
+    }
+    if capture_id is .Some(cid) {
+        if st.tokens.peek_capture(cid, session_id, now) is .Ok(c) {
+            if !pids.contains(c.window.pid) { pids.push(c.window.pid) }
+            if disp.is_none() { disp = .Some(c.window.display_id.clone()) }
+        }
+    }
+    (pids, disp)
+}
+
+/// Progressively trims optional diagnostic fields of an `ActionResponse` toward `max_bytes`
+/// without ever turning a completed execution into a post-hoc refusal. Preserves `outcome`,
+/// `new_view_id`, `new_tree_revision`, `safe_to_retry`, `redacted`, `evidence.trustworthy`,
+/// `evidence.changed`, and all contract invariants enforced by `dracua.core.check_response`.
+priv fn trim_action_response_to_budget(
+    resp: dracua.core.ActionResponse,
+    max_bytes: u64
+) -> dracua.core.ActionResponse {
+    if std.json.encode(resp.clone()).len() <= max_bytes { return resp.clone() }
+    let out = resp.clone()
+
+    // Stage 1: drop optional diff and telemetry payload.
+    out.evidence.diff = ""
+    out.telemetry = .None
+    if std.json.encode(out.clone()).len() <= max_bytes { return out }
+
+    // Stage 2: drop warnings.
+    out.evidence.warnings = []
+    out.warnings = []
+    if std.json.encode(out.clone()).len() <= max_bytes { return out }
+
+    // Stage 3: compact or clear step_results (keeping at least the failing step for `.Partial`).
+    if out.outcome != .Partial {
+        out.step_results = []
+    } else if !out.step_results.is_empty() {
+        let compact: Vec<dracua.core.StepResult> = []
+        for sr in out.step_results {
+            compact.push(dracua.core.StepResult {
+                duration_ms: .None
+                escalation: .None
+                ..sr.clone()
+            })
+        }
+        out.step_results = compact
+    }
+    if std.json.encode(out.clone()).len() <= max_bytes { return out }
+
+    // Stage 4: trim optional escalation detail fields while keeping a non-empty reason.
+    if out.escalation is .Some(h) {
+        let short_reason = if h.reason.len() > 32 { "Result trimmed to budget." } else { h.reason.clone() }
+        out.escalation = .Some(dracua.core.EscalationHint {
+            recommended_action: h.recommended_action
+            reason: short_reason
+            requires_authorization: h.requires_authorization
+            retryable: h.retryable
+        })
+    }
+    if std.json.encode(out.clone()).len() <= max_bytes { return out }
+
+    // Stage 5: drop redundant optional evidence metadata while preserving trustworthy/changed.
+    out.evidence.fresh_view_id = .None
+    out.evidence.checked_at_ms = .None
+    out.evidence.surface_kind = .None
+    if out.outcome != .SuspectedNoop {
+        out.evidence.stable_samples = .None
+    }
+    if std.json.encode(out.clone()).len() <= max_bytes { return out }
+
+    // Stage 6: drop non-required step counts/route/receipt without violating contract invariants.
+    if out.outcome != .Partial {
+        out.completed_steps = .None
+        out.total_steps = .None
+        out.failed_step_index = .None
+        out.failed_step_outcome = .None
+    }
+    out.route = .None
+    if out.outcome != .SuspectedNoop {
+        out.delivery_receipt = .None
+    }
+    out
+}
+
+/// Parses and executes a bounded `dracua-script` for an authorized session, enforcing allowlists,
+/// paused browser handoff barriers, `background_only`, manifest and schema caps, and redaction.
+pub fn handle_run_script(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    req: RunScriptRequest
+) -> Result<dracua.core.ActionResponse, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
+    dracua.core.Browser
+} {
+    if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused_anonymous(code, .Policy)) }
+    touch(mut st, session_id)
+    let .Some(found) = st.sessions.get_view_str(session_id) else {
+        return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    let ctx = found.context.clone()
+    let instructions = match dracua.core.parse_dracua_script(req.spec) {
+        .Ok(parsed) => parsed,
+        .Err(code) => {
+            let stage: dracua.core.FailureStage = if code == .ScriptLimitExceeded { .Budget } else { .Policy }
+            return .Err(refused(code, stage, ctx.session_label, session_id))
+        }
+    }
+    dracua.core.register_script_secrets(mut ctx, instructions)
+
+    let caps = dracua.core.ScriptCaps {
+        max_steps: std.num.min(ctx.manifest.max_steps_per_batch, 64)
+        max_calls: std.num.min(std.num.min(req.spec.max_calls, 500), ctx.manifest.max_script_calls)
+        timeout_ms: std.num.min(req.spec.timeout_ms, 60_000)
+        max_iterations: std.num.min(req.spec.max_iterations, 50)
+    }
+    let call = dracua.core.ScriptCall {
+        instructions: instructions.clone()
+        view_id: req.view_id.clone()
+        capture_id: req.capture_id.clone()
+        caps: caps
+    }
+    let (first_vid, first_cid) = dracua.core.script_first_handles(call)
+
+    if first_vid.is_none() && first_cid.is_none() {
+        if req.target is .Some(target) {
+            let w = match dracua.core.resolve_target(ctx.manifest, target) {
+                .Ok(win) => win,
+                .Err(code) => { return .Err(refused(code, read_stage(code), ctx.session_label, session_id)) }
+            }
+            if st.live_browser_handoffs() > 0 {
+                if paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, w.pid) is .Some(env) {
+                    return .Err(env)
+                }
+            }
+            let snap_res = provide { HostTicker } {
+                dracua.core.take_snapshot_for_window(mut st.tokens, ctx, w, dracua.core.SnapshotOptions {})
+            }
+            match snap_res {
+                .Ok(snap) => {
+                    call.view_id = .Some(snap.view_id.clone())
+                    first_vid = .Some(snap.view_id.clone())
+                }
+                .Err(code) => { return .Err(refused(code, read_stage(code), ctx.session_label, session_id)) }
+            }
+        }
+    }
+
+    let (pids, display) = peek_script_pids_and_display(st, session_id, first_vid, first_cid)
+    if st.live_browser_handoffs() > 0 {
+        for pid in pids {
+            if paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, pid) is .Some(env) {
+                return .Err(env)
+            }
+        }
+    }
+
+    let lease: Option<DesktopLease> = .None
+    if dracua.core.script_uses_foreground(instructions) && !ctx.manifest.background_only {
+        if display is .Some(d) {
+            match st.leases.acquire_lease(d, session_id, ctx.session_label, DEFAULT_LEASE_MS) {
+                .Ok(got) => { lease = .Some(got.clone()) }
+                .Err(no) => { return .Err(refused(no.code, .Policy, ctx.session_label, session_id)) }
+            }
+        }
+    }
+
+    let answer = provide { HostTicker } { dracua.core.execute_script(mut st.tokens, mut ctx, call) }
+    let clean = redact_action_response(ctx, answer)
+    update_session_context_of(mut st, session_id, ctx, wall_ms())
+
+    if clean.refusal_code == .Some(.UserInterference) {
+        if display is .Some(d) { let _ = st.leases.revoke_on_user_interference(d) }
+    } else if lease is .Some(held) {
+        let _ = st.leases.release_lease(held)
+    }
+
+    .Ok(trim_action_response_to_budget(clean, req.spec.result_max_bytes))
+}
+
+/// Production `handle_run_script` entry point binding browser CDP / paused-handoff layers when active.
+pub fn handle_run_script_live(
+    mut st: SessionStore,
+    session_id: str,
+    caller_token: str,
+    req: RunScriptRequest
+) -> Result<dracua.core.ActionResponse, dracua.core.ErrorEnvelope> needs {
+    std.sys.Clock, BrowserLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
+    dracua.core.Browser
+} {
+    let now = wall_ms()
+    let expired = st.browsers.reap_expired_grants_no_fs(now)
+    for pair in expired { clear_browser_handoff_for_target(mut st, pair.0, pair.1) }
+    st.profile_grants.retain { _, g => now < g.expires_at_ms }
+
+    let first_vid = req.view_id.clone()
+    let first_cid = req.capture_id.clone()
+    if first_vid.is_none() || first_cid.is_none() {
+        if dracua.core.parse_dracua_script(req.spec) is .Ok(instructions) {
+            let probe = dracua.core.ScriptCall {
+                instructions: instructions
+                view_id: req.view_id.clone()
+                capture_id: req.capture_id.clone()
+                caps: dracua.core.ScriptCaps {}
+            }
+            let (sv, sc) = dracua.core.script_first_handles(probe)
+            if first_vid.is_none() { first_vid = sv }
+            if first_cid.is_none() { first_cid = sc }
+        }
+    }
+    let (pids, _) = peek_script_pids_and_display(st, session_id, first_vid, first_cid)
+    let bound_pid: Option<u64> = if pids.is_empty() {
+        if req.target is .Some(t) { t.pid } else { .None }
+    } else {
+        .Some(pids[0])
+    }
+    if bound_pid is .Some(bpid) {
+        if st.browsers.has_expired_grant_for_pid(session_id, bpid) {
+            return provide { ExpiredGrantBrowserLayer } {
+                handle_run_script(mut st, session_id, caller_token, req)
+            }
+        }
+    }
+    if st.browsers.find_for_session(session_id, .None, bound_pid) is .Some(bt) {
+        if active_browser_handoff_for_target(st, session_id, bt.target_id) is .Some(h) {
+            if dracua.core.is_handoff_blocking(h) {
+                return provide { PausedBrowserLayer } {
+                    handle_run_script(mut st, session_id, caller_token, req)
+                }
+            }
+        }
+        let secrets = match session_context_of(st, session_id) {
+            .Some(ctx) => ctx.secrets.clone(),
+            .None => [],
+        }
+        return provide { LiveCdpBrowser(.Some(bt), .None, DEFAULT_CDP_TIMEOUT_MS, secrets) } {
+            handle_run_script(mut st, session_id, caller_token, req)
+        }
+    }
+    if st.browsers.has_expired_grant_target(session_id, .None) {
+        return provide { ExpiredGrantBrowserLayer } {
+            handle_run_script(mut st, session_id, caller_token, req)
+        }
+    }
+    handle_run_script(mut st, session_id, caller_token, req)
+}

@@ -292,8 +292,23 @@ priv fn display_info(d: Display) -> dracua.core.DisplayInfo {
     }
 }
 
+priv fn read_windows_checked(flags: u32) -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> needs { Native } {
+    try {
+        let json = windows_json(flags)?
+        let .Ok(_) = try std.json.decode<Vec<ShimWindow>>(json) else {
+            return .Err(.SubstrateUnavailable)
+        }
+        .Ok(decode_windows(json))
+    } catch {
+        NativeError { status } => .Err(refusal_for(status, .SubstrateUnavailable)),
+    }
+}
+
 priv fn read_windows(flags: u32) -> Vec<dracua.core.WindowMeta> needs { Native } {
-    try { decode_windows(windows_json(flags)?) } catch { NativeError { .. } => [] }
+    match read_windows_checked(flags) {
+        .Ok(wins) => wins,
+        .Err(_) => [],
+    }
 }
 
 priv fn find_window(window_id: u64) -> Option<dracua.core.WindowMeta> needs { Native } {
@@ -370,6 +385,9 @@ priv fn frame_dispatch(status: i32, activated: bool) -> dracua.core.Dispatch {
 pub layer WinWindows: dracua.core.Windows needs { Native } {
     fn list_apps() -> Vec<dracua.core.AppInfo> { apps_of(read_windows(WINDOWS_OFFSCREEN)) }
     fn list_windows() -> Vec<dracua.core.WindowMeta> { read_windows(0) }
+    fn list_windows_checked() -> Result<Vec<dracua.core.WindowMeta>, dracua.core.RefusalCode> {
+        read_windows_checked(0)
+    }
     fn find(window_id: u64) -> Option<dracua.core.WindowMeta> { find_window(window_id) }
     fn traits_of(window_id: u64) -> dracua.core.SurfaceTraits {
         let .Some(w) = find_window(window_id) else {
@@ -564,7 +582,30 @@ pub layer WinAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
         read_ax(window_id, budget)
     }
     fn wait_settled(window_id: u64, timeout_ms: u64) {
-        let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000))
+        let start_ns = std.sys.Clock.now()
+        let deadline = start_ns.saturating_add(timeout_ms.saturating_mul(1_000_000))
+        if window_id == 0 {
+            if timeout_ms == 0 { return }
+            let initial_fp: Option<u64> = try { .Some(fingerprint(windows_json(0)?)) } catch { NativeError { .. } => .None }
+            let prev_ns = start_ns
+            let zero_progress: u64 = 0
+            loop {
+                let now = std.sys.Clock.now()
+                if now >= deadline { return }
+                if now <= prev_ns {
+                    zero_progress += 1
+                    if zero_progress >= 16 { return }
+                } else {
+                    zero_progress = 0
+                    prev_ns = now
+                }
+                let rem_ms = deadline.saturating_sub(now) / 1_000_000
+                let step_ms = if rem_ms == 0 { 1 } else { std.num.min(rem_ms, 25) }
+                std.sys.Clock.sleep(std.time.millis(step_ms.to_i64()))
+                let cur_fp: Option<u64> = try { .Some(fingerprint(windows_json(0)?)) } catch { NativeError { .. } => .None }
+                if cur_fp != initial_fp { return }
+            }
+        }
         let last: Option<u64> = .None
         while std.sys.Clock.now() < deadline {
             let .Ok(tree) = read_ax(window_id, dracua.core.SnapshotOptions {}.budget()) else { return }

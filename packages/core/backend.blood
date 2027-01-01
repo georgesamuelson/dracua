@@ -99,6 +99,9 @@ pub service Windows {
     fn list_apps() -> Vec<AppInfo>;
     /// On-screen windows from front to back.
     fn list_windows() -> Vec<WindowMeta>;
+    /// On-screen windows from front to back, returning an error instead of `[]` when the platform
+    /// query fails so absence predicates (`gone: true` / `exists: false`) never confirm blindly.
+    fn list_windows_checked() -> Result<Vec<WindowMeta>, RefusalCode>;
     fn find(window_id: u64) -> Option<WindowMeta>;
     fn traits_of(window_id: u64) -> SurfaceTraits;
     fn frontmost_pid() -> Option<u64>;

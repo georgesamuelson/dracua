@@ -84,6 +84,11 @@ pub fn check_app(m: CapabilityManifest, app_bundle_id: str) -> Result<(), Refusa
     .Err(.AppNotAllowlisted)
 }
 
+/// Convenience boolean check matching `check_app(m, app_bundle_id).is_ok()`.
+pub fn CapabilityManifest.allows_app(m: CapabilityManifest, app_bundle_id: str) -> bool {
+    check_app(m, app_bundle_id).is_ok()
+}
+
 priv fn check_foreground(
     m: CapabilityManifest,
     grant: Option<OneShotGrant>,

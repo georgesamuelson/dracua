@@ -1011,3 +1011,386 @@ test "IPC inspect, capture, and act refuse UserInterference on a paused browser 
         assert act_env.code == .UserInterference
     }
 }
+
+test "#241 IPC list_apps, list_windows, wait, verify, and run_script" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(ipc_desk([.SetChecked { element_id: 3, state: .Checked }]))
+        dracua.core.FakePlatform
+    } {
+        let st = ipc_store()
+        let start_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 1, method: "start"
+                params: std.json.encode(StartParams { manifest: dracua.core.fake_manifest("qa") })
+            })
+        )
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        let tok = started.caller_token.clone()
+
+        let apps_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 2, method: "list_apps", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+            })
+        )
+        assert apps_resp.ok
+        let apps: Vec<dracua.core.AppInfo> = std.json.decode(apps_resp.result)?
+        assert apps.len() == 1
+        assert apps[0].app_bundle_id == "com.apple.TextEdit"
+
+        let wins_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 3, method: "list_windows", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: "{\"bundle_id\":\"com.apple.textedit\"}"
+            })
+        )
+        assert wins_resp.ok
+        let wins: Vec<dracua.core.WindowMeta> = std.json.decode(wins_resp.result)?
+        assert wins.len() == 1
+        assert wins[0].window_id == dracua.core.FAKE_WINDOW
+
+        let wait_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 4, method: "wait", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"step\":{\"op\":\"wait_for_window\",\"expect\":[{\"label_contains\":\"Untitled.txt\"}],\"timeout_ms\":50}}"
+            })
+        )
+        assert wait_resp.ok
+        let wait_ans: dracua.core.ActionResponse = std.json.decode(wait_resp.result)?
+        assert wait_ans.outcome == .Confirmed
+        let .Some(vid) = wait_ans.new_view_id else { fail std.NotFound {} }
+
+        let verify_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 5, method: "verify", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: "{\"view_id\":\"$vid\",\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}"
+            })
+        )
+        assert verify_resp.ok
+        assert verify_resp.result.contains("\"status\":\"satisfied\"")
+
+        let insp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 6, method: "inspect", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: std.json.encode(InspectParams { target: ipc_window() })
+            })
+        )
+        assert insp.ok
+        let view: dracua.core.ViewSnapshot = std.json.decode(insp.result)?
+
+        let code = "[{\"kind\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_id\":3}}]"
+        let run_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 7, method: "run_script", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: "{\"view_id\":\"${view.view_id}\",\"script\":{\"language\":\"dracua-script\",\"code\":${std.json.encode(code)},\"script_sha256\":\"${std.enc.hex_32(std.crypto.sha256(code))}\"}}"
+            })
+        )
+        assert run_resp.ok
+        let script_ans: dracua.core.ActionResponse = std.json.decode(run_resp.result)?
+        assert script_ans.outcome == .Confirmed
+
+        // Explicit non-allowlisted and hard-denied bundle_id in list_windows refuse with app_not_allowlisted.
+        for denied_bid in ["com.apple.Notes", "com.1password.1password"] {
+            let rej = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest {
+                    id: 8, method: "list_windows", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                    params: "{\"bundle_id\":\"$denied_bid\"}"
+                })
+            )
+            assert !rej.ok
+            let .Some(env) = rej.error else { fail std.NotFound {} }
+            assert env.code == .AppNotAllowlisted
+        }
+
+        // Wrong caller_token refused on list_apps, list_windows, wait, verify, and run_script.
+        let bad_calls: Vec<(str, str)> = [
+            ("list_apps", "")
+            ("list_windows", "")
+            ("wait", "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"step\":{\"op\":\"wait_for_window\",\"expect\":[{\"label_contains\":\"Untitled.txt\"}],\"timeout_ms\":50}}")
+            ("verify", "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}")
+            ("run_script", "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"script\":{\"language\":\"dracua-script\",\"code\":${std.json.encode(code.clone())}}}")
+        ]
+        for pair in bad_calls {
+            let rej = dispatch_ipc(
+                mut st,
+                std.json.encode(IpcRequest {
+                    id: 9, method: pair.0.clone(), session_label: .Some("qa"), caller_token: .Some("wrong-tok")
+                    params: pair.1.clone()
+                })
+            )
+            assert !rej.ok
+            let .Some(env) = rej.error else { fail std.NotFound {} }
+            assert env.code == .UnauthorizedCaller
+        }
+
+        // Invalid timeout_ms / stable_ms / stable_samples ranges are rejected on wait.
+        let bad_wait = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 10, method: "wait", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"step\":{\"op\":\"wait_for_window\",\"timeout_ms\":5}}"
+            })
+        )
+        assert !bad_wait.ok
+
+        // Mismatched script_sha256 is refused on run_script.
+        let bad_scr = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 11, method: "run_script", session_label: .Some("qa"), caller_token: .Some(tok)
+                params: "{\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"com.apple.TextEdit\"},\"script\":{\"language\":\"dracua-script\",\"code\":${std.json.encode(code)},\"script_sha256\":\"${std.text.repeat("0", 64)}\"}}"
+            })
+        )
+        assert !bad_scr.ok
+        let .Some(scr_env) = bad_scr.error else { fail std.NotFound {} }
+        assert scr_env.code == .UnsupportedAction
+    }
+}
+
+test "#241 IPC wait, verify, and run_script refuse paused browser targets with UserInterference" {
+    let base = dracua.core.fake_textedit()
+    let .Some(win) = base.window else { fail std.NotFound {} }
+    let browser_world = dracua.core.FakeWorld {
+        window: .Some(dracua.core.WindowMeta {
+            pid: 62_101, window_id: 950, app_bundle_id: "com.google.Chrome"
+            window_title: "Login Page", surface_kind: .Chromium, ..win
+        })
+        traits_known: dracua.core.SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+        ..base
+    }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs
+        IpcHandoffBrowserLauncher
+        dracua.core.FakeDesktop.Memory(browser_world), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = ipc_store()
+        let start_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 201, method: "start"
+                params: std.json.encode(StartParams {
+                    manifest: dracua.core.CapabilityManifest {
+                        label: "ipc-p4-ho", mode: .Background
+                        allow_apps: ["com.google.Chrome"], background_only: true
+                    }
+                })
+            })
+        )
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        let tok = started.caller_token.clone()
+
+        assert dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 202, method: "browser_open", session_label: .Some("ipc-p4-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/ipc-p4-ho" })
+            })
+        ).ok
+
+        let insp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 203, method: "inspect", session_label: .Some("ipc-p4-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(InspectParams {
+                    target: dracua.core.TargetSelector { kind: .Window, pid: .Some(62_101) }
+                })
+            })
+        )
+        assert insp.ok
+        let view: dracua.core.ViewSnapshot = std.json.decode(insp.result)?
+
+        assert dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 204, method: "browser_handoff", session_label: .Some("ipc-p4-ho")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserHandoffParams { reason: .Login })
+            })
+        ).ok
+
+        let blocked_wait = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 205, method: "wait", session_label: .Some("ipc-p4-ho"), caller_token: .Some(tok.clone())
+                params: "{\"view_id\":\"${view.view_id}\",\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}"
+            })
+        )
+        assert !blocked_wait.ok
+        let .Some(w_env) = blocked_wait.error else { fail std.NotFound {} }
+        assert w_env.code == .UserInterference
+
+        let blocked_verify = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 206, method: "verify", session_label: .Some("ipc-p4-ho"), caller_token: .Some(tok.clone())
+                params: "{\"view_id\":\"${view.view_id}\",\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}"
+            })
+        )
+        assert !blocked_verify.ok
+        let .Some(v_env) = blocked_verify.error else { fail std.NotFound {} }
+        assert v_env.code == .UserInterference
+
+        let code = "[{\"kind\":\"step\",\"step\":{\"op\":\"verify\",\"expect\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}}]"
+        let blocked_script = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 207, method: "run_script", session_label: .Some("ipc-p4-ho"), caller_token: .Some(tok)
+                params: "{\"view_id\":\"${view.view_id}\",\"script\":{\"language\":\"dracua-script\",\"code\":${std.json.encode(code)}}}"
+            })
+        )
+        assert !blocked_script.ok
+        let .Some(s_env) = blocked_script.error else { fail std.NotFound {} }
+        assert s_env.code == .UserInterference
+    }
+}
+
+test "#241 R1 B1+F3 capture_id wait refuses paused browser handoff and list_windows masks paused title" {
+    let base = dracua.core.fake_textedit()
+    let .Some(win) = base.window else { fail std.NotFound {} }
+    let browser_world = dracua.core.FakeWorld {
+        window: .Some(dracua.core.WindowMeta {
+            pid: 62_101, window_id: 950, app_bundle_id: "com.google.Chrome"
+            window_title: "Sign In - Secret Bank 2FA", surface_kind: .Chromium, ..win
+        })
+        // browser_channel: false forces wait_for_element through the AX fallback path.
+        traits_known: dracua.core.SurfaceTraits { surface_kind: .Chromium, browser_channel: false }
+        ..base
+    }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs
+        IpcHandoffBrowserLauncher
+        dracua.core.FakeDesktop.Memory(browser_world), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = ipc_store()
+        let start_resp = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 301, method: "start"
+                params: std.json.encode(StartParams {
+                    manifest: dracua.core.CapabilityManifest {
+                        label: "ipc-r1-b1", mode: .Background
+                        allow_apps: ["com.google.Chrome"], background_only: true
+                    }
+                })
+            })
+        )
+        assert start_resp.ok
+        let started: StartResult = std.json.decode(start_resp.result)?
+        let sid = started.session.session_id.clone()
+        let tok = started.caller_token.clone()
+
+        assert dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 302, method: "browser_open", session_label: .Some("ipc-r1-b1")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserOpenConfig { base_temp_dir: "/tmp/ipc-r1-b1" })
+            })
+        ).ok
+
+        let target = dracua.core.TargetSelector { kind: .Window, pid: .Some(62_101) }
+        let .Ok(cap) = handle_capture(mut st, sid, tok, target, 1280) else { fail std.NotFound {} }
+
+        assert dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 303, method: "browser_handoff", session_label: .Some("ipc-r1-b1")
+                caller_token: .Some(tok.clone())
+                params: std.json.encode(BrowserHandoffParams { reason: .Login })
+            })
+        ).ok
+
+        // Follow-up #3: handle_list_windows masks the paused browser window title.
+        let .Ok(wins) = handle_list_windows(mut st, sid, tok, ListWindowsFilter {}) else { fail std.NotFound {} }
+        assert wins.len() == 1
+        assert wins[0].window_title == "[handoff_paused]"
+        assert !wins[0].window_title.contains("Secret Bank")
+
+        // B1: handle_wait with step.capture_id only must refuse UserInterference without spending capture_id.
+        let wreq1 = WaitRequest {
+            step: dracua.core.ActionStep {
+                op: .WaitForElement
+                capture_id: .Some(cap.capture_id.clone())
+                expect: [dracua.core.VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Save") }]
+                timeout_ms: .Some(50)
+            }
+        }
+        let .Err(e1) = handle_wait(mut st, sid, tok, wreq1) else { fail std.NotFound {} }
+        assert e1.code == .UserInterference
+
+        // B1: handle_wait with WaitRequest.capture_id only must refuse UserInterference.
+        let wreq1b = WaitRequest {
+            step: dracua.core.ActionStep {
+                op: .WaitForElement
+                expect: [dracua.core.VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Save") }]
+                timeout_ms: .Some(50)
+            }
+            capture_id: .Some(cap.capture_id.clone())
+        }
+        let .Err(e1b) = handle_wait(mut st, sid, tok, wreq1b) else { fail std.NotFound {} }
+        assert e1b.code == .UserInterference
+
+        // B1: handle_wait_live with step.capture_id only and WaitRequest.capture_id only must refuse UserInterference.
+        let wreq2 = WaitRequest {
+            step: dracua.core.ActionStep {
+                op: .WaitForElement
+                capture_id: .Some(cap.capture_id.clone())
+                expect: [dracua.core.VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Save") }]
+                timeout_ms: .Some(50)
+            }
+        }
+        let .Err(e2) = handle_wait_live(mut st, sid, tok, wreq2) else { fail std.NotFound {} }
+        assert e2.code == .UserInterference
+
+        let wreq2b = WaitRequest {
+            step: dracua.core.ActionStep {
+                op: .WaitForElement
+                expect: [dracua.core.VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Save") }]
+                timeout_ms: .Some(50)
+            }
+            capture_id: .Some(cap.capture_id.clone())
+        }
+        let .Err(e2b) = handle_wait_live(mut st, sid, tok, wreq2b) else { fail std.NotFound {} }
+        assert e2b.code == .UserInterference
+
+        // B1: IPC wait with step.capture_id only and top-level capture_id only must refuse UserInterference.
+        let ipc_cap = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 304, method: "wait", session_label: .Some("ipc-r1-b1"), caller_token: .Some(tok.clone())
+                params: "{\"step\":{\"op\":\"wait_for_element\",\"capture_id\":\"${cap.capture_id}\",\"expect\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}],\"timeout_ms\":50}}"
+            })
+        )
+        assert !ipc_cap.ok
+        let .Some(e3) = ipc_cap.error else { fail std.NotFound {} }
+        assert e3.code == .UserInterference
+
+        let ipc_cap_top = dispatch_ipc(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 305, method: "wait", session_label: .Some("ipc-r1-b1"), caller_token: .Some(tok)
+                params: "{\"capture_id\":\"${cap.capture_id}\",\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}],\"timeout_ms\":50}"
+            })
+        )
+        assert !ipc_cap_top.ok
+        let .Some(e4) = ipc_cap_top.error else { fail std.NotFound {} }
+        assert e4.code == .UserInterference
+        assert st.tokens.peek_capture(cap.capture_id, sid, wall_ms()).is_ok()
+    }
+}

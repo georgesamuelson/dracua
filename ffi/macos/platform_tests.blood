@@ -818,7 +818,7 @@ test "wait_settled_on_shim exits early on two consecutive equal revisions before
     }
     provide { SettleRig.Memory(move quick_rig) } {
         provide { MutatingMacShim } {
-            wait_settled_on_shim(912, 500) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
+            wait_settled_on_shim(912, 500, { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }, { _ => () })
             assert SettleRig.snapshot_calls() == 2
             assert SettleRig.tick_calls() == 3
             assert SettleRig.current_mono_ms() < 2_500
@@ -847,7 +847,7 @@ test "wait_settled_on_shim exits on timeout when shim revisions keep mutating" {
     let zero_rig = SettleRigState { mono_ms: 5_000, tick_step_ms: 10 }
     provide { SettleRig.Memory(move zero_rig) } {
         provide { MutatingMacShim } {
-            wait_settled_on_shim(912, 0) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
+            wait_settled_on_shim(912, 0, { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }, { _ => () })
             assert SettleRig.snapshot_calls() == 0
             assert SettleRig.tick_calls() == 2
         }
@@ -857,7 +857,7 @@ test "wait_settled_on_shim exits on timeout when shim revisions keep mutating" {
     let err_rig = SettleRigState { mono_ms: 8_000, tick_step_ms: 10, fail_on_call: .Some(2) }
     provide { SettleRig.Memory(move err_rig) } {
         provide { MutatingMacShim } {
-            wait_settled_on_shim(912, 500) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
+            wait_settled_on_shim(912, 500, { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }, { _ => () })
             assert SettleRig.snapshot_calls() == 2
             assert SettleRig.current_mono_ms() < 8_500
         }
@@ -1040,7 +1040,7 @@ test "wait_settled_on_shim clamps per-read AX time_budget_ms to remaining settle
     let long_rig = SettleRigState { mono_ms: 2_000, tick_step_ms: 10, values: ["same", "same"] }
     provide { SettleRig.Memory(move long_rig) } {
         provide { MutatingMacShim } {
-            wait_settled_on_shim(912, 1_500) { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }
+            wait_settled_on_shim(912, 1_500, { => SettleRig.next_mono_ms().saturating_mul(1_000_000) }, { _ => () })
             assert SettleRig.budgets_seen() == [500u32, 500u32]
         }
     }
@@ -1133,5 +1133,119 @@ test "#240 macOS shim upgrades to ABI v5 with Hover, Scroll, Drag, punctuation s
     for pair in expected_codes {
         assert plan_event(dracua.core.InputAction { op: .Key, text: pair.0.clone() }, w)
             == .Ok(ShimEvent { kind: EVENT_KEY_CODE, button: pair.1 })
+    }
+}
+
+@derive(Copy)
+priv struct DelayedWinState {
+    now_ns: u64 = 1_000_000_000
+    cost_ns: u64 = 1_000_000
+    open_at_ns: u64 = 9_000_000_000
+    fail_list: bool = false
+}
+
+priv shareable service DelayedWinBus {
+    fn tick_list() -> Result<str, i32>;
+    fn mono_ms() -> u64;
+}
+
+priv layer DelayedWinBus.Memory(move st: DelayedWinState): DelayedWinBus {
+    let cell: std.sync.Mutex<DelayedWinState> = std.sync.Mutex.new(move st)
+    fn tick_list() -> Result<str, i32> {
+        cell.with { mut s =>
+            s.now_ns = s.now_ns.saturating_add(s.cost_ns)
+            if s.fail_list { return .Err(ERR_INTERNAL) }
+            if s.now_ns >= s.open_at_ns {
+                .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Export Dialog\"}]")
+            } else {
+                .Ok("[]")
+            }
+        }
+    }
+    fn mono_ms() -> u64 { cell.with { s => s.now_ns / 1_000_000 } }
+}
+
+priv layer DelayedWinTicker: dracua.core.Ticker needs { DelayedWinBus } {
+    fn now() -> dracua.core.Now {
+        dracua.core.Now { wall_ms: 1_798_560_000_000 + DelayedWinBus.mono_ms(), mono_ms: DelayedWinBus.mono_ms() }
+    }
+}
+
+priv layer DelayedWinMacShim: MacShim needs { DelayedWinBus } {
+    fn list_windows_json(_flags: u32) -> Result<str, i32> { DelayedWinBus.tick_list() }
+    fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
+    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> {
+        let payload = "[{\"index\":0,\"parent\":null,\"element_id\":40,\"depth\":0,\"role\":\"AXWindow\",\"title\":\"Export Dialog\",\"x\":0,\"y\":0,\"width\":840,\"height\":620,\"actions\":[\"AXRaise\"]}]"
+        let stats = AxStats {
+            nodes_visited: 1, nodes_pending: 0, truncated: 0
+            truncation_reason: 0, elapsed_ms: 1, bytes_written: payload.len().to_u32()
+        }
+        .Ok(AxSnapshot { stats: stats, json: payload })
+    }
+    fn perform_ax(_pid: i32, _window_id: u64, _action: str, _value: str, _element_id: u64) -> AxOutcome {
+        AxOutcome { status: ERR_UNSUPPORTED, ax_error: 0 }
+    }
+    fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 {
+        ERR_UNSUPPORTED
+    }
+    fn bg_event_caps() -> MacEventCaps {
+        MacEventCaps { skylight_event_post: true, cg_event_post_fallback: true }
+    }
+}
+
+test "#241 R1 B2 execute_wait_for_window waits until 8000ms on MacWindowsOnShim+MacAccessibilityOnShim with 0.3ms, 1ms, and 2ms list costs" {
+    let manifest = dracua.core.CapabilityManifest {
+        label: "mac-wait-b2", mode: .Background, allow_apps: ["com.apple.TextEdit"], background_only: true
+    }
+    let target = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+    let step = dracua.core.ActionStep {
+        op: .WaitForWindow
+        expect: [dracua.core.VerifyPredicate { label_contains: .Some("Export Dialog") }]
+        timeout_ms: .Some(30_000)
+    }
+    for cost_ns in [300_000u64, 1_000_000u64, 2_000_000u64] {
+        let seed: [u8; 16] = b"macos-b2-seed!!!"
+        let reg = dracua.core.TokenRegistry.new(std.crypto.SipKey.from_bytes(seed))
+        let ctx = dracua.core.SessionContext {
+            session_label: "mac-wait-b2", session_id: "sess-b2", manifest: manifest.clone(), last_activity_mono_ms: 1_000
+        }
+        let st = DelayedWinState { now_ns: 1_000_000_000, cost_ns: cost_ns, open_at_ns: 9_000_000_000 }
+        provide { DelayedWinBus.Memory(move st), BgInputSpy.Memory } {
+            provide { DelayedWinTicker, DelayedWinMacShim } {
+                provide { MacWindowsOnShim, MacAccessibilityOnShim, SpyBgMacInput, CannedMacDisplays } {
+                    let ans = dracua.core.execute_wait_for_window(mut reg, mut ctx, target, step)
+                    assert ans.outcome == .Confirmed
+                    assert ans.duration_ms >= 8_000
+                    assert ans.new_view_id.is_some()
+                }
+            }
+        }
+    }
+}
+
+test "#241 R1 B3 execute_wait_for_window gone=true returns Unverifiable when MacShim list_windows_json fails" {
+    let manifest = dracua.core.CapabilityManifest {
+        label: "mac-wait-b3", mode: .Background, allow_apps: ["com.apple.TextEdit"], background_only: true
+    }
+    let target = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+    let step = dracua.core.ActionStep {
+        op: .WaitForWindow
+        expect: [dracua.core.VerifyPredicate { gone: .Some(true) }]
+        timeout_ms: .Some(50)
+    }
+    let seed: [u8; 16] = b"macos-b3-seed!!!"
+    let reg = dracua.core.TokenRegistry.new(std.crypto.SipKey.from_bytes(seed))
+    let ctx = dracua.core.SessionContext {
+        session_label: "mac-wait-b3", session_id: "sess-b3", manifest: manifest, last_activity_mono_ms: 1_000
+    }
+    let st = DelayedWinState { now_ns: 1_000_000_000, cost_ns: 10_000_000, open_at_ns: 9_000_000_000, fail_list: true }
+    provide { DelayedWinBus.Memory(move st), BgInputSpy.Memory } {
+        provide { DelayedWinTicker, DelayedWinMacShim } {
+            provide { MacWindowsOnShim, MacAccessibilityOnShim, SpyBgMacInput, CannedMacDisplays } {
+                let ans = dracua.core.execute_wait_for_window(mut reg, mut ctx, target, step)
+                assert ans.outcome == .Unverifiable
+                assert !ans.evidence.trustworthy
+            }
+        }
     }
 }

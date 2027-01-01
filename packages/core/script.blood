@@ -45,6 +45,242 @@ pub struct ScriptCall {
 priv const SCRIPT_MAX_STEPS_CEILING: u64 = 64
 priv const SCRIPT_MAX_TIMEOUT_MS: u64 = 60_000
 priv const SCRIPT_MAX_ITERATIONS_CEILING: u64 = 50
+priv const SCRIPT_MIN_TIMEOUT_MS: u64 = 100
+priv const SCRIPT_MAX_CALLS_CEILING: u64 = 500
+priv const SCRIPT_MIN_RESULT_BYTES: u64 = 256
+priv const SCRIPT_MAX_RESULT_BYTES: u64 = 65_536
+priv const SCRIPT_MAX_CODE_BYTES: u64 = 65_536
+priv const SCRIPT_MAX_JSON_DEPTH: u64 = 16
+
+priv fn is_lower_hex_64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn json_within_depth(v: std.json.Value, depth: u64) -> bool {
+    if depth > SCRIPT_MAX_JSON_DEPTH { return false }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if !json_within_depth(items[i], depth + 1) { return false }
+            }
+            true
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if !json_within_depth(values[i], depth + 1) { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+priv fn validate_script_step(step: ActionStep) -> Result<(), RefusalCode> {
+    if step.secret_ref.is_some() { return .Err(.UnsupportedAction) }
+    if validate_wait_verify_params(step.expect, step.timeout_ms, step.stable_ms, step.stable_samples).is_err() {
+        return .Err(.UnsupportedAction)
+    }
+    .Ok(())
+}
+
+priv fn parse_script_step_list(val: std.json.Value, mut total_steps: u64) -> Result<Vec<ActionStep>, RefusalCode> {
+    let .Ok(steps) = try std.json.decode<Vec<ActionStep>>(val.encode()) else {
+        return .Err(.UnsupportedAction)
+    }
+    if total_steps.saturating_add(steps.len()) > SCRIPT_MAX_STEPS_CEILING {
+        return .Err(.ScriptLimitExceeded)
+    }
+    for s in steps {
+        validate_script_step(s)?
+    }
+    total_steps += steps.len()
+    .Ok(steps)
+}
+
+priv fn parse_script_predicates(val: std.json.Value) -> Result<Vec<VerifyPredicate>, RefusalCode> {
+    let .Ok(preds) = try std.json.decode<Vec<VerifyPredicate>>(val.encode()) else {
+        return .Err(.UnsupportedAction)
+    }
+    if preds.is_empty() || preds.len() > MAX_PREDICATES {
+        return .Err(.UnsupportedAction)
+    }
+    for p in preds {
+        if validate_verify_predicate(p).is_err() { return .Err(.UnsupportedAction) }
+    }
+    .Ok(preds)
+}
+
+/// Validates `ScriptSpec` caps, optional `script_sha256`, and parses a bounded JSON array of
+/// `ScriptInstruction` objects (`step`, `if_predicate`, `repeat_until`) with strict nesting,
+/// key-allowlist, and size checks.
+pub fn parse_dracua_script(spec: ScriptSpec) -> Result<Vec<ScriptInstruction>, RefusalCode> {
+    if spec.language != "dracua-script" { return .Err(.UnsupportedAction) }
+    if spec.code.is_empty() || spec.code.len() > SCRIPT_MAX_CODE_BYTES {
+        return .Err(.ScriptLimitExceeded)
+    }
+    if spec.max_iterations < 1 || spec.max_iterations > SCRIPT_MAX_ITERATIONS_CEILING {
+        return .Err(.ScriptLimitExceeded)
+    }
+    if spec.max_calls < 1 || spec.max_calls > SCRIPT_MAX_CALLS_CEILING {
+        return .Err(.ScriptLimitExceeded)
+    }
+    if spec.timeout_ms < SCRIPT_MIN_TIMEOUT_MS || spec.timeout_ms > SCRIPT_MAX_TIMEOUT_MS {
+        return .Err(.ScriptLimitExceeded)
+    }
+    if spec.result_max_bytes < SCRIPT_MIN_RESULT_BYTES || spec.result_max_bytes > SCRIPT_MAX_RESULT_BYTES {
+        return .Err(.ScriptLimitExceeded)
+    }
+    if spec.script_sha256 is .Some(want_hex) {
+        if !is_lower_hex_64(want_hex) { return .Err(.UnsupportedAction) }
+        let actual_hex = std.enc.hex_32(std.crypto.sha256(spec.code))
+        if actual_hex != want_hex { return .Err(.UnsupportedAction) }
+    }
+
+    let .Ok(parsed) = try std.json.Value.parse(spec.code) else {
+        return .Err(.UnsupportedAction)
+    }
+    if !json_within_depth(parsed, 0) {
+        return .Err(.ScriptLimitExceeded)
+    }
+    let .List { items } = parsed else {
+        return .Err(.UnsupportedAction)
+    }
+    if items.len() == 0 || items.len() > SCRIPT_MAX_STEPS_CEILING {
+        return .Err(.ScriptLimitExceeded)
+    }
+
+    let instructions: Vec<ScriptInstruction> = []
+    let total_steps: u64 = 0
+    for idx in 0..items.len() {
+        let .Object { keys, values } = items[idx] else { return .Err(.UnsupportedAction) }
+        let kind: Option<str> = .None
+        for i in 0..keys.len() {
+            if keys[i] == "kind" {
+                let .Some(k) = values[i].as_str() else { return .Err(.UnsupportedAction) }
+                kind = .Some(k)
+            }
+        }
+        let .Some(k) = kind else { return .Err(.UnsupportedAction) }
+        if k == "step" {
+            let step_val: Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == "kind" {
+                    continue
+                } else if keys[i] == "step" {
+                    step_val = .Some(values[i].clone())
+                } else {
+                    return .Err(.UnsupportedAction)
+                }
+            }
+            let .Some(sv) = step_val else { return .Err(.UnsupportedAction) }
+            let .Ok(step) = try std.json.decode<ActionStep>(sv.encode()) else {
+                return .Err(.UnsupportedAction)
+            }
+            validate_script_step(step)?
+            if total_steps.saturating_add(1) > SCRIPT_MAX_STEPS_CEILING {
+                return .Err(.ScriptLimitExceeded)
+            }
+            total_steps += 1
+            instructions.push(.Step { step: step })
+        } else if k == "if_predicate" {
+            let cond_val: Option<std.json.Value> = .None
+            let then_val: Option<std.json.Value> = .None
+            let else_val: Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == "kind" {
+                    continue
+                } else if keys[i] == "condition" {
+                    cond_val = .Some(values[i].clone())
+                } else if keys[i] == "then_steps" {
+                    then_val = .Some(values[i].clone())
+                } else if keys[i] == "else_steps" {
+                    else_val = .Some(values[i].clone())
+                } else {
+                    return .Err(.UnsupportedAction)
+                }
+            }
+            let .Some(cv) = cond_val else { return .Err(.UnsupportedAction) }
+            let .Some(tv) = then_val else { return .Err(.UnsupportedAction) }
+            let cond = parse_script_predicates(cv)?
+            let then_steps = parse_script_step_list(tv, mut total_steps)?
+            let else_steps: Vec<ActionStep> = match else_val {
+                .Some(ev) => parse_script_step_list(ev, mut total_steps)?,
+                .None => [],
+            }
+            instructions.push(.IfPredicate {
+                condition: cond, then_steps: then_steps, else_steps: else_steps
+            })
+        } else if k == "repeat_until" {
+            let until_val: Option<std.json.Value> = .None
+            let body_val: Option<std.json.Value> = .None
+            let max_runs: u64 = 3
+            for i in 0..keys.len() {
+                if keys[i] == "kind" {
+                    continue
+                } else if keys[i] == "until" {
+                    until_val = .Some(values[i].clone())
+                } else if keys[i] == "body" {
+                    body_val = .Some(values[i].clone())
+                } else if keys[i] == "max_runs" {
+                    let .Some(n) = values[i].as_u64() else { return .Err(.UnsupportedAction) }
+                    max_runs = n
+                } else {
+                    return .Err(.UnsupportedAction)
+                }
+            }
+            let .Some(uv) = until_val else { return .Err(.UnsupportedAction) }
+            let .Some(bv) = body_val else { return .Err(.UnsupportedAction) }
+            if max_runs == 0 || max_runs > spec.max_iterations || max_runs > SCRIPT_MAX_ITERATIONS_CEILING {
+                return .Err(.ScriptLimitExceeded)
+            }
+            let until = parse_script_predicates(uv)?
+            let body = parse_script_step_list(bv, mut total_steps)?
+            if body.is_empty() { return .Err(.UnsupportedAction) }
+            instructions.push(.RepeatUntil { until: until, body: body, max_runs: max_runs })
+        } else {
+            return .Err(.UnsupportedAction)
+        }
+    }
+    .Ok(instructions)
+}
+
+/// Registers every secret text/value declared on any step in `instructions` into `ctx` in memory.
+pub fn register_script_secrets(mut ctx: SessionContext, instructions: [ScriptInstruction]) {
+    for s in collect_script_steps(instructions) {
+        if s.secret { ctx.remember_secret(s.text ?? s.value ?? "") }
+    }
+}
+
+/// Returns `true` if any step in `instructions` supplies a `foreground_grant_id`.
+pub fn script_uses_foreground(instructions: [ScriptInstruction]) -> bool {
+    for s in collect_script_steps(instructions) {
+        if s.foreground_grant_id.is_some() { return true }
+    }
+    false
+}
+
+/// Returns the `(view_id, capture_id)` that `execute_script` will bind and spend, without spending them.
+pub fn script_first_handles(call: ScriptCall) -> (Option<str>, Option<str>) {
+    let all_steps = collect_script_steps(call.instructions)
+    let first_view: Option<str> = .None
+    let first_token: Option<str> = .None
+    let first_capture: Option<str> = .None
+    if !all_steps.is_empty() {
+        first_view = all_steps[0].view_id.clone()
+        first_token = all_steps[0].element_token.clone()
+        first_capture = all_steps[0].capture_id.clone()
+    }
+    let vid: Option<str> = either(call.view_id, first_view)
+    if vid.is_none() { if first_token is .Some(t) { vid = view_id_of_element(t) } }
+    let cid: Option<str> = either(call.capture_id, first_capture)
+    (vid, cid)
+}
 
 /// Collects every `ActionStep` inside a script to inspect secrets or find the first operation.
 priv fn collect_script_steps(instructions: [ScriptInstruction]) -> Vec<ActionStep> {

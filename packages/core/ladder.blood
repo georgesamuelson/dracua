@@ -959,6 +959,7 @@ priv fn run_step_inner(
     if step.view_id is .Some(id) {
         if id != bound.view_id { return refuse(.StaleViewId, .Token, .Accessibility, surface, label) }
     }
+    if step.op == .Verify { return run_verify_step(mut ctx, scope, step, touched) }
     if is_wait_op(step.op) { return run_wait_step(mut ctx, scope, step, touched) }
 
     let before = match Accessibility.read_tree(window_id, bound.budget) {
