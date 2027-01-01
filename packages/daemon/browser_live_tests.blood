@@ -6293,3 +6293,317 @@ test "PR-B4 R2 Replan 4 idempotent double redaction never emits [redacted]] acro
         cidx += 1
     }
 }
+
+test "PR-B4 R3 Linear 1 joined URLs, backticks, CORS JSON braces, apostrophes, percent-encoded bracketed keys, and 5-layer over-encoding fail closed" {
+    let m = dracua.core.CapabilityManifest { label: "b4-r3-lin1", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+    let ctx = dracua.core.SessionContext { session_label: "b4-r3-lin1", session_id: "s-r3l1", manifest: m, last_activity_mono_ms: 0 }
+    let secs = ctx.secret_values()
+
+    let cases: Vec<str> = [
+        "https://a.example/x?w=1,https://b.example/y?w=2,https://c.example/?session=SAMPLEA"
+        "https://a.example/x?w=1;https://b.example/y?w=2;https://c.example/?session=SAMPLEA"
+        "(https://a.example/x?w=1)(https://b.example/?session=SAMPLEA)"
+        "https://a.example/1?w=1,https://b.example/2?w=2,https://c.example/3?w=3,https://d.example/4?sig=SAMPLESIG"
+        "https://a.example/?q=a`b&session=SAMPLEA"
+        "'https://api.example/g?where={%22id%22:1}&session=SAMPLEA'"
+        "https://a.example/?q=it's&session=SAMPLEA"
+        "filter[token]%3DSAMPLEA"
+        "https://a.example/?q=%252525253DSAMPLEA"
+    ]
+
+    let ring = CdpEventRing {}
+    let idx: u64 = 0
+    for c in cases {
+        let (clean, changed) = redact_diag_text_with_secrets(c, secs)
+        assert changed && clean.contains("[redacted]")
+        assert !clean.contains("SAMPLEA") && !clean.contains("SAMPLESIG")
+        if idx == 5 { assert clean.contains("where={%22id%22:1}") }
+        if idx == 8 { assert !clean.contains("%252525253D") && clean == "https://a.example/?[redacted]" }
+        let ev_json = "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"level\":\"error\",\"source\":\"network\",\"text\":${std.json.encode(c)}}}}"
+        let _ = record_cdp_event_with_secrets(mut ring, ev_json, 10 + idx, secs)
+        idx += 1
+    }
+
+    for ev in ring.console {
+        assert !ev.params_json.contains("SAMPLEA") && !ev.params_json.contains("SAMPLESIG")
+        assert !ev.params_json.contains("%252525253D")
+    }
+
+    let (entries, was_red) = summarize_console_ring(ring, "error", 20, ctx, [])
+    assert entries.len() == cases.len() && was_red
+    let eidx: u64 = 0
+    for ent in entries {
+        assert ent.text.contains("[redacted]")
+        assert !ent.text.contains("SAMPLEA") && !ent.text.contains("SAMPLESIG")
+        if eidx == 5 { assert ent.text.contains("where={%22id%22:1}") }
+        if eidx == 8 { assert !ent.text.contains("%252525253D") && ent.text == "https://a.example/?[redacted]" }
+        eidx += 1
+    }
+}
+
+test "PR-B4 R3 Linear 2 adversarial 50,000 trailing close-parenthesis URLs run in bounded linear time" {
+    provide { std.sys.Clock.Live } {
+        let parens_buf = std.bytes.Bytes.with_capacity(50_000)
+        for _ in 0..50_000 { parens_buf.push_byte(')') }
+        let parens = parens_buf.to_str() ?? ""
+        assert parens.len() == 50_000
+        let msg1 = "https://a.example/$parens"
+        let msg2 = "https://a.example/%20$parens"
+        let ev1 = "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"level\":\"error\",\"text\":${std.json.encode(msg1)}}}}"
+        let ev2 = "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"level\":\"error\",\"text\":${std.json.encode(msg2)}}}}"
+        let ring = CdpEventRing {}
+        let t0 = mono_ms()
+        let _ = record_cdp_event_with_secrets(mut ring, ev1, 10, [])
+        let _ = record_cdp_event_with_secrets(mut ring, ev2, 20, [])
+        let elapsed_ms = mono_ms().saturating_sub(t0)
+        assert ring.console.len() == 2
+        assert elapsed_ms < 1_000
+    }
+}
+
+test "PR-B4 R3 Linear 3 strict idempotency on bracket-prefixed URLs and UTF-8 adjacent to sensitive keys" {
+    let bracket_url = "https://a.example/]?session=SAMPLEA"
+    let (d1, dc1) = redact_diag_text_with_secrets(bracket_url, [])
+    let (d2, dc2) = redact_diag_text_with_secrets(d1, [])
+    assert dc1 && !dc2
+    assert d1 == "https://a.example/]?session=[redacted]"
+    assert d2 == d1
+    assert !d1.contains("[redacted]]") && !d2.contains("[redacted]]")
+
+    let (u1, uc1) = redact_browser_url_with_secrets(bracket_url, [])
+    let (u2, uc2) = redact_browser_url_with_secrets(u1, [])
+    assert uc1 && !uc2
+    assert u1 == "https://a.example/]?session=[redacted]"
+    assert u2 == u1
+    assert !u1.contains("[redacted]]") && !u2.contains("[redacted]]")
+
+    let utf8_cases: Vec<str> = [
+        "https://a.example/café?note=日本語&session=SAMPLEA&end=🚀"
+        "café—session=SAMPLEA—日本語"
+        "日本語?session=SAMPLEA&ok=café"
+    ]
+    for uc in utf8_cases {
+        let (r1, ch1) = redact_diag_text_with_secrets(uc, [])
+        let (r2, ch2) = redact_diag_text_with_secrets(r1, [])
+        assert ch1 && !ch2 && r2 == r1
+        assert r1.contains("[redacted]") && !r1.contains("SAMPLEA") && !r1.contains("[redacted]]")
+    }
+    let (uu1, uuch1) = redact_browser_url_with_secrets(utf8_cases[0], [])
+    let (uu2, uuch2) = redact_browser_url_with_secrets(uu1, [])
+    assert uuch1 && !uuch2 && uu2 == uu1
+    assert uu1.contains("[redacted]") && !uu1.contains("SAMPLEA") && !uu1.contains("[redacted]]")
+}
+
+@derive(Copy, Eq, Show)
+priv struct B4R3RaceSrvState {
+    done: bool = false
+}
+
+priv fn b4_r3_serve_frame_tree_race(
+    listener: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<B4R3RaceSrvState>>,
+    dl: u64
+) needs { std.sys.Net, std.sys.Clock } {
+    while mono_ms() < dl {
+        match try std.sys.Net.accept(listener) {
+            .Ok(cfd) => {
+                if (try std.sys.Net.set_nonblocking(cfd, true)).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let rx = std.bytes.Bytes.new()
+                let hend: Option<u64> = .None
+                while hend.is_none() && mono_ms() < dl {
+                    let ch = std.bytes.Bytes.new()
+                    let .Ok(n) = net_recv_with_deadline(cfd, mut ch, dl) else { break }
+                    if n == 0 { break }
+                    rx.push_bytes(ch.view_of())
+                    hend = find_header_end(rx.view_of())
+                }
+                let .Some(he) = hend else { std.sys.Net.close_quiet(move cfd); continue }
+                let hb = std.bytes.Bytes.with_capacity(he)
+                hb.push_bytes(rx.view_of()[0..he])
+                let .Ok(req) = try hb.to_str() else { std.sys.Net.close_quiet(move cfd); continue }
+                let key: Option<str> = for ln in req.split("\r\n") {
+                    if std.text.ascii_lower_str(ln).starts_with("sec-websocket-key:") {
+                        break .Some(ln[18..ln.len()].trim())
+                    }
+                } else { .None }
+                let .Some(k) = key else { std.sys.Net.close_quiet(move cfd); continue }
+                let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_compute_accept_key(k)}\r\n\r\n"
+                if net_send_with_deadline(cfd, std.bytes.of_str(hs).view_of(), dl).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let rest = std.bytes.Bytes.with_capacity(rx.len() - he)
+                rest.push_bytes(rx.view_of()[he..rx.len()])
+                rx = rest
+                while mono_ms() < dl {
+                    match decode_ws_frame(rx.view_of()) {
+                        .Ok(dec) => {
+                            let tail = std.bytes.Bytes.with_capacity(rx.len() - dec.consumed)
+                            tail.push_bytes(rx.view_of()[dec.consumed..rx.len()])
+                            rx = tail
+                            if dec.frame.opcode == .Close { break }
+                            if dec.frame.opcode != .Text { continue }
+                            let .Ok(txt) = try std.text.from_utf8(dec.frame.payload) else { break }
+                            let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(txt) else { break }
+                            if cmd.method == "Page.getFrameTree" {
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{\"frameTree\":{\"frame\":{\"id\":\"F1\",\"url\":\"https://offlist.invalid/acct\"}}}}", dl) { break }
+                            } else if cmd.method == "Runtime.enable" {
+                                // Replay an off-list console event upon Runtime.enable before its reply.
+                                if !b3_send_ws_text(cfd, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"REPLAY-OFFLIST-RUNTIME balance 7711\"}]}}", dl) { break }
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                            } else if cmd.method == "Log.enable" {
+                                // Replay an off-list log event upon Log.enable before its reply.
+                                if !b3_send_ws_text(cfd, "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"level\":\"error\",\"text\":\"REPLAY-OFFLIST-LOG statement 8822\"}}}", dl) { break }
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                            } else {
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                            }
+                        }
+                        .Err(.Incomplete) => {
+                            let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+                            if is_done { break }
+                            let ch = std.bytes.Bytes.new()
+                            match try std.sys.Net.recv(cfd, mut ch) {
+                                .Ok(n) => { if n == 0 { break }; rx.push_bytes(ch.view_of()) }
+                                .Err(e) => { if e.kind == .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)) } else { break } }
+                            }
+                        }
+                        .Err(_) => { break }
+                    }
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+                    if is_done { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else { break }
+            }
+        }
+    }
+}
+
+test "PR-B4 R3 Linear 4 Origin Follow-ups #1, #2, and #3 frame-tree race, evicted request origin, orphan response, and missing navigation URL fail closed" {
+    let m = dracua.core.CapabilityManifest { label: "b4-r3-orig", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+    let ctx = dracua.core.SessionContext { session_label: "b4-r3-orig", session_id: "s-r3o", manifest: m.clone(), last_activity_mono_ms: 0 }
+
+    // 1. Frame-tree race (Follow-up #1): Page.getFrameTree returns off-list URL while initial tab cache held example.com,
+    // and Runtime.enable / Log.enable replay off-list console events.
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab1"
+        let shared = std.sync.Shared.new_mutex(B4R3RaceSrvState {})
+        let launch_shared = std.sync.Shared.new_mutex(B4PoolLauncherState { page_url: page_url.clone(), tab1_url: "https://example.com/" })
+        let dl = mono_ms().saturating_add(6_000)
+        let race_con_json = ""
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { b4_r3_serve_frame_tree_race(listener, shared, dl) }
+            provide { std.sys.MemFs, B4PoolLauncher(launch_shared) } {
+                let _ = try std.sys.Fs.make_dir_all("/usr/bin")
+                let _ = try std.sys.write_text("/usr/bin/chromium", "bin")
+                let st = SessionStore.new(std.crypto.SipKey.from_bytes([85u8; 16]))
+                if st.create_session(m, "tok-r3f1") is .Ok(sess) {
+                    let sid = sess.session_id.clone()
+                    if st.open_browser(sid, "tok-r3f1", BrowserOpenConfig { base_temp_dir: "/tmp/b4r3f1", allowed_domains: ["example.com"] }) is .Ok(t) {
+                        let tid = t.target_id.clone()
+                        cdp_pool_seed_tab_url_if_empty(mut pool, tid, .Some("tab1"), "https://example.com/")
+                        let _ = cdp_pool_send_to_page_with_secrets(mut pool, tid, page_url, .Some("tab1"), [], "Page.getNavigationHistory", "{}", 2_000)
+                        if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r3f1", BrowserActParams {
+                            target_id: .Some(tid), tab_id: .Some("tab1"), action: "console", limit: .Some(10)
+                        }) is .Ok(cj) {
+                            race_con_json = cj
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move launch_shared)
+        assert !race_con_json.is_empty()
+        assert !race_con_json.contains("REPLAY-OFFLIST-RUNTIME") && !race_con_json.contains("7711")
+        assert !race_con_json.contains("REPLAY-OFFLIST-LOG") && !race_con_json.contains("8822")
+    }
+
+    // 2. Evicted request origin and orphan response (Follow-up #2).
+    let net_ring = CdpEventRing { page_url: "https://example.com", main_frame_id: .Some("F1") }
+    let _ = record_cdp_event_with_secrets(
+        mut net_ring,
+        "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"r-off\",\"documentURL\":\"https://offlist.invalid/embed\",\"type\":\"Fetch\",\"request\":{\"url\":\"https://cdn.offlist-sub.invalid/track.js\",\"method\":\"GET\"}}}",
+        10, []
+    )
+    for i in 0..70 {
+        let _ = record_cdp_event_with_secrets(
+            mut net_ring,
+            "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"r-ok-$i\",\"documentURL\":\"https://example.com/\",\"type\":\"Fetch\",\"request\":{\"url\":\"https://cdn.example.invalid/ok-$i.json\",\"method\":\"GET\"}}}",
+            20 + i, []
+        )
+    }
+    let _ = record_cdp_event_with_secrets(
+        mut net_ring,
+        "{\"method\":\"Network.responseReceived\",\"params\":{\"requestId\":\"r-off\",\"type\":\"Fetch\",\"response\":{\"url\":\"https://cdn.offlist-sub.invalid/track.js\",\"status\":200}}}",
+        200, []
+    )
+    let _ = record_cdp_event_with_secrets(
+        mut net_ring,
+        "{\"method\":\"Network.responseReceived\",\"params\":{\"requestId\":\"r-orphan\",\"type\":\"Fetch\",\"response\":{\"url\":\"https://cdn.orphan.invalid/data.json\",\"status\":200}}}",
+        210, []
+    )
+    let (net_entries, _) = summarize_network_ring(net_ring, 64, ctx, ["example.com"])
+    let net_json = std.json.encode(net_entries)
+    assert !net_json.contains("r-off") && !net_json.contains("cdn.offlist-sub.invalid")
+    assert !net_json.contains("r-orphan") && !net_json.contains("cdn.orphan.invalid")
+    assert net_json.contains("r-ok-69")
+
+    // 3. Missing URL on navigation (Follow-up #3).
+    let nav_ring1 = CdpEventRing { page_url: "https://example.com", main_frame_id: .Some("F1") }
+    let _ = record_cdp_event_with_secrets(
+        mut nav_ring1,
+        "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"F1\"}}}",
+        10, []
+    )
+    assert nav_ring1.page_url == "invalid://untrusted"
+    let _ = record_cdp_event_with_secrets(
+        mut nav_ring1,
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"AFTER-EMPTY-FRAME-NAV\"}]}}",
+        20, []
+    )
+    let (c1, _) = summarize_console_ring(nav_ring1, "all", 10, ctx, ["example.com"])
+    assert c1.is_empty()
+
+    let nav_ring2 = CdpEventRing { page_url: "https://example.com", main_frame_id: .Some("F1") }
+    let _ = record_cdp_event_with_secrets(
+        mut nav_ring2,
+        "{\"method\":\"Page.navigatedWithinDocument\",\"params\":{\"frameId\":\"F1\"}}",
+        10, []
+    )
+    assert nav_ring2.page_url == "invalid://untrusted"
+    let _ = record_cdp_event_with_secrets(
+        mut nav_ring2,
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"AFTER-EMPTY-WITHIN-DOC\"}]}}",
+        20, []
+    )
+    let (c2, _) = summarize_console_ring(nav_ring2, "all", 10, ctx, ["example.com"])
+    assert c2.is_empty()
+}

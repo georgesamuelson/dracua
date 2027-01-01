@@ -2454,8 +2454,12 @@ pub fn summarize_network_ring(
             }
         }
         if dropped_rids.contains(rid) { continue }
-        if p.redacted == .Some(true) { any_red = true }
         let idx: Option<u64> = for i in 0..entries.len() { if entries[i].request_id == rid { break .Some(i) } } else { .None }
+        if !doms.is_empty() && ev.method != "Network.requestWillBeSent" && idx.is_none() && ev.document_url.is_empty() {
+            if !dropped_rids.contains(rid) { dropped_rids.push(rid.clone()) }
+            continue
+        }
+        if p.redacted == .Some(true) { any_red = true }
         let pos: u64 = match idx {
             .Some(i) => i,
             .None => {

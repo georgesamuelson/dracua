@@ -1,0 +1,25 @@
+# Red-First Evidence: PR-B4 Round 3 Structural Re-Plan #2 (Linear O(N) Boundary-Free Redaction and Origin Follow-Ups #1-#3; Closes #354)
+# Date: 2027-01-01
+# Base commit: 2a7e8db33cfa8cff5a6677250501620eea016d90
+# Command: blood test --no-color -k "PR-B4 R3 Linear"
+# Result: exit 1 (executed=4, passed=0, failed=4)
+
+query-v2 test scope=workspace
+dracua.daemon.PR-B4 R3 Linear 1 joined URLs, backticks, CORS JSON braces, apostrophes, percent-encoded bracketed keys, and 5-layer over-encoding fail closed (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R3 Linear 1 joined URLs, backticks, CORS JSON braces, apostrophes, percent-encoded bracketed keys, and 5-layer over-encoding fail closed (packages/daemon/browser_live_tests.blood:6318)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R3 Linear 1 joined URLs, backticks, CORS JSON braces, apostrophes, percent-encoded bracketed keys, and 5-layer over-encoding fail closed' --engine native
+dracua.daemon.PR-B4 R3 Linear 2 adversarial 50,000 trailing close-parenthesis URLs run in bounded linear time (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R3 Linear 2 adversarial 50,000 trailing close-parenthesis URLs run in bounded linear time (packages/daemon/browser_live_tests.blood:6360)
+22148 >= 1000
+
+  rerun: blood test 'dracua.daemon.PR-B4 R3 Linear 2 adversarial 50,000 trailing close-parenthesis URLs run in bounded linear time' --engine native
+dracua.daemon.PR-B4 R3 Linear 3 strict idempotency on bracket-prefixed URLs and UTF-8 adjacent to sensitive keys (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R3 Linear 3 strict idempotency on bracket-prefixed URLs and UTF-8 adjacent to sensitive keys (packages/daemon/browser_live_tests.blood:6368)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R3 Linear 3 strict idempotency on bracket-prefixed URLs and UTF-8 adjacent to sensitive keys' --engine native
+dracua.daemon.PR-B4 R3 Linear 4 Origin Follow-ups #1, #2, and #3 frame-tree race, evicted request origin, orphan response, and missing navigation URL fail closed (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B4 R3 Linear 4 Origin Follow-ups #1, #2, and #3 frame-tree race, evicted request origin, orphan response, and missing navigation URL fail closed (packages/daemon/browser_live_tests.blood:6545)
+
+  rerun: blood test 'dracua.daemon.PR-B4 R3 Linear 4 Origin Follow-ups #1, #2, and #3 frame-tree race, evicted request origin, orphan response, and missing navigation URL fail closed' --engine native
+listed=0 picked=4 executed=4 passed=0 failed=4 skipped=0 refused=0
