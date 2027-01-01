@@ -2342,6 +2342,8 @@
         "start",
         "stop",
         "list_apps",
+        "session_status",
+        "apps_trust",
         "list_windows",
         "app_capabilities",
         "launch_app",

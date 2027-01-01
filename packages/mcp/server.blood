@@ -399,7 +399,21 @@ priv fn dispatch_apps(
     dracua.core.Input, dracua.core.Browser
 } {
     if action == "session_status" {
-        return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
+        let req = dracua.daemon.IpcRequest {
+            id: 1, method: "session_status", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
+    }
+    if action == "trust" {
+        let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must be a string" })
+        }
+        if bundle_id is .Some(b) { if b.trim().is_empty() { return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must not be empty" }) } }
+        let req = dracua.daemon.IpcRequest {
+            id: 1, method: "apps_trust", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.AppsTrustParams { bundle_id: bundle_id })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
     if action == "list" {
         let req = dracua.daemon.IpcRequest {
@@ -573,7 +587,7 @@ priv fn dispatch_apps(
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
-    if action == "trust" || action == "menu" || action == "close_window" {
+    if action == "menu" || action == "close_window" {
         return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
     }
     .Err(RpcFault { code: INVALID_PARAMS, message: "unknown apps action" })
@@ -1508,6 +1522,74 @@ test "MCP apps.capabilities and apps.launch wire end-to-end and enforce allowlis
             let .Some(r_caps) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"capabilities\",\"bundle_id\":\"com.apple.TextEdit\"}}}") else { fail std.NotFound {} }
             assert r_caps.contains("\"isError\":false") && r_caps.contains("native_appkit") && r_caps.contains("rung1_accessibility") && r_caps.contains("ocr_fallback_available")
         }
+    }
+}
+
+test "#355 MCP apps.session_status, apps.trust, and zero-copy-paste push-approval retries" {
+    let w = dracua.core.FakeWorld {
+        script: [dracua.core.FakeStep {}, dracua.core.FakeStep { effect: .RemoveElement { element_id: 2 } }]
+        ..dracua.core.fake_textedit()
+    }
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs, dracua.daemon.NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(w), dracua.core.FakePlatform
+    } {
+        let fixed: [u8; 16] = b"d1a-mcp-test-001"
+        let st = dracua.daemon.SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+        let now = dracua.daemon.wall_ms()
+        let m = dracua.core.CapabilityManifest {
+            label: "mcp-d1a", mode: .LiveDesktop, allow_apps: ["com.apple.TextEdit"]
+            background_only: false, rung_ceiling: .ForegroundHid, allow_destructive: true
+            foreground_grant: .Some(dracua.core.ForegroundGrantPolicy {
+                enabled: true, max_actions: 1, expires_at_ms: .Some(now + 120_000), require_human_approval: true
+            })
+        }
+        let .Ok(sess) = st.create_session(m, "mcp-d1a-tok") else { fail std.NotFound {} }
+        assert st.create_session(dracua.core.fake_manifest("other-sess"), "other-tok").is_ok()
+        let cfg = McpServerConfig { session_label: .Some("mcp-d1a"), caller_token: "mcp-d1a-tok", transport: .Local }
+        let bad_cfg = McpServerConfig { session_label: .Some("mcp-d1a"), caller_token: "wrong-tok", transport: .Local }
+
+        // 1. apps.trust reports read-only trust status, enforces allowlist/denylist, and rejects wrong token.
+        let t_ok = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"trust\",\"bundle_id\":\"com.apple.TextEdit\"}}}") ?? ""
+        assert t_ok.contains("\"isError\":false") && t_ok.contains("all_apps") && t_ok.contains("com.apple.TextEdit")
+        let t_na = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"trust\",\"bundle_id\":\"com.apple.Safari\"}}}") ?? ""
+        assert t_na.contains("\"isError\":true") && t_na.contains("app_not_allowlisted")
+        let t_hd = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"trust\",\"bundle_id\":\"com.dracua.app\"}}}") ?? ""
+        assert t_hd.contains("\"isError\":true") && t_hd.contains("app_denylisted")
+        let t_bad = handle_line(bad_cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"trust\"}}}") ?? ""
+        assert t_bad.contains("\"isError\":true") && t_bad.contains("unauthorized_caller") && !t_bad.contains("other-sess")
+
+        // 2. Trigger foreground (apps.focus) and destructive (computer.batch) approvals without tokens.
+        let f0 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"focus\",\"bundle_id\":\"com.apple.TextEdit\",\"activate\":true}}}") ?? ""
+        assert f0.contains("\"isError\":true") && f0.contains("foreground_grant_required") && f0.contains("approval_request_id")
+        let sel = dracua.core.TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+        let .Ok(v0) = dracua.daemon.handle_inspect(mut st, sess.session_id, "mcp-d1a-tok", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let d0 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"batch\",\"view_id\":\"${v0.view_id}\",\"steps\":[{\"op\":\"ax_press\",\"element_id\":4}]}}}") ?? ""
+        assert d0.contains("\"isError\":true") && d0.contains("destructive_confirmation_required") && d0.contains("approval_request_id")
+
+        // 3. Human approves both tickets; apps.session_status delivers caller-owned grant IDs cleanly.
+        let tickets = st.list_pending_approvals()
+        assert tickets.len() == 2
+        let .Some(ap) = dracua.daemon.HumanApproval.record(.MenuBar, "george", dracua.daemon.wall_ms()) else { fail std.NotFound {} }
+        assert st.decide_pending_approval(tickets[0].approval_request_id, true, .None, .None, .None, ap).is_ok()
+        assert st.decide_pending_approval(tickets[1].approval_request_id, true, .None, .None, .None, ap).is_ok()
+        let s_ok = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"session_status\"}}}") ?? ""
+        assert s_ok.contains("\"isError\":false") && s_ok.contains("foreground_grant_id") && s_ok.contains("confirm_token") && !s_ok.contains("other-sess")
+        let s_bad = handle_line(bad_cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"session_status\"}}}") ?? ""
+        assert s_bad.contains("\"isError\":true") && s_bad.contains("unauthorized_caller") && !s_bad.contains("foreground_grant_id") && !s_bad.contains("other-sess")
+
+        // 4. Retry apps.focus and destructive computer.batch WITHOUT tokens: each consumes once, then refuses.
+        let f1 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"focus\",\"bundle_id\":\"com.apple.TextEdit\",\"activate\":true}}}") ?? ""
+        assert f1.contains("\"isError\":false") && f1.contains("confirmed")
+        let f2 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"focus\",\"bundle_id\":\"com.apple.TextEdit\",\"activate\":true}}}") ?? ""
+        assert f2.contains("\"isError\":true") && f2.contains("foreground_grant_required")
+        let .Ok(v1) = dracua.daemon.handle_inspect(mut st, sess.session_id, "mcp-d1a-tok", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let d1 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"batch\",\"view_id\":\"${v1.view_id}\",\"steps\":[{\"op\":\"ax_press\",\"element_id\":4}]}}}") ?? ""
+        assert d1.contains("\"isError\":false") && d1.contains("confirmed")
+        let .Ok(v2) = dracua.daemon.handle_inspect(mut st, sess.session_id, "mcp-d1a-tok", sel, dracua.core.SnapshotOptions {}) else { fail std.NotFound {} }
+        let d2 = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"mcp-d1a\",\"action\":\"batch\",\"view_id\":\"${v2.view_id}\",\"steps\":[{\"op\":\"ax_press\",\"element_id\":4}]}}}") ?? ""
+        assert d2.contains("\"isError\":true") && d2.contains("destructive_confirmation_required")
     }
 }
 

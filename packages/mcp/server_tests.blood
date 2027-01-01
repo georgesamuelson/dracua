@@ -282,8 +282,9 @@ test "tools/call routes apps session_status and browser honest refusal" {
 
         let apps_req = "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session_status\"}}}"
         let .Some(apps_reply) = handle_line(cfg, mut st, apps_req) else { fail std.NotFound {} }
-        assert apps_reply.contains("\"isError\":true")
-        assert apps_reply.contains("unsupported_action")
+        assert apps_reply.contains("\"isError\":false")
+        assert apps_reply.contains("session_label")
+        assert apps_reply.contains("qa")
 
         let br_req = "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"open\",\"url\":\"https://example.com\"}}}"
         let .Some(br_reply) = handle_line(cfg, mut st, br_req) else { fail std.NotFound {} }
@@ -310,7 +311,6 @@ test "tools/call refuses apps list, apps session_status, and computer session wi
             transport: .Local
         }
         let frames: Vec<str> = [
-            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session_status\"}}}"
             "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session\"}}}"
         ]
         for cfg in [valid_cfg.clone(), wrong_cfg.clone()] {
@@ -321,6 +321,16 @@ test "tools/call refuses apps list, apps session_status, and computer session wi
                 assert reply.contains("unsupported_action")
             }
         }
+        // apps.session_status returns caller-owned status for owner and refuses wrong token without leaking other sessions.
+        let status_frame = "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"session_status\"}}}"
+        let .Some(ok_status) = handle_line(valid_cfg, mut st, status_frame) else { fail std.NotFound {} }
+        assert !ok_status.contains("private-billing")
+        assert ok_status.contains("\"isError\":false")
+        let .Some(bad_status) = handle_line(wrong_cfg, mut st, status_frame) else { fail std.NotFound {} }
+        assert !bad_status.contains("private-billing")
+        assert bad_status.contains("\"isError\":true")
+        assert bad_status.contains("unauthorized_caller")
+
         // apps.list returns allowlisted apps for owner and refuses wrong token without leaking other sessions.
         let list_frame = "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"list\"}}}"
         let .Some(ok_list) = handle_line(valid_cfg, mut st, list_frame) else { fail std.NotFound {} }
