@@ -5,6 +5,19 @@ public protocol HumanControlChannel: Sendable {
     func ps() async throws -> [SessionSummary]
     func start(_ manifest: SessionManifest) async throws -> StartedSession
     func shutdown() async throws -> Bool
+    func stopSession(sessionId: String) async throws -> StopResult
+    func updateLimits(sessionId: String, patch: SessionLimitsPatch) async throws -> SessionSummary
+    func listApprovals() async throws -> [PendingApproval]
+    func decideApproval(
+        approvalRequestId: String,
+        approved: Bool,
+        allowedDomains: [String]?,
+        ttlMs: UInt64?,
+        allowVisible: Bool?,
+        approvedBy: String
+    ) async throws -> HumanApprovalDecision
+    func takeover(sessionId: String, reason: String?) async throws -> HumanTakeoverResult
+    func reveal(sessionId: String, windowId: UInt64?, targetId: String?, approvedBy: String) async throws -> HumanRevealResult
     func listHandoffs() async throws -> [HumanHandoffEntry]
     func confirmHandoff(sessionId: String, handoffId: String, approvedBy: String) async throws -> BrowserHandoff
     func grantPersistentProfile(
@@ -48,6 +61,61 @@ public struct HumanControlClient: HumanControlChannel, Sendable, CustomStringCon
         struct Ack: Decodable { let shutdown: Bool }
         let ack: Ack = try await call("human_shutdown", params: NoParams?.none)
         return ack.shutdown
+    }
+
+    public func stopSession(sessionId: String) async throws -> StopResult {
+        struct Params: Encodable { let sessionId: String }
+        return try await call("human_stop_session", params: Params(sessionId: sessionId))
+    }
+
+    public func updateLimits(sessionId: String, patch: SessionLimitsPatch) async throws -> SessionSummary {
+        struct Params: Encodable {
+            let sessionId: String
+            let allowApps: [String]?
+            let maxActionsPerMinute, maxStepsPerBatch, idleTimeoutSeconds: UInt64?
+            let allowDestructive: Bool?
+        }
+        return try await call("human_update_limits", params: Params(
+            sessionId: sessionId, allowApps: patch.allowApps, maxActionsPerMinute: patch.maxActionsPerMinute,
+            maxStepsPerBatch: patch.maxStepsPerBatch, idleTimeoutSeconds: patch.idleTimeoutSeconds,
+            allowDestructive: patch.allowDestructive
+        ))
+    }
+
+    public func listApprovals() async throws -> [PendingApproval] {
+        try await call("human_list_approvals", params: NoParams?.none)
+    }
+
+    public func decideApproval(
+        approvalRequestId: String, approved: Bool, allowedDomains: [String]? = nil,
+        ttlMs: UInt64? = nil, allowVisible: Bool? = nil, approvedBy: String = NSUserName()
+    ) async throws -> HumanApprovalDecision {
+        struct Params: Encodable {
+            let approvalRequestId: String; let approved: Bool; let source, approvedBy: String
+            let allowedDomains: [String]?; let ttlMs: UInt64?; let allowVisible: Bool?
+        }
+        let who = approvedBy.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await call("human_decide_approval", params: Params(
+            approvalRequestId: approvalRequestId, approved: approved, source: "menu_bar",
+            approvedBy: who.isEmpty ? "local_operator" : who, allowedDomains: allowedDomains,
+            ttlMs: ttlMs, allowVisible: allowVisible
+        ))
+    }
+
+    public func takeover(sessionId: String, reason: String? = nil) async throws -> HumanTakeoverResult {
+        struct Params: Encodable { let sessionId: String; let reason: String? }
+        return try await call("human_takeover", params: Params(sessionId: sessionId, reason: reason))
+    }
+
+    public func reveal(
+        sessionId: String, windowId: UInt64? = nil, targetId: String? = nil, approvedBy: String = NSUserName()
+    ) async throws -> HumanRevealResult {
+        struct Params: Encodable { let sessionId: String; let windowId: UInt64?; let targetId: String?; let source, approvedBy: String }
+        let who = approvedBy.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await call("human_reveal", params: Params(
+            sessionId: sessionId, windowId: windowId, targetId: targetId,
+            source: "menu_bar", approvedBy: who.isEmpty ? "local_operator" : who
+        ))
     }
 
     /// Sends a synchronous short-timeout authenticated `human_shutdown` RPC over the human control
@@ -219,6 +287,47 @@ public struct HumanControlClient: HumanControlChannel, Sendable, CustomStringCon
     private static func notifyObservers(for socketPath: String) {
         for entry in observers.values where entry.socketPath == socketPath {
             entry.notify()
+        }
+    }
+}
+
+/// Bridges `effectiveHumanControl` into `ApprovalController`, routing decisions to `human_decide_approval`.
+public struct HumanControlApprovalChannel: ApprovalChannel {
+    private let approvedBy: String
+    private let provider: @MainActor @Sendable () -> (any HumanControlChannel)?
+
+    public init(approvedBy: String = NSUserName(), provider: @escaping @MainActor @Sendable () -> (any HumanControlChannel)?) {
+        let who = approvedBy.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.approvedBy = who.isEmpty ? "local_operator" : who
+        self.provider = provider
+    }
+
+    public func send(_ choice: ApprovalChoice, requestId: String) async throws {
+        guard let channel = await MainActor.run(body: { provider() }) else {
+            throw ChannelUnavailable("approvals from the app")
+        }
+        _ = try await channel.decideApproval(
+            approvalRequestId: requestId, approved: choice == .approveOnce,
+            allowedDomains: nil, ttlMs: nil, allowVisible: nil, approvedBy: approvedBy
+        )
+    }
+}
+
+/// Bridges `effectiveHumanControl` into `OverlayController`, routing pause to `human_takeover` and
+/// failing closed on resume because the daemon has no resume-after-takeover RPC yet.
+public struct HumanControlHandoffChannel: HandoffChannel {
+    private let provider: @MainActor @Sendable () -> (any HumanControlChannel)?
+    public init(provider: @escaping @MainActor @Sendable () -> (any HumanControlChannel)?) { self.provider = provider }
+
+    public func send(_ signal: HandoffSignal) async throws {
+        switch signal {
+        case .pauseGuestHid(let sessionId, let reason):
+            guard let channel = await MainActor.run(body: { provider() }) else {
+                throw ChannelUnavailable("takeover from the app. Use panic stop")
+            }
+            _ = try await channel.takeover(sessionId: sessionId, reason: reason)
+        case .resumeGuestHid:
+            throw ChannelUnavailable("resuming after takeover (stop the session to clear)")
         }
     }
 }

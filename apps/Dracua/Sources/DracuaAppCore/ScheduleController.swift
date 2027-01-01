@@ -27,17 +27,34 @@ public struct NoScheduleFeed: ScheduleFeed {
 @MainActor public final class ScheduleController {
     public private(set) var schedules: [ScheduledSession] = []
     public private(set) var problem: String?
+    private var problemIsUnavailable = false
     private let feed: any ScheduleFeed
 
     public init(feed: any ScheduleFeed = NoScheduleFeed()) { self.feed = feed }
+
+    /// False when there are no schedules and no live schedule feed (or no error yet), so the popover
+    /// omits an empty unsupported Schedules section.
+    public var shouldDisplay: Bool {
+        if !schedules.isEmpty { return true }
+        guard problem != nil else { return false }
+        return !problemIsUnavailable
+    }
 
     public func refresh() async {
         do {
             schedules = try await feed.list().sorted { ($0.nextRunMs ?? .max, $0.id) < ($1.nextRunMs ?? .max, $1.id) }
             problem = nil
+            problemIsUnavailable = false
         } catch {
             schedules = []
             problem = explain(error)
+            if error is ChannelUnavailable {
+                problemIsUnavailable = true
+            } else if case DaemonError.unsupported = error {
+                problemIsUnavailable = true
+            } else {
+                problemIsUnavailable = false
+            }
         }
     }
 

@@ -1,0 +1,36 @@
+# Red-First Evidence for #327 (U70) — 2027-01-01
+# Command: DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path apps/Dracua
+
+## 1. Runtime failures (popoverWidth == 400 and empty statusNote with effectiveHumanControl != nil)
+✘ Test redFirstRuntimeAssertions() recorded an issue at HumanControlTests.swift:942:9: Expectation failed: StatusItemController.popoverWidth == 400
+✘ Test redFirstRuntimeAssertions() recorded an issue at HumanControlTests.swift:944:9: Expectation failed: status.statusNote.isEmpty
+✘ Test redFirstRuntimeAssertions() failed after 0.001 seconds with 2 issues.
+✘ Suite LiveDracuaApp327Tests failed after 0.001 seconds with 2 issues.
+✘ Test run with 1 test in 1 suite failed after 0.001 seconds with 2 issues.
+
+## 2. Missing wire models, HumanControlClient RPCs, ScheduleController.shouldDisplay, editable AllowlistController, and live ApprovalController sync
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:950:25: error: value of type 'SessionSummary' has no member 'allowApps'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:951:25: error: value of type 'SessionSummary' has no member 'maxActionsPerMinute'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:952:25: error: value of type 'SessionSummary' has no member 'maxStepsPerBatch'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:953:25: error: value of type 'SessionSummary' has no member 'idleTimeoutSeconds'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:954:25: error: value of type 'SessionSummary' has no member 'allowDestructive'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:955:25: error: value of type 'SessionSummary' has no member 'browsers'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:956:25: error: value of type 'SessionSummary' has no member 'browsers'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:957:25: error: value of type 'SessionSummary' has no member 'browsers'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:957:56: error: cannot convert value of type '[Any]' to expected argument type 'any (~Copyable & ~Escapable).Type'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:961:57: error: value of type 'HumanControlClient' has no member 'stopSession'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:962:25: error: cannot find type 'SessionLimitsPatch' in scope
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:962:81: error: value of type 'HumanControlClient' has no member 'updateLimits'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:963:36: error: cannot find type 'PendingApproval' in scope
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:963:58: error: value of type 'HumanControlClient' has no member 'listApprovals'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:964:82: error: cannot find type 'HumanApprovalDecision' in scope
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:964:109: error: value of type 'HumanControlClient' has no member 'decideApproval'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:965:50: error: cannot find type 'HumanTakeoverResult' in scope
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:965:75: error: value of type 'HumanControlClient' has no member 'takeover'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:966:67: error: cannot find type 'HumanRevealResult' in scope
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:966:90: error: value of type 'HumanControlClient' has no member 'reveal'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:970:28: error: value of type 'ScheduleController' has no member 'shouldDisplay'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:972:28: error: value of type 'ScheduleController' has no member 'shouldDisplay'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:976:33: error: value of type 'AllowlistController' has no member 'updateLimits'
+/Users/georgesamuelson/.t3/worktrees/dracua/e533c982-c1f7b8cd9585d760/apps/Dracua/Tests/DracuaAppTests/HumanControlTests.swift:987:22: error: value of type 'StatusItemController' has no member 'refreshPendingApprovals'
+error: Build failed

@@ -516,12 +516,12 @@ private func summary(_ id: String, state: String = "active") -> SessionSummary {
             #expect(collapsedScroll.frame.height > 0 && collapsedScroll.frame.height <= StatusItemController.maxSessionsListHeight)
             #expect(collapsedRoot.frame.width <= StatusItemController.popoverWidth)
 
-            let collapsedRowButtons = allViews(in: collapsedDoc).compactMap { $0 as? NSButton }
+            let collapsedRowButtons = allViews(in: collapsedDoc).compactMap { $0 as? NSButton }.filter { $0.identifier?.rawValue.hasPrefix("sessionSelectButton-") == true }
             #expect(collapsedRowButtons.count == 8)
-            #expect(collapsedRowButtons[0].title.hasPrefix("active-session-1"))
-            #expect(collapsedRowButtons[1].title.hasPrefix(longLabel))
-            #expect(collapsedRowButtons[2].title.hasPrefix("active-session-3"))
-            #expect(collapsedRowButtons[3].title.hasPrefix("ended-session-22"))
+            #expect(collapsedRowButtons[0].title == "active-session-1")
+            #expect(collapsedRowButtons[1].title == longLabel)
+            #expect(collapsedRowButtons[2].title == "active-session-3")
+            #expect(collapsedRowButtons[3].title == "ended-session-22")
 
             let showAllButton = try #require(
                 collapsedViews.compactMap { $0 as? NSButton }.first { $0.title == "Show all 22 ended" }
@@ -551,16 +551,16 @@ private func summary(_ id: String, state: String = "active") -> SessionSummary {
             #expect(expandedRoot.frame.width <= StatusItemController.popoverWidth)
             #expect(expandedRoot.frame.height < 800, "total popover height must stay bounded even with 25 sessions")
 
-            let expandedRowButtons = allViews(in: expandedDoc).compactMap { $0 as? NSButton }
+            let expandedRowButtons = allViews(in: expandedDoc).compactMap { $0 as? NSButton }.filter { $0.identifier?.rawValue.hasPrefix("sessionSelectButton-") == true }
             #expect(expandedRowButtons.count == 25)
-            #expect(expandedRowButtons.prefix(3).allSatisfy { $0.title.contains("  active  ") })
-            #expect(expandedRowButtons.dropFirst(3).allSatisfy { !$0.title.contains("  active  ") })
+            #expect(expandedRowButtons.prefix(3).allSatisfy { ($0.accessibilityLabel() ?? "").contains("  active  ") })
+            #expect(expandedRowButtons.dropFirst(3).allSatisfy { !($0.accessibilityLabel() ?? "").contains("  active  ") })
 
-            let expectedLines = status.visibleSessions.map(StatusItemController.sessionLine)
-            for (button, expectedLine) in zip(expandedRowButtons, expectedLines) {
+            let expectedLabels = status.visibleSessions.map { displaySafe($0.sessionLabel) }
+            for (button, expectedLabel) in zip(expandedRowButtons, expectedLabels) {
                 #expect(button.lineBreakMode == .byTruncatingMiddle)
                 #expect(button.usesSingleLineMode)
-                #expect(button.toolTip == expectedLine)
+                #expect(button.toolTip == expectedLabel)
                 #expect(button.frame.width <= StatusItemController.popoverWidth)
             }
 

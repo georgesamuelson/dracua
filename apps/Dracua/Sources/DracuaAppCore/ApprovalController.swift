@@ -5,10 +5,17 @@ public struct ApprovalRequest: Equatable, Sendable {
     public enum Scope: Equatable, Sendable {
         case foregroundAction(String)
         case destructiveAction(String)
+        case persistentProfile(profileName: String, domains: [String], allowVisible: Bool)
         var text: String {
             switch self {
-            case .foregroundAction(let step): "One foreground action (rung 4): \(displaySafe(step))"
-            case .destructiveAction(let step): "One destructive action: \(displaySafe(step))"
+            case .foregroundAction(let step):
+                return "One foreground action (rung 4): \(displaySafe(step))"
+            case .destructiveAction(let step):
+                return "One destructive action: \(displaySafe(step))"
+            case .persistentProfile(let profileName, let domains, let allowVisible):
+                let domainList = domains.isEmpty ? "none" : domains.map { displaySafe($0) }.joined(separator: ", ")
+                let vis = allowVisible ? ", visible window" : ""
+                return "Signed-in Chrome profile '\(displaySafe(profileName))' (domains: \(domainList)\(vis))"
             }
         }
     }
@@ -162,12 +169,18 @@ public struct ClickOrigin: Equatable, Sendable {
     private var dismissed: Set<String> = []
     private let channel: any ApprovalChannel
     private let clock: MillisecondClock
+    private let wallClock: MillisecondClock
     private var panel: NSPanel?
     private var countdown: Timer?
 
-    public init(channel: any ApprovalChannel = NoApprovalChannel(), clock: @escaping MillisecondClock = monotonicMs) {
+    public init(
+        channel: any ApprovalChannel = NoApprovalChannel(),
+        clock: @escaping MillisecondClock = monotonicMs,
+        wallClock: @escaping MillisecondClock = { UInt64(Date().timeIntervalSince1970 * 1000) }
+    ) {
         self.channel = channel
         self.clock = clock
+        self.wallClock = wallClock
         super.init()
     }
 
@@ -183,12 +196,45 @@ public struct ClickOrigin: Equatable, Sendable {
     }
 
     /// Queues a request. An id is good for one request, ever.
-    @discardableResult public func receive(_ request: ApprovalRequest) -> Bool {
+    @discardableResult public func receive(_ request: ApprovalRequest, ttlMs: UInt64 = ApprovalController.grantTtlMs) -> Bool {
         guard seen.insert(request.id).inserted else { return false }
-        tickets.append(Ticket(request: request, deadlineMs: clock() + Self.grantTtlMs, state: .pending))
+        let clampedTtl = min(max(1, ttlMs), Self.grantTtlMs)
+        tickets.append(Ticket(request: request, deadlineMs: clock() + clampedTtl, state: .pending))
         onChange?()
         onRequest?()
         return true
+    }
+
+    /// Converts a daemon `PendingApproval` into an `ApprovalRequest` and queues it with its remaining TTL.
+    @discardableResult public func receive(_ pending: PendingApproval, nowWallMs: UInt64? = nil) -> Bool {
+        let now = nowWallMs ?? wallClock()
+        guard pending.expiresAtMs > now else { return false }
+        let remainingMs = min(max(1, pending.expiresAtMs - now), Self.grantTtlMs)
+        let (scope, app, window): (ApprovalRequest.Scope, String, String) = switch pending.kind {
+        case .foreground:
+            (.foregroundAction(pending.summary), pending.scope ?? "foreground target", pending.summary)
+        case .destructive:
+            (.destructiveAction(pending.scope ?? pending.summary), pending.summary, pending.scope ?? pending.summary)
+        case .persistentProfile:
+            (.persistentProfile(profileName: pending.profileName ?? "profile", domains: pending.requestedDomains, allowVisible: pending.requestedVisible), "Google Chrome", pending.summary)
+        }
+        return receive(ApprovalRequest(id: pending.approvalRequestId, sessionLabel: pending.sessionLabel, caller: pending.sessionId, app: app, window: window, scope: scope), ttlMs: remainingMs)
+    }
+
+    /// Reconciles local pending tickets with the daemon's `human_list_approvals` snapshot:
+    /// expires local pending tickets whose ID disappeared, and queues newly arrived daemon tickets.
+    public func sync(pendingApprovals: [PendingApproval], nowWallMs: UInt64? = nil) {
+        tick()
+        let liveIds = Set(pendingApprovals.map(\.approvalRequestId))
+        var pruned = false, activePruned = false
+        for i in tickets.indices where tickets[i].state == .pending && !liveIds.contains(tickets[i].request.id) {
+            tickets[i].state = .expired; pruned = true
+            if tickets[i].request.id == activeRequestId { activePruned = true }
+        }
+        if pruned { onChange?() }
+        if activePruned && (panel != nil || customPresenter != nil) { present() }
+        let now = nowWallMs ?? wallClock()
+        for item in pendingApprovals { _ = receive(item, nowWallMs: now) }
     }
 
     public func secondsLeft(_ id: String) -> UInt64 {

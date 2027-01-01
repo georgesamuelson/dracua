@@ -90,7 +90,7 @@ public struct PanelStyle: Equatable, Sendable {
     return stack
 }
 
-@MainActor func column(_ views: [NSView], width: CGFloat = 360) -> NSStackView {
+@MainActor func column(_ views: [NSView], width: CGFloat = 400) -> NSStackView {
     let stack = NSStackView(views: views)
     stack.orientation = .vertical
     stack.alignment = .leading
