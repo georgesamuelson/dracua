@@ -1,0 +1,44 @@
+query-v2 test scope=workspace
+dracua.core.#259 r1 scrolling log Type rejects shifted existing ls without occurrence increase (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#259 r1 scrolling log Type rejects shifted existing ls without occurrence increase (packages/core/ladder.blood:2145)
+
+  rerun: blood test 'dracua.core.#259 r1 scrolling log Type rejects shifted existing ls without occurrence increase' --engine native
+dracua.core.#259 r1 targeted Type rejects unrelated outer edits around existing hello (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#259 r1 targeted Type rejects unrelated outer edits around existing hello (packages/core/ladder.blood:2119)
+
+  rerun: blood test 'dracua.core.#259 r1 targeted Type rejects unrelated outer edits around existing hello' --engine native
+dracua.core.#259 r1 targeted Type rejects unrelated outer edits around existing single character (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#259 r1 targeted Type rejects unrelated outer edits around existing single character (packages/core/ladder.blood:2137)
+
+  rerun: blood test 'dracua.core.#259 r1 targeted Type rejects unrelated outer edits around existing single character' --engine native
+dracua.core.#259 r1 untargeted Type rejects unrelated outer edits around existing hello (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#259 r1 untargeted Type rejects unrelated outer edits around existing hello (packages/core/ladder.blood:2129)
+
+  rerun: blood test 'dracua.core.#259 r1 untargeted Type rejects unrelated outer edits around existing hello' --engine native
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=652 executed=397 passed=648 failed=4 skipped=0 refused=0 cached=255

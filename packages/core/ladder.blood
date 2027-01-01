@@ -409,6 +409,29 @@ priv fn count_chars(s: str) -> u64 {
     n
 }
 
+/// Counts non-overlapping occurrences of `needle` inside `haystack`.
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let h_bytes = std.bytes.of_str(haystack)
+    let n_bytes = std.bytes.of_str(needle)
+    let h = h_bytes.view_of()
+    let n = n_bytes.view_of()
+    let h_len = h.len()
+    let n_len = n.len()
+    if n_len > h_len { return 0 }
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + n_len <= h_len {
+        if std.slice.eq(h[i..i + n_len], n) {
+            count += 1
+            i += n_len
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
 /// Counts UTF-16 code units for a UTF-8 string (matching macOS `AXNumberOfCharacters`):
 /// BMP scalars count as 1 unit and non-BMP 4-byte UTF-8 scalars (such as emoji) count as 2.
 priv fn count_utf16_units(s: str) -> u64 {
@@ -492,8 +515,8 @@ priv fn value_landed(before_elem: UIElement, after_elem: UIElement, sent: str) -
 }
 
 /// Verifies that typed text actually landed in an element's value (non-ambiguous edit inserting at
-/// least `sent` without accidental prefix/suffix completion, or truncated prefix with matching
-/// `value_chars`).
+/// least `sent` without accidental prefix or suffix completion and increasing non-overlapping
+/// occurrences of `sent`, or a truncated prefix with matching `value_chars`).
 priv fn typed_text_landed(before_elem: UIElement, after_elem: UIElement, sent: str) -> bool {
     if sent.is_empty() { return false }
     let .Some(after_val) = after_elem.value else { return false }
@@ -502,7 +525,10 @@ priv fn typed_text_landed(before_elem: UIElement, after_elem: UIElement, sent: s
     if !changed { return false }
     if is_placeholder_echo(after_elem) { return false }
     let before_val = before_elem.value ?? ""
-    if inserted_span_contains(before_val, after_val, sent) { return true }
+    if inserted_span_contains(before_val, after_val, sent)
+        && count_occurrences(after_val, sent) > count_occurrences(before_val, sent) {
+        return true
+    }
     after_elem.value_truncated == .Some(true)
         && !after_val.is_empty()
         && (before_val.is_empty() || !sent.starts_with(before_val))
@@ -2109,6 +2135,40 @@ test "#259 typed_text_landed rejects accidental suffix and prefix completion whi
         w.script = [FakeStep { effect: .SetValue { element_id: 2, value: case.2.clone() } }]
         assert lp_run(w, ActionStep { text: .Some(case.1.clone()), ..lp_on(.Type, 2) }).outcome == .Confirmed
     }
+}
+
+test "#259 r1 targeted Type rejects unrelated outer edits around existing hello" {
+    let w = fake_textedit()
+    w.tree.elements[1].value = .Some("x hello y")
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "X hello Y" } }]
+    let a = lp_run(w, ActionStep { text: .Some("hello"), ..lp_on(.Type, 2) })
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+}
+
+test "#259 r1 untargeted Type rejects unrelated outer edits around existing hello" {
+    let w = fake_textedit()
+    w.tree.focus_element_id = .Some(2)
+    w.tree.elements[1].focused = .Some(true)
+    w.tree.elements[1].value = .Some("x hello y")
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "X hello Y" } }]
+    let a = lp_run(w, ActionStep { op: .Type, text: .Some("hello") })
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+}
+
+test "#259 r1 targeted Type rejects unrelated outer edits around existing single character" {
+    let w = fake_textedit()
+    w.tree.elements[1].value = .Some("1 apple")
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "2 apples" } }]
+    let a = lp_run(w, ActionStep { text: .Some("a"), ..lp_on(.Type, 2) })
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
+}
+
+test "#259 r1 scrolling log Type rejects shifted existing ls without occurrence increase" {
+    let w = fake_textedit()
+    w.tree.elements[1].value = .Some("ls\nfile1\nls\nfile2")
+    w.script = [FakeStep { effect: .SetValue { element_id: 2, value: "file1\nls\nfile2\ndone" } }]
+    let a = lp_run(w, ActionStep { text: .Some("ls"), ..lp_on(.Type, 2) })
+    assert a.outcome == .Unverifiable && !a.evidence.trustworthy
 }
 
 test "#260 untargeted Type verifies landing only on the focused element" {
