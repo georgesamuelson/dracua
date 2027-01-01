@@ -1,0 +1,37 @@
+# Red-First Evidence: Tighten scripts/verify/windows-tier2.ps1 (Closes #329)
+# Date: 2027-01-01
+# Base commit: c660e30b71c9740aaf1b891f44eb9f9367ef33f7
+
+## Pre-fix Static Audit Against Unmodified `scripts/verify/windows-tier2.ps1`
+
+Defects verified before editing `scripts/verify/windows-tier2.ps1`:
+1. UIPI elevated-window check prompts for an unallowlisted Command Prompt, treats an empty
+   `windows --pid` array (`$elevWins.Count -eq 0`) as `PASS`, and includes `app_not_allowlisted`,
+   `window_not_found`, `unsupported`, and `permission_denied` in the UIPI allowed refusal codes.
+2. PowerShell 5.1 JSON array handling pipes `ConvertFrom-Json` directly inside `@(...)` at
+   `Find-FixtureWindow` and the UIPI check (`@($winRes.StdOut | ConvertFrom-Json)` and
+   `@($elevWinsRes.StdOut | ConvertFrom-Json)`), which wraps an empty JSON array `[]` as a
+   one-element array (`@(@())`) under Windows PowerShell 5.1 strict mode.
+3. `Test-StructuredRefusal` accepts `outcome: "refused"` with a blank `refusal_code` even when
+   specific `$AllowedCodes` are passed, uses case-insensitive `-contains`, does not enforce CLI
+   refusal exit code `2`, allows non-contract codes (`unsupported`, `action_unsupported`,
+   `permission_denied`, and `window_not_found`), and leaves `doctor`, `win32-uia-background-act`,
+   and `isolated-browser-cdp-churn` on loose regex substring checks.
+4. `dracua capture` in `wgc-jpeg-capture` omits `--window-id`, and `$win32WinId` is uninitialized
+   if the prior `windows --pid` lookup fails under `Set-StrictMode -Version Latest`.
+5. The script header does not explicitly mark live Windows 11 execution as `Untested`.
+
+Output (EXIT=1):
+FAIL [1-uipi]: prompts for unallowlisted Command Prompt instead of allowlisted elevated powershell.exe
+FAIL [1-uipi]: treats empty elevated window list ($elevWins.Count -eq 0) as PASS
+FAIL [1-uipi]: conflates app_not_allowlisted with UIPI refusal in elevated check
+FAIL [2-ps51-json]: pipes ConvertFrom-Json directly inside @(...): ['@($winRes.StdOut | ConvertFrom-Json)', '@($elevWinsRes.StdOut | ConvertFrom-Json)']
+FAIL [3-refusal]: Test-StructuredRefusal accepts blank refusal_code when AllowedCodes is specified
+FAIL [3-refusal]: non-contract refusal code "unsupported" present in AllowedCodes
+FAIL [3-refusal]: non-contract refusal code "action_unsupported" present in AllowedCodes
+FAIL [3-refusal]: non-contract refusal code "permission_denied" present in AllowedCodes
+FAIL [3-refusal]: non-contract refusal code "window_not_found" present in AllowedCodes
+FAIL [3-refusal]: win32-uia-background-act uses loose stdout regex instead of parsed JSON fields
+FAIL [4-capture]: dracua capture omits explicit --window-id
+FAIL [5-header]: script header does not explicitly mark live Windows 11 run as Untested
+TOTAL_FAILURES=12
