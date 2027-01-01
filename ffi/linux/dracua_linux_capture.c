@@ -641,7 +641,7 @@ static int32_t dracua_capture_x11(uint64_t window_id, uint32_t max_edge, uint32_
     if (!g_x11.loaded_x11) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
     }
-    X11Display *dpy = g_x11.open_display(NULL);
+    X11Display *dpy = dracua_x11_open_display();
     if (dpy == NULL) {
         return DRACUA_LINUX_ERR_X11_UNAVAILABLE;
     }

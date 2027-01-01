@@ -320,7 +320,7 @@ static int dracua_portal_wait_response(DBusConnection *conn, const char *req_pat
     for (;;) {
         int64_t now = dracua_mono_ms();
         if (deadline_ms > 0 && now >= deadline_ms) {
-            return 0;
+            return -1;
         }
         int slice = 100;
         if (deadline_ms > 0 && now >= 0) {
@@ -579,6 +579,35 @@ static int dracua_portal_connect_eis(DBusConnection *conn, const char *session_h
 
 /* ---------------------------------------------------------------- ABI entrypoint & EIS */
 
+static void dracua_portal_record_denial(dracua_linux_portal_state_t *out_state) {
+    void (*ei_close_fn)(void) = NULL;
+    pthread_mutex_lock(&g_state_mu);
+    DBusConnection *old_conn = g_portal_conn;
+    g_portal_conn = NULL;
+    if (g_eis_active != 0 || g_portal_lc.state.eis_connected != 0) {
+        ei_close_fn = g_pw.ei_close;
+    }
+    g_eis_active = 0;
+    g_eis_paused = 0;
+    g_portal_lc.active_handle = 0u;
+    g_portal_lc.state.remote_desktop_active = 0;
+    g_portal_lc.state.screencast_active = 0;
+    g_portal_lc.state.eis_connected = 0;
+    g_portal_lc.state.has_restore_token = 0;
+    g_portal_lc.state.persist_mode = 0u;
+    memset(&g_portal_lc.restore_meta, 0, sizeof(g_portal_lc.restore_meta));
+    g_portal_lc.state.portal_grant_state = DRACUA_LINUX_PORTAL_DENIED;
+    if (out_state != NULL) {
+        *out_state = g_portal_lc.state;
+    }
+    pthread_mutex_unlock(&g_state_mu);
+    dracua_dbus_release_conn(old_conn);
+    if (ei_close_fn != NULL) {
+        ei_close_fn();
+    }
+    dracua_vault_delete_token();
+}
+
 DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32_t persist_mode,
                                                      uint32_t timeout_ms,
                                                      uint64_t *out_session_handle,
@@ -671,81 +700,84 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_open(uint32_t want_flags, uint32
     session_handle[0] = '\0';
     uint32_t resp = 2u;
 
-    int ok = dracua_portal_send_step(conn, primary_iface, "CreateSession", NULL, "dracua_create",
-                                     NULL, 0u, 0u, deadline_ms, &resp, session_handle,
-                                     sizeof(session_handle), NULL, 0u, NULL);
-    if (!ok || resp != 0u || session_handle[0] == '\0') {
+    int step_rc = dracua_portal_send_step(conn, primary_iface, "CreateSession", NULL, "dracua_create",
+                                          NULL, 0u, 0u, deadline_ms, &resp, session_handle,
+                                          sizeof(session_handle), NULL, 0u, NULL);
+    if (step_rc != 1 || resp != 0u || session_handle[0] == '\0') {
         dracua_secure_zero(saved_token, sizeof(saved_token));
         dracua_secure_zero(new_token, sizeof(new_token));
         dracua_dbus_release_conn(conn);
-        if (resp == 1u) {
-            dracua_portal_close_conn();
+        if (step_rc == 1 && resp == 1u) {
+            dracua_portal_record_denial(out_state);
+        } else {
             pthread_mutex_lock(&g_state_mu);
-            g_portal_lc.state.portal_grant_state = DRACUA_LINUX_PORTAL_DENIED;
             *out_state = g_portal_lc.state;
             pthread_mutex_unlock(&g_state_mu);
-            dracua_vault_delete_token();
         }
         return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED;
     }
 
     if (want_rd) {
-        ok = dracua_portal_send_step(conn, DRACUA_PORTAL_IFACE_RD, "SelectDevices", session_handle,
-                                     "dracua_devices", saved_len ? saved_token : NULL, saved_len,
-                                     persist_mode, deadline_ms, &resp, NULL, 0u, NULL, 0u, NULL);
-        if (!ok || resp != 0u) {
+        step_rc = dracua_portal_send_step(conn, DRACUA_PORTAL_IFACE_RD, "SelectDevices",
+                                          session_handle, "dracua_devices",
+                                          saved_len ? saved_token : NULL, saved_len, persist_mode,
+                                          deadline_ms, &resp, NULL, 0u, NULL, 0u, NULL);
+        if (step_rc != 1 || resp != 0u) {
             dracua_secure_zero(saved_token, sizeof(saved_token));
             dracua_secure_zero(new_token, sizeof(new_token));
             dracua_dbus_release_conn(conn);
-            if (resp == 1u) {
-                dracua_portal_close_conn();
+            if (step_rc == 1 && resp == 1u) {
+                dracua_portal_record_denial(out_state);
+            } else {
                 pthread_mutex_lock(&g_state_mu);
-                g_portal_lc.state.portal_grant_state = DRACUA_LINUX_PORTAL_DENIED;
                 *out_state = g_portal_lc.state;
                 pthread_mutex_unlock(&g_state_mu);
-                dracua_vault_delete_token();
             }
             return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED;
         }
     }
 
     if (want_sc) {
-        ok = dracua_portal_send_step(conn, DRACUA_PORTAL_IFACE_SC, "SelectSources", session_handle,
-                                     "dracua_sources",
-                                     (!want_rd && saved_len) ? saved_token : NULL,
-                                     (!want_rd) ? saved_len : 0u, (!want_rd) ? persist_mode : 0u,
-                                     deadline_ms, &resp, NULL, 0u, NULL, 0u, NULL);
-        if (!ok || resp != 0u) {
+        step_rc = dracua_portal_send_step(conn, DRACUA_PORTAL_IFACE_SC, "SelectSources",
+                                          session_handle, "dracua_sources",
+                                          (!want_rd && saved_len) ? saved_token : NULL,
+                                          (!want_rd) ? saved_len : 0u,
+                                          (!want_rd) ? persist_mode : 0u, deadline_ms, &resp, NULL,
+                                          0u, NULL, 0u, NULL);
+        if (step_rc != 1 || resp != 0u) {
             dracua_secure_zero(saved_token, sizeof(saved_token));
             dracua_secure_zero(new_token, sizeof(new_token));
             dracua_dbus_release_conn(conn);
-            if (resp == 1u) {
-                dracua_portal_close_conn();
+            if (step_rc == 1 && resp == 1u) {
+                dracua_portal_record_denial(out_state);
+            } else {
                 pthread_mutex_lock(&g_state_mu);
-                g_portal_lc.state.portal_grant_state = DRACUA_LINUX_PORTAL_DENIED;
                 *out_state = g_portal_lc.state;
                 pthread_mutex_unlock(&g_state_mu);
-                dracua_vault_delete_token();
             }
             return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED;
         }
     }
 
-    ok = dracua_portal_send_step(conn, primary_iface, "Start", session_handle, "dracua_start",
-                                 NULL, 0u, 0u, deadline_ms, &resp, NULL, 0u, new_token,
-                                 sizeof(new_token), &new_token_len);
+    step_rc = dracua_portal_send_step(conn, primary_iface, "Start", session_handle, "dracua_start",
+                                      NULL, 0u, 0u, deadline_ms, &resp, NULL, 0u, new_token,
+                                      sizeof(new_token), &new_token_len);
     dracua_secure_zero(saved_token, sizeof(saved_token));
-    if (!ok || resp != 0u) {
+    if (step_rc != 1 || resp != 0u) {
         dracua_secure_zero(new_token, sizeof(new_token));
         dracua_dbus_release_conn(conn);
-        dracua_portal_close_conn();
-        if (resp == 1u || saved_len > 0u) {
-            dracua_vault_delete_token();
+        if (step_rc == 1 && resp == 1u) {
+            dracua_portal_record_denial(out_state);
+        } else {
+            /* Only an explicit non-zero portal response invalidates a saved restore token;
+             * Start timeouts (step_rc == -1) preserve the token and do not record DENIED. */
+            if (step_rc == 1 && saved_len > 0u) {
+                dracua_vault_delete_token();
+            }
+            pthread_mutex_lock(&g_state_mu);
+            *out_state = g_portal_lc.state;
+            pthread_mutex_unlock(&g_state_mu);
         }
-        pthread_mutex_lock(&g_state_mu);
-        g_portal_lc.state.portal_grant_state = DRACUA_LINUX_PORTAL_DENIED;
-        *out_state = g_portal_lc.state;
-        pthread_mutex_unlock(&g_state_mu);
         return DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED;
     }
 

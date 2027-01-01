@@ -19,6 +19,7 @@ Package {
             "dracua_linux_portal_query"
             "dracua_linux_portal_close"
             "dracua_linux_portal_open"
+            "dracua_linux_set_display_context"
         ]
         macos: Link {
             c_sources: ["dracua_linux_core.c"]

@@ -190,6 +190,27 @@ pub fn linux_surface_kind(toolkit: Option<str>) -> dracua.core.SurfaceKind {
     .Unknown
 }
 
+/// Per-session Linux X11/Xvfb display routing target.
+@derive(Eq, Show)
+pub struct DisplayRoute {
+    pub display: str
+    pub xauthority: str = ""
+    pub is_xvfb: bool = false
+}
+
+/// Applies or clears per-session `DISPLAY` and `XAUTHORITY` routing on the Linux shim.
+pub fn apply_display_route(route: Option<DisplayRoute>) -> Result<(), dracua.core.RefusalCode> needs { Native } {
+    try {
+        match route {
+            .Some(r) => set_display_context(r.display, r.xauthority, r.is_xvfb)?,
+            .None => clear_display_context()?,
+        }
+        .Ok(())
+    } catch {
+        NativeError { status } => .Err(refusal_for(status, .SubstrateUnavailable)),
+    }
+}
+
 // ---------------------------------------------------------------- windows & displays
 
 priv fn screen_rect(x: f64, y: f64, width: f64, height: f64, display_id: str) -> dracua.core.NormalizedRect {
@@ -506,7 +527,7 @@ priv fn ui_element(
         e.value_redacted
     }
     let final_title: Option<str> = if sensitive && e.title.is_some() {
-        .Some(dracua.core.redact_text(e.title ?? "", []))
+        .Some(dracua.core.REDACTED)
     } else {
         e.title.clone()
     }

@@ -454,6 +454,48 @@ static void test_jpeg_encoder_and_downscale(void) {
     free(rgb);
 }
 
+static void test_display_context_validation(void) {
+    /* Clearing context requires empty display, empty xauthority, and is_xvfb == 0. */
+    CHECK(dracua_linux_validate_display_context(NULL, 0u, NULL, 0u, 0) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_validate_display_context(NULL, 0u, (const uint8_t *)"/tmp/xauth", 10u, 0) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_validate_display_context(NULL, 0u, NULL, 0u, 1) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+
+    /* Valid isolated Xvfb display and Xauthority paths pass. */
+    const uint8_t d101[] = ":101";
+    const uint8_t d101s[] = ":101.0";
+    const uint8_t xauth[] = "/tmp/dracua-xvfb-1/Xauthority";
+    CHECK(dracua_linux_validate_display_context(d101, 4u, xauth, sizeof(xauth) - 1u, 1) ==
+          DRACUA_LINUX_OK);
+    CHECK(dracua_linux_validate_display_context(d101s, 6u, NULL, 0u, 1) == DRACUA_LINUX_OK);
+
+    /* Host :0 / :0.0 is allowed only when is_xvfb == 0, NEVER when is_xvfb == 1. */
+    const uint8_t d0[] = ":0";
+    const uint8_t d00[] = ":0.0";
+    CHECK(dracua_linux_validate_display_context(d0, 2u, NULL, 0u, 0) == DRACUA_LINUX_OK);
+    CHECK(dracua_linux_validate_display_context(d0, 2u, NULL, 0u, 1) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_validate_display_context(d00, 4u, NULL, 0u, 1) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+
+    /* Bad display syntax, control bytes, and relative or ".." Xauthority paths fail closed. */
+    const uint8_t bad_disp[] = "not-a-display";
+    const uint8_t rel_auth[] = "tmp/Xauthority";
+    const uint8_t dotdot_auth[] = "/tmp/../etc/passwd";
+    CHECK(dracua_linux_validate_display_context(bad_disp, sizeof(bad_disp) - 1u, NULL, 0u, 0) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_validate_display_context(d101, 4u, rel_auth, sizeof(rel_auth) - 1u, 1) ==
+          DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_validate_display_context(d101, 4u, dotdot_auth, sizeof(dotdot_auth) - 1u,
+                                                1) == DRACUA_LINUX_ERR_INVALID_ARG);
+#ifndef __linux__
+    CHECK(dracua_linux_set_display_context(d0, 2u, NULL, 0u, 1) == DRACUA_LINUX_ERR_INVALID_ARG);
+    CHECK(dracua_linux_set_display_context(d101, 4u, xauth, sizeof(xauth) - 1u, 1) ==
+          DRACUA_LINUX_ERR_UNSUPPORTED);
+#endif
+}
+
 int main(void) {
     test_abi_layout_and_status_bands();
     test_session_classifier_and_capabilities();
@@ -465,6 +507,7 @@ int main(void) {
     test_frame_int_bounds_and_monitor_code();
     test_hover_scroll_drag_and_defaults();
     test_jpeg_encoder_and_downscale();
+    test_display_context_validation();
 
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
