@@ -1,0 +1,77 @@
+# Red-First Evidence: Windows PR 3 Round 1 Fixes (Refs #192, Closes #224, U64)
+# Date: 2027-01-01
+# Base commit: f63a6862c8efb53ee7abd0c0c08e12b76d247086
+
+## 1. B2: Windows isolated browser default temp dir (/tmp) and / vs \ path-join mismatch
+
+Pre-fix Tier 1 Blood test probes against unmodified production code:
+- `BrowserOpenConfig {}.base_temp_dir` defaults to POSIX `"/tmp"`, which fails `is_normalized_abs_path_for(.Windows, ...)` on Windows.
+- `std.path.join("C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-abc123", "profile")` produces `"C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-abc123/profile"` on POSIX hosts, failing the backslash prefix check in `verify_profile_inside_job_root`.
+
+Command:
+blood test -k "R1 B2 red-probe"
+
+Output:
+query-v2 test scope=workspace
+dracua.daemon.#192 R1 B2 red-probe BrowserOpenConfig default must not hardcode POSIX /tmp (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#192 R1 B2 red-probe BrowserOpenConfig default must not hardcode POSIX /tmp (packages/daemon/browser_live_tests.blood:2502)
+"/tmp" == "/tmp"
+
+  rerun: blood test 'dracua.daemon.#192 R1 B2 red-probe BrowserOpenConfig default must not hardcode POSIX /tmp' --engine native
+dracua.daemon.#192 R1 B2 red-probe Windows isolated profile path join matches backslash job root prefix (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#192 R1 B2 red-probe Windows isolated profile path join matches backslash job root prefix (packages/daemon/browser_live_tests.blood:2508)
+
+  rerun: blood test 'dracua.daemon.#192 R1 B2 red-probe Windows isolated profile path join matches backslash job root prefix' --engine native
+listed=0 picked=2 executed=2 passed=0 failed=2 skipped=0 refused=0
+EXIT=1
+
+## 2. B3: Broken CLI flags, act payloads, and MCP profile_strategy in scripts/verify/windows-tier2.ps1
+
+Commands built from unmodified HEAD (`f63a6862c8efb53ee7abd0c0c08e12b76d247086`) via `blood build dracua.cli.main -o /tmp/dracua-red-r1`:
+
+### 2a. `dracua inspect --pid` (nonexistent flag)
+Command:
+/tmp/dracua-red-r1 inspect --socket /tmp/nonexistent.sock --session win-tier2 --pid 1234 --json
+Output:
+dracua inspect: an option this command does not take
+Run 'dracua help' for usage.
+EXIT=1
+
+### 2b. `dracua capture --pid` (nonexistent flag)
+Command:
+/tmp/dracua-red-r1 capture --socket /tmp/nonexistent.sock --session win-tier2 --pid 1234 --json
+Output:
+dracua capture: an option this command does not take
+Run 'dracua help' for usage.
+EXIT=1
+
+### 2c. `dracua act` with stdin `{"steps":[...]}` instead of positional flat `ActionStep`
+Command:
+printf '{"steps":[{"op":"ax_press","element_id":1}],"view_id":"v1"}\n' | /tmp/dracua-red-r1 act --socket /tmp/nonexistent.sock --session win-tier2 --json
+Output:
+dracua act: a step in JSON is required
+Run 'dracua help' for usage.
+EXIT=1
+
+### 2d. `dracua act` with `steps` wrapper and nonexistent `point` object
+Command:
+/tmp/dracua-red-r1 act --socket /tmp/nonexistent.sock --session win-tier2 '{"steps":[{"op":"click","point":{"x":100,"y":60,"coord_space":"window_logical"}}],"view_id":"v1"}' --json
+Output:
+dracua act: the step does not match the contract's ActionStep
+Run 'dracua help' for usage.
+EXIT=1
+
+### 2e. `dracua act` with flat step containing nonexistent `point` object
+Command:
+/tmp/dracua-red-r1 act --socket /tmp/nonexistent.sock --session win-tier2 '{"op":"click","point":{"x":100,"y":60,"coord_space":"window_logical"},"view_id":"v1"}' --json
+Output:
+dracua act: the step does not match the contract's ActionStep
+Run 'dracua help' for usage.
+EXIT=1
+
+### 2f. `dracua mcp` browser `open` with invalid `"profile_strategy":"isolated"`
+Command:
+printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser","arguments":{"action":"open","profile_strategy":"isolated","url":"about:blank"}}}\n' | /tmp/dracua-red-r1 mcp --socket /tmp/nonexistent.sock --session win-tier2
+Output:
+{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"unknown profile_strategy"}}
+EXIT=0

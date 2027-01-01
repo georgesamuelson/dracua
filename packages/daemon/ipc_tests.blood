@@ -1589,3 +1589,172 @@ test "#195 R1 B2 second serve_unix_socket_with_xvfb on already-locked socket fai
         assert wal_still.contains("\"server_pid\":55123")
     }
 }
+
+test "#192 cross-OS default_socket_path_for, validate_socket_path_for, and human_socket_path_for" {
+    // macOS preserves existing precedence: DRACUA_SOCKET -> TMPDIR -> HOME -> /tmp/dracua.sock.
+    assert default_socket_path_for(
+        .MacOs, .None, .Some("/var/tmp/dracua-mac/"), .Some("/Users/alice"), .None, .None
+    ) == .Ok("/var/tmp/dracua-mac/dracua.sock")
+    // Follow-up #1: TMPDIR with multiple trailing slashes normalizes cleanly (never falls back to HOME).
+    assert default_socket_path_for(
+        .MacOs, .None, .Some("/var/folders/xx/T//"), .Some("/Users/alice"), .None, .None
+    ) == .Ok("/var/folders/xx/T/dracua.sock")
+    assert default_socket_path_for(
+        .MacOs, .None, .Some("///"), .Some("/Users/alice"), .None, .None
+    ) == .Ok("/Users/alice/Library/Caches/dracua/dracua.sock")
+    assert default_socket_path_for(
+        .MacOs, .None, .Some("/"), .Some("/Users/alice"), .None, .None
+    ) == .Ok("/Users/alice/Library/Caches/dracua/dracua.sock")
+    assert default_socket_path_for(
+        .MacOs, .None, .None, .Some("/Users/alice/"), .None, .None
+    ) == .Ok("/Users/alice/Library/Caches/dracua/dracua.sock")
+    assert default_socket_path_for(.MacOs, .None, .None, .None, .None, .None) == .Ok("/tmp/dracua.sock")
+    assert default_socket_path_for(
+        .MacOs, .Some("/tmp/explicit.sock"), .Some("/var/tmp"), .Some("/Users/alice"), .None, .None
+    ) == .Ok("/tmp/explicit.sock")
+
+    // Linux prefers $XDG_RUNTIME_DIR/dracua/dracua.sock with safe fallback when unset or invalid.
+    assert default_socket_path_for(
+        .Linux, .None, .Some("/tmp"), .Some("/home/alice"), .Some("/run/user/1000/"), .None
+    ) == .Ok("/run/user/1000/dracua/dracua.sock")
+    assert default_socket_path_for(
+        .Linux, .None, .Some("/tmp"), .Some("/home/alice"), .None, .None
+    ) == .Ok("/home/alice/.cache/dracua/dracua.sock")
+    assert default_socket_path_for(
+        .Linux, .None, .Some("/var/tmp/custom/"), .None, .Some("relative/xdg"), .None
+    ) == .Ok("/var/tmp/custom/dracua.sock")
+    assert default_socket_path_for(
+        .Linux, .None, .None, .None, .Some("/run/../etc"), .None
+    ) == .Ok("/tmp/dracua.sock")
+
+    // Windows resolves %LOCALAPPDATA%\dracua\run\dracua.sock (AF_UNIX path only, zero TCP).
+    assert default_socket_path_for(
+        .Windows, .None, .None, .None, .None, .Some("C:\\Users\\alice\\AppData\\Local")
+    ) == .Ok("C:\\Users\\alice\\AppData\\Local\\dracua\\run\\dracua.sock")
+    assert default_socket_path_for(
+        .Windows, .None, .None, .None, .None, .Some("C:/Users/alice/AppData/Local/")
+    ) == .Ok("C:\\Users\\alice\\AppData\\Local\\dracua\\run\\dracua.sock")
+    assert default_socket_path_for(
+        .Windows, .Some("D:\\work\\dracua.sock"), .None, .None, .None, .None
+    ) == .Ok("D:\\work\\dracua.sock")
+    assert default_socket_path_for(
+        .Windows, .Some("C:/Users/alice/dracua.sock"), .None, .None, .None, .None
+    ) == .Ok("C:/Users/alice/dracua.sock")
+
+    // Windows rejects missing/empty LOCALAPPDATA, UNC paths, traversal, relative paths, and TCP URLs.
+    let bad_win_roots: Vec<Option<str>> = [
+        .None
+        .Some("")
+        .Some("   ")
+        .Some("\\\\fileserver\\share\\appdata")
+        .Some("//fileserver/share/appdata")
+        .Some("\\\\?\\C:\\Users\\alice\\AppData\\Local")
+        .Some("\\\\.\\pipe\\dracua")
+        .Some("C:\\Users\\alice\\..\\evil\\Local")
+        .Some("Users\\alice\\AppData\\Local")
+        .Some("\\AppData\\Local")
+        .Some("C:relative\\Local")
+        .Some("/tmp/posix-on-windows")
+        .Some("tcp://127.0.0.1:9222")
+    ]
+    for bad in bad_win_roots {
+        assert default_socket_path_for(.Windows, .None, .None, .None, .None, bad).is_err()
+    }
+
+    // Explicit DRACUA_SOCKET validation rejects UNC, traversal, relative, ADS, and TCP on Windows
+    // without weakening POSIX validation on macOS and Linux.
+    for bad_win_sock in [
+        "\\\\server\\share\\dracua.sock"
+        "//server/share/dracua.sock"
+        "C:\\Users\\alice\\..\\dracua.sock"
+        "C:\\Users\\alice\\dracua.sock:ads"
+        "relative\\dracua.sock"
+        "C:\\"
+        "/tmp/dracua.sock"
+        "tcp://127.0.0.1:8080"
+    ] {
+        assert validate_socket_path_for(.Windows, bad_win_sock).is_err()
+        assert default_socket_path_for(
+            .Windows, .Some(bad_win_sock.clone()), .None, .None, .None, .Some("C:\\Users\\alice\\AppData\\Local")
+        ).is_err()
+    }
+    for bad_posix_sock in [
+        "C:\\Users\\alice\\dracua.sock"
+        "relative/dracua.sock"
+        "/tmp/../etc/dracua.sock"
+        "//server/share/dracua.sock"
+        "/tmp/dracua/"
+        "tcp://127.0.0.1:8080"
+    ] {
+        assert validate_socket_path_for(.MacOs, bad_posix_sock).is_err()
+        assert validate_socket_path_for(.Linux, bad_posix_sock).is_err()
+    }
+
+    // human_socket_path_for handles Windows backslashes, forward slashes, and POSIX paths cleanly.
+    assert human_socket_path_for("C:\\Users\\alice\\AppData\\Local\\dracua\\run\\dracua.sock")
+        == "C:\\Users\\alice\\AppData\\Local\\dracua\\run\\dracua-human.sock"
+    assert human_socket_path_for("C:/Users/alice/AppData/Local/dracua/run/custom")
+        == "C:/Users/alice/AppData/Local/dracua/run/custom-human.sock"
+    assert human_socket_path_for("C:\\dracua.sock") == "C:\\dracua-human.sock"
+    assert human_socket_path_for("/run/user/1000/dracua/dracua.sock")
+        == "/run/user/1000/dracua/dracua-human.sock"
+
+    // Control characters, network URLs, and Wasm target fail closed cleanly.
+    assert validate_socket_path_for(.Windows, "C:\\Users\\alice\\dracua\n.sock").is_err()
+    assert validate_socket_path_for(.Linux, "/tmp/dracua\0.sock").is_err()
+    assert validate_socket_path_for(.MacOs, "http://127.0.0.1:8080/sock").is_err()
+    assert validate_socket_path_for(.Windows, "ws://127.0.0.1:9222/sock").is_err()
+    assert default_socket_path_for(.Wasm, .None, .None, .None, .None, .None).is_err()
+}
+
+test "#192 default local start stays zero-friction alongside operator auth while require_human_start stays opt-in" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = ipc_store()
+        let start_req = std.json.encode(IpcRequest {
+            id: 501, method: "start"
+            params: std.json.encode(StartParams { manifest: dracua.core.fake_manifest("zero-friction") })
+        })
+
+        // Default policy (require_operator_auth: true, require_human_start: false): safe start succeeds.
+        let default_pol = IpcAuthPolicy { require_operator_auth: true, require_human_start: false }
+        let ok_start = dispatch_ipc_with_policy(mut st, start_req, default_pol)
+        assert ok_start.ok
+
+        // Hard safety walls remain enforced under default policy: shutdown and background_only=false refused.
+        let denied_shut = dispatch_ipc_with_policy(
+            mut st, std.json.encode(IpcRequest { id: 502, method: "shutdown" }), default_pol
+        )
+        assert !denied_shut.ok
+        let .Some(shut_env) = denied_shut.error else { fail std.NotFound {} }
+        assert shut_env.code == .UnauthorizedCaller
+
+        let unsafe_m = dracua.core.CapabilityManifest {
+            background_only: false
+            ..dracua.core.fake_manifest("unsafe-bg")
+        }
+        let denied_bg = dispatch_ipc_with_policy(
+            mut st
+            std.json.encode(IpcRequest {
+                id: 503, method: "start", params: std.json.encode(StartParams { manifest: unsafe_m })
+            })
+            default_pol
+        )
+        assert !denied_bg.ok
+        let .Some(bg_env) = denied_bg.error else { fail std.NotFound {} }
+        assert bg_env.code == .BackgroundOnlyViolation
+
+        // Opt-in --require-human-start policy refuses main-socket start with UnauthorizedCaller.
+        let strict_pol = IpcAuthPolicy { require_operator_auth: true, require_human_start: true }
+        let strict_req = std.json.encode(IpcRequest {
+            id: 504, method: "start"
+            params: std.json.encode(StartParams { manifest: dracua.core.fake_manifest("strict-blocked") })
+        })
+        let denied_start = dispatch_ipc_with_policy(mut st, strict_req, strict_pol)
+        assert !denied_start.ok
+        let .Some(strict_env) = denied_start.error else { fail std.NotFound {} }
+        assert strict_env.code == .UnauthorizedCaller
+    }
+}

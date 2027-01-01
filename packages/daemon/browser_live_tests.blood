@@ -2260,3 +2260,311 @@ test "#289 resolve_and_validate_upload_files blocks symlinked-parent-directory e
         std.sys.Fs.remove_tree(root)?
     }
 }
+
+test "#192 cross-OS browser candidates, persistent_profiles_root_for, personal-profile denylist, and Windows termination" {
+    // 1. OS-aware persistent_profiles_root_for across macOS, Windows, and Linux.
+    assert persistent_profiles_root_for(.MacOs, .Some("/Users/alice"), .None, .None)
+        == .Some("/Users/alice/Library/Application Support/dracua/profiles")
+    assert persistent_profiles_root_for(.Windows, .None, .None, .Some("C:\\Users\\alice\\AppData\\Local"))
+        == .Some("C:\\Users\\alice\\AppData\\Local\\dracua\\profiles")
+    assert persistent_profiles_root_for(.Windows, .None, .None, .Some("C:/Users/alice/AppData/Local/"))
+        == .Some("C:\\Users\\alice\\AppData\\Local\\dracua\\profiles")
+    assert persistent_profiles_root_for(.Windows, .None, .None, .Some("\\\\server\\share\\Local")).is_none()
+    assert persistent_profiles_root_for(.Windows, .None, .None, .Some("C:\\Users\\..\\Local")).is_none()
+    assert persistent_profiles_root_for(.Windows, .None, .None, .Some("relative\\Local")).is_none()
+    assert persistent_profiles_root_for(.Windows, .None, .None, .None).is_none()
+    assert persistent_profiles_root_for(
+        .Linux, .Some("/home/alice"), .Some("/home/alice/.xdg-data/"), .None
+    ) == .Some("/home/alice/.xdg-data/dracua/profiles")
+    assert persistent_profiles_root_for(.Linux, .Some("/home/alice/"), .None, .None)
+        == .Some("/home/alice/.local/share/dracua/profiles")
+    assert persistent_profiles_root_for(.Linux, .Some("/home/alice"), .Some("relative/xdg"), .None)
+        == .Some("/home/alice/.local/share/dracua/profiles")
+
+    // 2. OS-aware Windows Chrome, Edge, and Brave candidate paths and allowlist matching.
+    let win_cands = chrome_candidate_paths_for(
+        .Windows
+        .Some("C:\\Program Files")
+        .Some("C:\\Program Files (x86)")
+        .Some("C:\\Users\\alice\\AppData\\Local")
+    )
+    assert win_cands.contains("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")
+    assert win_cands.contains("C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe")
+    assert win_cands.contains("C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe")
+    assert win_cands.contains("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
+    assert win_cands.contains("C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe")
+    assert win_cands.contains("C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe")
+    assert win_cands.contains("C:\\Users\\alice\\AppData\\Local\\BraveSoftware\\Brave-Browser\\Application\\brave.exe")
+
+    // Case-insensitive and / vs \ normalized Windows binary allowlist; refuses arbitrary/UNC binaries.
+    assert is_allowlisted_chrome_binary_for(
+        .Windows
+        "c:/program files/google/chrome/application/chrome.exe"
+        .None
+        .Some("C:\\Program Files")
+        .Some("C:\\Program Files (x86)")
+        .Some("C:\\Users\\alice\\AppData\\Local")
+    )
+    assert !is_allowlisted_chrome_binary_for(
+        .Windows
+        "C:\\Windows\\System32\\cmd.exe"
+        .None
+        .Some("C:\\Program Files")
+        .Some("C:\\Program Files (x86)")
+        .Some("C:\\Users\\alice\\AppData\\Local")
+    )
+    assert !is_allowlisted_chrome_binary_for(
+        .Windows
+        "\\\\server\\share\\chrome.exe"
+        .None
+        .Some("C:\\Program Files")
+        .Some("C:\\Program Files (x86)")
+        .Some("C:\\Users\\alice\\AppData\\Local")
+    )
+
+    // 3. Expanded personal-profile denylist blocks Windows (even outside AppData\Local) and Linux defaults.
+    let forbidden_profiles: Vec<str> = [
+        "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data"
+        "c:/users/alice/appdata/local/google/chrome/user data/default"
+        "D:\\CustomLocal\\Google\\Chrome\\User Data"
+        "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Edge\\User Data"
+        "d:/profiles/microsoft/edge/user data/profile 1"
+        "C:\\Users\\alice\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data"
+        "D:\\Custom\\BRAVESOFTWARE\\brave-browser\\USER DATA"
+        "C:\\Users\\alice\\AppData\\Local\\Chromium\\User Data"
+        "D:\\Custom\\Chromium\\User Data\\Default"
+        "/home/alice/.config/google-chrome"
+        "/home/alice/.config/microsoft-edge/Default"
+        "/home/alice/.config/BraveSoftware/Brave-Browser"
+        "/home/alice/.config/chromium"
+        "/home/alice/snap/chromium/common/chromium"
+    ]
+    for p in forbidden_profiles {
+        assert dracua.core.is_forbidden_default_chrome_profile_dir(p)
+    }
+
+    // Legitimate Windows and Linux dracua persistent profile paths pass validation cleanly.
+    assert dracua.core.is_valid_persistent_profile_path(
+        "C:\\Users\\alice\\AppData\\Local\\dracua\\profiles\\work"
+    )
+    assert dracua.core.is_valid_persistent_profile_path(
+        "C:/Users/alice/AppData/Local/dracua/profiles/work"
+    )
+    assert !dracua.core.is_valid_persistent_profile_path(
+        "\\\\server\\share\\dracua\\profiles\\work"
+    )
+    assert dracua.core.is_valid_persistent_profile_path("/home/alice/.local/share/dracua/profiles/work")
+
+    // 4. Windows taskkill/tasklist command args and parser.
+    assert windows_taskkill_args(4242, false) == ["/PID", "4242", "/T"]
+    assert windows_taskkill_args(4242, true) == ["/PID", "4242", "/T", "/F"]
+    assert windows_tasklist_probe_args(4242) == ["/FI", "PID eq 4242", "/FO", "CSV", "/NH"]
+    assert windows_tasklist_reports_pid_alive("\"chrome.exe\",\"4242\",\"Console\",\"1\",\"45,120 K\"\r\n", 4242)
+    assert !windows_tasklist_reports_pid_alive("\"chrome.exe\",\"42420\",\"Console\",\"1\",\"45,120 K\"\r\n", 4242)
+    assert !windows_tasklist_reports_pid_alive("INFO: No tasks are running which match the specified criteria.\r\n", 4242)
+
+    // 5. Malformed or UNC Windows env roots are never admitted into chrome_candidate_paths_for.
+    let bad_env_cands = chrome_candidate_paths_for(
+        .Windows
+        .Some("\\\\evil\\share\\Program Files")
+        .Some("relative\\x86")
+        .Some("\\\\evil\\share\\Local")
+    )
+    assert bad_env_cands.is_empty()
+
+    // 6. Linux candidate paths include Chrome, Chromium, Microsoft Edge, and Brave.
+    let linux_cands = chrome_candidate_paths_for(.Linux, .None, .None, .None)
+    assert linux_cands.contains("/usr/bin/google-chrome")
+    assert linux_cands.contains("/usr/bin/microsoft-edge")
+    assert linux_cands.contains("/usr/bin/brave-browser")
+    assert linux_cands.contains("/usr/bin/chromium")
+    assert !is_allowlisted_chrome_binary_for(.Linux, "/bin/sh", .None, .None, .None, .None)
+    assert !is_allowlisted_chrome_binary_for(
+        .Linux, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", .None, .None, .None, .None
+    )
+
+    // 7. Windows isolated profile and upload syntax paths honor drive letters while rejecting UNC/traversal.
+    assert dracua.core.is_valid_isolated_profile_path(
+        "C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-abc123\\profile"
+    )
+    assert !dracua.core.is_valid_isolated_profile_path(
+        "\\\\server\\share\\dracua-cdp-job-abc123\\profile"
+    )
+    assert !dracua.core.is_valid_isolated_profile_path(
+        "C:\\Users\\alice\\..\\dracua-cdp-job-abc123\\profile"
+    )
+    assert dracua.core.validate_upload_file_path_syntax("C:\\Users\\alice\\Documents\\report.pdf").is_ok()
+    assert dracua.core.validate_upload_file_path_syntax("\\\\server\\share\\report.pdf").is_err()
+    assert dracua.core.validate_upload_file_path_syntax(
+        "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cookies"
+    ).is_err()
+}
+
+@derive(Eq, Show)
+priv struct FakeWinProcState {
+    exit_after_probes: u64 = 0
+    probes_seen: u64 = 0
+    taskkill_available: bool = true
+    fallback_available: bool = true
+    calls: Vec<str> = []
+}
+
+priv shareable service FakeWinProcBus {
+    fn load() -> FakeWinProcState;
+    fn store(st: FakeWinProcState);
+}
+
+priv layer FakeWinProcBus.Memory(move st: FakeWinProcState): FakeWinProcBus {
+    let cell: std.sync.Mutex<FakeWinProcState> = std.sync.Mutex.new(move st)
+    fn load() -> FakeWinProcState { cell.with { mut s => s.clone() } }
+    fn store(st: FakeWinProcState) { cell.with { mut s => s = st.clone() } }
+}
+
+priv layer FakeWinProcessProbe: WinProcessProbe needs { FakeWinProcBus } {
+    fn taskkill(pid: u64, force: bool) -> bool {
+        let st = FakeWinProcBus.load()
+        st.calls.push(if force { "taskkill_force:$pid" } else { "taskkill_graceful:$pid" })
+        let ok = st.taskkill_available
+        FakeWinProcBus.store(st)
+        ok
+    }
+
+    fn is_alive(pid: u64) -> bool {
+        let st = FakeWinProcBus.load()
+        st.probes_seen += 1
+        st.calls.push("is_alive:$pid")
+        let alive = st.probes_seen < st.exit_after_probes
+        FakeWinProcBus.store(st)
+        alive
+    }
+
+    fn fallback_kill(pid: u64) -> bool {
+        let st = FakeWinProcBus.load()
+        st.calls.push("fallback_kill:$pid")
+        let ok = st.fallback_available
+        FakeWinProcBus.store(st)
+        ok
+    }
+}
+
+test "#192 terminate_windows_with_grace handles clean exit, deadline escalation, immediate force, fallback, and pid 0" {
+    // 1. Clean exit during grace window avoids forced kill and completes before deadline.
+    provide {
+        std.sys.Clock.Test
+        FakeWinProcBus.Memory(FakeWinProcState { exit_after_probes: 2 })
+        FakeWinProcessProbe
+    } {
+        assert terminate_windows_with_grace(88_001, SIGNED_IN_SIGTERM_GRACE_MS)
+        let calls = FakeWinProcBus.load().calls
+        assert calls[0] == "taskkill_graceful:88001"
+        assert !calls.contains("taskkill_force:88001")
+        assert !calls.contains("fallback_kill:88001")
+        assert mono_ms() < SIGNED_IN_SIGTERM_GRACE_MS
+    }
+
+    // 2. Stubborn process past monotonic deadline escalates to forced taskkill /T /F.
+    provide {
+        std.sys.Clock.Test
+        FakeWinProcBus.Memory(FakeWinProcState { exit_after_probes: 999 })
+        FakeWinProcessProbe
+    } {
+        assert terminate_windows_with_grace(88_002, SIGNED_IN_SIGTERM_GRACE_MS)
+        let calls = FakeWinProcBus.load().calls
+        assert calls[0] == "taskkill_graceful:88002"
+        assert calls[calls.len() - 1] == "taskkill_force:88002"
+        assert mono_ms() >= SIGNED_IN_SIGTERM_GRACE_MS
+    }
+
+    // 3. Isolated browser (grace_ms == 0) immediately sends forced taskkill without polling.
+    provide {
+        std.sys.Clock.Test
+        FakeWinProcBus.Memory(FakeWinProcState {})
+        FakeWinProcessProbe
+    } {
+        assert terminate_windows_with_grace(88_003, 0)
+        assert FakeWinProcBus.load().calls == ["taskkill_force:88003"]
+    }
+
+    // 4. When taskkill is unavailable, falls back to Process.kill cleanly; pid 0 is a no-op.
+    provide {
+        std.sys.Clock.Test
+        FakeWinProcBus.Memory(FakeWinProcState { taskkill_available: false })
+        FakeWinProcessProbe
+    } {
+        assert !terminate_windows_with_grace(0, 0)
+        assert terminate_windows_with_grace(88_004, 0)
+        assert FakeWinProcBus.load().calls == ["taskkill_force:88004", "fallback_kill:88004"]
+    }
+}
+
+test "#192 R1 B2 Windows isolated temp dir resolution, /tmp refusal, and OS-flavor path joining" {
+    // 1. BrowserOpenConfig defaults to empty base_temp_dir (never hardcoded POSIX /tmp).
+    assert BrowserOpenConfig {}.base_temp_dir == ""
+
+    // 2. default_isolated_temp_dir_for precedence and validation across macOS, Linux, Windows, and Wasm.
+    assert default_isolated_temp_dir_for(.MacOs, .None, .None, .None) == .Some("/tmp")
+    assert default_isolated_temp_dir_for(.Linux, .None, .None, .None) == .Some("/tmp")
+    assert default_isolated_temp_dir_for(.Wasm, .Some("C:\\Temp"), .None, .None).is_none()
+
+    assert default_isolated_temp_dir_for(
+        .Windows, .Some("C:/Users/alice/AppData/Local/Temp/"), .Some("D:\\Tmp"), .Some("C:\\Users\\alice\\AppData\\Local")
+    ) == .Some("C:\\Users\\alice\\AppData\\Local\\Temp")
+    assert default_isolated_temp_dir_for(
+        .Windows, .None, .Some("D:/Custom/Tmp/"), .Some("C:\\Users\\alice\\AppData\\Local")
+    ) == .Some("D:\\Custom\\Tmp")
+    assert default_isolated_temp_dir_for(
+        .Windows, .Some("\\\\server\\share\\Temp"), .Some("C:\\Users\\..\\evil"), .Some("C:/Users/alice/AppData/Local/")
+    ) == .Some("C:\\Users\\alice\\AppData\\Local\\Temp")
+    assert default_isolated_temp_dir_for(.Windows, .None, .None, .None).is_none()
+    assert default_isolated_temp_dir_for(
+        .Windows, .Some("relative\\Temp"), .Some(""), .Some("\\\\server\\share\\Local")
+    ).is_none()
+
+    // 3. resolve_isolated_temp_dir_for refuses /tmp and unconfigured defaults on Windows, falls back to /tmp on POSIX.
+    assert resolve_isolated_temp_dir_for(.MacOs, "", .None) == .Ok("/tmp")
+    assert resolve_isolated_temp_dir_for(.Linux, "", .None) == .Ok("/tmp")
+    assert resolve_isolated_temp_dir_for(.Windows, "", .None) == .Err(.BrowserEndpointMismatch)
+    assert resolve_isolated_temp_dir_for(.Windows, "/tmp", .Some("C:\\Users\\alice\\AppData\\Local\\Temp"))
+        == .Err(.BrowserEndpointMismatch)
+    assert resolve_isolated_temp_dir_for(.Windows, "", .Some("C:\\Users\\alice\\AppData\\Local\\Temp"))
+        == .Ok("C:\\Users\\alice\\AppData\\Local\\Temp")
+    assert resolve_isolated_temp_dir_for(.Windows, "D:/Dracua/Temp", .None)
+        == .Ok("D:\\Dracua\\Temp")
+
+    // 4. join_path_for, is_forbidden_shared_root_for, is_valid_job_root_path_for, and derive_isolated_job_root_for.
+    let win_temp = "C:\\Users\\alice\\AppData\\Local\\Temp"
+    let win_jr = join_path_for(.Windows, win_temp, "dracua-cdp-job-abc123")
+    assert win_jr == "C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-abc123"
+    let win_profile = join_path_for(.Windows, win_jr, "profile")
+    assert win_profile == "C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-abc123\\profile"
+    assert join_path_for(.MacOs, "/tmp/dracua-cdp-job-abc123", "profile") == "/tmp/dracua-cdp-job-abc123/profile"
+
+    assert is_forbidden_shared_root_for(.Windows, "C:\\Windows")
+    assert is_forbidden_shared_root_for(.Windows, "C:\\Windows\\Temp")
+    assert is_forbidden_shared_root_for(.Windows, "C:\\Users")
+    assert !is_forbidden_shared_root_for(.Windows, win_jr)
+    assert is_valid_job_root_path_for(.Windows, win_jr)
+    assert !is_valid_job_root_path_for(.Windows, "/tmp/dracua-cdp-job-abc123")
+    assert !is_valid_job_root_path_for(.Windows, "C:\\Windows\\Temp")
+    assert derive_isolated_job_root_for(.Windows, win_profile) == .Some(win_jr)
+    assert derive_isolated_job_root_for(.Windows, "/tmp/dracua-cdp-job-abc123/profile").is_none()
+}
+
+test "#192 R1 B2 create_isolated_job_root_for and verify_profile_inside_job_root_for succeed on Windows paths" {
+    provide { std.sys.MemFs } {
+        let win_temp = "C:\\Users\\alice\\AppData\\Local\\Temp"
+        let jr = create_isolated_job_root_for(.Windows, win_temp, "winjob01")?
+        assert jr == "C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-winjob01"
+        let profile_dir = join_path_for(.Windows, jr, "profile")
+        std.sys.Fs.make_dir_all(profile_dir)?
+        assert verify_profile_inside_job_root_for(.Windows, profile_dir, jr, jr).is_ok()
+        // Mixed-separator POSIX path inside Windows job root is refused.
+        assert verify_profile_inside_job_root_for(.Windows, "$jr/profile", jr, jr).is_err()
+        // Cleanup removes profile and job root cleanly using Windows separators.
+        let cleaned = cleanup_isolated_profile_for(.Windows, profile_dir, jr)?
+        assert cleaned.removed_profile
+        assert cleaned.removed_job_root
+        // POSIX /tmp base_temp_dir is refused on .Windows.
+        assert create_isolated_job_root_for(.Windows, "/tmp", "winjob02").is_err()
+    }
+}

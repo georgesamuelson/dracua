@@ -20,7 +20,7 @@ priv const MAX_CHROME_STDERR_BYTES: u64 = 65_536
 
 /// Standard macOS and Linux Chromium/Chrome binary locations checked during auto-discovery and
 /// enforced as the executable allowlist for caller-supplied `binary_path`.
-pub const CHROME_CANDIDATE_PATHS: [str; 11] = [
+pub const CHROME_CANDIDATE_PATHS: [str; 15] = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
     "/Applications/Chromium.app/Contents/MacOS/Chromium"
@@ -31,8 +31,116 @@ pub const CHROME_CANDIDATE_PATHS: [str; 11] = [
     "/usr/bin/google-chrome-stable"
     "/usr/bin/chromium"
     "/usr/bin/chromium-browser"
+    "/usr/bin/microsoft-edge"
+    "/usr/bin/microsoft-edge-stable"
+    "/usr/bin/brave-browser"
+    "/usr/bin/brave-browser-stable"
     "/snap/bin/chromium"
 ]
+
+/// Standard Linux Chromium, Chrome, Microsoft Edge, and Brave binary locations.
+pub const LINUX_CHROME_CANDIDATE_PATHS: [str; 9] = [
+    "/usr/bin/google-chrome"
+    "/usr/bin/google-chrome-stable"
+    "/usr/bin/chromium"
+    "/usr/bin/chromium-browser"
+    "/usr/bin/microsoft-edge"
+    "/usr/bin/microsoft-edge-stable"
+    "/usr/bin/brave-browser"
+    "/usr/bin/brave-browser-stable"
+    "/snap/bin/chromium"
+]
+
+priv fn push_unique_ci(mut out: Vec<str>, candidate: str) {
+    let want = std.text.ascii_lower_str(candidate).replace("/", "\\")
+    for existing in out {
+        if std.text.ascii_lower_str(existing).replace("/", "\\") == want { return }
+    }
+    out.push(candidate.clone())
+}
+
+priv fn push_win_candidates(mut out: Vec<str>, roots: Vec<str>, suffix: str) {
+    for root in roots {
+        push_unique_ci(mut out, "$root$suffix")
+    }
+}
+
+/// Returns the ordered allowlisted browser executable candidate paths for `os`, incorporating
+/// validated `%ProgramFiles%`, `%ProgramFiles(x86)%`, and `%LOCALAPPDATA%` roots on Windows
+/// (for Chrome, Microsoft Edge, Brave, and Chromium) while preserving macOS and Linux paths.
+pub fn chrome_candidate_paths_for(
+    os: std.os.Os,
+    program_files: Option<str>,
+    program_files_x86: Option<str>,
+    local_app_data: Option<str>
+) -> Vec<str> {
+    let out: Vec<str> = []
+    match os {
+        .MacOs => {
+            for c in CHROME_CANDIDATE_PATHS { out.push(c.clone()) }
+        }
+        .Linux => {
+            for c in LINUX_CHROME_CANDIDATE_PATHS { out.push(c.clone()) }
+        }
+        .Windows => {
+            let pf_roots: Vec<str> = []
+            match program_files {
+                .Some(raw) => {
+                    if normalize_windows_dir(raw) is .Some(clean) { push_unique_ci(mut pf_roots, clean) }
+                }
+                .None => { push_unique_ci(mut pf_roots, "C:\\Program Files") }
+            }
+            let pf86_roots: Vec<str> = []
+            match program_files_x86 {
+                .Some(raw) => {
+                    if normalize_windows_dir(raw) is .Some(clean) { push_unique_ci(mut pf86_roots, clean) }
+                }
+                .None => { push_unique_ci(mut pf86_roots, "C:\\Program Files (x86)") }
+            }
+            let local_roots: Vec<str> = []
+            if local_app_data is .Some(raw) {
+                if normalize_windows_dir(raw) is .Some(clean) { push_unique_ci(mut local_roots, clean) }
+            }
+            let all_pf_then_local: Vec<str> = []
+            for r in pf_roots { push_unique_ci(mut all_pf_then_local, r) }
+            for r in pf86_roots { push_unique_ci(mut all_pf_then_local, r) }
+            for r in local_roots { push_unique_ci(mut all_pf_then_local, r) }
+
+            let edge_roots: Vec<str> = []
+            for r in pf86_roots { push_unique_ci(mut edge_roots, r) }
+            for r in pf_roots { push_unique_ci(mut edge_roots, r) }
+            for r in local_roots { push_unique_ci(mut edge_roots, r) }
+
+            push_win_candidates(mut out, all_pf_then_local, "\\Google\\Chrome\\Application\\chrome.exe")
+            push_win_candidates(mut out, local_roots, "\\Google\\Chrome SxS\\Application\\chrome.exe")
+            push_win_candidates(mut out, edge_roots, "\\Microsoft\\Edge\\Application\\msedge.exe")
+            push_win_candidates(
+                mut out, all_pf_then_local, "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+            )
+            push_win_candidates(mut out, all_pf_then_local, "\\Chromium\\Application\\chrome.exe")
+        }
+        .Wasm => {}
+    }
+    out
+}
+
+/// Returns the ordered allowlisted browser executable candidate paths for the current host OS.
+pub fn chrome_candidate_paths_from_env() -> Vec<str> needs { std.sys.Env } {
+    chrome_candidate_paths_for(
+        std.os.target()
+        std.sys.Env.var("ProgramFiles")
+        std.sys.Env.var("ProgramFiles(x86)")
+        std.sys.Env.var("LOCALAPPDATA")
+    )
+}
+
+priv fn paths_match_for_os(os: std.os.Os, a: str, b: str) -> bool {
+    match os {
+        .Windows => std.text.ascii_lower_str(a).replace("/", "\\")
+            == std.text.ascii_lower_str(b).replace("/", "\\"),
+        .MacOs | .Linux | .Wasm => a == b,
+    }
+}
 
 /// Clamps caller-supplied startup timeouts to `(0, MAX_CHROME_STARTUP_TIMEOUT_MS]`, defaulting 0
 /// to `DEFAULT_CHROME_STARTUP_TIMEOUT_MS`.
@@ -44,42 +152,178 @@ pub fn clamp_startup_timeout_ms(requested_ms: u64) -> u64 {
     }
 }
 
-/// Returns `true` only when `path` is a normalized absolute path matching either a standard
-/// allowlisted browser executable or the daemon-side configured override (`DRACUA_CHROME_BIN`).
-pub fn is_allowlisted_chrome_binary(path: str, daemon_configured_bin: Option<str>) -> bool {
+/// Pure OS-parameterized executable allowlist check for caller-supplied `binary_path`.
+/// Normalizes `/` and `\` and compares ASCII case-insensitively on Windows while enforcing
+/// strict POSIX path normalization on macOS and Linux.
+pub fn is_allowlisted_chrome_binary_for(
+    os: std.os.Os,
+    path: str,
+    daemon_configured_bin: Option<str>,
+    program_files: Option<str>,
+    program_files_x86: Option<str>,
+    local_app_data: Option<str>
+) -> bool {
     let trimmed = path.trim()
-    if !is_normalized_abs_path(trimmed) { return false }
+    if !is_normalized_abs_path_for(os, trimmed) { return false }
     if daemon_configured_bin is .Some(cfg_raw) {
         let cfg = cfg_raw.trim()
-        if is_normalized_abs_path(cfg) && trimmed == cfg { return true }
+        if is_normalized_abs_path_for(os, cfg) && paths_match_for_os(os, trimmed, cfg) {
+            return true
+        }
     }
-    for candidate in CHROME_CANDIDATE_PATHS {
-        if trimmed == candidate { return true }
+    let candidates = chrome_candidate_paths_for(os, program_files, program_files_x86, local_app_data)
+    for candidate in candidates {
+        if paths_match_for_os(os, trimmed, candidate) { return true }
     }
     false
 }
 
+/// Returns `true` only when `path` is a normalized absolute path matching either a standard
+/// allowlisted browser executable or the daemon-side configured override (`DRACUA_CHROME_BIN`).
+pub fn is_allowlisted_chrome_binary(path: str, daemon_configured_bin: Option<str>) -> bool {
+    is_allowlisted_chrome_binary_for(std.os.target(), path, daemon_configured_bin, .None, .None, .None)
+}
+
 /// Reads the optional local daemon-side browser executable override from `DRACUA_CHROME_BIN`.
-/// Ignores blank, relative, or traversal paths.
+/// Ignores blank, relative, UNC, or traversal paths.
 pub fn configured_chrome_binary_from_env() -> Option<str> needs { std.sys.Env } {
     let .Some(raw) = std.sys.Env.var("DRACUA_CHROME_BIN") else { return .None }
     let trimmed = raw.trim()
-    if is_normalized_abs_path(trimmed) { .Some(trimmed) } else { .None }
+    if is_normalized_abs_path_for(std.os.target(), trimmed) { .Some(trimmed) } else { .None }
 }
 
-/// Resolves the default persistent profiles root from `HOME`
-/// (`<HOME>/Library/Application Support/dracua/profiles`). Ignores blank or invalid paths.
-pub fn persistent_profiles_root_from_env() -> Option<str> needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var("HOME") else { return .None }
-    let trimmed = raw.trim()
-    let clean = if trimmed.len() > 1 && trimmed.ends_with("/") {
-        trimmed[0..trimmed.len() - 1].clone()
-    } else {
-        trimmed
+/// Pure OS-parameterized resolution of the default dracua-owned persistent browser profiles root:
+/// - macOS: `<HOME>/Library/Application Support/dracua/profiles`
+/// - Windows: `<LOCALAPPDATA>\dracua\profiles`
+/// - Linux: `<XDG_DATA_HOME>/dracua/profiles` (falling back to `<HOME>/.local/share/dracua/profiles`)
+pub fn persistent_profiles_root_for(
+    os: std.os.Os,
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+    local_app_data: Option<str>
+) -> Option<str> {
+    match os {
+        .MacOs => {
+            let .Some(raw) = home else { return .None }
+            let trimmed = raw.trim()
+            let clean = if trimmed.len() > 1 && trimmed.ends_with("/") {
+                trimmed[0..trimmed.len() - 1].clone()
+            } else {
+                trimmed
+            }
+            match dracua.core.persistent_profiles_root(clean) {
+                .Ok(root) => .Some(root),
+                .Err(_) => .None,
+            }
+        }
+        .Windows => {
+            let .Some(raw) = local_app_data else { return .None }
+            let .Some(clean) = normalize_windows_dir(raw) else { return .None }
+            if dracua.core.is_forbidden_default_chrome_profile_dir(clean) { return .None }
+            .Some("$clean\\dracua\\profiles")
+        }
+        .Linux => {
+            if xdg_data_home is .Some(raw_xdg) {
+                if normalize_posix_dir(raw_xdg) is .Some(clean_xdg) {
+                    if !dracua.core.is_forbidden_default_chrome_profile_dir(clean_xdg) {
+                        return .Some("$clean_xdg/dracua/profiles")
+                    }
+                }
+            }
+            let .Some(raw_home) = home else { return .None }
+            let .Some(clean_home) = normalize_posix_dir(raw_home) else { return .None }
+            if dracua.core.is_forbidden_default_chrome_profile_dir(clean_home) { return .None }
+            .Some("$clean_home/.local/share/dracua/profiles")
+        }
+        .Wasm => .None,
     }
-    match dracua.core.persistent_profiles_root(clean) {
-        .Ok(root) => .Some(root),
-        .Err(_) => .None,
+}
+
+/// Resolves the default persistent profiles root from the current host environment.
+pub fn persistent_profiles_root_from_env() -> Option<str> needs { std.sys.Env } {
+    persistent_profiles_root_for(
+        std.os.target()
+        std.sys.Env.var("HOME")
+        std.sys.Env.var("XDG_DATA_HOME")
+        std.sys.Env.var("LOCALAPPDATA")
+    )
+}
+
+/// Pure OS-parameterized resolution of the default isolated browser temporary directory:
+/// - macOS and Linux: `"/tmp"`
+/// - Windows: normalized `TEMP` -> `TMP` -> `LOCALAPPDATA\Temp` (rejects UNC, traversal,
+///   relative, and empty values, and normalizes `/` to `\`)
+/// - Wasm: `.None`
+pub fn default_isolated_temp_dir_for(
+    os: std.os.Os,
+    temp: Option<str>,
+    tmp: Option<str>,
+    local_app_data: Option<str>
+) -> Option<str> {
+    match os {
+        .MacOs | .Linux => .Some("/tmp"),
+        .Windows => {
+            if temp is .Some(raw) {
+                if normalize_windows_dir(raw) is .Some(clean) { return .Some(clean) }
+            }
+            if tmp is .Some(raw) {
+                if normalize_windows_dir(raw) is .Some(clean) { return .Some(clean) }
+            }
+            if local_app_data is .Some(raw) {
+                if normalize_windows_dir(raw) is .Some(clean) {
+                    return .Some(join_path_for(.Windows, clean, "Temp"))
+                }
+            }
+            .None
+        }
+        .Wasm => .None,
+    }
+}
+
+/// Resolves the default isolated browser temporary directory from the current host environment.
+pub fn default_isolated_temp_dir_from_env() -> Option<str> needs { std.sys.Env } {
+    default_isolated_temp_dir_for(
+        std.os.target()
+        std.sys.Env.var("TEMP")
+        std.sys.Env.var("TMP")
+        std.sys.Env.var("LOCALAPPDATA")
+    )
+}
+
+/// Resolves the effective isolated browser temporary directory for `os`.
+/// Uses explicit non-empty `requested` when valid for `os`; otherwise uses `configured`, falling
+/// back to `"/tmp"` on macOS and Linux and failing closed with `.BrowserEndpointMismatch` on
+/// Windows when unconfigured.
+pub fn resolve_isolated_temp_dir_for(
+    os: std.os.Os,
+    requested: str,
+    configured: Option<str>
+) -> Result<str, dracua.core.RefusalCode> {
+    let trimmed = requested.trim()
+    if !trimmed.is_empty() {
+        if !is_normalized_abs_path_for(os, trimmed) {
+            return .Err(.BrowserEndpointMismatch)
+        }
+        return .Ok(if os == .Windows { trimmed.replace("/", "\\") } else { trimmed })
+    }
+    if configured is .Some(raw_cfg) {
+        let cfg_trimmed = raw_cfg.trim()
+        if !is_normalized_abs_path_for(os, cfg_trimmed) {
+            return .Err(.BrowserEndpointMismatch)
+        }
+        return .Ok(if os == .Windows { cfg_trimmed.replace("/", "\\") } else { cfg_trimmed })
+    }
+    match os {
+        .MacOs | .Linux => .Ok("/tmp"),
+        .Windows | .Wasm => .Err(.BrowserEndpointMismatch),
+    }
+}
+
+priv fn join_profile_dir(root: str, name: str) -> str {
+    if is_normalized_windows_abs_path(root) && root.contains("\\") {
+        "$root\\$name"
+    } else {
+        "$root/$name"
     }
 }
 
@@ -143,7 +387,7 @@ pub fn is_browser_target_grant_expired(t: BrowserTarget, now_wall_ms: u64) -> bo
 /// Configuration for opening a session-scoped browser target.
 @derive(Eq, Show, std.Json)
 pub struct BrowserOpenConfig {
-    pub base_temp_dir: str = "/tmp"
+    pub base_temp_dir: str = ""
     @std.Json(omit_empty) pub binary_path: Option<str> = .None
     pub profile_mode: dracua.core.BrowserProfileMode = .Isolated
     @std.Json(omit_empty) pub profile_name: Option<str> = .None
@@ -228,7 +472,120 @@ pub fn terminate_with_sigterm_grace(
     term_sent || kill_sent
 }
 
-priv fn terminate_live_pid(pid: u64, grace_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+/// Builds deterministic `taskkill.exe` arguments for terminating a Windows browser process tree.
+pub fn windows_taskkill_args(pid: u64, force: bool) -> Vec<str> {
+    if force {
+        ["/PID", "$pid", "/T", "/F"]
+    } else {
+        ["/PID", "$pid", "/T"]
+    }
+}
+
+/// Builds deterministic `tasklist.exe` CSV probe arguments for checking whether a Windows PID is alive.
+pub fn windows_tasklist_probe_args(pid: u64) -> Vec<str> {
+    ["/FI", "PID eq $pid", "/FO", "CSV", "/NH"]
+}
+
+/// Parses `tasklist.exe /FI "PID eq <pid>" /FO CSV /NH` output, matching only the exact quoted PID field.
+pub fn windows_tasklist_reports_pid_alive(stdout: str, pid: u64) -> bool {
+    if pid == 0 { return false }
+    stdout.contains(",\"$pid\",")
+}
+
+/// Process-tree termination and liveness probe primitive used to test Windows graceful-to-forced
+/// child termination deterministically without spawning live Windows tools.
+pub service WinProcessProbe {
+    fn taskkill(pid: u64, force: bool) -> bool;
+    fn is_alive(pid: u64) -> bool;
+    fn fallback_kill(pid: u64) -> bool;
+}
+
+priv fn exit_is_zero(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn win_taskkill_live(pid: u64, force: bool) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("taskkill.exe")
+    for a in windows_taskkill_args(pid, force) { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => !out.timed_out && exit_is_zero(out.status),
+        .Err(_) => false,
+    }
+}
+
+priv fn win_is_alive_live(pid: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("tasklist.exe")
+    for a in windows_tasklist_probe_args(pid) { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 1_000_000_000)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if !out.timed_out && exit_is_zero(out.status) {
+                windows_tasklist_reports_pid_alive(out.stdout, pid)
+            } else {
+                true
+            }
+        }
+        .Err(_) => true,
+    }
+}
+
+/// Terminates a Windows browser process tree using graceful `taskkill /PID <pid> /T` and state
+/// polling up to a monotonic deadline bounded by `SIGNED_IN_SIGTERM_GRACE_MS`, escalating to
+/// forced `taskkill /PID <pid> /T /F` (and `Process.kill` fallback) if it remains alive.
+pub fn terminate_windows_with_grace(
+    pid: u64,
+    grace_ms: u64
+) -> bool needs { WinProcessProbe, std.sys.Clock } {
+    if pid == 0 { return false }
+    if grace_ms > 0 {
+        let graceful_sent = WinProcessProbe.taskkill(pid, false)
+        let bounded = std.num.min(grace_ms, SIGNED_IN_SIGTERM_GRACE_MS)
+        let deadline = mono_ms().saturating_add(bounded)
+        while mono_ms() < deadline {
+            if !WinProcessProbe.is_alive(pid) { return true }
+            let rem = deadline.saturating_sub(mono_ms())
+            if rem == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 10).to_i64()))
+        }
+        if !WinProcessProbe.is_alive(pid) { return true }
+        let forced = WinProcessProbe.taskkill(pid, true)
+        if forced { return true }
+        let fallback = WinProcessProbe.fallback_kill(pid)
+        return graceful_sent || fallback
+    }
+    if WinProcessProbe.taskkill(pid, true) { return true }
+    WinProcessProbe.fallback_kill(pid)
+}
+
+// NOTE: `dracua.daemon` intentionally keeps `caps: [.Clock]` (without `.Process`), so it cannot
+// `provide` a `.Process`-needing `WinProcessProbe` layer locally inside this package; this live
+// helper mirrors `terminate_windows_with_grace` directly using `needs { std.sys.Process, std.sys.Clock }`.
+priv fn terminate_windows_live_pid(pid: u64, grace_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if pid == 0 { return false }
+    if grace_ms > 0 {
+        let graceful_sent = win_taskkill_live(pid, false)
+        let bounded = std.num.min(grace_ms, SIGNED_IN_SIGTERM_GRACE_MS)
+        let deadline = mono_ms().saturating_add(bounded)
+        while mono_ms() < deadline {
+            if !win_is_alive_live(pid) { return true }
+            let rem = deadline.saturating_sub(mono_ms())
+            if rem == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 10).to_i64()))
+        }
+        if !win_is_alive_live(pid) { return true }
+        if win_taskkill_live(pid, true) { return true }
+        let fallback = (try std.sys.Process.kill(pid, std.sys.SIGKILL)).is_ok()
+        return graceful_sent || fallback
+    }
+    if win_taskkill_live(pid, true) { return true }
+    (try std.sys.Process.kill(pid, std.sys.SIGKILL)).is_ok()
+}
+
+priv fn terminate_posix_pid(pid: u64, grace_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
     if pid == 0 { return false }
     let term_sent = (try std.sys.Process.kill(pid, 15)).is_ok()
     if !term_sent { return false }
@@ -247,23 +604,54 @@ priv fn terminate_live_pid(pid: u64, grace_ms: u64) -> bool needs { std.sys.Proc
     term_sent || kill_sent
 }
 
-/// Discovers a local Chrome/Chromium executable restricted to `CHROME_CANDIDATE_PATHS` or the
-/// daemon-side `daemon_configured_bin` override (`DRACUA_CHROME_BIN`).
-/// Refuses arbitrary caller-supplied executables, relative/traversal paths, and missing binaries.
-pub fn discover_chrome_binary_with_config(
+/// OS-aware child process termination helper: keeps POSIX `kill(pid, 15)` / `SIGKILL` on macOS
+/// and Linux, and uses `taskkill.exe` + monotonic liveness polling + `Process.kill` fallback on Windows.
+pub fn terminate_live_pid_for_os(
+    os: std.os.Os,
+    pid: u64,
+    grace_ms: u64
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if pid == 0 { return false }
+    match os {
+        .MacOs | .Linux => terminate_posix_pid(pid, grace_ms),
+        .Windows => terminate_windows_live_pid(pid, grace_ms),
+        .Wasm => false,
+    }
+}
+
+priv fn terminate_live_pid(pid: u64, grace_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    terminate_live_pid_for_os(std.os.target(), pid, grace_ms)
+}
+
+priv fn discover_chrome_binary_with_candidates(
+    os: std.os.Os,
     explicit_path: Option<str>,
-    daemon_configured_bin: Option<str>
+    daemon_configured_bin: Option<str>,
+    candidates: Vec<str>
 ) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Fs } {
     let valid_cfg: Option<str> = match daemon_configured_bin {
         .Some(raw) => {
             let trimmed = raw.trim()
-            if is_normalized_abs_path(trimmed) { .Some(trimmed) } else { .None }
+            if is_normalized_abs_path_for(os, trimmed) { .Some(trimmed) } else { .None }
         }
         .None => .None,
     }
     if explicit_path is .Some(raw) {
         let p = raw.trim()
-        if !is_allowlisted_chrome_binary(p, valid_cfg) { return .Err(.BrowserEndpointMismatch) }
+        if !is_normalized_abs_path_for(os, p) { return .Err(.BrowserEndpointMismatch) }
+        let allowed = match valid_cfg {
+            .Some(cfg) => paths_match_for_os(os, p, cfg),
+            .None => false,
+        }
+        if !allowed {
+            for candidate in candidates {
+                if paths_match_for_os(os, p, candidate) {
+                    allowed = true
+                    break
+                }
+            }
+        }
+        if !allowed { return .Err(.BrowserEndpointMismatch) }
         let .Ok(st) = try std.sys.Fs.stat(p) else { return .Err(.BrowserCdpUnavailable) }
         if st.kind != .File { return .Err(.BrowserCdpUnavailable) }
         return .Ok(p)
@@ -273,12 +661,36 @@ pub fn discover_chrome_binary_with_config(
             if st.kind == .File { return .Ok(cfg_path) }
         }
     }
-    for candidate in CHROME_CANDIDATE_PATHS {
+    for candidate in candidates {
         if (try std.sys.Fs.stat(candidate)) is .Ok(st) {
             if st.kind == .File { return .Ok(candidate.clone()) }
         }
     }
     .Err(.BrowserCdpUnavailable)
+}
+
+/// OS-parameterized browser discovery restricted to `chrome_candidate_paths_for(os, ...)` or
+/// `daemon_configured_bin` (`DRACUA_CHROME_BIN`).
+pub fn discover_chrome_binary_for(
+    os: std.os.Os,
+    explicit_path: Option<str>,
+    daemon_configured_bin: Option<str>,
+    program_files: Option<str>,
+    program_files_x86: Option<str>,
+    local_app_data: Option<str>
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let candidates = chrome_candidate_paths_for(os, program_files, program_files_x86, local_app_data)
+    discover_chrome_binary_with_candidates(os, explicit_path, daemon_configured_bin, candidates)
+}
+
+/// Discovers a local Chrome/Chromium executable restricted to the host OS allowlist or the
+/// daemon-side `daemon_configured_bin` override (`DRACUA_CHROME_BIN`).
+/// Refuses arbitrary caller-supplied executables, relative/traversal paths, and missing binaries.
+pub fn discover_chrome_binary_with_config(
+    explicit_path: Option<str>,
+    daemon_configured_bin: Option<str>
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    discover_chrome_binary_for(std.os.target(), explicit_path, daemon_configured_bin, .None, .None, .None)
 }
 
 /// Discovers a local Chrome/Chromium executable restricted strictly to `CHROME_CANDIDATE_PATHS`.
@@ -339,7 +751,7 @@ pub fn parse_devtools_active_port(content: str, host: str) -> Option<str> {
 pub fn clear_stale_devtools_active_port(
     profile_dir: str
 ) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Fs } {
-    let port_file = std.path.join(profile_dir, "DevToolsActivePort")
+    let port_file = join_path_for(std.os.target(), profile_dir, "DevToolsActivePort")
     match try std.sys.Fs.lstat(port_file) {
         .Err(e) => {
             if e.kind == .NotFound { .Ok(()) } else { .Err(.BrowserCdpUnavailable) }
@@ -355,7 +767,7 @@ pub fn clear_stale_devtools_active_port(
 }
 
 priv fn check_active_port_file(profile_dir: str, debug_host: str) -> Option<str> needs { std.sys.Fs } {
-    let port_file = std.path.join(profile_dir, "DevToolsActivePort")
+    let port_file = join_path_for(std.os.target(), profile_dir, "DevToolsActivePort")
     let maybe_content: Option<str> = try std.sys.Fs.read_text(port_file)
     let .Some(content) = maybe_content else { return .None }
     parse_devtools_active_port(content, debug_host)
@@ -541,12 +953,12 @@ priv fn resolve_persistent_profile_dir(
             }
             match persistent_root {
                 .Some(root) => {
-                    let derived = "$root/$name"
+                    let derived = join_profile_dir(root, name)
                     if !dracua.core.is_valid_persistent_profile_path(derived) {
                         return .Err(.BrowserEndpointMismatch)
                     }
                     if cfg.user_data_dir is .Some(explicit_raw) {
-                        if explicit_raw.trim() != derived {
+                        if !paths_match_for_os(std.os.target(), explicit_raw.trim(), derived) {
                             return .Err(.BrowserEndpointMismatch)
                         }
                     }
@@ -558,7 +970,7 @@ priv fn resolve_persistent_profile_dir(
                     }
                     let explicit_dir = explicit_raw.trim()
                     if !dracua.core.is_valid_persistent_profile_path(explicit_dir)
-                        || !explicit_dir.ends_with("/$name") {
+                        || (!explicit_dir.ends_with("/$name") && !explicit_dir.ends_with("\\$name")) {
                         return .Err(.BrowserEndpointMismatch)
                     }
                     .Ok(explicit_dir)
@@ -574,8 +986,15 @@ priv fn resolve_persistent_profile_dir(
                 return .Err(.BrowserEndpointMismatch)
             }
             if persistent_root is .Some(root) {
-                let prefix = "$root/"
-                if !explicit_dir.starts_with(prefix) {
+                let sep = if is_normalized_windows_abs_path(root) && root.contains("\\") { "\\" } else { "/" }
+                let prefix = "$root$sep"
+                let matched_prefix = if std.os.target() == .Windows {
+                    std.text.ascii_lower_str(explicit_dir).replace("/", "\\")
+                        .starts_with(std.text.ascii_lower_str(prefix).replace("/", "\\"))
+                } else {
+                    explicit_dir.starts_with(prefix)
+                }
+                if !matched_prefix {
                     return .Err(.BrowserEndpointMismatch)
                 }
                 let tail = explicit_dir[prefix.len()..explicit_dir.len()].clone()
@@ -665,11 +1084,12 @@ pub fn verify_existing_signed_in_profile_dir(
     if !is_normalized_abs_path(dir) || dracua.core.is_forbidden_default_chrome_profile_dir(dir) {
         return .Err(.BrowserEndpointMismatch)
     }
-    let tail = dir[1..dir.len()].clone()
-    let segs = tail.split("/")
-    let cur = ""
+    let .Some((root_prefix, sep, segs)) = split_abs_path_parts(dir) else {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    let cur = root_prefix
     for i in 0..segs.len() {
-        cur = "$cur/${segs[i]}"
+        cur = "$cur$sep${segs[i]}"
         let is_last = i + 1 == segs.len()
         match try std.sys.Fs.lstat(cur) {
             .Ok(st) => {
@@ -728,7 +1148,8 @@ pub fn spawn_browser_with_config(
     persistent_profiles_root: Option<str>
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
     spawn_browser_with_config_checked(
-        manifest, session_id, cfg, grant, now_ms, daemon_configured_bin, persistent_profiles_root, [], 1
+        manifest, session_id, cfg, grant, now_ms, daemon_configured_bin, persistent_profiles_root
+        .None, [], [], 1
     )
 }
 
@@ -740,10 +1161,20 @@ priv fn spawn_browser_with_config_checked(
     now_ms: u64,
     daemon_configured_bin: Option<str>,
     persistent_profiles_root: Option<str>,
+    isolated_temp_dir: Option<str>,
+    extra_chrome_candidates: Vec<str>,
     in_use_profile_dirs: Vec<str>,
     target_seq: u64
 ) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs, std.sys.Random } {
-    let binary = discover_chrome_binary_with_config(cfg.binary_path, daemon_configured_bin)?
+    let os = std.os.target()
+    let candidates = if extra_chrome_candidates.is_empty() {
+        chrome_candidate_paths_for(os, .None, .None, .None)
+    } else {
+        extra_chrome_candidates.clone()
+    }
+    let binary = discover_chrome_binary_with_candidates(
+        os, cfg.binary_path, daemon_configured_bin, candidates
+    )?
     let startup_timeout_ms = clamp_startup_timeout_ms(cfg.startup_timeout_ms)
     let created_job_root: Option<str> = .None
     let profile_dir = ""
@@ -758,11 +1189,12 @@ priv fn spawn_browser_with_config_checked(
     match cfg.profile_mode {
         .Isolated => {
             if !cfg.headless || !cfg.mute_audio { return .Err(.ProfileGrantRequired) }
-            let .Ok(jr) = create_fresh_isolated_job_root(cfg.base_temp_dir) else {
+            let effective_temp = resolve_isolated_temp_dir_for(os, cfg.base_temp_dir, isolated_temp_dir)?
+            let .Ok(jr) = create_fresh_isolated_job_root(effective_temp) else {
                 return .Err(.BrowserEndpointMismatch)
             }
             created_job_root = .Some(jr.clone())
-            profile_dir = std.path.join(jr, "profile")
+            profile_dir = join_path_for(os, jr, "profile")
             spec = dracua.core.BrowserLaunchSpec {
                 profile_mode: .Isolated
                 user_data_dir: profile_dir.clone()
@@ -947,7 +1379,9 @@ pub struct BrowserSessionManager {
     priv expired_grant_targets: Vec<(str, str)> = []
     priv expired_grant_pids: Vec<(str, u64)> = []
     priv configured_binary: Option<str> = .None
+    priv chrome_candidates: Vec<str> = []
     priv persistent_profiles_root: Option<str> = .None
+    priv isolated_temp_dir: Option<str> = .None
     priv next_target_seq: u64 = 1
 }
 
@@ -955,8 +1389,42 @@ pub struct BrowserSessionManager {
 pub fn BrowserSessionManager.new() -> BrowserSessionManager {
     BrowserSessionManager {
         active: [], pending_reap: [], expired_grant_targets: [], expired_grant_pids: []
-        configured_binary: .None, persistent_profiles_root: .None, next_target_seq: 1
+        configured_binary: .None, chrome_candidates: [], persistent_profiles_root: .None
+        isolated_temp_dir: .None, next_target_seq: 1
     }
+}
+
+/// Configures the base temporary directory for isolated browser job roots (for example
+/// `%TEMP%` / `%TMP%` / `%LOCALAPPDATA%\Temp` on Windows, or `/tmp` on macOS and Linux).
+pub fn BrowserSessionManager.set_isolated_temp_dir(
+    mut m: BrowserSessionManager,
+    dir: Option<str>
+) {
+    let os = std.os.target()
+    m.isolated_temp_dir = match dir {
+        .Some(raw) => match os {
+            .MacOs | .Linux => normalize_posix_dir(raw),
+            .Windows => normalize_windows_dir(raw),
+            .Wasm => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Returns the configured isolated browser temporary directory, if any.
+pub fn BrowserSessionManager.isolated_temp_dir(m: BrowserSessionManager) -> Option<str> {
+    m.isolated_temp_dir.clone()
+}
+
+/// Configures OS-resolved browser executable candidate paths (for example Windows `%ProgramFiles%`,
+/// `%ProgramFiles(x86)%`, and `%LOCALAPPDATA%` browser installs discovered from the daemon env).
+pub fn BrowserSessionManager.set_chrome_candidates(mut m: BrowserSessionManager, candidates: Vec<str>) {
+    let clean: Vec<str> = []
+    for raw in candidates {
+        let trimmed = raw.trim()
+        if is_normalized_abs_path(trimmed) { clean.push(trimmed) }
+    }
+    m.chrome_candidates = clean
 }
 
 /// Configures a local daemon-side browser executable allowlist override (such as `DRACUA_CHROME_BIN`).
@@ -984,7 +1452,9 @@ pub fn BrowserSessionManager.set_persistent_profiles_root(
     m.persistent_profiles_root = match root {
         .Some(raw) => {
             let trimmed = raw.trim()
-            let clean = if trimmed.len() > 1 && trimmed.ends_with("/") {
+            let clean = if trimmed.len() > 3 && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
+                trimmed[0..trimmed.len() - 1].clone()
+            } else if trimmed.len() > 1 && trimmed.ends_with("/") {
                 trimmed[0..trimmed.len() - 1].clone()
             } else {
                 trimmed
@@ -1107,7 +1577,7 @@ pub fn BrowserSessionManager.open_for_session(
     let seq = m.next_target_seq
     let target = spawn_browser_with_config_checked(
         manifest, session_id, cfg, grant, now_ms, m.configured_binary, m.persistent_profiles_root
-        m.in_use_profile_dirs(), seq
+        m.isolated_temp_dir, m.chrome_candidates, m.in_use_profile_dirs(), seq
     )?
     m.next_target_seq += 1
     m.expired_grant_targets.retain { pair => pair.0 != session_id }

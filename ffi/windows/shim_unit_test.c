@@ -279,9 +279,10 @@ static void test_buffer_protocol_and_host_stubs(void) {
     CHECK(dracua_win_copy_utf8_buf(msg, 5, out, 5, &len) == DRACUA_WINDOWS_OK);
     CHECK(len == 5 && memcmp(out, msg, 5) == 0);
 
-    /* ABI version and fail-closed non-Windows stubs */
-    CHECK(dracua_windows_abi_version() == DRACUA_WINDOWS_ABI_VERSION);
+    /* ABI version macro is verified unconditionally; host stubs exist only when !_WIN32. */
+    CHECK(DRACUA_WINDOWS_ABI_VERSION == 1);
 #ifndef _WIN32
+    CHECK(dracua_windows_abi_version() == DRACUA_WINDOWS_ABI_VERSION);
     dracua_windows_doctor_t doc;
     uint64_t out_len = 99;
     CHECK(dracua_windows_doctor_probe(&doc, out, sizeof(out), &out_len) ==
