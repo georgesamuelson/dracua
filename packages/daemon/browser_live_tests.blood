@@ -68,8 +68,15 @@ priv fn build_over_400_nodes_ax(clicked_deep: bool) -> str {
     std.text.join(parts, "")
 }
 
+priv fn probe_reply_json_anc(
+    tag: str, label: str, val: str, text: str, sv: str, stxt: str, sidx: i64,
+    has_anc: bool, anc_label: str
+) -> str {
+    "{\"result\":{\"type\":\"object\",\"value\":{\"exists\":true,\"tag\":${std.json.encode(tag)},\"label\":${std.json.encode(label)},\"value\":${std.json.encode(val)},\"value_len\":${val.len()},\"value_redacted\":false,\"text\":${std.json.encode(text)},\"selected_value\":${std.json.encode(sv)},\"selected_text\":${std.json.encode(stxt)},\"selected_index\":$sidx,\"has_actionable_ancestor\":$has_anc,\"ancestor_label\":${std.json.encode(anc_label)},\"disabled\":false,\"checked\":false,\"pressed\":\"\",\"expanded\":\"\"}}}"
+}
+
 priv fn probe_reply_json_idx(tag: str, label: str, val: str, text: str, sv: str, stxt: str, sidx: i64) -> str {
-    "{\"result\":{\"type\":\"object\",\"value\":{\"exists\":true,\"tag\":${std.json.encode(tag)},\"label\":${std.json.encode(label)},\"value\":${std.json.encode(val)},\"value_len\":${val.len()},\"value_redacted\":false,\"text\":${std.json.encode(text)},\"selected_value\":${std.json.encode(sv)},\"selected_text\":${std.json.encode(stxt)},\"selected_index\":$sidx,\"disabled\":false,\"checked\":false,\"pressed\":\"\",\"expanded\":\"\"}}}"
+    probe_reply_json_anc(tag, label, val, text, sv, stxt, sidx, false, "")
 }
 
 priv fn probe_reply_json(tag: str, label: str, val: str, text: str, sv: str, stxt: str) -> str {
@@ -99,6 +106,7 @@ priv fn live_test_cdp_send(
     if method == "Accessibility.getPartialAXTree" {
         let partial_unavail = st.partial_ax_unavailable
         let o4 = st.over_400_nodes
+        let clicked_deep = st.clicked_deep
         LiveBrowserTestBus.store(st)
         if partial_unavail { return .Err(.BrowserCdpUnavailable) }
         if params_json.contains("707") {
@@ -107,11 +115,40 @@ priv fn live_test_cdp_send(
         if params_json.contains("708") {
             return .Ok("{\"nodes\":[{\"nodeId\":\"p708\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete\"},\"backendDOMNodeId\":708}]}")
         }
+        if o4 && params_json.contains("5001") {
+            let dl = if clicked_deep { "Loaded" } else { "Load More" }
+            return .Ok("{\"nodes\":[{\"nodeId\":\"p5001\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$dl\"},\"backendDOMNodeId\":5001}]}")
+        }
+        if o4 && params_json.contains("5002") {
+            return .Ok("{\"nodes\":[{\"nodeId\":\"p5002\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete Forever\"},\"backendDOMNodeId\":5002}]}")
+        }
         if o4 && params_json.contains("5003") {
             return .Ok("{\"nodes\":[{\"nodeId\":\"p5003\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete\"},\"backendDOMNodeId\":5003}]}")
         }
         if o4 && (params_json.contains("5004") || params_json.contains("5005")) {
             return .Err(.BrowserCdpUnavailable)
+        }
+        if o4 && params_json.contains("5010") {
+            return .Ok("{\"nodes\":[{\"nodeId\":\"s5010\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":5010}]}")
+        }
+        if o4 && params_json.contains("5011") {
+            if params_json.contains("\"fetchRelatives\":true") {
+                return .Ok("{\"nodes\":[{\"nodeId\":\"r0\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Safe Page\"},\"childIds\":[\"b5011\"]},{\"nodeId\":\"b5011\",\"parentId\":\"r0\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete\"},\"childIds\":[\"s5011\"],\"backendDOMNodeId\":5091},{\"nodeId\":\"s5011\",\"parentId\":\"b5011\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":5011}]}")
+            }
+            return .Ok("{\"nodes\":[{\"nodeId\":\"s5011\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":5011}]}")
+        }
+        if o4 && params_json.contains("5012") {
+            return .Ok("{\"nodes\":[{\"nodeId\":\"r0\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Safe Page\"},\"childIds\":[\"s5012\"]},{\"nodeId\":\"s5012\",\"parentId\":\"r0\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":5012}]}")
+        }
+        if o4 && params_json.contains("5013") {
+            if params_json.contains("\"fetchRelatives\":true") {
+                let cl = if clicked_deep { "Done" } else { "Continue" }
+                return .Ok("{\"nodes\":[{\"nodeId\":\"r0\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete Settings\"},\"childIds\":[\"b5013\",\"sibDel\"]},{\"nodeId\":\"b5013\",\"parentId\":\"r0\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$cl\"},\"childIds\":[\"s5013\"],\"backendDOMNodeId\":5093},{\"nodeId\":\"sibDel\",\"parentId\":\"r0\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Delete\"},\"backendDOMNodeId\":5094},{\"nodeId\":\"s5013\",\"parentId\":\"b5013\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":5013}]}")
+            }
+            return .Ok("{\"nodes\":[{\"nodeId\":\"s5013\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"backendDOMNodeId\":5013}]}")
+        }
+        if o4 && params_json.contains("5015") {
+            return .Ok("{\"nodes\":[{\"nodeId\":\"r0\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Safe Page\"},\"childIds\":[\"t5015\"]},{\"nodeId\":\"t5015\",\"parentId\":\"r0\",\"role\":{\"type\":\"role\",\"value\":\"StaticText\"},\"name\":{\"type\":\"computedString\",\"value\":\"×\"},\"backendDOMNodeId\":5015}]}")
         }
         return .Ok("{}")
     }
@@ -130,9 +167,9 @@ priv fn live_test_cdp_send(
         return .Ok(std.text.join([
             "{\"nodes\":["
             "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Live Form $tick\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"],\"backendDOMNodeId\":700},"
-            "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":\"$name_val\"}$fprop,\"backendDOMNodeId\":701},"
+            "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":${std.json.encode(name_val)}}$fprop,\"backendDOMNodeId\":701},"
             "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$go_label\"},\"backendDOMNodeId\":702},"
-            "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$sel_label\"},\"value\":{\"type\":\"string\",\"value\":\"$sel_val\"},\"backendDOMNodeId\":703},"
+            "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$sel_label\"},\"value\":{\"type\":\"string\",\"value\":${std.json.encode(sel_val)}},\"backendDOMNodeId\":703},"
             "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"name\":{\"type\":\"computedString\",\"value\":\"$hover_label\"},\"backendDOMNodeId\":704},"
             "{\"nodeId\":\"6\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Submit Form\"},\"backendDOMNodeId\":705},"
             "{\"nodeId\":\"7\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"Hidden\"},\"backendDOMNodeId\":706},"
@@ -159,6 +196,11 @@ priv fn live_test_cdp_send(
         if params_json.contains("\"#deep-icon-delete\"") { return .Ok("{\"nodeId\":30}") }
         if params_json.contains("\"#deep-blind-btn\"") { return .Ok("{\"nodeId\":31}") }
         if params_json.contains("\"#deep-blind-select\"") { return .Ok("{\"nodeId\":32}") }
+        if params_json.contains("\"#del-dom-span\"") { return .Ok("{\"nodeId\":33}") }
+        if params_json.contains("\"#del-ax-span\"") { return .Ok("{\"nodeId\":34}") }
+        if params_json.contains("\"#orphan-span\"") { return .Ok("{\"nodeId\":35}") }
+        if params_json.contains("\"#ok-deep-span\"") { return .Ok("{\"nodeId\":36}") }
+        if params_json.contains("\"#unlabeled-anc-span\"") { return .Ok("{\"nodeId\":38}") }
         return .Ok("{\"nodeId\":0}")
     }
     if method == "DOM.describeNode" {
@@ -175,6 +217,11 @@ priv fn live_test_cdp_send(
         if params_json.contains("\"nodeId\":30") { return .Ok("{\"node\":{\"backendNodeId\":5003}}") }
         if params_json.contains("\"nodeId\":31") { return .Ok("{\"node\":{\"backendNodeId\":5004}}") }
         if params_json.contains("\"nodeId\":32") { return .Ok("{\"node\":{\"backendNodeId\":5005}}") }
+        if params_json.contains("\"nodeId\":33") { return .Ok("{\"node\":{\"backendNodeId\":5010}}") }
+        if params_json.contains("\"nodeId\":34") { return .Ok("{\"node\":{\"backendNodeId\":5011}}") }
+        if params_json.contains("\"nodeId\":35") { return .Ok("{\"node\":{\"backendNodeId\":5012}}") }
+        if params_json.contains("\"nodeId\":36") { return .Ok("{\"node\":{\"backendNodeId\":5013}}") }
+        if params_json.contains("\"nodeId\":38") { return .Ok("{\"node\":{\"backendNodeId\":5015}}") }
         return .Err(.BrowserCdpUnavailable)
     }
     if method == "DOM.focus" {
@@ -192,7 +239,7 @@ priv fn live_test_cdp_send(
         if params_json.contains("704") {
             return .Ok("{\"model\":{\"content\":[10,170,110,170,110,190,10,190]}}")
         }
-        if params_json.contains("5001") { return .Ok("{\"model\":{\"content\":[10,220,110,220,110,250,10,250]}}") }
+        if params_json.contains("5001") || params_json.contains("5013") { return .Ok("{\"model\":{\"content\":[10,220,110,220,110,250,10,250]}}") }
         if params_json.contains("5002") { return .Ok("{\"model\":{\"content\":[10,270,110,270,110,300,10,300]}}") }
         return .Ok("{\"model\":{\"content\":[10,20,110,20,110,50,10,50]}}")
     }
@@ -291,6 +338,14 @@ priv fn live_test_cdp_send(
         if o4 && bid == 5_003 { return .Ok(probe_reply_json("BUTTON", "", "", "", "", "")) }
         if o4 && bid == 5_004 { return .Ok(probe_reply_json("BUTTON", "", "", "", "", "")) }
         if o4 && bid == 5_005 { return .Ok(probe_reply_json_idx("SELECT", "", "opt-a", "", "opt-a", "", 0)) }
+        if o4 && bid == 5_010 { return .Ok(probe_reply_json_anc("SPAN", "×", "", "×", "", "", -1, true, "Delete")) }
+        if o4 && bid == 5_011 { return .Ok(probe_reply_json_anc("SPAN", "×", "", "×", "", "", -1, false, "")) }
+        if o4 && bid == 5_012 { return .Ok(probe_reply_json_anc("SPAN", "×", "", "×", "", "", -1, false, "")) }
+        if o4 && bid == 5_013 {
+            let cl = if st.clicked_deep { "Done" } else { "Continue" }
+            return .Ok(probe_reply_json_anc("SPAN", cl, "", cl, "", "", -1, true, cl))
+        }
+        if o4 && bid == 5_015 { return .Ok(probe_reply_json_anc("SPAN", "×", "", "×", "", "", -1, true, "")) }
         return .Err(.StaleElementToken)
     }
     if method == "Page.captureScreenshot" {
@@ -3049,10 +3104,12 @@ test "#351 R1 B2 destructive AX name refuses click and select with empty DOM lab
 
         let .Some(blind_click) = act_ok_resp(mut st, sid, "tok-ad2", BrowserActParams { action: "click", selector: .Some("#deep-blind-btn") }) else { fail std.NotFound {} }
         assert blind_click.outcome == .Refused
+        assert blind_click.refusal_code == .Some(.AxTreeUnavailable)
         assert LiveBrowserTestBus.load().mouse_pressed_count == 0
 
         let .Some(blind_sel) = act_ok_resp(mut st, sid, "tok-ad2", BrowserActParams { action: "select", selector: .Some("#deep-blind-select"), value: .Some("opt-b") }) else { fail std.NotFound {} }
         assert blind_sel.outcome == .Refused
+        assert blind_sel.refusal_code == .Some(.AxTreeUnavailable)
         assert LiveBrowserTestBus.load().select_events_dispatched == 0
     }
 }
@@ -3092,4 +3149,97 @@ test "#351 R1 F1 duplicate-value select reverted to earlier index must not confi
         assert ok.outcome == .Confirmed && ok.evidence.changed
         assert LiveBrowserTestBus.load().select_index == 2
     }
+}
+
+test "#351 R2 Variant A child of Delete bypass is refused via DOM actionable ancestor label" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { over_400_nodes: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "r2-del-dom", "tok-r2a", "/tmp/r2-del-dom") else { fail std.NotFound {} }
+
+        let .Some(va) = act_ok_resp(mut st, sid, "tok-r2a", BrowserActParams {
+            action: "click", selector: .Some("#del-dom-span")
+        }) else { fail std.NotFound {} }
+        assert va.outcome == .Refused && va.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert LiveBrowserTestBus.load().mouse_pressed_count == 0
+    }
+}
+
+test "#351 R2 Variant B child of Delete bypass is refused via AX-only enclosing ancestor chain" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { over_400_nodes: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "r2-del-ax", "tok-r2b1", "/tmp/r2-del-ax") else { fail std.NotFound {} }
+
+        let .Some(vb) = act_ok_resp(mut st, sid, "tok-r2b1", BrowserActParams {
+            action: "click", selector: .Some("#del-ax-span")
+        }) else { fail std.NotFound {} }
+        assert vb.outcome == .Refused && vb.refusal_code == .Some(.DestructiveConfirmationRequired)
+        assert LiveBrowserTestBus.load().mouse_pressed_count == 0
+    }
+}
+
+test "#351 R2 Variant C ignored or unlabeled-ancestor span without interactive AX ancestor fails closed with AxTreeUnavailable" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { over_400_nodes: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "r2-orphan", "tok-r2c", "/tmp/r2-orphan") else { fail std.NotFound {} }
+
+        // Opus's exact fixture: { tag: "SPAN", label: "×" } with ignored AX node and NO interactive AX ancestor.
+        let .Some(vc) = act_ok_resp(mut st, sid, "tok-r2c", BrowserActParams {
+            action: "click", selector: .Some("#orphan-span")
+        }) else { fail std.NotFound {} }
+        assert vc.outcome == .Refused && vc.refusal_code == .Some(.AxTreeUnavailable)
+        assert LiveBrowserTestBus.load().mouse_pressed_count == 0
+
+        // Unlabeled DOM actionable ancestor with only non-interactive StaticText AX node also fails closed.
+        let .Some(vd) = act_ok_resp(mut st, sid, "tok-r2c", BrowserActParams {
+            action: "click", selector: .Some("#unlabeled-anc-span")
+        }) else { fail std.NotFound {} }
+        assert vd.outcome == .Refused && vd.refusal_code == .Some(.AxTreeUnavailable)
+        assert LiveBrowserTestBus.load().mouse_pressed_count == 0
+    }
+}
+
+test "#351 R2 benign child click past node 400 confirms via getPartialAXTree fetchRelatives without sibling or title false positives" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { over_400_nodes: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "r2-ok-span", "tok-r2b", "/tmp/r2-ok-span") else { fail std.NotFound {} }
+
+        let .Some(ok) = act_ok_resp(mut st, sid, "tok-r2b", BrowserActParams {
+            action: "click", selector: .Some("#ok-deep-span")
+        }) else { fail std.NotFound {} }
+        assert ok.outcome == .Confirmed && ok.evidence.changed
+        let bus = LiveBrowserTestBus.load()
+        assert bus.clicked_deep && bus.mouse_pressed_count == 1
+        let used_relatives = false
+        for call in bus.cdp_calls {
+            if call.contains("Accessibility.getPartialAXTree") && call.contains("\"fetchRelatives\":true") {
+                used_relatives = true
+            }
+        }
+        assert used_relatives
+    }
+}
+
+test "#351 R2 PROBE_ELEMENT_JS reports actionable ancestors and separates select label from selected_text" {
+    assert PROBE_ELEMENT_JS.contains("has_actionable_ancestor")
+    assert PROBE_ELEMENT_JS.contains("ancestor_label")
+    assert PROBE_ELEMENT_JS.contains("parentElement")
+    assert PROBE_ELEMENT_JS.contains("extractLabel")
+    assert PROBE_ELEMENT_JS.contains("selected_text:st")
+    assert !PROBE_ELEMENT_JS.contains("t==='SELECT'?st:")
 }

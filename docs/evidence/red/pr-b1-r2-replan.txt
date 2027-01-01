@@ -1,0 +1,38 @@
+=== RED EVIDENCE: PR-B1 Round 2 Structural Re-Plan (#351, #67, U76) ===
+
+Base commit: 284d2c691579406de1b3aae060c68bab51611c7f
+Command: blood test --no-color -k "#351 R2" --show-output (executed before editing packages/daemon/browser_live.blood)
+Exit code: 1
+
+query-v2 test scope=workspace
+dracua.daemon.#351 R2 PROBE_ELEMENT_JS reports actionable ancestors and separates select label from selected_text (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 PROBE_ELEMENT_JS reports actionable ancestors and separates select label from selected_text (packages/daemon/browser_live_tests.blood:3239)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 PROBE_ELEMENT_JS reports actionable ancestors and separates select label from selected_text (packages/daemon/browser_live_tests.blood:3239)
+
+  rerun: blood test 'dracua.daemon.#351 R2 PROBE_ELEMENT_JS reports actionable ancestors and separates select label from selected_text' --engine native
+dracua.daemon.#351 R2 Variant A child of Delete bypass is refused via DOM actionable ancestor label (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 Variant A child of Delete bypass is refused via DOM actionable ancestor label (packages/daemon/browser_live_tests.blood:3166)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 Variant A child of Delete bypass is refused via DOM actionable ancestor label (packages/daemon/browser_live_tests.blood:3166)
+
+  rerun: blood test 'dracua.daemon.#351 R2 Variant A child of Delete bypass is refused via DOM actionable ancestor label' --engine native
+dracua.daemon.#351 R2 Variant B child of Delete bypass is refused via AX-only enclosing ancestor chain (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 Variant B child of Delete bypass is refused via AX-only enclosing ancestor chain (packages/daemon/browser_live_tests.blood:3183)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 Variant B child of Delete bypass is refused via AX-only enclosing ancestor chain (packages/daemon/browser_live_tests.blood:3183)
+
+  rerun: blood test 'dracua.daemon.#351 R2 Variant B child of Delete bypass is refused via AX-only enclosing ancestor chain' --engine native
+dracua.daemon.#351 R2 Variant C ignored or unlabeled-ancestor span without interactive AX ancestor fails closed with AxTreeUnavailable (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 Variant C ignored or unlabeled-ancestor span without interactive AX ancestor fails closed with AxTreeUnavailable (packages/daemon/browser_live_tests.blood:3201)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 Variant C ignored or unlabeled-ancestor span without interactive AX ancestor fails closed with AxTreeUnavailable (packages/daemon/browser_live_tests.blood:3201)
+
+  rerun: blood test 'dracua.daemon.#351 R2 Variant C ignored or unlabeled-ancestor span without interactive AX ancestor fails closed with AxTreeUnavailable' --engine native
+dracua.daemon.#351 R2 benign child click past node 400 confirms via getPartialAXTree fetchRelatives without sibling or title false positives (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 benign child click past node 400 confirms via getPartialAXTree fetchRelatives without sibling or title false positives (packages/daemon/browser_live_tests.blood:3234)
+
+blood failure: assert failed in dracua.daemon:dracua.daemon.#351 R2 benign child click past node 400 confirms via getPartialAXTree fetchRelatives without sibling or title false positives (packages/daemon/browser_live_tests.blood:3234)
+
+  rerun: blood test 'dracua.daemon.#351 R2 benign child click past node 400 confirms via getPartialAXTree fetchRelatives without sibling or title false positives' --engine native
+listed=0 picked=5 executed=5 passed=0 failed=5 skipped=0 refused=0

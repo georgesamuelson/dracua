@@ -740,7 +740,7 @@ priv struct EvalRefusalDetails {
 pub const BROWSER_VERIFY_SETTLE_MS: u64 = 150
 priv const BROWSER_VERIFY_POLL_STEP_MS: u64 = 25
 
-priv const PROBE_ELEMENT_JS: str = "function(){if(!this||this.nodeType!==1){return null;}var t=String(this.tagName||'').toUpperCase();var it=t==='INPUT'?String(this.type||'').toLowerCase():'';var ac=String((this.getAttribute&&this.getAttribute('autocomplete'))||'').toLowerCase();var sens=(it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);var a=String((this.getAttribute&&this.getAttribute('aria-label'))||'');var ti=String((this.getAttribute&&this.getAttribute('title'))||'');var al='';var lbIds=String((this.getAttribute&&this.getAttribute('aria-labelledby'))||'').trim();if(lbIds&&typeof document!=='undefined'&&document&&document.getElementById){var ids=lbIds.split(/\\s+/);var lparts=[];for(var i=0;i<ids.length&&i<16;i++){var ref=ids[i]?document.getElementById(ids[i]):null;if(ref){var rt=String(ref.tagName||'').toUpperCase();var rit=rt==='INPUT'?String(ref.type||'').toLowerCase():'';if(rit!=='password'){var rtxt=String(ref.innerText||'').trim()||String(ref.textContent||'').trim()||String((ref.getAttribute&&ref.getAttribute('aria-label'))||'').trim();if(rtxt){lparts.push(rtxt);}}}}al=lparts.join(' ').trim();if(al.length>256){al=al.slice(0,256);}}var desc='';if(!sens&&this.querySelectorAll){var dparts=[];var imgs=this.querySelectorAll('img[alt]');for(var i=0;i<imgs.length&&i<16;i++){var alt=String((imgs[i].getAttribute&&imgs[i].getAttribute('alt'))||imgs[i].alt||'').trim();if(alt){dparts.push(alt);}}var aels=this.querySelectorAll('[aria-label]');for(var i=0;i<aels.length&&i<16;i++){var da=String((aels[i].getAttribute&&aels[i].getAttribute('aria-label'))||'').trim();if(da){dparts.push(da);}}desc=dparts.join(' ').trim();if(desc.length>256){desc=desc.slice(0,256);}}var selfAlt=(!sens&&t==='IMG')?String((this.getAttribute&&this.getAttribute('alt'))||this.alt||'').trim():'';var tx=String(this.innerText||'').trim()||String(this.textContent||'').trim();if(tx.length>256){tx=tx.slice(0,256);}var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(this.value||'');}else if(this.isContentEditable){rv=String(this.innerText!=null?this.innerText:(this.textContent||''));}var v=sens?'':rv;var so=(t==='SELECT')?((this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null)):null;var st=so?String(so.label||so.textContent||'').trim():'';var iv='';if(t==='INPUT'){if(it==='submit'){iv=String(this.value||'').trim()||'Submit';}else if(it==='reset'){iv=String(this.value||'').trim()||'Reset';}else if(it==='button'){iv=String(this.value||'').trim();}else if(it==='image'){iv=String((this.getAttribute&&this.getAttribute('alt'))||this.alt||'').trim()||'Submit';}}var lb=[a,al,ti,selfAlt,desc,(t==='SELECT'?st:(sens?'':tx)),iv].join(' ').replace(/\\s+/g,' ').trim();if(lb.length>512){lb=lb.slice(0,512);}return {exists:true,tag:t,label:lb,value:v,value_len:rv.length,value_redacted:sens,text:sens?'':tx,selected_value:t==='SELECT'?v:'',selected_text:st,selected_index:typeof this.selectedIndex==='number'?this.selectedIndex:-1,disabled:Boolean(this.disabled||(this.matches&&this.matches(':disabled'))),checked:Boolean(this.checked),pressed:String((this.getAttribute&&this.getAttribute('aria-pressed'))||''),expanded:String((this.getAttribute&&this.getAttribute('aria-expanded'))||'')};}"
+priv const PROBE_ELEMENT_JS: str = "function(){if(!this||this.nodeType!==1){return null;}function isSens(el){var tg=String(el.tagName||'').toUpperCase();var it=tg==='INPUT'?String(el.type||'').toLowerCase():'';var ac=String((el.getAttribute&&el.getAttribute('autocomplete'))||'').toLowerCase();return (it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);}function extractLabel(el){if(!el||el.nodeType!==1){return '';}var tg=String(el.tagName||'').toUpperCase();var it=tg==='INPUT'?String(el.type||'').toLowerCase():'';var s=isSens(el);var a=String((el.getAttribute&&el.getAttribute('aria-label'))||'');var ti=String((el.getAttribute&&el.getAttribute('title'))||'');var al='';var lbIds=String((el.getAttribute&&el.getAttribute('aria-labelledby'))||'').trim();if(lbIds&&typeof document!=='undefined'&&document&&document.getElementById){var ids=lbIds.split(/\\s+/);var lparts=[];for(var i=0;i<ids.length&&i<16;i++){var ref=ids[i]?document.getElementById(ids[i]):null;if(ref&&!isSens(ref)){var rtxt=String(ref.innerText||'').trim()||String(ref.textContent||'').trim()||String((ref.getAttribute&&ref.getAttribute('aria-label'))||'').trim();if(rtxt){lparts.push(rtxt);}}}al=lparts.join(' ').trim();if(al.length>256){al=al.slice(0,256);}}if(tg==='SELECT'){var slb=[a,al,ti].join(' ').replace(/\\s+/g,' ').trim();return slb.length>512?slb.slice(0,512):slb;}var desc='';if(!s&&el.querySelectorAll){var dparts=[];var imgs=el.querySelectorAll('img[alt]');for(var i=0;i<imgs.length&&i<16;i++){var alt=String((imgs[i].getAttribute&&imgs[i].getAttribute('alt'))||imgs[i].alt||'').trim();if(alt){dparts.push(alt);}}var aels=el.querySelectorAll('[aria-label]');for(var i=0;i<aels.length&&i<16;i++){var da=String((aels[i].getAttribute&&aels[i].getAttribute('aria-label'))||'').trim();if(da){dparts.push(da);}}desc=dparts.join(' ').trim();if(desc.length>256){desc=desc.slice(0,256);}}var selfAlt=(!s&&tg==='IMG')?String((el.getAttribute&&el.getAttribute('alt'))||el.alt||'').trim():'';var tx=s?'':(String(el.innerText||'').trim()||String(el.textContent||'').trim());if(tx.length>256){tx=tx.slice(0,256);}var iv='';if(tg==='INPUT'){if(it==='submit'){iv=String(el.value||'').trim()||'Submit';}else if(it==='reset'){iv=String(el.value||'').trim()||'Reset';}else if(it==='button'){iv=String(el.value||'').trim();}else if(it==='image'){iv=String((el.getAttribute&&el.getAttribute('alt'))||el.alt||'').trim()||'Submit';}}var lb=[a,al,ti,selfAlt,desc,tx,iv].join(' ').replace(/\\s+/g,' ').trim();return lb.length>512?lb.slice(0,512):lb;}function isActionable(el){var tg=String(el.tagName||'').toUpperCase();if(tg==='BUTTON'||tg==='A'||tg==='SUMMARY'||tg==='LABEL'){return true;}var rl=String((el.getAttribute&&el.getAttribute('role'))||'').trim().toLowerCase();return rl==='button'||rl==='link'||rl==='menuitem'||rl==='menuitemcheckbox'||rl==='menuitemradio'||rl==='option'||rl==='tab'||rl==='switch'||rl==='checkbox'||rl==='radio';}var t=String(this.tagName||'').toUpperCase();var sens=isSens(this);var tx=sens?'':(String(this.innerText||'').trim()||String(this.textContent||'').trim());if(tx.length>256){tx=tx.slice(0,256);}var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(this.value||'');}else if(this.isContentEditable){rv=String(this.innerText!=null?this.innerText:(this.textContent||''));}var v=sens?'':rv;var so=(t==='SELECT')?((this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null)):null;var st=so?String(so.label||so.textContent||'').trim():'';var lb=extractLabel(this);var hasAnc=false;var ancParts=[];var cur=this.parentElement;var depth=0;while(cur&&cur.nodeType===1&&depth<16){if(isActionable(cur)){hasAnc=true;var cl=extractLabel(cur);if(cl){ancParts.push(cl);}}cur=cur.parentElement;depth++;}var ancLb=ancParts.join(' ').replace(/\\s+/g,' ').trim();if(ancLb.length>512){ancLb=ancLb.slice(0,512);}return {exists:true,tag:t,label:lb,value:v,value_len:rv.length,value_redacted:sens,text:tx,selected_value:t==='SELECT'?v:'',selected_text:st,selected_index:typeof this.selectedIndex==='number'?this.selectedIndex:-1,has_actionable_ancestor:hasAnc,ancestor_label:ancLb,disabled:Boolean(this.disabled||(this.matches&&this.matches(':disabled'))),checked:Boolean(this.checked),pressed:String((this.getAttribute&&this.getAttribute('aria-pressed'))||''),expanded:String((this.getAttribute&&this.getAttribute('aria-expanded'))||'')};}"
 priv const PROBE_ACTIVE_ELEMENT_JS: str = "(function(){var el=document.activeElement;if(!el||el.nodeType!==1){return null;}var t=String(el.tagName||'').toUpperCase();var it=t==='INPUT'?String(el.type||'').toLowerCase():'';var ac=String((el.getAttribute&&el.getAttribute('autocomplete'))||'').toLowerCase();var sens=(it==='password')||(ac.indexOf('password')!==-1)||(ac.indexOf('one-time-code')!==-1)||(ac.indexOf('cc-csc')!==-1)||(ac.indexOf('cc-number')!==-1);var rv='';if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'){rv=String(el.value||'');}else if(el.isContentEditable){rv=String(el.innerText!=null?el.innerText:(el.textContent||''));}var v=sens?'':rv;return {exists:true,tag:t,label:'',value:v,value_len:rv.length,value_redacted:sens,text:'',selected_value:'',selected_text:'',selected_index:typeof el.selectedIndex==='number'?el.selectedIndex:-1,disabled:Boolean(el.disabled||(el.matches&&el.matches(':disabled'))),checked:Boolean(el.checked),pressed:'',expanded:''};})()"
 priv const SELECT_OPTION_JS: str = "function(want){if(!this||this.nodeType!==1){return {ok:false,reason:'missing_element'};}var t=String(this.tagName||'').toUpperCase();if(t!=='SELECT'){return {ok:false,reason:'not_a_select'};}if(this.disabled||(this.matches&&this.matches(':disabled'))){return {ok:false,reason:'disabled'};}var opts=this.options;if(!opts||opts.length===0){return {ok:false,reason:'option_not_found'};}var target=String(want);var matched=null;var matchedIdx=-1;for(var i=0;i<opts.length;i++){if(String(opts[i].value)===target){matched=opts[i];matchedIdx=i;break;}}if(!matched){for(var i=0;i<opts.length;i++){var lbl=String(opts[i].label||'').trim();var txt=String(opts[i].textContent||'').trim();if(lbl===target||txt===target){matched=opts[i];matchedIdx=i;break;}}}if(!matched){return {ok:false,reason:'option_not_found'};}var grp=matched.parentElement;if(matched.disabled||(matched.matches&&matched.matches(':disabled'))||(grp&&String(grp.tagName||'').toUpperCase()==='OPTGROUP'&&grp.disabled)){return {ok:false,reason:'option_disabled'};}this.value=matched.value;if(matchedIdx>=0){this.selectedIndex=matchedIdx;}matched.selected=true;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));var so=(this.selectedOptions&&this.selectedOptions[0])||(this.options&&this.selectedIndex>=0?this.options[this.selectedIndex]:null);var st=so?String(so.label||so.textContent||'').trim():'';return {ok:true,matched_value:String(matched.value||''),matched_index:matchedIdx,selected_value:String(this.value||''),selected_text:st};}"
 
@@ -779,6 +779,7 @@ priv struct DirectSelectPayload {
 priv struct DirectElementState {
     exists: bool = false, tag: str = "", label: str = "", value: str = "", value_len: u64 = 0, text: str = ""
     selected_value: str = "", selected_text: str = "", selected_index: i64 = -1
+    has_actionable_ancestor: bool = false, ancestor_label: str = ""
     disabled: bool = false, checked: bool = false
     pressed: str = "", expanded: str = "", value_redacted: bool = false, has_value: bool = false, from_dom_probe: bool = false
 }
@@ -947,6 +948,167 @@ priv fn is_exact_insertion(before: str, after: str, inserted: str) -> bool {
     }
     false
 }
+@derive(Eq, Show, std.Json)
+priv struct PartialAxVal {
+    @std.Json(rename: "type") val_type: str = ""
+    @std.Json(omit_empty, raw) value: str = ""
+}
+@derive(Eq, Show, std.Json)
+priv struct PartialAxNode {
+    nodeId: str = ""
+    ignored: bool = false
+    role: Option<PartialAxVal> = .None
+    name: Option<PartialAxVal> = .None
+    description: Option<PartialAxVal> = .None
+    parentId: Option<str> = .None
+    childIds: Vec<str> = []
+    backendDOMNodeId: Option<u64> = .None
+}
+@derive(Eq, Show, std.Json)
+priv struct PartialAxResponse {
+    nodes: Vec<PartialAxNode> = []
+}
+@derive(Eq, Show)
+priv struct PartialAxChainCheck {
+    target_found: bool = false
+    interactive_ancestor_found: bool = false
+    ax_labels: Vec<str> = []
+}
+priv fn partial_ax_str(v: Option<PartialAxVal>) -> Option<str> {
+    let .Some(val) = v else { return .None }
+    if val.value.is_empty() || val.value == "null" { return .None }
+    if (try std.json.decode<str>(val.value)) is .Ok(s) {
+        if s.is_empty() { .None } else { .Some(s) }
+    } else {
+        .Some(val.value.clone())
+    }
+}
+priv fn is_interactive_ax_role(role: str) -> bool {
+    let lower = std.text.ascii_lower_str(role.trim())
+    lower == "button" || lower == "link" || lower == "menuitem"
+        || lower == "menuitemcheckbox" || lower == "menuitemradio"
+        || lower == "option" || lower == "tab" || lower == "switch"
+        || lower == "checkbox" || lower == "radio" || lower == "treeitem"
+        || lower == "combobox" || lower == "listbox" || lower == "slider"
+        || lower == "spinbutton"
+}
+priv fn partial_ax_node_label(node: PartialAxNode, raw_secrets: [str]) -> str {
+    let title = partial_ax_str(node.name) ?? ""
+    let desc = partial_ax_str(node.description) ?? ""
+    let raw = "$title $desc".trim()
+    if raw.is_empty() { "" } else { dracua.core.redact_text(raw, raw_secrets) }
+}
+priv fn probe_partial_ax_chain(
+    target_id: str,
+    bid: u64,
+    secrets: Vec<std.Redacted<str>>
+) -> Option<PartialAxChainCheck> needs { dracua.core.CdpTransport } {
+    let req_json = std.json.encode(PartialAxParams { backendNodeId: bid, fetchRelatives: true })
+    let .Ok(raw) = dracua.core.CdpTransport.send_cdp(target_id, "Accessibility.getPartialAXTree", req_json) else {
+        return .None
+    }
+    if !raw.contains("\"nodes\"") { return .None }
+    let .Ok(parsed) = try std.json.decode<PartialAxResponse>(raw) else { return .None }
+    if parsed.nodes.is_empty() { return .None }
+
+    let raw_secrets: Vec<str> = []
+    for s in secrets { raw_secrets.push(s.expose().to_owned()) }
+
+    let node_by_id = Map.new<str, PartialAxNode>()
+    let parent_of = Map.new<str, str>()
+    let target_node_opt: Option<PartialAxNode> = .None
+    for node in parsed.nodes {
+        if !node.nodeId.is_empty() {
+            node_by_id.insert(node.nodeId.clone(), node.clone())
+            if node.parentId is .Some(pid) {
+                if !pid.is_empty() { parent_of.insert(node.nodeId.clone(), pid.clone()) }
+            }
+            for cid in node.childIds {
+                if !cid.is_empty() && !parent_of.contains(cid) {
+                    parent_of.insert(cid.clone(), node.nodeId.clone())
+                }
+            }
+        }
+        if node.backendDOMNodeId == .Some(bid) && target_node_opt.is_none() {
+            target_node_opt = .Some(node.clone())
+        }
+    }
+
+    let out = PartialAxChainCheck {}
+    if target_node_opt is .Some(tn) {
+        if !tn.ignored {
+            out.target_found = true
+            let lbl = partial_ax_node_label(tn, raw_secrets)
+            if !lbl.is_empty() { out.ax_labels.push(lbl) }
+        }
+        if !tn.nodeId.is_empty() && parent_of.contains(tn.nodeId) {
+            let cur = tn.nodeId.clone()
+            let visited: Vec<str> = [cur.clone()]
+            let hops: u64 = 0
+            let max_hops = parsed.nodes.len()
+            while hops < max_hops {
+                let .Some(pid) = parent_of.lookup(cur) else { break }
+                if visited.contains(pid) { break }
+                visited.push(pid.clone())
+                if node_by_id.lookup(pid) is .Some(anc) {
+                    if !anc.ignored {
+                        let role = partial_ax_str(anc.role) ?? ""
+                        if is_interactive_ax_role(role) {
+                            out.interactive_ancestor_found = true
+                            let lbl = partial_ax_node_label(anc, raw_secrets)
+                            if !lbl.is_empty() { out.ax_labels.push(lbl) }
+                        }
+                    }
+                }
+                cur = pid.clone()
+                hops += 1
+            }
+            return .Some(out)
+        }
+        if out.target_found { return .Some(out) }
+    }
+
+    // Target node was absent from `nodes` (or ignored without parentId links):
+    // inspect non-ignored interactive nodes returned as enclosing controls.
+    for node in parsed.nodes {
+        if node.ignored { continue }
+        let role = partial_ax_str(node.role) ?? ""
+        if is_interactive_ax_role(role) {
+            out.interactive_ancestor_found = true
+            let lbl = partial_ax_node_label(node, raw_secrets)
+            if !lbl.is_empty() { out.ax_labels.push(lbl) }
+        }
+    }
+    .Some(out)
+}
+priv fn collect_full_tree_ax_chain(tree: dracua.core.TreeRead, bid: u64) -> PartialAxChainCheck {
+    let out = PartialAxChainCheck {}
+    let .Some(elem) = find_element_in_tree(tree, bid) else { return out }
+    out.target_found = true
+    let title = elem.title ?? ""
+    let desc = elem.description ?? ""
+    let lbl = "$title $desc".trim()
+    if !lbl.is_empty() { out.ax_labels.push(lbl) }
+    let cur_pid = elem.parent_id
+    let visited: Vec<u64> = [bid]
+    let hops: u64 = 0
+    while hops < tree.elements.len() {
+        let .Some(pid) = cur_pid else { break }
+        if visited.contains(pid) { break }
+        visited.push(pid)
+        let .Some(anc) = find_element_in_tree(tree, pid) else { break }
+        if is_interactive_ax_role(anc.role) {
+            out.interactive_ancestor_found = true
+            let at = anc.title ?? ""
+            let ad = anc.description ?? ""
+            let al = "$at $ad".trim()
+            if !al.is_empty() { out.ax_labels.push(al) }
+        }
+        cur_pid = anc.parent_id
+        hops += 1
+    }
+    out
+}
 priv fn enforce_browser_destructive_guard(
     target_id: str,
     bid: u64,
@@ -956,30 +1118,37 @@ priv fn enforce_browser_destructive_guard(
     budget: dracua.core.SnapshotBudget,
     ctx: dracua.core.SessionContext
 ) -> Result<(), dracua.core.RefusalCode> needs { dracua.core.CdpTransport } {
-    let dom_label = before_state.label.trim()
-    if dracua.core.label_is_destructive(dom_label) {
+    if dracua.core.label_is_destructive(before_state.label.trim()) {
         return .Err(.DestructiveConfirmationRequired)
     }
-    let ax_elem: Option<dracua.core.UIElement> = probe_partial_ax_element(target_id, bid, ctx.secrets)
-    if ax_elem.is_none() {
-        if existing_tree is .Some(t) {
-            ax_elem = find_element_in_tree(t, bid)
-        } else if allow_tree_fetch {
-            if read_best_effort_tree(target_id, ctx, budget) is .Ok(t) {
-                ax_elem = find_element_in_tree(t, bid)
+    let anc_label = before_state.ancestor_label.trim()
+    if dracua.core.label_is_destructive(anc_label) {
+        return .Err(.DestructiveConfirmationRequired)
+    }
+    let ax_check: PartialAxChainCheck = match probe_partial_ax_chain(target_id, bid, ctx.secrets) {
+        .Some(c) => c,
+        .None => {
+            if existing_tree is .Some(t) {
+                collect_full_tree_ax_chain(t, bid)
+            } else if allow_tree_fetch {
+                match read_best_effort_tree(target_id, ctx, budget) {
+                    .Ok(t) => collect_full_tree_ax_chain(t, bid),
+                    .Err(_) => PartialAxChainCheck {},
+                }
+            } else {
+                PartialAxChainCheck {}
             }
         }
     }
-    if ax_elem is .Some(elem) {
-        let ax_title = match elem.title { .Some(t) => t.clone(), .None => "" }
-        let ax_desc = match elem.description { .Some(d) => d.clone(), .None => "" }
-        let ax_label = "$ax_title $ax_desc".trim()
-        if dracua.core.label_is_destructive(ax_label) {
+    for ax_lbl in ax_check.ax_labels {
+        if dracua.core.label_is_destructive(ax_lbl) {
             return .Err(.DestructiveConfirmationRequired)
         }
-        return .Ok(())
     }
-    if dom_label.is_empty() {
+    if before_state.has_actionable_ancestor && anc_label.is_empty() && !ax_check.interactive_ancestor_found {
+        return .Err(.AxTreeUnavailable)
+    }
+    if !ax_check.target_found && !ax_check.interactive_ancestor_found {
         return .Err(.AxTreeUnavailable)
     }
     .Ok(())
@@ -994,7 +1163,7 @@ priv fn encode_destructive_guard_refusal(
     if code == .AxTreeUnavailable {
         let base = make_act_base(ctx, session_id, start_mono, redacted, false)
         let hint = dracua.core.EscalationHint {
-            reason: "Cannot verify destructive safety: the target element has no DOM label and its accessibility name could not be read."
+            reason: "Cannot verify destructive safety: neither the target element nor an enclosing interactive control could be resolved in the accessibility tree."
             ..dracua.core.refusal_hint(.AxTreeUnavailable, ctx.session_label)
         }
         return std.json.encode(dracua.core.make_refused(base, .AxTreeUnavailable, .Policy, hint))
