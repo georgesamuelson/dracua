@@ -1847,6 +1847,17 @@ static int32_t bring_forward(const window_job *job, AXUIElementRef app, AXUIElem
     return DRACUA_MACOS_ERR_NOT_IN_FRONT;
 }
 
+int32_t dracua_macos_focus_window(int32_t pid, uint64_t window_id) {
+    if (pid <= 0 || window_id == 0 || window_id > UINT32_MAX) {
+        return DRACUA_MACOS_ERR_INVALID_ARG;
+    }
+    window_job job = {.work = bring_forward, .pid = pid, .window_id = window_id, .point = NULL};
+    @autoreleasepool {
+        shim_init();
+        return wait_for_window_job(job);
+    }
+}
+
 // ---------------------------------------------------------------- letters, digits, and punctuation as keys
 
 #define KEY_NAMES "abcdefghijklmnopqrstuvwxyz0123456789,./;'[]\\-=`"

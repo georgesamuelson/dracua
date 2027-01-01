@@ -1197,6 +1197,15 @@ priv fn run_step_inner(
             watch_spawned_window = false
         }
     }
+    let pre_top_for_pid: Option<u64> = .None
+    if step.op == .FocusWindow {
+        for lw in Windows.list_windows() {
+            if lw.pid == window.pid {
+                pre_top_for_pid = .Some(lw.window_id)
+                break
+            }
+        }
+    }
     let front = Windows.frontmost_pid()
     let sent_at = Ticker.now()
     ctx.record_action(sent_at.mono_ms)
@@ -1221,6 +1230,8 @@ priv fn run_step_inner(
                 } else {
                     Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.UnsupportedAction) }
                 }
+            } else if step.op == .FocusWindow {
+                Accessibility.focus_window(window_id)
             } else {
                 Input.post_foreground(window.pid, window_id, input)
             }
@@ -1264,6 +1275,42 @@ priv fn run_step_inner(
 
     if step.op == .SetWindowFrame {
         return judge_frame(ctx, run, step, window, nothing_sent, sent, bound.budget, scope.deadline_mono_ms, label)
+    }
+
+    if step.op == .FocusWindow {
+        if nothing_sent && !to_target { return refuse(sent.refusal ?? .UnsupportedAction, .Dispatch, run.rung, surface, label) }
+        run.after = (Accessibility.read_tree(window_id, bound.budget)).ok()
+        let front_win_matches = true
+        let live_wins = Windows.list_windows()
+        if !live_wins.is_empty() {
+            let first_for_pid: Option<u64> = .None
+            for lw in live_wins {
+                if lw.pid == window.pid {
+                    first_for_pid = .Some(lw.window_id)
+                    break
+                }
+            }
+            if first_for_pid is .Some(top_wid) {
+                front_win_matches = top_wid == window.window_id
+            } else {
+                front_win_matches = false
+            }
+        }
+        let focused = Windows.frontmost_pid() == .Some(window.pid) && front_win_matches
+        let changed = focused && (to_target || front != .Some(window.pid) || (pre_top_for_pid.is_some() && pre_top_for_pid != .Some(window.window_id)))
+        run.evidence = Evidence {
+            kind: .WindowGeometry, trustworthy: focused && sent.delivered != .Unknown, changed: changed
+            checked_at_ms: .Some(Ticker.now().wall_ms), stable_samples: .Some(if changed { 1 } else { 2 })
+            surface_kind: .Some(surface)
+        }
+        if focused && changed && sent.delivered != .Unknown {
+            run.outcome = .Confirmed
+        } else if !changed && focused && sent.delivered == .Delivered {
+            run.outcome = .SuspectedNoop; run.hint = .Some(noop_hint("The window was already in front.", label))
+        } else {
+            run.evidence.trustworthy = false; run.hint = .Some(unverified_hint("The window did not come to the front.", label))
+        }
+        return run
     }
 
     let kind: EvidenceKind = if rung == .BrowserCdp {

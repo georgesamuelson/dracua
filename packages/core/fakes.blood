@@ -217,11 +217,28 @@ pub layer Accessibility.Fake: Accessibility needs { FakeDesktop } {
         d
     }
     fn perform_foreground(window_id: u64, element_id: u64, action: str) -> Dispatch {
+        if element_id == 0 {
+            return Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.StaleElementToken) }
+        }
         let w = FakeDesktop.load()
         if w.window is .Some(win) { w.frontmost_pid = .Some(win.pid) }
         let d = play(mut w, .AxAction, "ax-fg $window_id:$element_id $action")
         FakeDesktop.store(w)
         Dispatch { activation_detected: true, ..d }
+    }
+    fn focus_window(window_id: u64) -> Dispatch {
+        let w = FakeDesktop.load()
+        let (win_id, win_pid) = match w.window {
+            .Some(win) => (win.window_id, win.pid),
+            .None => { return Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.WindowChanged) } }
+        }
+        if window_id == 0 || win_id != window_id {
+            return Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.WindowChanged) }
+        }
+        let d = play(mut w, .AxAction, "focus-window $window_id")
+        if d.delivered == .Delivered { w.frontmost_pid = .Some(win_pid) }
+        FakeDesktop.store(w)
+        Dispatch { activation_detected: d.delivered == .Delivered, ..d }
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> Dispatch {
         let w = FakeDesktop.load()

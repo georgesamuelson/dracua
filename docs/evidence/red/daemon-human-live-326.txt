@@ -1,0 +1,25 @@
+# Red-First Evidence for #326 (Refs #307, U69) — 2027-01-01
+
+## 1. P0 Bug #1: grant_persistent_browser_profile on normal default session
+query-v2 test scope=reaching
+dracua.daemon.#326 P0 bug 1: grant_persistent_browser_profile succeeds on normal active session with default grant_existing_browser_profile false (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#326 P0 bug 1: grant_persistent_browser_profile succeeds on normal active session with default grant_existing_browser_profile false (packages/daemon/human_control_tests.blood:1467)
+
+  rerun: blood test 'dracua.daemon.#326 P0 bug 1: grant_persistent_browser_profile succeeds on normal active session with default grant_existing_browser_profile false' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 2. P0 Bug #2: MCP apps.focus with valid one-shot foreground grant
+query-v2 test scope=reaching
+dracua.mcp.#326 P0 bug 2: MCP apps.focus dispatches FocusWindow with one-shot foreground grant and burns grant after 1 action (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.#326 P0 bug 2: MCP apps.focus dispatches FocusWindow with one-shot foreground grant and burns grant after 1 action (packages/mcp/server_tests.blood:2140)
+
+  rerun: blood test 'dracua.mcp.#326 P0 bug 2: MCP apps.focus dispatches FocusWindow with one-shot foreground grant and burns grant after 1 action' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+
+## 3. Zero-copy-paste persistent profile gap (#307)
+query-v2 test scope=reaching
+dracua.mcp.#307 zero-copy-paste persistent profile auto-resolves unique unexpired human grant when profile_grant_id is omitted (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.#307 zero-copy-paste persistent profile auto-resolves unique unexpired human grant when profile_grant_id is omitted (packages/mcp/server_tests.blood:2184)
+
+  rerun: blood test 'dracua.mcp.#307 zero-copy-paste persistent profile auto-resolves unique unexpired human grant when profile_grant_id is omitted' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0

@@ -1796,3 +1796,53 @@ pub fn BrowserSessionManager.reap_all(
     let _ = m.queue_all_reap()
     m.reap_pending()
 }
+
+/// Cleanly stops a headless Chrome target on human authority (preserving its profile directory
+/// and isolated job root) and relaunches visible Chrome (`headless: false`) on the same profile.
+pub fn BrowserSessionManager.reveal_target_visible(
+    mut m: BrowserSessionManager, session_id: str, target_id: str, now_ms: u64,
+    grant_expires_at_ms: Option<u64>, approval: HumanApproval
+) -> Result<BrowserTarget, dracua.core.RefusalCode> needs { BrowserLauncher, std.sys.Fs } {
+    if approval.approved_by.trim().is_empty() || approval.approved_at_ms > now_ms { return .Err(.ProfileGrantRequired) }
+    let found: Option<BrowserTarget> = .None
+    let keep: Vec<BrowserTarget> = []
+    for t in m.active {
+        if t.session_id == session_id && t.target_id == target_id && found.is_none() { found = .Some(t.clone()) } else { keep.push(t.clone()) }
+    }
+    let .Some(old) = found else { return .Err(.BrowserCdpUnavailable) }
+    if !old.headless { return .Ok(old) }
+    let os = std.os.target()
+    let cands = if m.chrome_candidates.is_empty() { chrome_candidate_paths_for(os, .None, .None, .None) } else { m.chrome_candidates.clone() }
+    let binary = discover_chrome_binary_with_candidates(os, .None, m.configured_binary, cands)?
+    m.active = keep
+    if old.pid != 0 { let _ = BrowserLauncher.terminate(old.pid, SIGNED_IN_SIGTERM_GRACE_MS) }
+    let _ = clear_stale_devtools_active_port(old.profile_dir)
+    let args: Vec<str> = [
+        "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--user-data-dir=${old.profile_dir}"
+        "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--mute-audio"
+    ]
+    if old.profile_mode == .Isolated { args.push("--use-mock-keychain"); args.push("--password-store=basic") }
+    let spawned = match BrowserLauncher.launch(binary, args, old.profile_dir, "127.0.0.1", DEFAULT_CHROME_STARTUP_TIMEOUT_MS) {
+        .Ok(s) => s,
+        .Err(code) => { if old.profile_mode == .Isolated { m.pending_reap.push(BrowserTarget { pid: 0, ..old }) }; return .Err(code) }
+    }
+    if spawned.pid == 0 {
+        if old.profile_mode == .Isolated { m.pending_reap.push(BrowserTarget { pid: 0, ..old }) }
+        return .Err(.BrowserCdpUnavailable)
+    }
+    if dracua.core.validate_cdp_ws_url(spawned.ws_url) is .Err(code) {
+        let _ = BrowserLauncher.terminate(spawned.pid, SIGNED_IN_SIGTERM_GRACE_MS)
+        if old.profile_mode == .Isolated { m.pending_reap.push(BrowserTarget { pid: 0, ..old }) }
+        return .Err(code)
+    }
+    let seq = m.next_target_seq
+    m.next_target_seq += 1
+    let visible = BrowserTarget {
+        target_id: "cdp_${session_id}_${seq}", session_id: session_id.clone(), pid: spawned.pid
+        ws_url: spawned.ws_url, profile_mode: old.profile_mode, profile_dir: old.profile_dir
+        job_root: old.job_root, started_at_ms: now_ms, allowed_domains: old.allowed_domains, headless: false
+        grant_expires_at_ms: if grant_expires_at_ms.is_some() { grant_expires_at_ms } else { old.grant_expires_at_ms }
+    }
+    m.active.push(visible.clone())
+    .Ok(visible)
+}

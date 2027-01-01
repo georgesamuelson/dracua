@@ -143,6 +143,12 @@ table above and the Tier 2 sections below.
   with `user_interference` if a person presses anything, and never brings the old app back. A see-through
   overlay on top counts as covering the point, and the answer is then `focus_not_confirmed`. Untested in every
   app.
+- **Window-level focus (`apps.focus` / `focus_window`, macOS ABI 8) and `human_reveal`:** macOS ABI 8 adds
+  `dracua_macos_focus_window`, which calls `bring_forward` on the target window, confirms both app
+  frontmost status and front normal-layer window identity, and aborts with `user_interference` if a person
+  touches input. Live macOS `apps.focus` / `focus_window` and `human_reveal` runs remain **Untested**;
+  Windows and Linux window-level `focus_window` remain **Not implemented** (fail closed with
+  `unsupported_action`).
 - **Foreground-requiring accessibility actions:** `AXShowMenu` (alongside `AXRaise`) now requires foreground
   authorization rather than background Rung 1; both pure policy and the macOS platform layer enforce this
   gate (live foreground runs remain Untested).

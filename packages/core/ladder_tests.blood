@@ -2576,3 +2576,13 @@ test "#240 raw click refuses with StaleRevision when covered AXStaticText value 
         assert FakeDesktop.load().sent.is_empty()
     }
 }
+
+test "#326 R1: Accessibility.Fake.perform_foreground rejects element_id 0 with StaleElementToken" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        let before_front = Windows.frontmost_pid()
+        let d = Accessibility.perform_foreground(FAKE_WINDOW, 0, "AXRaise")
+        assert d.delivered == .NotDelivered
+        assert d.refusal == .Some(.StaleElementToken)
+        assert Windows.frontmost_pid() == before_front
+    }
+}

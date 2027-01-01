@@ -31,6 +31,52 @@ pub struct SessionSummary {
     pub last_activity_ms: u64
 }
 
+/// Enriched session status returned over `dracua-human.sock` (`human_ps`), backward-compatible with `SessionSummary`.
+@derive(Eq, Show, std.Json)
+pub struct HumanSessionDetail {
+    pub session_label: str, pub session_id: str, pub mode: dracua.core.SessionMode, pub state: SessionState
+    pub background_only: bool, pub created_at_ms: u64, pub last_activity_ms: u64
+    pub allow_apps: Vec<str> = [], pub max_actions_per_minute: u64 = 120, pub max_steps_per_batch: u64 = 16
+    pub idle_timeout_seconds: u64 = 1800, pub allow_destructive: bool = false, pub browsers: Vec<BrowserTargetSummary> = []
+}
+
+@derive(Eq, Show)
+pub struct SessionLimitsPatch {
+    pub allow_apps: Option<Vec<str>> = .None, pub max_actions_per_minute: Option<u64> = .None
+    pub max_steps_per_batch: Option<u64> = .None, pub idle_timeout_seconds: Option<u64> = .None, pub allow_destructive: Option<bool> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PendingApprovalKind { Foreground, Destructive, PersistentProfile }
+
+@derive(Eq, Show, std.Json)
+pub struct PendingApproval {
+    pub approval_request_id: str, pub session_id: str, pub session_label: str, pub kind: PendingApprovalKind, pub summary: str
+    @std.Json(omit_empty) pub scope: Option<str> = .None, @std.Json(omit_empty) pub profile_name: Option<str> = .None
+    @std.Json(omit_empty) pub requested_domains: Vec<str> = [], pub requested_visible: bool = false
+    pub created_at_ms: u64, pub expires_at_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HumanApprovalDecision {
+    pub approval_request_id: str, pub session_id: str, pub kind: PendingApprovalKind, pub approved: bool
+    @std.Json(omit_empty) pub foreground_grant_id: Option<str> = .None, @std.Json(omit_empty) pub confirm_token: Option<str> = .None
+    @std.Json(omit_empty) pub profile_grant: Option<ProfileGrantReceipt> = .None, @std.Json(omit_empty) pub expires_at_ms: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HumanTakeoverResult {
+    pub session_id: str, pub session_label: str, pub paused: bool, pub revoked_views: u64, pub revoked_captures: u64
+    pub revoked_foreground_grants: u64, pub revoked_leases: u64, pub cleared_pending_approvals: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HumanRevealResult {
+    pub kind: str, pub session_id: str, pub revealed: bool, @std.Json(omit_empty) pub window_id: Option<u64> = .None
+    @std.Json(omit_empty) pub browser: Option<BrowserTargetSummary> = .None, @std.Json(omit_empty) pub urls: Vec<str> = []
+}
+
 /// What a panic stop shut down.
 @derive(Copy, Eq, Show)
 pub struct PanicReport { pub sessions: u64, pub tokens: u64, pub leases: u64, pub browsers: u64 = 0 }
@@ -41,6 +87,7 @@ priv struct Session {
     state: SessionState
     created_at_ms: u64
     last_activity_ms: u64
+    takeover_paused: bool = false
 }
 
 pub struct SessionStore {
@@ -50,6 +97,9 @@ pub struct SessionStore {
     priv profile_grant_serial: u64
     priv browser_handoffs: std.SecureMap<str, dracua.core.BrowserHandoff>
     priv browser_handoff_serial: u64
+    priv pending_approvals: std.SecureMap<str, PendingApproval>
+    priv pending_approval_serial: u64
+    priv last_enqueued_approval_id: Option<str> = .None
     pub tokens: dracua.core.TokenRegistry
     pub leases: DesktopLeaseManager
     pub browsers: BrowserSessionManager
@@ -77,12 +127,29 @@ pub fn SessionStore.new(hash_key: std.crypto.SipKey) -> SessionStore {
         profile_grant_serial: 0
         browser_handoffs: std.SecureMap.with_key(hash_key)
         browser_handoff_serial: 0
+        pending_approvals: std.SecureMap.with_key(hash_key)
+        pending_approval_serial: 0
+        last_enqueued_approval_id: .None
         tokens: dracua.core.TokenRegistry.new(hash_key)
         leases: DesktopLeaseManager.new(hash_key)
         browsers: BrowserSessionManager.new()
         substrates: SubstrateManager.new(hash_key, SubstrateManagerConfig { wal_path: "" })
         xvfb_enabled: false
         xvfb_display_routed: false
+    }
+}
+
+priv fn human_detail(st: SessionStore, s: Session) -> HumanSessionDetail {
+    let b_list: Vec<BrowserTargetSummary> = []
+    for t in st.browsers.list_for_session(s.context.session_id) { b_list.push(t.summary()) }
+    let m = s.context.manifest.clone()
+    HumanSessionDetail {
+        session_label: s.context.session_label.clone(), session_id: s.context.session_id.clone()
+        mode: m.mode, state: s.state, background_only: m.background_only
+        created_at_ms: s.created_at_ms, last_activity_ms: s.last_activity_ms
+        allow_apps: m.allow_apps, max_actions_per_minute: m.max_actions_per_minute
+        max_steps_per_batch: m.max_steps_per_batch, idle_timeout_seconds: m.idle_timeout_seconds
+        allow_destructive: m.allow_destructive, browsers: b_list
     }
 }
 
@@ -123,7 +190,13 @@ priv fn close(mut st: SessionStore, session_id: str, state: SessionState) -> boo
     let _ = st.browsers.queue_session_reap(session_id)
     st.profile_grants.retain { _, g => g.session_id != session_id }
     st.browser_handoffs.retain { _, h => h.session_id != session_id }
+    st.pending_approvals.retain { _, p => p.session_id != session_id }
     true
+}
+
+priv fn is_takeover_paused(st: SessionStore, session_id: str) -> bool {
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return false }
+    s.takeover_paused
 }
 
 /// Opens a labeled session for one caller.
@@ -223,9 +296,11 @@ priv fn touch(mut st: SessionStore, session_id: str) needs { std.sys.Clock } {
 /// Default lifetime for a one-shot foreground or destructive confirmation grant.
 pub const DEFAULT_GRANT_TTL_MS: u64 = 30_000
 
-/// Default lifetime (30 minutes) for a human-approved persistent browser profile grant,
-/// still bounded by the session manifest's `profile_grant_expires_at_ms`.
+/// Default 30 min TTL, 24 h max persistent profile grant TTL, and 30 s pending approval queue caps.
 pub const DEFAULT_PROFILE_GRANT_TTL_MS: u64 = 1_800_000
+pub const MAX_PERSISTENT_PROFILE_GRANT_TTL_MS: u64 = 86_400_000
+pub const PENDING_APPROVAL_TTL_MS: u64 = 30_000
+pub const MAX_PENDING_APPROVALS: u64 = 64
 
 /// Where a person confirmed a one-shot grant. Daemon RPC and MCP requests never construct this.
 @derive(Copy, Eq, Show)
@@ -415,9 +490,13 @@ pub fn SessionStore.grant_persistent_browser_profile(
     let m = s.context.manifest.clone()
     let now = wall_ms()
     if approval.approved_at_ms > now { return .Err(.ProfileGrantRequired) }
-    let manifest_until = m.profile_grant_expires_at_ms ?? 0
-    if !m.grant_existing_browser_profile || now >= manifest_until {
-        return .Err(.ProfileGrantRequired)
+    let max_expires = now.saturating_add(MAX_PERSISTENT_PROFILE_GRANT_TTL_MS)
+    let ceiling = match m.profile_grant_expires_at_ms {
+        .Some(until) => {
+            if now >= until { return .Err(.ProfileGrantRequired) }
+            std.num.min(until, max_expires)
+        }
+        .None => max_expires,
     }
     let dir = profile_dir.trim()
     if dir.is_empty() || ttl_ms == 0 {
@@ -437,9 +516,12 @@ pub fn SessionStore.grant_persistent_browser_profile(
             normalized_domains.push(norm)
         }
     }
-    let expires = std.num.min(now.saturating_add(ttl_ms), manifest_until)
+    let expires = std.num.min(now.saturating_add(ttl_ms), ceiling)
     if expires <= now { return .Err(.ProfileGrantRequired) }
-    st.profile_grants.retain { _, g => now < g.expires_at_ms }
+    st.profile_grants.retain { _, g =>
+        now < g.expires_at_ms
+            && !(g.profile_mode == .Persistent && g.session_id == session_id && g.profile_dir.trim() == dir)
+    }
     st.profile_grant_serial += 1
     let grant_id = "pg1.$session_id.${st.profile_grant_serial}"
     st.profile_grants.insert(grant_id.clone(), dracua.core.ProfileGrant {
@@ -470,6 +552,56 @@ priv fn lookup_profile_grant(
     .Some(found)
 }
 
+priv fn lookup_unique_persistent_grant(st: SessionStore, session_id: str, profile_dir: str, now_ms: u64) -> Option<dracua.core.ProfileGrant> {
+    let want = profile_dir.trim()
+    if want.is_empty() { return .None }
+    let matched: Option<dracua.core.ProfileGrant> = .None
+    for g in st.profile_grants.values_view() {
+        if !g.human_approved || g.profile_mode != .Persistent || g.session_id != session_id || now_ms >= g.expires_at_ms || g.profile_dir.trim() != want { continue }
+        if matched.is_some() { return .None }
+        matched = .Some(g.clone())
+    }
+    matched
+}
+
+priv fn prune_pending_approvals(mut st: SessionStore, now_ms: u64) {
+    let drops: Vec<str> = []
+    for p in st.pending_approvals.values_view() {
+        let active = match st.sessions.get_view_str(p.session_id) { .Some(s) => s.state == .Active, .None => false }
+        if !active || now_ms >= p.expires_at_ms { drops.push(p.approval_request_id.clone()) }
+    }
+    for did in drops { let _ = st.pending_approvals.remove(did) }
+}
+
+priv fn enqueue_pending_approval(
+    mut st: SessionStore, session_id: str, kind: PendingApprovalKind, raw_summary: str,
+    scope: Option<str>, profile_name: Option<str>, requested_domains: Vec<str>, requested_visible: bool
+) -> Option<str> needs { std.sys.Clock } {
+    let now = wall_ms(); prune_pending_approvals(mut st, now)
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .None }
+    if s.state != .Active { return .None }
+    let safe_summary = s.context.redact(raw_summary); let label = s.context.session_label.clone()
+    while st.pending_approvals.len() >= MAX_PENDING_APPROVALS {
+        let oid: Option<str> = .None; let ots: u64 = 0
+        for p in st.pending_approvals.values_view() { if oid.is_none() || p.created_at_ms < ots { oid = .Some(p.approval_request_id.clone()); ots = p.created_at_ms } }
+        match oid { .Some(k) => { let _ = st.pending_approvals.remove(k) }, .None => { break } }
+    }
+    st.pending_approval_serial += 1
+    let aid = "apr1.$session_id.${st.pending_approval_serial}"
+    st.pending_approvals.insert(aid.clone(), PendingApproval {
+        approval_request_id: aid.clone(), session_id: session_id.clone(), session_label: label, kind: kind, summary: safe_summary
+        scope: scope.clone(), profile_name: profile_name.clone(), requested_domains: requested_domains.clone()
+        requested_visible: requested_visible, created_at_ms: now, expires_at_ms: now.saturating_add(PENDING_APPROVAL_TTL_MS)
+    })
+    .Some(aid)
+}
+
+priv fn approval_details_json(approval_request_id: str) -> str { "{\"approval_request_id\":${std.json.encode(approval_request_id)}}" }
+
+priv fn take_last_enqueued_approval_id(mut st: SessionStore) -> Option<str> {
+    let out = st.last_enqueued_approval_id.clone(); st.last_enqueued_approval_id = .None; out
+}
+
 /// Ends a session on its owner's word.
 pub fn SessionStore.end_session(
     mut st: SessionStore,
@@ -477,6 +609,7 @@ pub fn SessionStore.end_session(
     caller_token: str
 ) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Clock } {
     st.authorize(session_id, caller_token)?
+    if is_takeover_paused(st, session_id) { return .Err(.UserInterference) }
     let _ = close(mut st, session_id, .Ended)
     .Ok(())
 }
@@ -497,6 +630,7 @@ pub fn SessionStore.panic_stop(mut st: SessionStore) -> PanicReport {
     let browsers = st.browsers.queue_all_reap()
     st.profile_grants.clear()
     st.browser_handoffs.clear()
+    st.pending_approvals.clear()
     PanicReport {
         sessions: stopped
         tokens: st.tokens.revoke_all()
@@ -829,6 +963,9 @@ pub fn SessionStore.open_browser(
     }
     let label = s.context.session_label.clone()
     let manifest = s.context.manifest.clone()
+    if is_takeover_paused(st, session_id) {
+        return .Err(refused(.UserInterference, .Policy, label, session_id))
+    }
     if cfg.url is .Some(nav_url) {
         if dracua.core.validate_browser_navigation_url(nav_url) is .Err(code) {
             let base_env = refused(code, .Policy, label, session_id)
@@ -844,9 +981,24 @@ pub fn SessionStore.open_browser(
         }
     }
     let now = wall_ms()
+    let effective_cfg = cfg.clone()
     let grant: Option<dracua.core.ProfileGrant> = match cfg.profile_mode {
         .Isolated => .None,
-        .Persistent | .ExistingSignedIn => lookup_profile_grant(st, session_id, cfg.profile_grant_id, now),
+        .ExistingSignedIn => lookup_profile_grant(st, session_id, cfg.profile_grant_id, now),
+        .Persistent => {
+            let has_id = match cfg.profile_grant_id { .Some(gid) => !gid.trim().is_empty(), .None => false }
+            if has_id {
+                lookup_profile_grant(st, session_id, cfg.profile_grant_id, now)
+            } else {
+                match resolve_persistent_profile_dir(cfg, st.browsers.persistent_profiles_root()) {
+                    .Ok(pdir) => match lookup_unique_persistent_grant(st, session_id, pdir, now) {
+                        .Some(g) => { effective_cfg = BrowserOpenConfig { profile_grant_id: .Some(g.grant_id.clone()), ..cfg.clone() }; .Some(g) }
+                        .None => .None,
+                    },
+                    .Err(_) => .None,
+                }
+            }
+        }
     }
     if cfg.url is .Some(nav_url) {
         let maybe_eff: Option<Vec<str>> = match cfg.profile_mode {
@@ -859,7 +1011,11 @@ pub fn SessionStore.open_browser(
                     if g.profile_mode == .Persistent {
                         match compute_effective_allowed_domains(cfg.allowed_domains, g.allowed_domains) {
                             .Ok(domains) => .Some(domains),
-                            .Err(code) => { return .Err(refused(code, .Policy, label, session_id)) }
+                            .Err(code) => {
+                                return .Err(enqueue_persistent_profile_refusal(
+                                    mut st, session_id, label, cfg, code
+                                ))
+                            }
                         }
                     } else {
                         .None
@@ -888,7 +1044,11 @@ pub fn SessionStore.open_browser(
         }
         if maybe_eff is .Some(eff_domains) {
             if !eff_domains.is_empty() && !dracua.core.url_matches_allowed_domains(nav_url, eff_domains) {
-                let base_env = refused(.ProfileGrantRequired, .Policy, label, session_id)
+                let base_env = if cfg.profile_mode == .Persistent {
+                    enqueue_persistent_profile_refusal(mut st, session_id, label, cfg, .ProfileGrantRequired)
+                } else {
+                    refused(.ProfileGrantRequired, .Policy, label, session_id)
+                }
                 let hint = dracua.core.EscalationHint {
                     reason: "URL host is outside the browser target's allowed_domains allowlist."
                     ..base_env.hint
@@ -918,10 +1078,42 @@ pub fn SessionStore.open_browser(
             }
         }
     }
-    match st.browsers.open_for_session(manifest, session_id, cfg, grant, now) {
+    match st.browsers.open_for_session(manifest, session_id, effective_cfg, grant, now) {
         .Ok(target) => .Ok(target.summary()),
-        .Err(code) => .Err(refused(code, .Policy, label, session_id)),
+        .Err(code) => {
+            if cfg.profile_mode == .Persistent && code == .ProfileGrantRequired {
+                return .Err(enqueue_persistent_profile_refusal(mut st, session_id, label, cfg, code))
+            }
+            .Err(refused(code, .Policy, label, session_id))
+        }
     }
+}
+
+priv fn enqueue_persistent_profile_refusal(
+    mut st: SessionStore, session_id: str, label: str, cfg: BrowserOpenConfig, code: dracua.core.RefusalCode
+) -> dracua.core.ErrorEnvelope needs { std.sys.Clock } {
+    let base_env = refused(code, .Policy, label, session_id)
+    if code != .ProfileGrantRequired { return base_env }
+    let pname: Option<str> = match cfg.profile_name {
+        .Some(raw) => { let t = raw.trim(); if dracua.core.is_valid_persistent_profile_name(t) { .Some(t) } else { .None } }
+        .None => .None,
+    }
+    let req_domains: Vec<str> = []
+    for rd in cfg.allowed_domains {
+        if dracua.core.normalize_domain_pattern(rd) is .Ok(norm) { if !req_domains.contains(norm) { req_domains.push(norm) } }
+    }
+    if req_domains.is_empty() {
+        if cfg.url is .Some(u) {
+            if dracua.core.extract_url_host(u) is .Some(h) {
+                if dracua.core.normalize_domain_pattern(h) is .Ok(norm) { req_domains.push(norm) }
+            }
+        }
+    }
+    let desc = match pname { .Some(n) => "Open persistent browser profile '$n'", .None => "Open persistent browser profile" }
+    let details = match enqueue_pending_approval(
+        mut st, session_id, .PersistentProfile, desc, .None, pname, req_domains, !cfg.headless
+    ) { .Some(aid) => approval_details_json(aid), .None => "" }
+    dracua.core.ErrorEnvelope { details: details, ..base_env }
 }
 
 /// Lists caller-safe summaries of live browser targets owned by an authorized session.
@@ -956,6 +1148,9 @@ pub fn SessionStore.close_browser_target(
         .Some(s) => s.context.session_label.clone(),
         .None => "",
     }
+    if is_takeover_paused(st, session_id) {
+        return .Err(refused(.UserInterference, .Policy, label, session_id))
+    }
     if target_id is .Some(tid) {
         return match st.browsers.close_target(session_id, tid) {
             .Ok(report) => {
@@ -988,6 +1183,206 @@ pub fn SessionStore.list_sessions(mut st: SessionStore) -> Vec<SessionSummary> n
     for s in st.sessions.values_view() { lines.push(summary(s)) }
     lines.sort_by { a, b => a.session_id.cmp(b.session_id) }
     lines
+}
+
+priv fn require_active_session_idx(mut st: SessionStore, session_id: str) -> Result<u64, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let .Some(idx) = st.sessions.index_of_str_opt(session_id) else { return .Err(.UnknownSession) }
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    match s.state { .Active => .Ok(idx), .IdleExpired => .Err(.SessionIdleExpired), .Ended | .PanicStopped => .Err(.SessionEnded) }
+}
+
+pub fn SessionStore.list_human_sessions(mut st: SessionStore) -> Vec<HumanSessionDetail> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let out: Vec<HumanSessionDetail> = []
+    for s in st.sessions.values_view() { out.push(human_detail(st, s)) }
+    out.sort_by { a, b => a.session_id.cmp(b.session_id) }
+    out
+}
+
+pub fn SessionStore.human_stop_session(
+    mut st: SessionStore, session_id: str
+) -> Result<StopResult, dracua.core.RefusalCode> needs { std.sys.Clock, BrowserLauncher, std.sys.Fs, XvfbRunner } {
+    let _ = require_active_session_idx(mut st, session_id)?
+    let rev_tok = st.tokens.revoke_session(session_id)
+    let rev_lease = st.leases.revoke_session(session_id)
+    let _ = close(mut st, session_id, .Ended)
+    if st.xvfb_enabled { let _ = st.substrates.reap_session_xvfb(session_id) }
+    let reaped = st.browsers.reap_pending()
+    .Ok(StopResult { stopped: true, sessions: 1, tokens: rev_tok, leases: rev_lease, browsers: reaped.targets_closed })
+}
+
+pub fn SessionStore.human_update_limits(
+    mut st: SessionStore, session_id: str, patch: SessionLimitsPatch
+) -> Result<HumanSessionDetail, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    let idx = require_active_session_idx(mut st, session_id)?
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    let updated = s.context.manifest.clone()
+    if patch.allow_apps is .Some(apps) {
+        let clean: Vec<str> = []
+        for raw in apps {
+            let t = raw.trim()
+            if t.is_empty() { return .Err(.UnsupportedAction) }
+            if dracua.core.is_hard_denied_app(t) { return .Err(.AppDenylisted) }
+            let dup = for e in clean { if std.text.eq_ignore_ascii_case(e, t) { break true } } else { false }
+            if !dup { clean.push(t) }
+        }
+        updated.allow_apps = clean
+    }
+    if patch.max_actions_per_minute is .Some(v) { updated.max_actions_per_minute = v }
+    if patch.max_steps_per_batch is .Some(v) { updated.max_steps_per_batch = v }
+    if patch.idle_timeout_seconds is .Some(v) { updated.idle_timeout_seconds = v }
+    if patch.allow_destructive is .Some(v) { updated.allow_destructive = v }
+    if dracua.core.manifest_problem(updated).is_some() { return .Err(.UnsupportedAction) }
+    st.sessions.with_value_mut(idx) { mut sess => sess.context.manifest = updated.clone() }
+    let .Some(after) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    .Ok(human_detail(st, after))
+}
+
+pub fn SessionStore.list_pending_approvals(mut st: SessionStore) -> Vec<PendingApproval> needs { std.sys.Clock } {
+    expire_idle(mut st); prune_pending_approvals(mut st, wall_ms())
+    let out: Vec<PendingApproval> = []
+    for p in st.pending_approvals.values_view() { out.push(p.clone()) }
+    out.sort_by { a, b => let c = a.created_at_ms.cmp(b.created_at_ms); if c == .Equal { a.approval_request_id.cmp(b.approval_request_id) } else { c } }
+    out
+}
+
+pub fn SessionStore.decide_pending_approval(
+    mut st: SessionStore, approval_request_id: str, approved: bool,
+    allowed_domains: Option<Vec<str>>, ttl_ms: Option<u64>, allow_visible: Option<bool>, approval: HumanApproval
+) -> Result<HumanApprovalDecision, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    expire_idle(mut st)
+    let now = wall_ms()
+    prune_pending_approvals(mut st, now)
+    if approval.approved_by.trim().is_empty() || approval.approved_at_ms > now { return .Err(.UnauthorizedCaller) }
+    let aid = approval_request_id.trim()
+    let .Some(t) = st.pending_approvals.get_cloned_str(aid) else { return .Err(.StaleViewId) }
+    let _ = st.pending_approvals.remove(aid)
+    if !approved {
+        return .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: t.kind, approved: false })
+    }
+    match t.kind {
+        .Foreground => {
+            let ttl = std.num.min(ttl_ms ?? DEFAULT_GRANT_TTL_MS, DEFAULT_GRANT_TTL_MS)
+            let gid = st.grant_foreground_once(t.session_id, ttl, approval)?
+            let exp: Option<u64> = match st.tokens.peek_grant(gid) { .Some(g) => .Some(g.expires_at_ms), .None => .Some(now.saturating_add(ttl)) }
+            .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: .Foreground, approved: true, foreground_grant_id: .Some(gid), expires_at_ms: exp })
+        }
+        .Destructive => {
+            let ttl = std.num.min(ttl_ms ?? DEFAULT_GRANT_TTL_MS, DEFAULT_GRANT_TTL_MS)
+            let cid = st.grant_destructive_once(t.session_id, t.scope ?? "", ttl, approval)?
+            let exp: Option<u64> = match st.tokens.peek_grant(cid) { .Some(g) => .Some(g.expires_at_ms), .None => .Some(now.saturating_add(ttl)) }
+            .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: .Destructive, approved: true, confirm_token: .Some(cid), expires_at_ms: exp })
+        }
+        .PersistentProfile => {
+            let .Some(pname) = t.profile_name else { return .Err(.ProfileGrantRequired) }
+            if !dracua.core.is_valid_persistent_profile_name(pname) { return .Err(.BrowserEndpointMismatch) }
+            let .Some(root) = st.browsers.persistent_profiles_root() else { return .Err(.BrowserEndpointMismatch) }
+            let gid = st.grant_persistent_browser_profile(
+                t.session_id, join_profile_dir(root, pname), allowed_domains ?? t.requested_domains,
+                allow_visible ?? t.requested_visible, ttl_ms ?? DEFAULT_PROFILE_GRANT_TTL_MS, approval
+            )?
+            let .Some(rec) = profile_grant_receipt_for(st, gid, pname) else { return .Err(.ProfileGrantRequired) }
+            .Ok(HumanApprovalDecision { approval_request_id: t.approval_request_id, session_id: t.session_id, kind: .PersistentProfile, approved: true, profile_grant: .Some(rec.clone()), expires_at_ms: .Some(rec.expires_at_ms) })
+        }
+    }
+}
+
+pub fn SessionStore.human_takeover(mut st: SessionStore, session_id: str) -> Result<HumanTakeoverResult, dracua.core.RefusalCode> needs { std.sys.Clock } {
+    let idx = require_active_session_idx(mut st, session_id)?
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    let label = s.context.session_label.clone()
+    st.sessions.with_value_mut(idx) { mut sess => sess.takeover_paused = true; sess.context.pause_guest_hid() }
+    let (rv, rc, rf) = st.tokens.revoke_session_takeover(session_id)
+    let rl = st.leases.revoke_session(session_id)
+    let b0 = st.pending_approvals.len()
+    st.pending_approvals.retain { _, p => !(p.session_id == session_id && p.kind == .Foreground) }
+    .Ok(HumanTakeoverResult {
+        session_id: session_id.clone(), session_label: label, paused: true, revoked_views: rv
+        revoked_captures: rc, revoked_foreground_grants: rf, revoked_leases: rl, cleared_pending_approvals: b0 - st.pending_approvals.len()
+    })
+}
+
+priv fn collect_safe_reveal_urls(pages: Vec<CdpPageTarget>, allowed_domains: Vec<str>) -> Vec<str> {
+    let urls: Vec<str> = []
+    for p in pages {
+        let u = p.url.trim()
+        let lo = std.text.ascii_lower_str(u)
+        if (!lo.starts_with("http://") && !lo.starts_with("https://")) || dracua.core.validate_browser_navigation_url(u).is_err() { continue }
+        if !allowed_domains.is_empty() && !dracua.core.url_matches_allowed_domains(u, allowed_domains) { continue }
+        if !urls.contains(u) && urls.len() < 16 { urls.push(u) }
+    }
+    urls
+}
+
+pub fn SessionStore.human_reveal(
+    mut st: SessionStore, session_id: str, window_id: Option<u64>, target_id: Option<str>, approval: HumanApproval
+) -> Result<HumanRevealResult, dracua.core.RefusalCode> needs {
+    std.sys.Clock, std.sys.Fs, BrowserLauncher, dracua.core.Windows, dracua.core.Accessibility
+} {
+    let _ = require_active_session_idx(mut st, session_id)?
+    let now = wall_ms()
+    if approval.approved_by.trim().is_empty() || approval.approved_at_ms > now { return .Err(.UnauthorizedCaller) }
+    let .Some(s) = st.sessions.get_view_str(session_id) else { return .Err(.UnknownSession) }
+    if window_id is .Some(wid) {
+        if target_id.is_none() {
+            let .Some(w) = dracua.core.Windows.find(wid) else { return .Err(.WindowChanged) }
+            dracua.core.check_app(s.context.manifest, w.app_bundle_id)?
+            let sent = dracua.core.Accessibility.focus_window(wid)
+            if sent.user_interference { return .Err(.UserInterference) }
+            if sent.delivered == .NotDelivered && sent.events_sent == 0 { return .Err(sent.refusal ?? .UnsupportedAction) }
+            let in_front = sent.delivered == .Delivered && dracua.core.Windows.frontmost_pid() == .Some(w.pid)
+            return .Ok(HumanRevealResult { kind: "window", session_id: session_id.clone(), revealed: in_front, window_id: .Some(wid) })
+        }
+    }
+    let .Some(bt) = st.browsers.find_for_session(session_id, target_id, .None) else { return .Err(.BrowserCdpUnavailable) }
+    let safe_urls: Vec<str> = match BrowserLauncher.cdp_list_targets(bt.ws_url, DEFAULT_CDP_TIMEOUT_MS) {
+        .Ok(pages) => collect_safe_reveal_urls(pages, bt.allowed_domains), .Err(_) => [],
+    }
+    if !bt.headless {
+        let matched_wid: Option<u64> = .None
+        for w in dracua.core.Windows.list_windows() {
+            if w.pid == bt.pid && !dracua.core.is_hard_denied_app(w.app_bundle_id) {
+                matched_wid = .Some(w.window_id); break
+            }
+        }
+        if matched_wid is .Some(wid) {
+            let sent = dracua.core.Accessibility.focus_window(wid)
+            if sent.user_interference { return .Err(.UserInterference) }
+            let in_front = sent.delivered == .Delivered && dracua.core.Windows.frontmost_pid() == .Some(bt.pid)
+            return .Ok(HumanRevealResult {
+                kind: "browser", session_id: session_id.clone(), revealed: in_front
+                window_id: .Some(wid), browser: .Some(bt.summary()), urls: safe_urls
+            })
+        }
+        return .Ok(HumanRevealResult {
+            kind: "browser", session_id: session_id.clone(), revealed: false
+            browser: .Some(bt.summary()), urls: safe_urls
+        })
+    }
+    let reveal_exp: Option<u64> = if bt.profile_mode == .Persistent {
+        let gid = st.grant_persistent_browser_profile(session_id, bt.profile_dir, bt.allowed_domains, true, DEFAULT_PROFILE_GRANT_TTL_MS, approval)?
+        match st.profile_grants.get_cloned_str(gid) { .Some(g) => .Some(g.expires_at_ms), .None => bt.grant_expires_at_ms }
+    } else if bt.profile_mode == .ExistingSignedIn {
+        let gid = st.grant_browser_profile(session_id, bt.profile_dir, true, DEFAULT_PROFILE_GRANT_TTL_MS, approval)?
+        match st.profile_grants.get_cloned_str(gid) { .Some(g) => .Some(g.expires_at_ms), .None => bt.grant_expires_at_ms }
+    } else { .None }
+    let old_tid = bt.target_id.clone()
+    let visible = st.browsers.reveal_target_visible(session_id, old_tid, now, reveal_exp, approval)?
+    if active_browser_handoff_for_target(st, session_id, old_tid) is .Some(h) {
+        clear_browser_handoff_for_target(mut st, session_id, old_tid)
+        set_active_browser_handoff(mut st, dracua.core.BrowserHandoff { target_id: visible.target_id.clone(), ..h })
+    }
+    let first_ws = visible.ws_url.clone()
+    if BrowserLauncher.cdp_list_targets(visible.ws_url, DEFAULT_CDP_TIMEOUT_MS) is .Ok(pages) {
+        for p in pages { if p.ws_url is .Some(pws) { first_ws = pws.clone(); break } }
+    }
+    for i in 0..safe_urls.len() {
+        let payload = "{\"url\":${std.json.encode(safe_urls[i])}}"
+        let _ = if i == 0 { BrowserLauncher.cdp_send(first_ws, .None, "Page.navigate", payload, DEFAULT_CDP_TIMEOUT_MS) }
+            else { BrowserLauncher.cdp_send(visible.ws_url, .None, "Target.createTarget", payload, DEFAULT_CDP_TIMEOUT_MS) }
+    }
+    .Ok(HumanRevealResult { kind: "browser", session_id: session_id.clone(), revealed: true, browser: .Some(visible.summary()), urls: safe_urls })
 }
 
 /// The answer to `dracua ps`.
@@ -1218,6 +1613,22 @@ priv fn call_display(
     }
 }
 
+priv fn peek_step_destructive_scope(
+    st: SessionStore,
+    session_id: str,
+    call: dracua.core.ActionCall
+) -> Option<str> needs { std.sys.Clock } {
+    let .Some(first) = call.steps.get_cloned(0) else { return .None }
+    let vid = resolve_effective_view_id(call.view_id, first.view_id, first.element_token)
+    let .Some(id) = vid else { return .None }
+    let .Ok(bound) = st.tokens.peek_view(id, session_id, wall_ms()) else { return .None }
+    let elem_id: Option<u64> = match dracua.core.resolve_bound_target(bound, first.element_token, first.element_id) {
+        .Ok(.Some(ident)) => .Some(ident.element_id),
+        _ => bound.focus_element_id,
+    }
+    .Some(dracua.core.destructive_scope(first.op, bound.window.window_id, elem_id))
+}
+
 /// The answer to `dracua act`: one step or a batch, for the session's owner.
 ///
 /// The core decides everything about the action. This adds what only the daemon knows: who is calling, what
@@ -1232,12 +1643,17 @@ pub fn handle_act(
     std.sys.Clock, dracua.core.Windows, dracua.core.Accessibility, dracua.core.Input, dracua.core.Displays
     dracua.core.Browser
 } {
+    st.last_enqueued_approval_id = .None
     if st.authorize(session_id, caller_token) is .Err(code) { return .Err(refused(code, .Policy, "", session_id)) }
     touch(mut st, session_id)
     let .Some(found) = st.sessions.get_view_str(session_id) else {
         return .Err(refused(.UnknownSession, .Policy, "", session_id))
     }
+    if found.takeover_paused {
+        return .Err(refused(.UserInterference, .Policy, found.context.session_label, session_id))
+    }
     let ctx = found.context.clone()
+    let peeked_scope = peek_step_destructive_scope(st, session_id, call)
     if st.live_browser_handoffs() > 0 {
         for pid in call_window_pids(st, session_id, call) {
             if paused_handoff_refusal_for_pid(st, session_id, ctx.session_label, pid) is .Some(env) {
@@ -1269,6 +1685,18 @@ pub fn handle_act(
         st.sessions.with_value_mut(i) { mut s =>
             s.context = ctx.clone()
             s.last_activity_ms = wall
+        }
+    }
+    if answer.outcome == .Refused {
+        let op_name = match call.steps.get_cloned(0) { .Some(s0) => dracua.core.action_op_name(s0.op), .None => "act" }
+        if answer.refusal_code == .Some(.ForegroundGrantRequired) {
+            st.last_enqueued_approval_id = enqueue_pending_approval(
+                mut st, session_id, .Foreground, "One-shot foreground action ($op_name)", .None, .None, [], false
+            )
+        } else if answer.refusal_code == .Some(.DestructiveConfirmationRequired) {
+            st.last_enqueued_approval_id = enqueue_pending_approval(
+                mut st, session_id, .Destructive, "Confirm destructive action ($op_name)", peeked_scope, .None, [], false
+            )
         }
     }
     if answer.refusal_code == .Some(.UserInterference) {
@@ -1540,6 +1968,9 @@ pub fn handle_wait(
     touch(mut st, session_id)
     let .Some(found) = st.sessions.get_view_str(session_id) else {
         return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    if found.takeover_paused {
+        return .Err(refused(.UserInterference, .Policy, found.context.session_label, session_id))
     }
     let ctx = found.context.clone()
     if !dracua.core.is_wait_op(req.step.op) {
@@ -1892,6 +2323,9 @@ pub fn handle_run_script(
     touch(mut st, session_id)
     let .Some(found) = st.sessions.get_view_str(session_id) else {
         return .Err(refused_anonymous(.UnknownSession, .Policy))
+    }
+    if found.takeover_paused {
+        return .Err(refused(.UserInterference, .Policy, found.context.session_label, session_id))
     }
     let ctx = found.context.clone()
     let instructions = match dracua.core.parse_dracua_script(req.spec) {

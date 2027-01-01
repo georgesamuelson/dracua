@@ -712,9 +712,8 @@ pub fn validate_browser_launch(
             if is_forbidden_default_chrome_profile_dir(dir) || !is_valid_persistent_profile_path(dir) {
                 return .Err(.BrowserEndpointMismatch)
             }
-            let manifest_until = manifest.profile_grant_expires_at_ms ?? 0
-            if !manifest.grant_existing_browser_profile || now_ms >= manifest_until {
-                return .Err(.ProfileGrantRequired)
+            if manifest.profile_grant_expires_at_ms is .Some(until) {
+                if now_ms >= until { return .Err(.ProfileGrantRequired) }
             }
             let .Some(req_id) = spec.profile_grant_id else { return .Err(.ProfileGrantRequired) }
             if req_id.is_empty() { return .Err(.ProfileGrantRequired) }

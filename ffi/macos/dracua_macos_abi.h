@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_MACOS_ABI_VERSION 7
+#define DRACUA_MACOS_ABI_VERSION 8
 
 /* Status codes. */
 #define DRACUA_MACOS_OK 0
@@ -258,6 +258,16 @@ int32_t dracua_macos_fg_event(int32_t pid, uint64_t window_id, uint32_t kind, do
  */
 int32_t dracua_macos_set_window_frame(int32_t pid, uint64_t window_id, double x, double y,
                                       double width, double height);
+
+/*
+ * Brings one window to the front and activates its owning application without sending keyboard or
+ * pointer input. This call checks no grant: only a caller that holds a spent one-shot foreground
+ * grant or authenticated human control authority may use it. Returns DRACUA_MACOS_OK only after
+ * confirming the owning application is frontmost and window_id is the front normal-layer window.
+ * Returns DRACUA_MACOS_ERR_NOT_IN_FRONT on deadline timeout, DRACUA_MACOS_ERR_USER_INTERFERENCE
+ * if a person touches input while waiting, and never switches the previous application back.
+ */
+int32_t dracua_macos_focus_window(int32_t pid, uint64_t window_id);
 
 /*
  * Counts key and mouse-button presses from this Mac's input devices. *out_count never goes
