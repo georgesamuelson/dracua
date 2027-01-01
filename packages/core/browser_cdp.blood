@@ -1805,9 +1805,20 @@ pub fn parse_cdp_ax_tree(
     let truncation_reason: Option<TruncationReason> = .None
 
     for node in raw.nodes {
-        if node.ignored { continue }
         let d = depths.lookup(node.nodeId) ?? 0
         let raw_d = raw_depths.lookup(node.nodeId) ?? d
+        if node.ignored {
+            if (d >= budget.depth_budget || raw_d >= budget.depth_budget) && !node.childIds.is_empty() {
+                for cid in node.childIds {
+                    if !id_map.contains(cid) {
+                        truncated = true
+                        if truncation_reason.is_none() { truncation_reason = .Some(.DepthBudget) }
+                        break
+                    }
+                }
+            }
+            continue
+        }
         if d > budget.depth_budget {
             truncated = true
             if truncation_reason.is_none() { truncation_reason = .Some(.DepthBudget) }
@@ -1893,9 +1904,7 @@ pub fn parse_cdp_ax_tree(
         } else if raw_val is .Some(v) {
             let clean = redact_text(v, secrets)
             if clean != v { val_redacted = .Some(true) }
-            let short = clip(clean, MAX_VALUE_CHARS)
-            if short.len() < clean.len() { val_truncated = .Some(true) }
-            final_val = .Some(short)
+            final_val = .Some(clean)
         }
         let final_valuetext: Option<str> = if self_sensitive || within_sensitive {
             if raw_valuetext.is_some() {
@@ -1905,7 +1914,7 @@ pub fn parse_cdp_ax_tree(
         } else if raw_valuetext is .Some(vt) {
             let clean = redact_text(vt, secrets)
             if clean != vt { val_redacted = .Some(true) }
-            .Some(clip(clean, MAX_VALUE_CHARS))
+            .Some(clean)
         } else { .None }
 
         elements.push(UIElement {

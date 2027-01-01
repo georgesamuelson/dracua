@@ -1,0 +1,40 @@
+$ blood test --no-color -k "PR-B2 R1"
+query-v2 test scope=workspace
+dracua.daemon.PR-B2 R1 B1a click off-list redirect withholds post-action diff and revision (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 B1a click off-list redirect withholds post-action diff and revision (packages/daemon/browser_live_tests.blood:3359)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 B1a click off-list redirect withholds post-action diff and revision' --engine native
+dracua.daemon.PR-B2 R1 B1b navigate include_snapshot off-list redirect withholds tree_text and revision (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 B1b navigate include_snapshot off-list redirect withholds tree_text and revision (packages/daemon/browser_live_tests.blood:3385)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 B1b navigate include_snapshot off-list redirect withholds tree_text and revision' --engine native
+dracua.daemon.PR-B2 R1 B1c off-list find and set_input_files DOM readback redirect withhold page content (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 B1c off-list find and set_input_files DOM readback redirect withhold page content (packages/daemon/browser_live_tests.blood:3451)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 B1c off-list find and set_input_files DOM readback redirect withhold page content' --engine native
+dracua.daemon.PR-B2 R1 B1d mid-read off-list redirect during find and dom_snapshot refuses (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 B1d mid-read off-list redirect during find and dom_snapshot refuses (packages/daemon/browser_live_tests.blood:3476)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 B1d mid-read off-list redirect during find and dom_snapshot refuses' --engine native
+dracua.daemon.PR-B2 R1 B2 find on truncated tree reports truncated true and truncation_reason node_budget (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 B2 find on truncated tree reports truncated true and truncation_reason node_budget (packages/daemon/browser_live_tests.blood:3519)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 B2 find on truncated tree reports truncated true and truncation_reason node_budget' --engine native
+dracua.daemon.PR-B2 R1 B3a click appending past char 512 confirms and dom_refs still clips to 512 with value_truncated (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 B3a click appending past char 512 confirms and dom_refs still clips to 512 with value_truncated (packages/daemon/browser_live_tests.blood:3538)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 B3a click appending past char 512 confirms and dom_refs still clips to 512 with value_truncated' --engine native
+dracua.daemon.PR-B2 R1 B3b type appending past char 512 confirms when direct DOM probe is unavailable (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 B3b type appending past char 512 confirms when direct DOM probe is unavailable (packages/daemon/browser_live_tests.blood:3572)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 B3b type appending past char 512 confirms when direct DOM probe is unavailable' --engine native
+dracua.daemon.PR-B2 R1 follow-up 1 confirmed masked password typing omits contradictory unchanged diff (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 follow-up 1 confirmed masked password typing omits contradictory unchanged diff (packages/daemon/browser_live_tests.blood:3598)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 follow-up 1 confirmed masked password typing omits contradictory unchanged diff' --engine native
+dracua.daemon.PR-B2 R1 follow-up 3 ignored node at depth cap with omitted children sets DepthBudget truncation (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B2 R1 follow-up 3 ignored node at depth cap with omitted children sets DepthBudget truncation (packages/daemon/browser_live_tests.blood:3612)
+
+  rerun: blood test 'dracua.daemon.PR-B2 R1 follow-up 3 ignored node at depth cap with omitted children sets DepthBudget truncation' --engine native
+listed=0 picked=9 executed=9 passed=0 failed=9 skipped=0 refused=0
+exit=1

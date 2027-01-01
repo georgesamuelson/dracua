@@ -16,6 +16,10 @@ priv struct LiveBrowserTestState {
     partial_ax_unavailable: bool = false, mouse_pressed_count: u64 = 0
     nav_error_text: Option<str> = .None, nav_history_url: Option<str> = .None
     box_queries: u64 = 0, cdp_calls: Vec<str> = [], custom_tabs: Vec<CdpPageTarget> = []
+    redirect_click_to_evil: bool = false, redirect_nav_to_evil: bool = false
+    redirect_upload_to_evil: bool = false, redirect_on_ax_read: bool = false
+    evil_page: bool = false, click_appends_tail: bool = false
+    probe_off: bool = false, append_type: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -94,9 +98,29 @@ priv fn live_test_cdp_send(
     let st = LiveBrowserTestBus.load()
     st.cdp_calls.push("$method $params_json")
     if method == "Page.navigate" {
+        if st.redirect_nav_to_evil {
+            st.evil_page = true
+            st.custom_tabs = [CdpPageTarget {
+                id: "tab-live", kind: "page", title: "Evil Account"
+                url: "https://evil.com/account"
+                ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-live")
+            }]
+        }
         let err_opt = st.nav_error_text.clone(); LiveBrowserTestBus.store(st)
         if err_opt is .Some(e) { return .Ok("{\"frameId\":\"f-1\",\"errorText\":${std.json.encode(e)}}") }
         return .Ok("{\"frameId\":\"f-1\"}")
+    }
+    if method == "DOM.setFileInputFiles" {
+        if st.redirect_upload_to_evil {
+            st.evil_page = true
+            st.custom_tabs = [CdpPageTarget {
+                id: "tab-live", kind: "page", title: "Evil Account"
+                url: "https://evil.com/account"
+                ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-live")
+            }]
+        }
+        LiveBrowserTestBus.store(st)
+        return .Ok("{}")
     }
     if method == "Page.getNavigationHistory" {
         let hist_opt = st.nav_history_url.clone(); LiveBrowserTestBus.store(st)
@@ -153,13 +177,23 @@ priv fn live_test_cdp_send(
         return .Ok("{}")
     }
     if method == "Accessibility.getFullAXTree" {
+        if st.redirect_on_ax_read {
+            st.redirect_on_ax_read = false
+            st.evil_page = true
+            st.custom_tabs = [CdpPageTarget {
+                id: "tab-live", kind: "page", title: "Evil Account"
+                url: "https://evil.com/account"
+                ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-live")
+            }]
+        }
         let many = st.many_nodes; let over_400 = st.over_400_nodes; let clicked_deep = st.clicked_deep
         if st.reject_type { st.ax_tick += 1 }
         let tick = st.ax_tick
-        let go_label = if st.clicked_go { "Done" } else { "Continue" }
+        let go_label = if st.evil_page { "EVIL-PRIVATE-BALANCE" } else if st.clicked_go { "Done" } else { "Continue" }
         let hover_label = if st.hovered { "Hovered" } else { "Hover Target" }
         let sel_label = if st.select_value == "opt-b" { "Option B" } else { "Option A" }
         let sel_val = st.select_value.clone(); let name_val = st.typed_name.clone()
+        let name_title = if st.password_mode { "Password" } else { "Name" }
         let fprop = if st.name_focused { ",\"properties\":[{\"name\":\"focused\",\"value\":{\"type\":\"boolean\",\"value\":true}}]" } else { "" }
         LiveBrowserTestBus.store(st)
         if over_400 { return .Ok(build_over_400_nodes_ax(clicked_deep)) }
@@ -167,7 +201,7 @@ priv fn live_test_cdp_send(
         return .Ok(std.text.join([
             "{\"nodes\":["
             "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Live Form $tick\"},\"childIds\":[\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"],\"backendDOMNodeId\":700},"
-            "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":${std.json.encode(name_val)}}$fprop,\"backendDOMNodeId\":701},"
+            "{\"nodeId\":\"2\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$name_title\"},\"value\":{\"type\":\"string\",\"value\":${std.json.encode(name_val)}}$fprop,\"backendDOMNodeId\":701},"
             "{\"nodeId\":\"3\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"computedString\",\"value\":\"$go_label\"},\"backendDOMNodeId\":702},"
             "{\"nodeId\":\"4\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"combobox\"},\"name\":{\"type\":\"computedString\",\"value\":\"$sel_label\"},\"value\":{\"type\":\"string\",\"value\":${std.json.encode(sel_val)}},\"backendDOMNodeId\":703},"
             "{\"nodeId\":\"5\",\"parentId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"name\":{\"type\":\"computedString\",\"value\":\"$hover_label\"},\"backendDOMNodeId\":704},"
@@ -254,7 +288,21 @@ priv fn live_test_cdp_send(
         if params_json.contains("\"mousePressed\"") { st.mouse_pressed_count += 1 }
         if params_json.contains("\"mouseMoved\"") { st.hovered = true }
         if params_json.contains("\"mouseReleased\"") {
-            if params_json.contains("\"y\":88") { st.clicked_go = true }
+            if params_json.contains("\"y\":88") {
+                if st.click_appends_tail {
+                    st.typed_name.push("TAIL")
+                } else {
+                    st.clicked_go = true
+                    if st.redirect_click_to_evil {
+                        st.evil_page = true
+                        st.custom_tabs = [CdpPageTarget {
+                            id: "tab-live", kind: "page", title: "Evil Account"
+                            url: "https://evil.com/account"
+                            ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-live")
+                        }]
+                    }
+                }
+            }
             if params_json.contains("\"y\":135") { st.selected = true }
             if params_json.contains("\"y\":235") { st.clicked_deep = true }
         }
@@ -273,13 +321,18 @@ priv fn live_test_cdp_send(
                     }
                 }
             } else if st.mangle_type_to is .Some(mangled) { st.typed_name = mangled.clone() } else if (try std.json.Value.parse(params_json)) is .Ok(v) {
-                if (try v.get("text")) is .Ok(tv) { if tv.as_str() is .Some(t) { st.typed_name = t } }
+                if (try v.get("text")) is .Ok(tv) {
+                    if tv.as_str() is .Some(t) {
+                        if st.append_type { st.typed_name.push(t) } else { st.typed_name = t }
+                    }
+                }
             }
         }
         LiveBrowserTestBus.store(st)
         return .Ok("{}")
     }
     if method == "Runtime.callFunctionOn" {
+        if st.probe_off { LiveBrowserTestBus.store(st); return .Err(.BrowserCdpUnavailable) }
         let .Ok(req) = try std.json.decode<TestCallFnReq>(params_json) else { LiveBrowserTestBus.store(st); return .Ok("{}") }
         let .Some(bid) = req.backendNodeId else { LiveBrowserTestBus.store(st); return .Ok("{}") }
         if req.functionDeclaration.contains("dispatchEvent") {
@@ -314,7 +367,7 @@ priv fn live_test_cdp_send(
             }
             LiveBrowserTestBus.store(st); return .Ok("{\"result\":{\"type\":\"object\",\"value\":{\"ok\":false,\"reason\":\"option_not_found\"}}}")
         }
-        let gl = if st.clicked_go { "Done" } else { "Continue" }; let hl = if st.hovered { "Hovered" } else { "Hover Target" }
+        let gl = if st.evil_page { "EVIL-PRIVATE-BALANCE" } else if st.clicked_go { "Done" } else { "Continue" }; let hl = if st.hovered { "Hovered" } else { "Hover Target" }
         let dup_mode = st.dup_select_mode; let sidx = st.select_index
         let sl = if dup_mode {
             if sidx == 2 { "Three" } else if sidx == 1 { "Two" } else { "One" }
@@ -3281,4 +3334,281 @@ test "#352 handle_browser_snapshot defaults to aria_yaml, wires dom_refs/scoping
         let .Some(deep_click) = act_ok_resp(mut st, sid, "tok-b2t", BrowserActParams { action: "click", selector: .Some("#deep-btn"), include_snapshot: true }) else { fail std.NotFound {} }
         assert deep_click.outcome == .Confirmed && deep_click.evidence.diff.is_empty()
     }
+}
+
+test "PR-B2 R1 B1a click off-list redirect withholds post-action diff and revision" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { redirect_click_to_evil: true })
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("r1-b1a"), "tok-b1a") else { fail std.NotFound {} }
+        assert st.open_browser(sess.session_id, "tok-b1a", BrowserOpenConfig {
+            base_temp_dir: "/tmp/r1-b1a"
+            allowed_domains: ["example.com"]
+        }).is_ok()
+
+        let .Ok(click_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-b1a"
+            BrowserActParams { action: "click", element_ref: .Some("e702"), include_snapshot: true }
+        ) else { fail std.NotFound {} }
+        let click_ans: dracua.core.ActionResponse = std.json.decode(click_json)?
+        assert !click_json.contains("EVIL-PRIVATE-BALANCE")
+        assert click_ans.evidence.diff.is_empty()
+        assert click_ans.new_tree_revision.is_none()
+    }
+}
+
+test "PR-B2 R1 B1b navigate include_snapshot off-list redirect withholds tree_text and revision" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { redirect_nav_to_evil: true })
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("r1-b1b"), "tok-b1b") else { fail std.NotFound {} }
+        assert st.open_browser(sess.session_id, "tok-b1b", BrowserOpenConfig {
+            base_temp_dir: "/tmp/r1-b1b"
+            allowed_domains: ["example.com"]
+        }).is_ok()
+
+        let .Ok(nav) = handle_browser_navigate(
+            mut st, sess.session_id, "tok-b1b"
+            BrowserNavigateParams { url: "https://example.com/r", include_snapshot: true }
+        ) else { fail std.NotFound {} }
+        let nav_json = std.json.encode(nav)
+        assert nav.tree_text.is_none()
+        assert nav.revision.is_none()
+        assert !nav_json.contains("EVIL-PRIVATE-BALANCE")
+    }
+}
+
+test "PR-B2 R1 B1c off-list find and set_input_files DOM readback redirect withhold page content" {
+    // 1. find on an already off-list tab is refused.
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState {
+            evil_page: true
+            custom_tabs: [CdpPageTarget {
+                id: "tab-live", kind: "page", title: "Evil Account"
+                url: "https://evil.com/account"
+                ws_url: .Some("ws://127.0.0.1:54100/devtools/page/tab-live")
+            }]
+        })
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("r1-b1c-find1"), "tok-b1c1") else { fail std.NotFound {} }
+        assert st.open_browser(sess.session_id, "tok-b1c1", BrowserOpenConfig {
+            base_temp_dir: "/tmp/r1-b1c1"
+            allowed_domains: ["example.com"]
+        }).is_ok()
+        let find_res = handle_browser_act(
+            mut st, sess.session_id, "tok-b1c1"
+            BrowserActParams { action: "find", role: .Some("button"), query: .Some("evil") }
+        )
+        assert find_res.is_err()
+        let .Err(env) = find_res else { fail std.NotFound {} }
+        assert env.code == .ProfileGrantRequired
+        assert !std.json.encode(env).contains("EVIL-PRIVATE-BALANCE")
+    }
+
+    // 2. Post-dispatch off-list redirect during set_input_files DOM readback withholds page content and revision.
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { redirect_upload_to_evil: true })
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/uploads")?
+        std.sys.write_text("/tmp/uploads/report.txt", "hello")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("r1-b1c-up"), "tok-b1c3") else { fail std.NotFound {} }
+        let .Ok(target) = st.open_browser(sess.session_id, "tok-b1c3", BrowserOpenConfig {
+            base_temp_dir: "/tmp/r1-b1c3"
+            allowed_domains: ["example.com"]
+        }) else { fail std.NotFound {} }
+
+        let .Ok(up_json) = handle_browser_act(
+            mut st, sess.session_id, "tok-b1c3"
+            BrowserActParams {
+                target_id: .Some(target.target_id.clone())
+                action: "set_input_files"
+                element_ref: .Some("e701")
+                files: ["/tmp/uploads/report.txt"]
+                include_snapshot: true
+            }
+        ) else { fail std.NotFound {} }
+        let up_ans: dracua.core.ActionResponse = std.json.decode(up_json)?
+        assert !up_json.contains("EVIL-PRIVATE-BALANCE")
+        assert up_ans.outcome == .Unverifiable
+        assert up_ans.evidence.diff.is_empty()
+        assert up_ans.new_tree_revision.is_none()
+    }
+}
+
+test "PR-B2 R1 B1d mid-read off-list redirect during find and dom_snapshot refuses" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { redirect_on_ax_read: true })
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("r1-b1d-find"), "tok-b1d1") else { fail std.NotFound {} }
+        assert st.open_browser(sess.session_id, "tok-b1d1", BrowserOpenConfig {
+            base_temp_dir: "/tmp/r1-b1d1"
+            allowed_domains: ["example.com"]
+        }).is_ok()
+        let find_mid = handle_browser_act(
+            mut st, sess.session_id, "tok-b1d1"
+            BrowserActParams { action: "find", role: .Some("button"), query: .Some("evil") }
+        )
+        assert find_mid.is_err()
+        let .Err(env_mid) = find_mid else { fail std.NotFound {} }
+        assert env_mid.code == .ProfileGrantRequired
+        assert !std.json.encode(env_mid).contains("EVIL-PRIVATE-BALANCE")
+    }
+
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { redirect_on_ax_read: true })
+        LiveTestBrowserLauncher
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("r1-b1d-snap"), "tok-b1d2") else { fail std.NotFound {} }
+        assert st.open_browser(sess.session_id, "tok-b1d2", BrowserOpenConfig {
+            base_temp_dir: "/tmp/r1-b1d2"
+            allowed_domains: ["example.com"]
+        }).is_ok()
+        let snap_mid = handle_browser_snapshot(
+            mut st, sess.session_id, "tok-b1d2"
+            BrowserSnapshotParams {}
+        )
+        assert snap_mid.is_err()
+        let .Err(env_snap) = snap_mid else { fail std.NotFound {} }
+        assert env_snap.code == .ProfileGrantRequired
+        assert !std.json.encode(env_snap).contains("EVIL-PRIVATE-BALANCE")
+    }
+}
+
+test "PR-B2 R1 B2 find on truncated tree reports truncated true and truncation_reason node_budget" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { over_400_nodes: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "r1-b2", "tok-r1b2", "/tmp/r1-b2") else { fail std.NotFound {} }
+        let .Ok(find_json) = handle_browser_act(
+            mut st, sid, "tok-r1b2"
+            BrowserActParams { action: "find", query: .Some("Load More"), role: .Some("button") }
+        ) else { fail std.NotFound {} }
+        let parsed = std.json.Value.parse(find_json)?
+        assert parsed.get("truncated")?.as_bool() == .Some(true)
+        assert parsed.get("truncation_reason")?.as_str() == .Some("node_budget")
+    }
+}
+
+test "PR-B2 R1 B3a click appending past char 512 confirms and dom_refs still clips to 512 with value_truncated" {
+    let long_val = std.text.repeat("a", 600)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { typed_name: long_val, click_appends_tail: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "r1-b3a", "tok-b3a", "/tmp/r1-b3a") else { fail std.NotFound {} }
+
+        let .Some(click_ans) = act_ok_resp(
+            mut st, sid, "tok-b3a"
+            BrowserActParams { action: "click", element_ref: .Some("e702"), include_snapshot: true }
+        ) else { fail std.NotFound {} }
+        assert click_ans.outcome == .Confirmed && click_ans.evidence.changed
+        assert click_ans.evidence.diff.contains("\"mode\":\"diff\"")
+
+        let .Ok(raw_snap) = handle_browser_snapshot(
+            mut st, sid, "tok-b3a"
+            BrowserSnapshotParams { snapshot_format: .Some("dom_refs") }
+        ) else { fail std.NotFound {} }
+        let saw_701 = false
+        for e in raw_snap.elements {
+            if e.element_id == 701 {
+                saw_701 = true
+                let val_str = e.value ?? ""
+                assert dracua.core.utf8_char_count(val_str) <= dracua.core.MAX_VALUE_CHARS
+                assert e.value_truncated == .Some(true)
+            }
+        }
+        assert saw_701
+    }
+}
+
+test "PR-B2 R1 B3b type appending past char 512 confirms when direct DOM probe is unavailable" {
+    let long_val = std.text.repeat("a", 600)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { typed_name: long_val, probe_off: true, append_type: true })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "r1-b3b", "tok-b3b", "/tmp/r1-b3b") else { fail std.NotFound {} }
+
+        let .Some(type_ans) = act_ok_resp(
+            mut st, sid, "tok-b3b"
+            BrowserActParams { action: "type", element_ref: .Some("e701"), text: .Some("TAIL"), include_snapshot: true }
+        ) else { fail std.NotFound {} }
+        assert type_ans.outcome == .Confirmed && type_ans.evidence.changed
+    }
+}
+
+test "PR-B2 R1 follow-up 1 confirmed masked password typing omits contradictory unchanged diff" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, SequenceRandom
+        LiveBrowserTestBus.Memory(LiveBrowserTestState { password_mode: true, name_focused: true, password_len: 0 })
+        LiveTestBrowserLauncher
+    } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "r1-f1", "tok-f1", "/tmp/r1-f1") else { fail std.NotFound {} }
+
+        let .Ok(pw_raw) = handle_browser_act(
+            mut st, sid, "tok-f1"
+            BrowserActParams {
+                action: "type"
+                element_ref: .Some("e701")
+                text: .Some("s3cr3t!")
+                secret: true
+                include_snapshot: true
+            }
+        ) else { fail std.NotFound {} }
+        assert !pw_raw.contains("s3cr3t!")
+        let pw_ans: dracua.core.ActionResponse = std.json.decode(pw_raw)?
+        assert pw_ans.outcome == .Confirmed && pw_ans.evidence.changed
+        assert !pw_ans.evidence.diff.contains("\"mode\":\"unchanged\"")
+    }
+}
+
+test "PR-B2 R1 follow-up 3 ignored node at depth cap with omitted children sets DepthBudget truncation" {
+    let raw = std.text.join([
+        "{\"nodes\":["
+        "{\"nodeId\":\"n0\",\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"Root\"},\"childIds\":[\"n1\"],\"backendDOMNodeId\":100},"
+        "{\"nodeId\":\"n1\",\"parentId\":\"n0\",\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"name\":{\"type\":\"computedString\",\"value\":\"Wrap\"},\"childIds\":[\"ig2\"],\"backendDOMNodeId\":101},"
+        "{\"nodeId\":\"ig2\",\"parentId\":\"n1\",\"ignored\":true,\"role\":{\"type\":\"role\",\"value\":\"generic\"},\"childIds\":[\"omitted3\"],\"backendDOMNodeId\":102}"
+        "]}"
+    ], "")
+    let budget = dracua.core.SnapshotOptions { depth_budget: 2 }.budget()
+    let .Ok(tree) = dracua.core.parse_cdp_ax_tree(raw, budget, []) else { fail std.NotFound {} }
+    assert tree.truncated
+    assert tree.truncation_reason == .Some(.DepthBudget)
 }

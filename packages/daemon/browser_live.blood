@@ -330,6 +330,7 @@ pub struct BrowserFindResult {
     pub matches: Vec<dracua.core.BrowserFindMatch>
     pub total_matches: u64
     pub truncated: bool
+    @std.Json(omit_empty) pub truncation_reason: Option<str> = .None
 }
 
 /// Result of `browser_act` with `action: "eval_readonly"`.
@@ -1380,30 +1381,46 @@ priv fn finalize_browser_action_resp(resp: dracua.core.ActionResponse, after_rev
 }
 
 priv fn read_post_action_diff(
-    target_id: str, ctx: dracua.core.SessionContext, budget: dracua.core.SnapshotBudget,
-    before_opt: Option<dracua.core.TreeRead>, after_opt: Option<dracua.core.TreeRead>, params: BrowserActParams
-) -> (Option<u64>, str) needs { dracua.core.CdpTransport } {
+    target: BrowserTarget, tab_id: Option<str>, ctx: dracua.core.SessionContext,
+    budget: dracua.core.SnapshotBudget,
+    before_opt: Option<dracua.core.TreeRead>, after_opt: Option<dracua.core.TreeRead>,
+    params: BrowserActParams, confirmed_changed: bool
+) -> (Option<u64>, str) needs { dracua.core.CdpTransport, BrowserLauncher } {
     if !params.include_snapshot { return (.None, "") }
+    if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
+        return (.None, "")
+    }
     let after_tree: Option<dracua.core.TreeRead> = match after_opt {
         .Some(t) => .Some(t.clone()),
-        .None => match read_best_effort_tree(target_id, ctx, budget) { .Ok(t) => .Some(t), .Err(_) => .None },
+        .None => match read_best_effort_tree(target.target_id, ctx, budget) { .Ok(t) => .Some(t), .Err(_) => .None },
+    }
+    if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
+        return (.None, "")
     }
     let .Some(at) = after_tree else { return (.None, "") }
     let diff_json = match before_opt {
         .Some(bt) => browser_action_diff_json(ctx, bt, at, params),
         .None => "",
     }
+    if confirmed_changed && diff_json.contains("\"mode\":\"unchanged\"") {
+        diff_json = ""
+    }
     (.Some(at.revision), diff_json)
 }
 
 priv fn complete_browser_dom_readback(
+    target: BrowserTarget, tab_id: Option<str>,
     ctx: dracua.core.SessionContext, base: dracua.core.ResponseBase,
     receipt: dracua.core.DeliveryReceipt, before: dracua.core.TreeRead,
     budget: dracua.core.SnapshotBudget, params: BrowserActParams, noop_msg: str
-) -> str needs { std.sys.Clock, dracua.core.Browser } {
+) -> str needs { std.sys.Clock, dracua.core.Browser, BrowserLauncher } {
     let first_rev: u64 = 0
     let last_tree: Option<dracua.core.TreeRead> = .None
     for sample in 1u64..3u64 {
+        if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
+            let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: false, changed: false, surface_kind: .Some(.Chromium) }
+            return std.json.encode(dracua.core.make_unverifiable(base, ev, .Some(receipt), dracua.core.unverified_hint("The tab navigated outside allowed_domains; post-action page content was withheld.", ctx.session_label)))
+        }
         let cur = match dracua.core.Browser.read_page(1, budget) {
             .Ok(t) => redact_browser_tree(ctx, t),
             .Err(_) => {
@@ -1411,8 +1428,13 @@ priv fn complete_browser_dom_readback(
                 return std.json.encode(dracua.core.make_unverifiable(base, ev, .Some(receipt), dracua.core.unverified_hint("The page could not be read back after dispatch.", ctx.session_label)))
             }
         }
+        if verify_live_tab_allowed_domains(target, tab_id, DEFAULT_CDP_TIMEOUT_MS).is_err() {
+            let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: false, changed: false, surface_kind: .Some(.Chromium) }
+            return std.json.encode(dracua.core.make_unverifiable(base, ev, .Some(receipt), dracua.core.unverified_hint("The tab navigated outside allowed_domains; post-action page content was withheld.", ctx.session_label)))
+        }
         if cur.revision != before.revision {
             let diff_json = browser_action_diff_json(ctx, before, cur, params)
+            if diff_json.contains("\"mode\":\"unchanged\"") { diff_json = "" }
             let ev = dracua.core.Evidence { kind: .DomDiff, trustworthy: true, changed: true, checked_at_ms: .Some(wall_ms()), stable_samples: .Some(sample), surface_kind: .Some(.Chromium), diff: diff_json.clone() }
             let fb = dracua.core.make_unverifiable(base, ev, .Some(receipt), dracua.core.unverified_hint("Could not confirm the DOM change.", ctx.session_label))
             return finalize_browser_action_resp((try dracua.core.make_confirmed(base, ev, .Some(receipt), .None)).unwrap_or(fb), cur.revision, diff_json)
@@ -1631,15 +1653,19 @@ pub fn handle_browser_navigate(
     let nav_text: Option<str> = .None
     if params.include_snapshot {
         let nav_fmt = match normalize_browser_snapshot_format(params.snapshot_format) { .Ok(f) => f.clone(), .Err(_) => "aria_yaml" }
-        if read_browser_tree(target, params.tab_id, .None, ctx) is .Ok(safe_tree) {
-            let outline = dracua.core.format_browser_outline(
-                safe_tree, safe_tree.elements
-                dracua.core.BrowserOutlineOptions {
-                    semantic_v2: nav_fmt == "semantic_v2", include_bounds: false, max_chars: ctx.manifest.max_snapshot_chars
+        if verify_live_tab_allowed_domains(target, params.tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
+            if read_browser_tree(target, params.tab_id, .None, ctx) is .Ok(safe_tree) {
+                if verify_live_tab_allowed_domains(target, params.tab_id, DEFAULT_CDP_TIMEOUT_MS).is_ok() {
+                    let outline = dracua.core.format_browser_outline(
+                        safe_tree, safe_tree.elements
+                        dracua.core.BrowserOutlineOptions {
+                            semantic_v2: nav_fmt == "semantic_v2", include_bounds: false, max_chars: ctx.manifest.max_snapshot_chars
+                        }
+                    )
+                    nav_rev = .Some(safe_tree.revision)
+                    nav_text = .Some(ctx.redact(outline.text))
                 }
-            )
-            nav_rev = .Some(safe_tree.revision)
-            nav_text = .Some(ctx.redact(outline.text))
+            }
         }
     }
     .Ok(BrowserNavigateResult {
@@ -1679,6 +1705,7 @@ pub fn handle_browser_snapshot(
     }
     ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
     let tree = match read_browser_tree(target, params.tab_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
+    ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
     let elems = match dracua.core.scope_browser_elements(tree.elements, params.root_ref, params.query) {
         .Ok(scoped) => scoped,
         .Err(code) => { return .Err(refused(code, if code == .StaleElementToken { .Token } else { .Policy }, ctx.session_label, session_id)) }
@@ -1723,7 +1750,11 @@ pub fn handle_browser_snapshot(
         revision: tree.revision, snapshot_format: .Some(fmt.clone()), truncated: tree.truncated
         truncation_reason: tree.truncation_reason, focus_element_id: tree.focus_element_id
     }
-    if fmt == "dom_refs" || fmt == "json" { return .Ok(BrowserSnapshotResult { elements: elems, ..base_res }) }
+    if fmt == "dom_refs" || fmt == "json" {
+        let clipped_elems: Vec<dracua.core.UIElement> = []
+        for e in elems { clipped_elems.push(dracua.core.clip_ui_element_values(e)) }
+        return .Ok(BrowserSnapshotResult { elements: clipped_elems, ..base_res })
+    }
     let outline = dracua.core.format_browser_outline(
         tree, elems
         dracua.core.BrowserOutlineOptions {
@@ -1889,11 +1920,24 @@ pub fn handle_browser_act(
         if !has_q && !has_r { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) }
         if query_text is .Some(q) { if dracua.core.utf8_char_count(q) > dracua.core.MAX_QUERY_LEN { return .Err(refused(.UnsupportedAction, .Policy, ctx.session_label, session_id)) } }
         let tree = match read_browser_tree(target, params.tab_id, params.depth, ctx) { .Ok(t) => t, .Err(code) => { return .Err(refused(code, .Readback, ctx.session_label, session_id)) } }
+        ensure_live_tab_allowed_domains(target, params.tab_id, ctx.session_label, session_id)?
         let scoped = match dracua.core.scope_browser_elements(tree.elements, params.root_ref, .None) { .Ok(elems) => elems, .Err(code) => { return .Err(refused(code, if code == .StaleElementToken { .Token } else { .Policy }, ctx.session_label, session_id)) } }
         let found = dracua.core.find_browser_elements(scoped, query_text, params.role, dracua.core.MAX_FIND_MATCHES)
+        let is_truncated = found.truncated || tree.truncated
+        let trunc_reason: Option<str> = if tree.truncated {
+            match tree.truncation_reason {
+                .Some(tr) => .Some(dracua.core.truncation_reason_name(tr)),
+                .None => .Some("node_budget"),
+            }
+        } else if found.truncated {
+            .Some("match_budget")
+        } else {
+            .None
+        }
         return .Ok(std.json.encode(BrowserFindResult {
             session_label: ctx.session_label.clone(), session_id: session_id.clone(), target_id: target.target_id.clone()
-            revision: tree.revision, matches: found.matches, total_matches: found.total_matches, truncated: found.truncated
+            revision: tree.revision, matches: found.matches, total_matches: found.total_matches
+            truncated: is_truncated, truncation_reason: trunc_reason
         }))
     }
 
@@ -2040,14 +2084,14 @@ pub fn handle_browser_act(
                 match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                     .Found { state: after_up } => {
                         if direct_element_mutated(before_upload, after_up) {
-                            let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, .Some(before.clone()), .None, params)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, .Some(before.clone()), .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, 1, rev_opt, diff_json))
                         }
                     }
                     _ => {}
                 }
                 complete_browser_dom_readback(
-                    ctx, base, receipt, before, budget, params
+                    target, params.tab_id, ctx, base, receipt, before, budget, params
                     "DOM.setFileInputFiles was sent, and two reads show no DOM change."
                 )
             }
@@ -2151,7 +2195,7 @@ pub fn handle_browser_act(
                 match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                     .Found { state: post_state } => {
                         if select_state_matches(post_state, matched_val, matched_txt, matched_idx, want) {
-                            let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, before_tree_opt, .None, params)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, samples, rev_opt, diff_json))
                         }
                         let observed = "${post_state.selected_index}\0${post_state.selected_value}\0${post_state.selected_text}"
@@ -2162,7 +2206,7 @@ pub fn handle_browser_act(
                 if !should_continue_verify_poll(deadline, samples) { break }
             }
             if stable_unmatched {
-                let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, before_tree_opt, .None, params)
+                let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, false)
                 return .Ok(encode_noop_dom_with_diff(base, receipt, samples, "Select events were dispatched, and two post-reads show the requested option is not selected.", rev_opt, diff_json))
             }
             return .Ok(encode_unverifiable_dom(base, receipt, .Some(samples), "Select events were dispatched, but post-read could not confirm the selected option value."))
@@ -2220,7 +2264,7 @@ pub fn handle_browser_act(
                     .Found { state: after_state } => {
                         let verdict = evaluate_type_verdict(before_state, after_state, input.text, params.secret)
                         if verdict == .Confirmed {
-                            let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, before_tree_opt, .None, params)
+                            let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, true)
                             return .Ok(encode_confirmed_dom_with_diff(base, receipt, samples, rev_opt, diff_json))
                         }
                         if verdict == .Unchanged {
@@ -2233,7 +2277,7 @@ pub fn handle_browser_act(
                 if !should_continue_verify_poll(deadline, samples) { break }
             }
             if stable_unchanged {
-                let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, before_tree_opt, .None, params)
+                let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, false)
                 return .Ok(encode_noop_dom_with_diff(base, receipt, samples, "Input.insertText was sent, and two stable post-reads show the target element value did not change.", rev_opt, diff_json))
             }
             return .Ok(encode_unverifiable_dom(base, receipt, .Some(samples), "Input.insertText was sent, but post-read could not confirm that the target element reflects the typed text."))
@@ -2274,13 +2318,13 @@ pub fn handle_browser_act(
                     match resolve_element_state(target.target_id, bid, .None, ctx.secrets) {
                         .Found { state: a_state } => {
                             if direct_element_mutated(b_state, a_state) {
-                                let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, before_tree_opt, .None, params)
+                                let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, true)
                                 return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
                             }
                         }
                         .Missing => {
                             if b_state.from_dom_probe {
-                                let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, before_tree_opt, .None, params)
+                                let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .None, params, true)
                                 return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
                             }
                         }
@@ -2292,7 +2336,7 @@ pub fn handle_browser_act(
             if before_tree_opt is .Some(bt) {
                 if tr is .Ok(a_tree) {
                     if a_tree.revision != bt.revision {
-                        let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, .Some(bt.clone()), .Some(a_tree.clone()), params)
+                        let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, .Some(bt.clone()), .Some(a_tree.clone()), params, true)
                         return .Ok(encode_confirmed_dom_with_diff(base, receipt, sample_num, rev_opt, diff_json))
                     }
                 }
@@ -2302,7 +2346,7 @@ pub fn handle_browser_act(
         if after1_res is .Ok(a1_tree) {
             if after2_res is .Ok(a2_tree) {
                 if a2_tree.revision == a1_tree.revision && !a2_tree.truncated && !a2_tree.elements.is_empty() {
-                    let (rev_opt, diff_json) = read_post_action_diff(target.target_id, ctx, budget, before_tree_opt, .Some(a2_tree.clone()), params)
+                    let (rev_opt, diff_json) = read_post_action_diff(target, params.tab_id, ctx, budget, before_tree_opt, .Some(a2_tree.clone()), params, false)
                     return .Ok(encode_noop_dom_with_diff(base, receipt, 2, "The browser action was sent, and two reads show no DOM change.", rev_opt, diff_json))
                 }
             }

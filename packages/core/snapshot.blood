@@ -706,9 +706,26 @@ pub fn browser_element_line(e: UIElement, include_bounds: bool) -> str {
             if (e.value_truncated ?? false) || short.len() < v.len() { line.push(" [truncated]") }
         }
     }
-    if !hidden { if e.valuetext is .Some(vt) { if !vt.is_empty() && e.valuetext != e.value { line.push(" valuetext=${std.json.encode(vt)}") } } }
+    if !hidden { if e.valuetext is .Some(vt) { if !vt.is_empty() && e.valuetext != e.value { line.push(" valuetext=${std.json.encode(clip(vt, MAX_VALUE_CHARS))}") } } }
     if include_bounds && e.bounds_known { if e.bounds is .Some(b) { line.push(" [${round_coord(b.x)},${round_coord(b.y)},${round_coord(b.width)},${round_coord(b.height)}]") } }
     line
+}
+
+/// Clips `value` and `valuetext` to `MAX_VALUE_CHARS` at wire output boundaries without losing
+/// full in-memory values during revision hashing or post-action verification.
+pub fn clip_ui_element_values(e: UIElement) -> UIElement {
+    let val_out: Option<str> = .None
+    let val_trunc: Option<bool> = e.value_truncated
+    if e.value is .Some(v) {
+        let short = clip(v, MAX_VALUE_CHARS)
+        if short.len() < v.len() { val_trunc = .Some(true) }
+        val_out = .Some(short)
+    }
+    let vt_out: Option<str> = match e.valuetext {
+        .Some(vt) => .Some(clip(vt, MAX_VALUE_CHARS)),
+        .None => .None,
+    }
+    UIElement { value: val_out, value_truncated: val_trunc, valuetext: vt_out, ..e.clone() }
 }
 
 /// Scopes redacted browser elements to an optional `root_ref` subtree and/or case-insensitive `query`.
@@ -872,7 +889,13 @@ pub fn find_browser_elements(elements: Vec<UIElement>, query: Option<str>, role:
         total += 1
         if matches.len() < cap {
             let actionable = is_cdp_actionable_dom_element(e)
-            let safe_val: Option<str> = if e.value_redacted == .Some(true) || is_secure_field(e) { .Some(REDACTED) } else { e.value.clone() }
+            let safe_val: Option<str> = if e.value_redacted == .Some(true) || is_secure_field(e) {
+                .Some(REDACTED)
+            } else if e.value is .Some(v) {
+                .Some(clip(v, MAX_VALUE_CHARS))
+            } else {
+                .None
+            }
             matches.push(BrowserFindMatch {
                 element_ref: if actionable { .Some("e${e.element_id}") } else { .None }, actionable: actionable, role: e.role.clone()
                 title: e.title.clone(), value: safe_val, parent_context: nearest_parent_context(elements, id_to_idx, e), line: browser_element_line(e, false)
@@ -898,7 +921,9 @@ pub fn build_browser_action_diff(before: TreeRead, after: TreeRead, format: str,
         let tag = match nearest_parent_context(after.elements, after_idx, e) { .Some(c) => " [in $c]", .None => "" }
         if maybe_bi is .Some(bi) {
             let new_line = browser_element_line(e, false)
-            if new_line != browser_element_line(before.elements[bi], false) {
+            if new_line != browser_element_line(before.elements[bi], false)
+                || e.value != before.elements[bi].value
+                || e.valuetext != before.elements[bi].valuetext {
                 changed += 1
                 delta_lines.push("~ $new_line$tag")
             }
