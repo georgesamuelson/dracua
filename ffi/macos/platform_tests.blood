@@ -1124,7 +1124,7 @@ test "#249 MacWindowsOnShim caches bg_event_caps across traits_of calls while ke
 }
 
 test "#240 macOS shim upgrades to ABI v5 with Hover, Scroll, Drag, punctuation symbols, and F-keys" {
-    assert EXPECTED_ABI_VERSION == 7
+    assert EXPECTED_ABI_VERSION == 8
     let w = decode_windows(WINDOWS_JSON)[0].window_bounds.clone()
     let at: Option<(f64, f64)> = .Some((-1270.0, 60.5))
     let to: Option<(f64, f64)> = .Some((-1200.0, 90.5))
@@ -1360,4 +1360,53 @@ test "#316 MacAccessibility decodes OCR boxes and maps permission and timeout er
         }
     }
     assert decode_ocr_boxes("not-json", "1") == .Err(.CaptureUnavailable)
+}
+
+priv layer FocusCannedMacShim(result: Result<(), NativeError>): MacShim {
+    fn list_windows_json(_flags: u32) -> Result<str, i32> { .Ok(WINDOWS_JSON) }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        if window_id != 912 { return .Err(ERR_WINDOW_NOT_FOUND) }
+        .Ok("[{\"window_id\":912,\"pid\":4821,\"layer\":0,\"display_id\":3,\"is_on_screen\":true,\"x\":-1280,\"y\":40,\"width\":840,\"height\":620,\"bundle_id\":\"com.apple.TextEdit\",\"title\":\"Doc\"}]")
+    }
+    fn frontmost_pid() -> Result<i32, i32> { .Ok(1) }
+    fn snapshot_ax_json(_req: AxRequest) -> Result<AxSnapshot, i32> { .Err(ERR_UNSUPPORTED) }
+    fn perform_ax(_pid: i32, _window_id: u64, _action: str, _value: str, _element_id: u64) -> AxOutcome {
+        AxOutcome { status: ERR_UNSUPPORTED, ax_error: 0 }
+    }
+    fn focus_window(_pid: u64, _window_id: u64) -> Result<(), NativeError> { result }
+    fn set_window_frame(_pid: i32, _window_id: u64, _x: f64, _y: f64, _width: f64, _height: f64) -> i32 { ERR_UNSUPPORTED }
+    fn bg_event_caps() -> MacEventCaps { MacEventCaps {} }
+}
+
+test "#326 MacAccessibilityOnShim.focus_window maps Ok, interference, not-in-front, missing window, and window_id 0" {
+    provide { FocusCannedMacShim(.Ok(())), dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        provide { dracua.core.Ticker.Fake, MacAccessibilityOnShim } {
+            let ok = dracua.core.Accessibility.focus_window(912)
+            assert ok.delivered == .Delivered && ok.events_sent == 1 && ok.activation_detected && !ok.user_interference && ok.refusal.is_none()
+
+            let zero = dracua.core.Accessibility.focus_window(0)
+            assert zero.delivered == .NotDelivered && zero.events_sent == 0 && zero.refusal == .Some(.WindowChanged)
+
+            let gone = dracua.core.Accessibility.focus_window(999)
+            assert gone.delivered == .NotDelivered && gone.events_sent == 0 && gone.refusal == .Some(.WindowChanged)
+        }
+    }
+    provide { FocusCannedMacShim(.Err(NativeError { status: ERR_USER_INTERFERENCE })), dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        provide { dracua.core.Ticker.Fake, MacAccessibilityOnShim } {
+            let ui = dracua.core.Accessibility.focus_window(912)
+            assert ui.delivered == .NotDelivered && ui.events_sent == 0 && ui.user_interference && ui.refusal == .Some(.UserInterference)
+        }
+    }
+    provide { FocusCannedMacShim(.Err(NativeError { status: ERR_NOT_IN_FRONT })), dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        provide { dracua.core.Ticker.Fake, MacAccessibilityOnShim } {
+            let nf = dracua.core.Accessibility.focus_window(912)
+            assert nf.delivered == .NotDelivered && nf.events_sent == 0 && !nf.user_interference && nf.refusal == .Some(.FocusNotConfirmed)
+        }
+    }
+    provide { FocusCannedMacShim(.Err(NativeError { status: ERR_WINDOW_NOT_FOUND })), dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        provide { dracua.core.Ticker.Fake, MacAccessibilityOnShim } {
+            let nf = dracua.core.Accessibility.focus_window(912)
+            assert nf.delivered == .NotDelivered && nf.events_sent == 0 && nf.refusal == .Some(.WindowChanged)
+        }
+    }
 }

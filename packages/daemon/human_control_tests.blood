@@ -1550,10 +1550,11 @@ test "#326 pending 30s approval queue (foreground, destructive, persistent profi
         assert st.open_browser(sid, "tok-apr", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("acct"), url: .Some("https://example.com/") }).is_ok()
         assert st.close_browser(sid, "tok-apr").is_ok()
 
-        // Ambiguous grants (2 distinct unexpired grants for same profile) fail closed; 30s TTL auto-prunes tickets.
+        // Re-granting the same persistent profile supersedes the prior grant so auto-resolve continues to succeed; 30s TTL auto-prunes tickets.
         let .Some(ap2) = HumanApproval.record(.MenuBar, "george", wall_ms()) else { fail std.NotFound {} }
         assert st.grant_persistent_browser_profile(sid, "$TEST_PERSISTENT_ROOT/acct", ["example.com"], false, 60_000, ap2).is_ok()
-        assert st.open_browser(sid, "tok-apr", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("acct") }).is_err()
+        assert st.open_browser(sid, "tok-apr", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("acct") }).is_ok()
+        assert st.close_browser(sid, "tok-apr").is_ok()
         std.sys.Clock.TestControl.advance(std.time.seconds(31))
         assert st.list_pending_approvals().is_empty()
     }
@@ -1568,7 +1569,7 @@ test "#326 human_takeover pauses session and human_reveal raises window and rela
         let sid = sess.session_id.clone()
 
         let wres: HumanRevealResult = std.json.decode(dispatch_human_ipc(mut st, h, hreq(30, cap, "human_reveal", std.json.encode(HumanRevealParams { session_label: .Some("rev-sess"), window_id: .Some(dracua.core.FAKE_WINDOW), approved_by: "george" }))).result)?
-        assert wres.kind == "window" && wres.revealed && dracua.core.FakeDesktop.load().sent.contains("ax-fg ${dracua.core.FAKE_WINDOW}:0 AXRaise")
+        assert wres.kind == "window" && wres.revealed && dracua.core.FakeDesktop.load().sent.contains("focus-window ${dracua.core.FAKE_WINDOW}") && !dracua.core.FakeDesktop.load().sent.contains("ax-fg ${dracua.core.FAKE_WINDOW}:0 AXRaise")
 
         let .Some(ap) = HumanApproval.record(.MenuBar, "george", now) else { fail std.NotFound {} }
         assert st.grant_persistent_browser_profile(sid, "$TEST_PERSISTENT_ROOT/rev-acct", ["example.com"], false, 60_000, ap).is_ok()
@@ -1586,5 +1587,92 @@ test "#326 human_takeover pauses session and human_reveal raises window and rela
         assert tres.paused && tres.revoked_views == 1
         assert handle_act(mut st, sid, "tok-rev", dracua.core.ActionCall { steps: [dracua.core.ActionStep { op: .AxPress }], view_id: .Some(v.view_id) }).is_err()
         assert handle_browser_navigate(mut st, sid, "tok-rev", BrowserNavigateParams { url: "https://example.com/" }).is_err()
+    }
+}
+
+test "#326 R1: human_reveal on visible browser returns revealed false when no window exists or focus fails" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, RevealTestBus.Memory(RevealTestState {}), RevealTestLauncher, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?; std.sys.Fs.make_dir_all("$TEST_PERSISTENT_ROOT/vis-acct")?
+        let st = hc_store(); let cap = test_human_cap_value(); let h = std.crypto.sha256(cap); let now = wall_ms()
+        let m = dracua.core.CapabilityManifest { label: "vis-rev", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(m, "tok-vis") else { fail std.NotFound {} }
+        let sid = sess.session_id.clone()
+        let .Some(ap) = HumanApproval.record(.MenuBar, "george", now) else { fail std.NotFound {} }
+        assert st.grant_persistent_browser_profile(sid, "$TEST_PERSISTENT_ROOT/vis-acct", ["example.com"], true, 60_000, ap).is_ok()
+        // Case 1: visible browser has PID 71001, while FakeDesktop only has FAKE_PID (4821) -> no matching window.
+        let .Ok(vis) = st.open_browser(sid, "tok-vis", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("vis-acct"), headless: false, url: .Some("https://example.com/") }) else { fail std.NotFound {} }
+        let r1 = dispatch_human_ipc(mut st, h, hreq(40, cap, "human_reveal", std.json.encode(HumanRevealParams { session_label: .Some("vis-rev"), target_id: .Some(vis.target_id.clone()), approved_by: "george" })))
+        assert r1.ok
+        let res1: HumanRevealResult = std.json.decode(r1.result)?
+        assert res1.kind == "browser" && !res1.revealed && res1.window_id.is_none()
+
+        // Case 2: matching browser window exists, but focus_window fails -> revealed must stay false.
+        let browser_pid = st.browsers.list_for_session(sid)[0].pid
+        let w = dracua.core.fake_textedit()
+        let base_win = w.window ?? dracua.core.WindowMeta {
+            pid: browser_pid, window_id: 991, app_bundle_id: "com.google.Chrome", window_title: "Chrome"
+            window_bounds: dracua.core.NormalizedRect { x: 0.0, y: 0.0, width: 800.0, height: 600.0, coord_space: .LogicalScreen, display_id: "main" }
+            display_id: "main", surface_kind: .Chromium
+        }
+        w.window = .Some(dracua.core.WindowMeta { pid: browser_pid, window_id: 991, app_bundle_id: "com.google.Chrome", window_title: "Chrome", surface_kind: .Chromium, ..base_win })
+        w.script = [dracua.core.FakeStep { delivered: .NotDelivered, refusal: .Some(.FocusNotConfirmed) }]
+        dracua.core.FakeDesktop.store(w)
+        let r2 = dispatch_human_ipc(mut st, h, hreq(41, cap, "human_reveal", std.json.encode(HumanRevealParams { session_label: .Some("vis-rev"), target_id: .Some(vis.target_id), approved_by: "george" })))
+        assert r2.ok
+        let res2: HumanRevealResult = std.json.decode(r2.result)?
+        assert res2.kind == "browser" && !res2.revealed && res2.window_id == .Some(991)
+    }
+}
+
+test "#326 R1: takeover blocks close_browser_target, end_session, and open_browser without queuing approvals" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, HumanTestBrowserLauncher, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?; std.sys.Fs.make_dir_all("$TEST_PERSISTENT_ROOT/tk-prof")?
+        let st = hc_store(); let cap = test_human_cap_value(); let h = std.crypto.sha256(cap)
+        let m = dracua.core.CapabilityManifest { label: "tk-guard", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(m, "tok-tk") else { fail std.NotFound {} }
+        let sid = sess.session_id.clone()
+        let .Ok(bt) = st.open_browser(sid, "tok-tk", BrowserOpenConfig { base_temp_dir: "/tmp/hc-tk" }) else { fail std.NotFound {} }
+
+        let tk = dispatch_human_ipc(mut st, h, hreq(50, cap, "human_takeover", std.json.encode(HumanTakeoverParams { session_label: .Some("tk-guard") })))
+        assert tk.ok
+
+        let close_res = st.close_browser_target(sid, "tok-tk", .Some(bt.target_id))
+        assert close_res.is_err()
+        let .Err(close_err) = close_res else { fail std.NotFound {} }
+        assert close_err.code == .UserInterference
+        assert st.browsers.count() == 1
+
+        assert st.end_session(sid, "tok-tk") == .Err(.UserInterference)
+
+        let open_res = st.open_browser(sid, "tok-tk", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("tk-prof"), url: .Some("https://example.com/") })
+        assert open_res.is_err()
+        let .Err(open_err) = open_res else { fail std.NotFound {} }
+        assert open_err.code == .UserInterference
+        assert st.list_pending_approvals().is_empty()
+    }
+}
+
+test "#326 R1: re-granting or revealing a persistent profile supersedes prior grant for zero-copy-paste auto-resolve" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, RevealTestBus.Memory(RevealTestState {}), RevealTestLauncher, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform } {
+        std.sys.Fs.make_dir_all("/usr/bin")?; std.sys.write_text("/usr/bin/chromium", "bin")?; std.sys.Fs.make_dir_all("$TEST_PERSISTENT_ROOT/sup-acct")?
+        let st = hc_store(); let cap = test_human_cap_value(); let h = std.crypto.sha256(cap); let now = wall_ms()
+        let m = dracua.core.CapabilityManifest { label: "sup-sess", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(sess) = st.create_session(m, "tok-sup") else { fail std.NotFound {} }
+        let sid = sess.session_id.clone()
+        let .Some(ap1) = HumanApproval.record(.MenuBar, "george", now) else { fail std.NotFound {} }
+        let .Ok(g1) = st.grant_persistent_browser_profile(sid, "$TEST_PERSISTENT_ROOT/sup-acct", ["example.com"], false, 60_000, ap1) else { fail std.NotFound {} }
+        let .Some(ap2) = HumanApproval.record(.MenuBar, "george", now) else { fail std.NotFound {} }
+        let .Ok(g2) = st.grant_persistent_browser_profile(sid, "$TEST_PERSISTENT_ROOT/sup-acct", ["example.com"], false, 120_000, ap2) else { fail std.NotFound {} }
+        assert g1 != g2
+        // Superseded g1 is rejected if passed explicitly, while zero-copy-paste auto-resolve succeeds with g2.
+        assert st.open_browser(sid, "tok-sup", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("sup-acct"), profile_grant_id: .Some(g1), headless: true, url: .Some("https://example.com/") }).is_err()
+        let open_hl = st.open_browser(sid, "tok-sup", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("sup-acct"), headless: true, url: .Some("https://example.com/") })
+        assert open_hl.is_ok()
+        let .Ok(hl) = open_hl else { fail std.NotFound {} }
+        // Revealing headless persistent browser mints a visible grant that supersedes g2, keeping auto-resolve working.
+        let rev = dispatch_human_ipc(mut st, h, hreq(60, cap, "human_reveal", std.json.encode(HumanRevealParams { session_label: .Some("sup-sess"), target_id: .Some(hl.target_id), approved_by: "george" })))
+        assert rev.ok
+        assert st.close_browser(sid, "tok-sup").is_ok()
+        assert st.open_browser(sid, "tok-sup", BrowserOpenConfig { profile_mode: .Persistent, profile_name: .Some("sup-acct"), headless: false, url: .Some("https://example.com/") }).is_ok()
     }
 }

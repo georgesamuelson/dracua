@@ -169,6 +169,9 @@ priv service MacShim {
         .Err(ERR_UNSUPPORTED)
     }
     fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome;
+    fn focus_window(_pid: u64, _window_id: u64) -> Result<(), NativeError> {
+        .Err(NativeError { status: ERR_UNSUPPORTED })
+    }
     fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32;
     fn bg_event_caps() -> MacEventCaps;
 }
@@ -198,6 +201,9 @@ priv layer LiveMacShim: MacShim needs { Native } {
     }
     fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome {
         perform_ax(pid, window_id, action, value, element_id)
+    }
+    fn focus_window(pid: u64, window_id: u64) -> Result<(), NativeError> {
+        focus_window(pid, window_id)
     }
     fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32 {
         Native.set_window_frame(pid, window_id, x, y, width, height)
@@ -603,6 +609,24 @@ priv fn perform_on(
     ax_dispatch(route, done.status, came_forward(before, front_pid_shim(), w.pid))
 }
 
+priv fn focus_window_on_shim(window_id: u64) -> dracua.core.Dispatch needs { MacShim } {
+    if window_id == 0 { return not_sent(.AxAction, .WindowChanged) }
+    let .Some(w) = find_window_shim(window_id) else { return not_sent(.AxAction, .WindowChanged) }
+    match MacShim.focus_window(w.pid, window_id) {
+        .Ok(()) => dracua.core.Dispatch {
+            route: .AxAction, delivered: .Delivered, events_sent: 1, activation_detected: true
+        },
+        .Err(e) => {
+            if e.status == ERR_USER_INTERFERENCE {
+                return dracua.core.Dispatch {
+                    route: .AxAction, delivered: .NotDelivered, user_interference: true, refusal: .Some(.UserInterference)
+                }
+            }
+            not_sent(.AxAction, refusal_for(e.status, .UnsupportedAction))
+        }
+    }
+}
+
 /// Settled means two reads in a row are equal (for a specific `window_id > 0`), or the window-list
 /// fingerprint changed / deadline elapsed (for `window_id == 0`).
 /// Both accessibility layers call this one loop, so the tested path and the live path cannot drift apart.
@@ -711,6 +735,9 @@ priv layer MacAccessibilityOnShim: dracua.core.Accessibility needs { MacShim, dr
     fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         perform_on(.AxAction, window_id, element_id, action, "", true)
     }
+    fn focus_window(window_id: u64) -> dracua.core.Dispatch {
+        focus_window_on_shim(window_id)
+    }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
         perform_on(.AxValue, window_id, element_id, "set_value", value, false)
     }
@@ -752,6 +779,9 @@ pub layer MacAccessibility: dracua.core.Accessibility needs { Native, std.sys.Cl
     }
     fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
         provide { LiveMacShim } { perform_on(.AxAction, window_id, element_id, action, "", true) }
+    }
+    fn focus_window(window_id: u64) -> dracua.core.Dispatch {
+        provide { LiveMacShim } { focus_window_on_shim(window_id) }
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
         provide { LiveMacShim } { perform_on(.AxValue, window_id, element_id, "set_value", value, false) }

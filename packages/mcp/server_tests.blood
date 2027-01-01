@@ -1574,6 +1574,9 @@ priv layer DualDeskAccessibility: dracua.core.Accessibility needs { DualDeskBus 
         dracua.core.Dispatch { route: .AxAction, delivered: .Delivered, events_sent: 1 }
     }
     fn perform_foreground(window_id: u64, element_id: u64, action: str) -> dracua.core.Dispatch {
+        if element_id == 0 {
+            return dracua.core.Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.StaleElementToken) }
+        }
         let s = DualDeskBus.load()
         s.ax_sent.push("ax-fg $window_id:$element_id $action")
         if window_id == s.textedit_window.window_id && element_id == 3 {
@@ -1582,6 +1585,15 @@ priv layer DualDeskAccessibility: dracua.core.Accessibility needs { DualDeskBus 
         }
         DualDeskBus.store(s)
         dracua.core.Dispatch { route: .AxAction, delivered: .Delivered, events_sent: 1 }
+    }
+    fn focus_window(window_id: u64) -> dracua.core.Dispatch {
+        let s = DualDeskBus.load()
+        if window_id == 0 || (window_id != s.chrome_window.window_id && window_id != s.textedit_window.window_id) {
+            return dracua.core.Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.WindowChanged) }
+        }
+        s.ax_sent.push("focus-window $window_id")
+        DualDeskBus.store(s)
+        dracua.core.Dispatch { route: .AxAction, delivered: .Delivered, events_sent: 1, activation_detected: true }
     }
     fn set_value(window_id: u64, element_id: u64, value: str) -> dracua.core.Dispatch {
         let s = DualDeskBus.load()

@@ -15,6 +15,7 @@ Package {
             "dracua_macos_bg_event"
             "dracua_macos_fg_event"
             "dracua_macos_set_window_frame"
+            "dracua_macos_focus_window"
             "dracua_macos_human_events"
             "dracua_macos_capture_window_jpeg"
             "dracua_macos_ocr_window"

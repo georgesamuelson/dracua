@@ -1039,11 +1039,7 @@ test "SessionStore mixes Isolated and Persistent sessions side by side, enforces
             s_pers.session_id, persistent_dir, [], false, 60_000, approval
         ) == .Err(.ProfileGrantRequired)
 
-        // Mint a persistent grant with allow_visible: true for example.com and *.example.com.
-        let .Ok(gid_vis) = st.grant_persistent_browser_profile(
-            s_pers.session_id, persistent_dir, ["example.com", "*.example.com"], true, 60_000, approval
-        ) else { fail std.NotFound {} }
-        // Mint a headless-only persistent grant (allow_visible: false) to verify refusal.
+        // Mint a headless-only persistent grant (allow_visible: false) to verify visible refusal.
         let .Ok(gid_hl) = st.grant_persistent_browser_profile(
             s_pers.session_id, persistent_dir, ["example.com"], false, 60_000, approval
         ) else { fail std.NotFound {} }
@@ -1061,6 +1057,12 @@ test "SessionStore mixes Isolated and Persistent sessions side by side, enforces
         })
         assert bad_pers_vis.is_err()
         assert FakeLauncherBus.load().launches.is_empty()
+
+        // Mint a persistent grant with allow_visible: true for example.com and *.example.com
+        // (superseding the prior headless-only grant for the same session and profile).
+        let .Ok(gid_vis) = st.grant_persistent_browser_profile(
+            s_pers.session_id, persistent_dir, ["example.com", "*.example.com"], true, 60_000, approval
+        ) else { fail std.NotFound {} }
 
         // Disallowed initial URL on open_browser refuses BEFORE launching Chrome.
         let bad_url_open = st.open_browser(s_pers.session_id, "tok-pers", BrowserOpenConfig {

@@ -598,7 +598,7 @@ static AXError fake_ax_get_window(AXUIElementRef element, CGWindowID *out_id) {
 }
 
 static void abi5_edge_tolerance_and_symbol_keys(void) {
-    CHECK(DRACUA_MACOS_ABI_VERSION == 7);
+    CHECK(DRACUA_MACOS_ABI_VERSION == 8);
     CHECK(EVENT_PACE_US >= 4000 && EVENT_PACE_US <= 8000);
 
     CGRect bounds = CGRectMake(-300, 40, 200, 100);
@@ -744,8 +744,8 @@ static void v013_ax_speed_and_abi6(void) {
     // Deliverable 1 (#285): ABI v6, O(1) find_window_json validation, visible-children selection,
     // passive action skip list, expanded role_has_value skip list, zero-char read_value short-circuit,
     // and collapsed AXGroup visit cap.
-    CHECK(DRACUA_MACOS_ABI_VERSION == 7);
-    CHECK(dracua_macos_abi_version() == 7);
+    CHECK(DRACUA_MACOS_ABI_VERSION == 8);
+    CHECK(dracua_macos_abi_version() == 8);
 
     uint64_t written = 99;
     uint8_t tiny[4] = {0};
@@ -1443,8 +1443,8 @@ static BOOL test_ocr_perform_no(VNImageRequestHandler *handler, VNRecognizeTextR
 }
 
 static void v02_vision_ocr_abi7(void) {
-    CHECK(DRACUA_MACOS_ABI_VERSION == 7);
-    CHECK(dracua_macos_abi_version() == 7);
+    CHECK(DRACUA_MACOS_ABI_VERSION == 8);
+    CHECK(dracua_macos_abi_version() == 8);
     CHECK(ocr_clamp_boxes(0) == OCR_DEFAULT_MAX_BOXES);
     CHECK(ocr_clamp_boxes(50) == 50);
     CHECK(ocr_clamp_boxes(99999) == OCR_MAX_BOXES_CAP);
@@ -1599,6 +1599,16 @@ static void v02_vision_ocr_abi7(void) {
     }
 }
 
+static void v02_focus_window_abi8(void) {
+    CHECK(DRACUA_MACOS_ABI_VERSION == 8);
+    CHECK(dracua_macos_abi_version() == 8);
+    // Reject invalid pid / window_id before touching permissions or live apps.
+    CHECK(dracua_macos_focus_window(0, 1) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_focus_window(-1, 1) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_focus_window(1, 0) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_focus_window(1, (uint64_t)UINT32_MAX + 1ull) == DRACUA_MACOS_ERR_INVALID_ARG);
+}
+
 int main(void) {
     @autoreleasepool {
         labels_follow_what_names_an_element();
@@ -1626,6 +1636,7 @@ int main(void) {
         v013_capture_filter_cache();
         v013_walk_from_root_child_honesty();
         v02_vision_ocr_abi7();
+        v02_focus_window_abi8();
     }
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

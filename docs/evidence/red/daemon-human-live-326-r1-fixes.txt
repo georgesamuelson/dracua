@@ -1,0 +1,18 @@
+query-v2 test scope=workspace
+dracua.core.#326 R1: Accessibility.Fake.perform_foreground rejects element_id 0 with StaleElementToken (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#326 R1: Accessibility.Fake.perform_foreground rejects element_id 0 with StaleElementToken (packages/core/ladder_tests.blood:2584)
+
+  rerun: blood test 'dracua.core.#326 R1: Accessibility.Fake.perform_foreground rejects element_id 0 with StaleElementToken' --engine native
+dracua.daemon.#326 R1: human_reveal on visible browser returns revealed false when no window exists or focus fails (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#326 R1: human_reveal on visible browser returns revealed false when no window exists or focus fails (packages/daemon/human_control_tests.blood:1606)
+
+  rerun: blood test 'dracua.daemon.#326 R1: human_reveal on visible browser returns revealed false when no window exists or focus fails' --engine native
+dracua.daemon.#326 R1: re-granting or revealing a persistent profile supersedes prior grant for zero-copy-paste auto-resolve (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#326 R1: re-granting or revealing a persistent profile supersedes prior grant for zero-copy-paste auto-resolve (packages/daemon/human_control_tests.blood:1668)
+
+  rerun: blood test 'dracua.daemon.#326 R1: re-granting or revealing a persistent profile supersedes prior grant for zero-copy-paste auto-resolve' --engine native
+dracua.daemon.#326 R1: takeover blocks close_browser_target, end_session, and open_browser without queuing approvals (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.#326 R1: takeover blocks close_browser_target, end_session, and open_browser without queuing approvals (packages/daemon/human_control_tests.blood:1639)
+
+  rerun: blood test 'dracua.daemon.#326 R1: takeover blocks close_browser_target, end_session, and open_browser without queuing approvals' --engine native
+listed=0 picked=4 executed=4 passed=0 failed=4 skipped=0 refused=0

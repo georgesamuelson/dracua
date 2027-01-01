@@ -767,16 +767,7 @@ pub fn dispatch_ipc_with_policy_and_xvfb(
             .Err(env) => { return env_err(id, env) }
         }
         return match handle_browser_act(mut st, sid, req.caller_token ?? "", act_params) {
-            .Ok(body) => {
-                if (try std.json.decode<dracua.core.ActionResponse>(body)) is .Ok(ans) {
-                    if ans.outcome == .Refused && ans.refusal_code == .Some(.DestructiveConfirmationRequired) {
-                        if enqueue_pending_approval(mut st, sid, .Destructive, "Confirm destructive browser action (${act_params.action})", .Some("browser_${act_params.action}"), .None, [], false) is .Some(rid) {
-                            return env_err(id, dracua.core.ErrorEnvelope { details: approval_details_json(rid), ..refused(.DestructiveConfirmationRequired, ans.failure_stage ?? .Policy, ans.session_label, sid) })
-                        }
-                    }
-                }
-                ok_resp(id, body)
-            }
+            .Ok(body) => ok_resp(id, body),
             .Err(env) => env_err(id, env),
         }
     }

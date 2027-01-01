@@ -518,7 +518,10 @@ pub fn SessionStore.grant_persistent_browser_profile(
     }
     let expires = std.num.min(now.saturating_add(ttl_ms), ceiling)
     if expires <= now { return .Err(.ProfileGrantRequired) }
-    st.profile_grants.retain { _, g => now < g.expires_at_ms }
+    st.profile_grants.retain { _, g =>
+        now < g.expires_at_ms
+            && !(g.profile_mode == .Persistent && g.session_id == session_id && g.profile_dir.trim() == dir)
+    }
     st.profile_grant_serial += 1
     let grant_id = "pg1.$session_id.${st.profile_grant_serial}"
     st.profile_grants.insert(grant_id.clone(), dracua.core.ProfileGrant {
@@ -606,6 +609,7 @@ pub fn SessionStore.end_session(
     caller_token: str
 ) -> Result<(), dracua.core.RefusalCode> needs { std.sys.Clock } {
     st.authorize(session_id, caller_token)?
+    if is_takeover_paused(st, session_id) { return .Err(.UserInterference) }
     let _ = close(mut st, session_id, .Ended)
     .Ok(())
 }
@@ -959,6 +963,9 @@ pub fn SessionStore.open_browser(
     }
     let label = s.context.session_label.clone()
     let manifest = s.context.manifest.clone()
+    if is_takeover_paused(st, session_id) {
+        return .Err(refused(.UserInterference, .Policy, label, session_id))
+    }
     if cfg.url is .Some(nav_url) {
         if dracua.core.validate_browser_navigation_url(nav_url) is .Err(code) {
             let base_env = refused(code, .Policy, label, session_id)
@@ -1071,9 +1078,6 @@ pub fn SessionStore.open_browser(
             }
         }
     }
-    if is_takeover_paused(st, session_id) {
-        return .Err(refused(.UserInterference, .Policy, label, session_id))
-    }
     match st.browsers.open_for_session(manifest, session_id, effective_cfg, grant, now) {
         .Ok(target) => .Ok(target.summary()),
         .Err(code) => {
@@ -1143,6 +1147,9 @@ pub fn SessionStore.close_browser_target(
     let label = match st.sessions.get_view_str(session_id) {
         .Some(s) => s.context.session_label.clone(),
         .None => "",
+    }
+    if is_takeover_paused(st, session_id) {
+        return .Err(refused(.UserInterference, .Policy, label, session_id))
     }
     if target_id is .Some(tid) {
         return match st.browsers.close_target(session_id, tid) {
@@ -1321,9 +1328,11 @@ pub fn SessionStore.human_reveal(
         if target_id.is_none() {
             let .Some(w) = dracua.core.Windows.find(wid) else { return .Err(.WindowChanged) }
             dracua.core.check_app(s.context.manifest, w.app_bundle_id)?
-            let sent = dracua.core.Accessibility.perform_foreground(wid, 0, "AXRaise")
+            let sent = dracua.core.Accessibility.focus_window(wid)
+            if sent.user_interference { return .Err(.UserInterference) }
             if sent.delivered == .NotDelivered && sent.events_sent == 0 { return .Err(sent.refusal ?? .UnsupportedAction) }
-            return .Ok(HumanRevealResult { kind: "window", session_id: session_id.clone(), revealed: true, window_id: .Some(wid) })
+            let in_front = sent.delivered == .Delivered && dracua.core.Windows.frontmost_pid() == .Some(w.pid)
+            return .Ok(HumanRevealResult { kind: "window", session_id: session_id.clone(), revealed: in_front, window_id: .Some(wid) })
         }
     }
     let .Some(bt) = st.browsers.find_for_session(session_id, target_id, .None) else { return .Err(.BrowserCdpUnavailable) }
@@ -1331,12 +1340,25 @@ pub fn SessionStore.human_reveal(
         .Ok(pages) => collect_safe_reveal_urls(pages, bt.allowed_domains), .Err(_) => [],
     }
     if !bt.headless {
+        let matched_wid: Option<u64> = .None
         for w in dracua.core.Windows.list_windows() {
             if w.pid == bt.pid && !dracua.core.is_hard_denied_app(w.app_bundle_id) {
-                let _ = dracua.core.Accessibility.perform_foreground(w.window_id, 0, "AXRaise"); break
+                matched_wid = .Some(w.window_id); break
             }
         }
-        return .Ok(HumanRevealResult { kind: "browser", session_id: session_id.clone(), revealed: true, browser: .Some(bt.summary()), urls: safe_urls })
+        if matched_wid is .Some(wid) {
+            let sent = dracua.core.Accessibility.focus_window(wid)
+            if sent.user_interference { return .Err(.UserInterference) }
+            let in_front = sent.delivered == .Delivered && dracua.core.Windows.frontmost_pid() == .Some(bt.pid)
+            return .Ok(HumanRevealResult {
+                kind: "browser", session_id: session_id.clone(), revealed: in_front
+                window_id: .Some(wid), browser: .Some(bt.summary()), urls: safe_urls
+            })
+        }
+        return .Ok(HumanRevealResult {
+            kind: "browser", session_id: session_id.clone(), revealed: false
+            browser: .Some(bt.summary()), urls: safe_urls
+        })
     }
     let reveal_exp: Option<u64> = if bt.profile_mode == .Persistent {
         let gid = st.grant_persistent_browser_profile(session_id, bt.profile_dir, bt.allowed_domains, true, DEFAULT_PROFILE_GRANT_TTL_MS, approval)?

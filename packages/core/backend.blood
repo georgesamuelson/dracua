@@ -95,6 +95,12 @@ pub service Accessibility {
     /// Performs a foreground-requiring accessibility action (such as `AXRaise`) only after the core
     /// has verified and spent foreground authorization. Never called for `background_only` sessions.
     fn perform_foreground(window_id: u64, element_id: u64, action: str) -> Dispatch;
+    /// Brings the specific window to the front and activates its owning application only after
+    /// foreground authorization has been verified and spent (or via the authenticated human
+    /// control socket). Never called for `background_only` agent actions.
+    fn focus_window(_window_id: u64) -> Dispatch {
+        Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.UnsupportedAction) }
+    }
     fn set_value(window_id: u64, element_id: u64, value: str) -> Dispatch;
 }
 

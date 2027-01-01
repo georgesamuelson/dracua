@@ -2918,8 +2918,89 @@
         "human_grant_persistent_profile",
         "human_start",
         "human_shutdown",
-        "human_ps"
+        "human_ps",
+        "human_stop_session",
+        "human_update_limits",
+        "human_list_approvals",
+        "human_decide_approval",
+        "human_takeover",
+        "human_reveal"
       ]
+    },
+    "HumanSessionDetail": {
+      "type": "object",
+      "description": "Enriched session summary returned by human_ps and human_update_limits over the human control socket, backward-compatible with SessionSummary.",
+      "additionalProperties": false,
+      "required": [
+        "session_label",
+        "session_id",
+        "mode",
+        "state",
+        "background_only",
+        "created_at_ms",
+        "last_activity_ms",
+        "allow_apps",
+        "max_actions_per_minute",
+        "max_steps_per_batch",
+        "idle_timeout_seconds",
+        "allow_destructive",
+        "browsers"
+      ],
+      "properties": {
+        "session_label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "$ref": "#/$defs/SessionMode"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "background_only": {
+          "type": "boolean"
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_activity_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "allow_apps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "max_actions_per_minute": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_steps_per_batch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "idle_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "allow_destructive": {
+          "type": "boolean"
+        },
+        "browsers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrowserTargetSummary"
+          }
+        }
+      }
     },
     "HumanConfirmHandoffParams": {
       "type": "object",
@@ -3176,7 +3257,7 @@
           "type": "boolean"
         },
         "result": {
-          "description": "Human-channel result payload returned when ok is true (HumanHandoffEntry[], BrowserHandoff, ProfileGrantReceipt, StartResult, SessionSummary[], or shutdown acknowledgment)."
+          "description": "Human-channel result payload returned when ok is true (HumanHandoffEntry[], BrowserHandoff, ProfileGrantReceipt, StartResult, HumanSessionDetail[], HumanSessionDetail, stop result, pending approvals, approval decision, takeover result, reveal result, or shutdown acknowledgment)."
         },
         "error": {
           "$ref": "#/$defs/ErrorEnvelope"

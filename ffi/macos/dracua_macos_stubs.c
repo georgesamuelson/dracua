@@ -1,5 +1,5 @@
 /*
- * Non-Apple fail-closed C11 stubs for the 14 dracua_macos_* ABI symbols.
+ * Non-Apple fail-closed C11 stubs for the 15 dracua_macos_* ABI symbols.
  *
  * Linked on Linux and Windows so every workspace package builds and links cleanly
  * across operating systems. dracua_macos_abi_version reports DRACUA_MACOS_ABI_VERSION
@@ -123,6 +123,12 @@ int32_t dracua_macos_set_window_frame(int32_t pid, uint64_t window_id, double x,
     (void)y;
     (void)width;
     (void)height;
+    return DRACUA_MACOS_ERR_UNSUPPORTED;
+}
+
+int32_t dracua_macos_focus_window(int32_t pid, uint64_t window_id) {
+    (void)pid;
+    (void)window_id;
     return DRACUA_MACOS_ERR_UNSUPPORTED;
 }
 
