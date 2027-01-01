@@ -1,0 +1,15 @@
+FAIL ffi/linux/posix_mock_test.c:4370 test_194_r2_ii_negative_child_count_live_fallback: g_mock.atspi_r2_target_get_children_calls == 1
+FAIL ffi/linux/posix_mock_test.c:4371 test_194_r2_ii_negative_child_count_live_fallback: st.nodes_visited == 7u
+FAIL ffi/linux/posix_mock_test.c:4376 test_194_r2_ii_negative_child_count_live_fallback: strstr((const char *)big, "\"role\":\"tree_item\"") != NULL
+FAIL ffi/linux/posix_mock_test.c:4389 test_194_r2_ii_negative_child_count_live_fallback: g_mock.atspi_r2_target_get_children_calls == 1
+FAIL ffi/linux/posix_mock_test.c:4391 test_194_r2_ii_negative_child_count_live_fallback: st.truncated == 1u
+FAIL ffi/linux/posix_mock_test.c:4392 test_194_r2_ii_negative_child_count_live_fallback: st.nodes_pending >= 1u
+FAIL ffi/linux/posix_mock_test.c:4393 test_194_r2_ii_negative_child_count_live_fallback: st.truncation_reason == DRACUA_LINUX_TRUNCATED_UNRESPONSIVE
+FAIL ffi/linux/posix_mock_test.c:4406 test_194_r2_ii_negative_child_count_live_fallback: g_mock.atspi_r2_target_get_children_calls == 1
+FAIL ffi/linux/posix_mock_test.c:4407 test_194_r2_ii_negative_child_count_live_fallback: st.nodes_visited == 258u
+FAIL ffi/linux/posix_mock_test.c:4408 test_194_r2_ii_negative_child_count_live_fallback: st.truncated == 1u
+FAIL ffi/linux/posix_mock_test.c:4409 test_194_r2_ii_negative_child_count_live_fallback: st.nodes_pending >= 4u
+FAIL ffi/linux/posix_mock_test.c:4410 test_194_r2_ii_negative_child_count_live_fallback: st.truncation_reason == DRACUA_LINUX_TRUNCATED_NODES
+FAIL ffi/linux/posix_mock_test.c:4423 test_194_r2_ii_negative_child_count_live_fallback: g_mock.atspi_r2_target_get_children_calls == 1
+5134 posix mock checks, 13 failed
+posix mock tests failed

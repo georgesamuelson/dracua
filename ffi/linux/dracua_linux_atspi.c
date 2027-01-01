@@ -90,13 +90,19 @@ typedef struct dracua_atspi_ref {
     char object_path[DRACUA_ATSPI_PATH_LEN];
 } dracua_atspi_ref_t;
 
+typedef enum dracua_atspi_children_mode {
+    DRACUA_ATSPI_CHILDREN_EXPLICIT_LIST = 0,      /* legacy a(so) layout, still used by Qt */
+    DRACUA_ATSPI_CHILDREN_COUNTED_BY_PARENT = 1,  /* current GTK/ATK ii layout with child_count >= 0 */
+    DRACUA_ATSPI_CHILDREN_UNCACHED_LIVE = 2       /* current GTK/ATK ii layout with child_count < 0 (e.g. -1 for MANAGES_DESCENDANTS, GTK menus, or defunct objects) */
+} dracua_atspi_children_mode_t;
+
 typedef struct dracua_atspi_cache_item {
     dracua_atspi_ref_t self;
     dracua_atspi_ref_t parent;
     dracua_atspi_ref_t *children;
     size_t child_count;
     size_t child_omitted;
-    int has_expected_child_count;
+    dracua_atspi_children_mode_t children_mode;
     int32_t expected_child_count;
     char name[192];
     char description[192];
@@ -1211,9 +1217,11 @@ static size_t dracua_atspi_fetch_cache(DBusConnection *conn, const char *target_
             if (!g_dbus.message_iter_next(&f)) {
                 goto next_item;
             }
-            /* Field 3: either a(so) children (modern) OR ii (index_in_parent, child_count). */
+            /* Field 3: either ii (current GNOME/ATK index_in_parent, child_count) OR
+             * a(so) children (legacy layout still used by Qt). */
             int f3_type = g_dbus.message_iter_get_arg_type(&f);
             if (f3_type == DRACUA_DBUS_TYPE_ARRAY) {
+                cur.children_mode = DRACUA_ATSPI_CHILDREN_EXPLICIT_LIST;
                 DBusMessageIter cit;
                 g_dbus.message_iter_recurse(&f, &cit);
                 size_t ccap = 0u;
@@ -1252,14 +1260,17 @@ static size_t dracua_atspi_fetch_cache(DBusConnection *conn, const char *target_
                 if (!g_dbus.message_iter_next(&f)) {
                     goto next_item;
                 }
-                if (g_dbus.message_iter_get_arg_type(&f) == DRACUA_DBUS_TYPE_INT32) {
-                    int32_t expected_cc = 0;
-                    g_dbus.message_iter_get_basic(&f, &expected_cc);
-                    cur.has_expected_child_count = 1;
-                    cur.expected_child_count = (expected_cc > 0) ? expected_cc : 0;
-                    if (!g_dbus.message_iter_next(&f)) {
-                        goto next_item;
-                    }
+                if (g_dbus.message_iter_get_arg_type(&f) != DRACUA_DBUS_TYPE_INT32) {
+                    goto next_item;
+                }
+                int32_t expected_cc = 0;
+                g_dbus.message_iter_get_basic(&f, &expected_cc);
+                cur.children_mode = (expected_cc < 0)
+                                        ? DRACUA_ATSPI_CHILDREN_UNCACHED_LIVE
+                                        : DRACUA_ATSPI_CHILDREN_COUNTED_BY_PARENT;
+                cur.expected_child_count = expected_cc;
+                if (!g_dbus.message_iter_next(&f)) {
+                    goto next_item;
                 }
             } else {
                 goto next_item;
@@ -1453,6 +1464,108 @@ typedef struct dracua_bfs_entry {
     uint32_t depth;
     int within_sensitive;
 } dracua_bfs_entry_t;
+
+static void dracua_atspi_enqueue_ref(dracua_bfs_entry_t *queue, size_t qcap, size_t *qtail,
+                                     dracua_linux_budget_t *budget, const dracua_atspi_ref_t *child,
+                                     const dracua_bfs_entry_t *parent, uint64_t parent_idx,
+                                     uint64_t parent_eid, int sensitive) {
+    if (*qtail >= qcap) {
+        budget->nodes_pending++;
+        budget->truncated = 1u;
+        if (budget->truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+            budget->truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+        }
+        return;
+    }
+    dracua_bfs_entry_t *slot = &queue[*qtail];
+    slot->ref = *child;
+    if (slot->ref.bus_name[0] == '\0') {
+        dracua_copy_cstr(slot->ref.bus_name, sizeof(slot->ref.bus_name), parent->ref.bus_name);
+    }
+    dracua_copy_cstr(slot->parent_path, sizeof(slot->parent_path), parent->ref.object_path);
+    slot->has_parent = 1;
+    slot->parent_idx = parent_idx;
+    slot->parent_eid = parent_eid;
+    slot->depth = parent->depth + 1u;
+    slot->within_sensitive = sensitive;
+    (*qtail)++;
+}
+
+static void dracua_atspi_enqueue_children(DBusConnection *a11y, const dracua_atspi_cache_item_t *ci,
+                                          const dracua_atspi_cache_item_t *cache_items,
+                                          size_t cache_count, const dracua_bfs_entry_t *cur,
+                                          uint64_t my_idx, uint64_t eid, int sensitive, int tmo,
+                                          dracua_bfs_entry_t *queue, size_t qcap, size_t *qtail,
+                                          dracua_linux_budget_t *budget) {
+    if (ci == NULL || ci->children_mode == DRACUA_ATSPI_CHILDREN_UNCACHED_LIVE) {
+        dracua_atspi_ref_t kids[DRACUA_ATSPI_MAX_CHILDREN];
+        int children_ok = 0;
+        size_t children_omitted = 0u;
+        size_t kc = dracua_atspi_get_children(a11y, cur->ref.bus_name, cur->ref.object_path, kids,
+                                              DRACUA_ATSPI_MAX_CHILDREN, tmo, &children_ok,
+                                              &children_omitted);
+        if (!children_ok) {
+            budget->nodes_pending += 1u;
+            budget->truncated = 1u;
+            if (budget->truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                budget->truncation_reason = DRACUA_LINUX_TRUNCATED_UNRESPONSIVE;
+            }
+            return;
+        }
+        if (children_omitted > 0u) {
+            budget->nodes_pending += (uint32_t)children_omitted;
+            budget->truncated = 1u;
+            if (budget->truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                budget->truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+            }
+        }
+        size_t offset = 0u;
+        while (offset < kc) {
+            uint32_t take =
+                dracua_linux_gtk3_chunk_count((uint32_t)(kc - offset), budget->chunk_size);
+            for (uint32_t j = 0u; j < take; j++) {
+                dracua_atspi_enqueue_ref(queue, qcap, qtail, budget, &kids[offset + j], cur, my_idx,
+                                         eid, sensitive);
+            }
+            offset += take;
+        }
+        return;
+    }
+
+    if (ci->children_mode == DRACUA_ATSPI_CHILDREN_EXPLICIT_LIST) {
+        if (ci->child_omitted > 0u) {
+            budget->nodes_pending += (uint32_t)ci->child_omitted;
+            budget->truncated = 1u;
+            if (budget->truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+                budget->truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+            }
+        }
+        for (size_t c = 0u; c < ci->child_count; c++) {
+            dracua_atspi_enqueue_ref(queue, qcap, qtail, budget, &ci->children[c], cur, my_idx, eid,
+                                     sensitive);
+        }
+        return;
+    }
+
+    /* DRACUA_ATSPI_CHILDREN_COUNTED_BY_PARENT: current GTK/ATK ii layout with child_count >= 0. */
+    size_t found_children = 0u;
+    for (size_t c = 0u; c < cache_count; c++) {
+        if (strcmp(cache_items[c].parent.object_path, cur->ref.object_path) == 0 &&
+            strcmp(cache_items[c].self.object_path, cur->ref.object_path) != 0) {
+            found_children++;
+            dracua_atspi_enqueue_ref(queue, qcap, qtail, budget, &cache_items[c].self, cur, my_idx,
+                                     eid, sensitive);
+        }
+    }
+    if (ci->expected_child_count > 0 && (size_t)ci->expected_child_count > found_children) {
+        size_t missing = (size_t)ci->expected_child_count - found_children;
+        budget->nodes_pending += (uint32_t)missing;
+        budget->truncated = 1u;
+        if (budget->truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
+            budget->truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
+        }
+    }
+}
 
 static int dracua_i32_abs_diff_le2(int32_t a, int b) {
     int64_t diff = (int64_t)a - (int64_t)b;
@@ -1764,128 +1877,9 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
                               sensitive, val_buf, actions, action_count);
         dracua_secure_zero(val_buf, sizeof(val_buf));
 
-        /* Enqueue children (chunk-capped on live BFS fallback). */
-        if (ci != NULL) {
-            if (ci->child_omitted > 0u) {
-                budget.nodes_pending += (uint32_t)ci->child_omitted;
-                budget.truncated = 1u;
-                if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
-                    budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
-                }
-            }
-            size_t enqueued = 0u;
-            if (ci->child_count > 0u) {
-                for (size_t c = 0u; c < ci->child_count; c++) {
-                    if (qtail >= qcap) {
-                        budget.nodes_pending++;
-                        budget.truncated = 1u;
-                        if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
-                            budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
-                        }
-                        continue;
-                    }
-                    queue[qtail].ref = ci->children[c];
-                    if (queue[qtail].ref.bus_name[0] == '\0') {
-                        dracua_copy_cstr(queue[qtail].ref.bus_name,
-                                         sizeof(queue[qtail].ref.bus_name), cur.ref.bus_name);
-                    }
-                    dracua_copy_cstr(queue[qtail].parent_path, sizeof(queue[qtail].parent_path),
-                                     cur.ref.object_path);
-                    queue[qtail].has_parent = 1;
-                    queue[qtail].parent_idx = my_idx;
-                    queue[qtail].parent_eid = eid;
-                    queue[qtail].depth = cur.depth + 1u;
-                    queue[qtail].within_sensitive = sensitive;
-                    qtail++;
-                    enqueued++;
-                }
-            }
-            if (enqueued == 0u) {
-                /* Handle older ii-layout cache entries by matching parent object_path. */
-                size_t found_children = 0u;
-                for (size_t c = 0u; c < cache_count; c++) {
-                    if (strcmp(cache_items[c].parent.object_path, cur.ref.object_path) == 0 &&
-                        strcmp(cache_items[c].self.object_path, cur.ref.object_path) != 0) {
-                        found_children++;
-                        if (qtail >= qcap) {
-                            budget.nodes_pending++;
-                            budget.truncated = 1u;
-                            if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
-                                budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
-                            }
-                            continue;
-                        }
-                        queue[qtail].ref = cache_items[c].self;
-                        dracua_copy_cstr(queue[qtail].parent_path, sizeof(queue[qtail].parent_path),
-                                         cur.ref.object_path);
-                        queue[qtail].has_parent = 1;
-                        queue[qtail].parent_idx = my_idx;
-                        queue[qtail].parent_eid = eid;
-                        queue[qtail].depth = cur.depth + 1u;
-                        queue[qtail].within_sensitive = sensitive;
-                        qtail++;
-                    }
-                }
-                if (ci->has_expected_child_count && ci->expected_child_count > 0 &&
-                    (size_t)ci->expected_child_count > found_children) {
-                    size_t missing = (size_t)ci->expected_child_count - found_children;
-                    budget.nodes_pending += (uint32_t)missing;
-                    budget.truncated = 1u;
-                    if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
-                        budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
-                    }
-                }
-            }
-        } else {
-            dracua_atspi_ref_t kids[DRACUA_ATSPI_MAX_CHILDREN];
-            int children_ok = 0;
-            size_t children_omitted = 0u;
-            size_t kc = dracua_atspi_get_children(a11y, cur.ref.bus_name, cur.ref.object_path, kids,
-                                                  DRACUA_ATSPI_MAX_CHILDREN, tmo, &children_ok,
-                                                  &children_omitted);
-            if (!children_ok) {
-                budget.nodes_pending += 1u;
-                budget.truncated = 1u;
-                if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
-                    budget.truncation_reason = DRACUA_LINUX_TRUNCATED_UNRESPONSIVE;
-                }
-            } else if (children_omitted > 0u) {
-                budget.nodes_pending += (uint32_t)children_omitted;
-                budget.truncated = 1u;
-                if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
-                    budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
-                }
-            }
-            size_t offset = 0u;
-            while (offset < kc) {
-                uint32_t take =
-                    dracua_linux_gtk3_chunk_count((uint32_t)(kc - offset), budget.chunk_size);
-                for (uint32_t j = 0u; j < take; j++) {
-                    if (qtail >= qcap) {
-                        budget.nodes_pending++;
-                        budget.truncated = 1u;
-                        if (budget.truncation_reason == DRACUA_LINUX_TRUNCATED_NONE) {
-                            budget.truncation_reason = DRACUA_LINUX_TRUNCATED_NODES;
-                        }
-                        continue;
-                    }
-                    queue[qtail].ref = kids[offset + j];
-                    if (queue[qtail].ref.bus_name[0] == '\0') {
-                        dracua_copy_cstr(queue[qtail].ref.bus_name,
-                                         sizeof(queue[qtail].ref.bus_name), cur.ref.bus_name);
-                    }
-                    dracua_copy_cstr(queue[qtail].parent_path, sizeof(queue[qtail].parent_path),
-                                     cur.ref.object_path);
-                    queue[qtail].has_parent = 1;
-                    queue[qtail].parent_idx = my_idx;
-                    queue[qtail].parent_eid = eid;
-                    queue[qtail].depth = cur.depth + 1u;
-                    queue[qtail].within_sensitive = sensitive;
-                    qtail++;
-                }
-                offset += take;
-            }
-        }
+        /* Enqueue children through the unified mode-dispatched helper. */
+        dracua_atspi_enqueue_children(a11y, ci, cache_items, cache_count, &cur, my_idx, eid,
+                                      sensitive, tmo, queue, qcap, &qtail, &budget);
     }
 
     if (budget.nodes_pending > 0u) {
