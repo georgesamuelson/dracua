@@ -3,20 +3,29 @@
 The record of how apps respond to each way of acting. Test once, write it down, and let the driver choose
 from facts.
 
-> **Empirical status (updated 2026-12-31 on macOS 27.2.1 / 26B131, `arm64`, `dracua 0.1.2`, `macos_abi=5`).**
-> Tier 2 background runs have been verified on Developer ID signed, Apple-notarized `dracua 0.1.2` for
-> `dracua mcp` cold boot (5 runs), `apps.windows` and `apps.list` discovery, `computer.verify`, Messages
-> (`com.apple.MobileSMS`, Mac Catalyst) Rung 1 `ax_set_value`, Rung 1 `ax_press`, and Rung 2 `Return`
-> (`macos_pid_event`), Microsoft Outlook background `New Mail` compose, Subject `ax_set_value`
+> **Empirical status (updated 2027-01-01 on macOS 27.2.1 / 26B131, `arm64`, `dracua 0.1.3`, `macos_abi=6`).**
+> Tier 2 background runs have been verified on Developer ID signed, Apple-notarized `dracua 0.1.3`
+> (`2027-01-01`, 10/10 clean sweep, `0` focus steals) for Finder AX inspect (`150.6 ms` MCP / `151.6 ms`
+> CLI across `270` elements, `3.8×` faster than `v0.1.2` `572.3 ms`), ScreenCaptureKit JPEG capture
+> (`75.2 ms` Calculator / `89.4 ms` TextEdit vs. `v0.1.2` `112.5 ms`), Calculator default window selection
+> (`window_id=761`, `70.6 ms`) and case-insensitive bundle matching (`49.0 ms`), `computer.wait` (`99 ms`
+> confirmed without `view_id` on `AXButton` predicate), `browser.set_input_files` (safe PNG `confirmed` in
+> `226 ms`, `.env` path refused in `0.2 ms`, and `0` leaked Chrome processes), and `dracua mcp` cold boot
+> (`13.8 ms` median, `16,588` wire bytes, and `8.7 MB` daemon RSS). These extend the `2026-12-31` `v0.1.2`
+> (`macos_abi=5`) Tier 2 background runs for `apps.windows` and `apps.list` discovery, `computer.verify`,
+> Messages (`com.apple.MobileSMS`, Mac Catalyst) Rung 1 `ax_set_value`, Rung 1 `ax_press`, and Rung 2
+> `Return` (`macos_pid_event`), Microsoft Outlook background `New Mail` compose, Subject `ax_set_value`
 > (`confirmed`), and destructive `"Discard"` auto-refusal, Calculator (`7 × 6 = 42`), TextEdit
 > cold-to-first-confirmed E2E, 5-step edit, 100-call mixed soak, `--secret-stdin` in-memory redaction, and
 > 5-run JPEG `capture`, read-only `inspect` on Finder, Safari, and Notes, 4-app background ping-pong (12
 > ops across `TextEdit`, `Calculator`, `Finder`, and `Outlook`), isolated Chrome CDP (live website and
 > 10-cycle form churn), and live policy/token guardrails (plus the `2026-12-30` `Dracua.app` `40.2 MB` idle
-> footprint), all with `0` focus steals. Every other macOS app (`Mail`, `System Settings`, Electron, and
-> other Catalyst apps), mutating actions on `Finder`, `Safari`, and `Notes`, Rung 2 `Hover`, `Scroll`, and
-> `Drag`, Rung 4 foreground actions, mid-flight window move, human takeover interruption, and Windows rows
-> remain **`Untested`**, while live Linux runtime rows remain **`Not implemented`** (fail closed).
+> footprint), all with `0` focus steals. Windows and Linux land next in `v0.2`: no live Windows or live
+> Linux runs exist on `v0.1.3`. Every other macOS app (`Mail`, `System Settings`, Electron, and other
+> Catalyst apps), mutating actions on `Finder`, `Safari`, and `Notes`, Rung 2 `Hover`, `Scroll`, and
+> `Drag`, Rung 4 foreground actions, mid-flight window move, human takeover interruption, live Windows rows,
+> and mock-verified Linux X11/Xvfb/AT-SPI2 paths remain **`Untested`**, while production Wayland PipeWire
+> MemFd capture and Wayland RemoteDesktop v2 EIS input remain **`Not implemented`** (fail closed).
 > "Expected" means research points that way; never copy an expected value into code as if it were proven.
 
 ## Words used in the tables
@@ -38,16 +47,16 @@ from facts.
 
 | App or framework | Rung 1 accessibility | Rung 2 background event | Rung 3 browser | Rung 4 foreground | Surface kind | Best route | Notes | Verified |
 |---|---|---|---|---|---|---|---|---|
-| Calculator (`com.apple.calculator`) | Confirmed (`ax_press`) | Untested | N/A | Untested | `native_appkit` | 1 | `7 × 6 = 42` `5/5` confirmed in 164–409 ms/step, 0 focus steals, live `AXStaticText` readback `42` (note: untitled helper strip required `--window-id` until fixed); also verified inside 4-app background ping-pong (12/12 OK in 4.47 s, 0 focus steals); macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
-| TextEdit (`com.apple.TextEdit`) | Confirmed (`inspect`, `ax_set_value`, `--secret-stdin`, and `capture`) | Untested | N/A | Untested | `native_appkit` | 1 | Cold-to-first-confirmed E2E: 419.8 ms (`confirmed`, 0 focus steals); 5-step background edit: 1,053.0 ms total (171.6 ms median/step, 5/5 `confirmed`, 0 focus steals); 100-call mixed soak (`50 inspect` + `50 act`): 50/50 (100%) `confirmed`, p50 108.9 ms, p95 150.9 ms, p99 189.0 ms, 0 focus steals, daemon RSS 35.97 -> 35.84 MB (zero leak); 5-run `dracua capture` (1280 px max edge): 120.6 ms median (116.0 ms min), 23.9 KB JPEG, 0 focus steals; `--secret-stdin` redaction: `confirmed` in 458.1 ms, 0 leaked bytes; 4-app ping-pong participant (12/12 OK in 4.47 s, 0 focus steals); macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
-| Finder (`com.apple.finder`) | Read-only `inspect` verified; mutating actions Untested | Untested | N/A | Untested | `native_appkit` | 1 | Compact vs. verbose `inspect` 9.6× smaller (`surface_kind: native_appkit`, 0 focus steals); 4-app ping-pong participant (12/12 OK in 4.47 s, 0 focus steals); all mutating actions stay Untested; macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
+| Calculator (`com.apple.calculator`) | Confirmed (`inspect`, `ax_press`, `computer.wait`, and `capture`) | Untested | N/A | Untested | `native_appkit` | 1 | `v0.1.3` (`2027-01-01`, `macos_abi=6`): default window ranking (`#288`) picked `window_id=761` (`37` elements, `70.6 ms`) without `--window-id`, case-insensitive `COM.APPLE.CALCULATOR` (`#256`) matched in `49.0 ms`, `computer.wait` (`#287`) returned `confirmed` in `99 ms` (`103.7 ms` round-trip) without `view_id` on `AXButton` predicate, and cached JPEG `capture` (`#286`) hit `75.2 ms` warm median (`44.0 KB` JPEG, beating `v0.1.2` `112.5 ms`); `v0.1.2` (`2026-12-31`): `7 × 6 = 42` `5/5` confirmed in 164–409 ms/step with live `AXStaticText` readback `42`, plus 4-app ping-pong (12/12 OK in 4.47 s); all with `0` focus steals on macOS 27.2.1 (`26B131`), `arm64` | 2027-01-01, 0.1.3 |
+| TextEdit (`com.apple.TextEdit`) | Confirmed (`inspect`, `ax_set_value`, `--secret-stdin`, and `capture`) | Untested | N/A | Untested | `native_appkit` | 1 | `v0.1.3` (`2027-01-01`, `macos_abi=6`): cached JPEG `capture` (`#286`) hit `89.4 ms` warm median (`104.4 KB` JPEG, beating `v0.1.2` `112.5 ms`, `0` focus steals); `v0.1.2` (`2026-12-31`, `macos_abi=5`): cold-to-first-confirmed E2E 419.8 ms, 5-step background edit 1,053.0 ms total (171.6 ms median/step, 5/5 `confirmed`), 100-call mixed soak (`50 inspect` + `50 act`) 50/50 (100%) `confirmed` (p50 108.9 ms, p95 150.9 ms, p99 189.0 ms, daemon RSS 35.97 -> 35.84 MB, zero leak), 5-run `dracua capture` (1280 px max edge) 120.6 ms median (116.0 ms min, 23.9 KB JPEG), `--secret-stdin` redaction `confirmed` in 458.1 ms (0 leaked bytes), and 4-app ping-pong participant (12/12 OK in 4.47 s); all with `0` focus steals on macOS 27.2.1 (`26B131`), `arm64` | 2027-01-01, 0.1.3 |
+| Finder (`com.apple.finder`) | Read-only `inspect` verified; mutating actions Untested | Untested | N/A | Untested | `native_appkit` | 1 | `v0.1.3` (`2027-01-01`, `macos_abi=6`, `#285`): `150.6 ms` MCP warm median (`148.5 ms` min) / `151.6 ms` CLI median (`147.7 ms` min) across `270` elements (`truncated: false`) — `3.8×` faster than `v0.1.2` (`572.3 ms`), `0` focus steals; `v0.1.2` (`2026-12-31`): compact vs. verbose `inspect` 9.6× smaller (`surface_kind: native_appkit`) and 4-app ping-pong participant (12/12 OK in 4.47 s); all mutating actions stay Untested; macOS 27.2.1 (`26B131`), `arm64` | 2027-01-01, 0.1.3 |
 | Microsoft Outlook (`com.microsoft.Outlook`) | Confirmed (`inspect`, `ax_press`, and Subject `ax_set_value`) | Untested | N/A | Untested | `unknown` | 1 | Live background `New Mail` spawned compose window (0 focus steals); Subject `ax_set_value` confirmed in 221 ms (235.9 ms CLI total, `surface_kind: unknown`, attribute-backed two-read verification); destructive `"Discard"` auto-refused in 36 ms; 4-app ping-pong participant (12/12 OK in 4.47 s, 0 focus steals); macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
 | Messages (`com.apple.MobileSMS`, Mac Catalyst) | Confirmed (`ax_set_value` and `ax_press`) | Confirmed (`Return` via `macos_pid_event`; other Rung 2 actions Untested) | N/A | Untested | `catalyst` | 1, then 2 | Live background Rung 1 `ax_set_value` (Search and message box), Rung 1 `ax_press` (focus), and Rung 2 `Return` (`macos_pid_event`) all confirmed with 0 focus steals; macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
 | Notes (`com.apple.Notes`) | Read-only `inspect` verified; mutating actions Untested | Untested | N/A | Untested | `native_appkit` | 1 | Read-only `inspect` verified (`native_appkit`, 0 focus steals); attribute-backed two-read verification applies (`#238`), and all mutating actions remain Untested; macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
 | Mail (`com.apple.mail`) | Untested | Untested | N/A | Untested | `native_appkit` | 1 | Embeds WebKit web content like Safari; attribute-backed two-read verification applies (`#238`), and live behavior remains Untested | Untested |
 | System Settings | Expected: Confirmed | Untested | N/A | Untested | `native_appkit` | 1 | Check that set values stick | Untested |
 | Safari (`com.apple.Safari`) | Read-only `inspect` verified; mutating actions Untested | Untested | N/A | Untested | `native_appkit` | 1 | Read-only `inspect` verified (173.2 ms, 172 elements, 0 focus steals); web content and all mutating actions remain Untested; attribute-backed two-read verification applies (`#238`); macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
-| Chromium browsers | Expected: sparse until asked twice | Expected: unreliable in web content | Verified lifecycle, read, and web-form input (`open`, `dom_snapshot`, `type`, `click`, `eval_readonly`, and `close`) | Expected: Confirmed | `chromium` | 3 | Live website (`https://georgesamuelson.github.io/dracua/`) `dom_snapshot` 79.5 ms + `eval_readonly` 19.3 ms; 10-cycle isolated Chrome CDP form churn 10/10 (100%) OK at 1,056.8 ms median (994.8 ms min), `type` 90–94 ms, `click 'Apply Note'` 134 ms, automatic destructive refusal on `'Submit Order'` 51.2 ms, 0 leaks (0 leaked temp dirs and 0 leaked Chrome processes); Rung 1, Rung 2, and Rung 4 remain Untested; macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
+| Chromium browsers | Expected: sparse until asked twice | Expected: unreliable in web content | Verified lifecycle, read, web-form input, and file upload (`open`, `dom_snapshot`, `type`, `click`, `set_input_files`, `eval_readonly`, and `close`) | Expected: Confirmed | `chromium` | 3 | `v0.1.3` (`2027-01-01`, `macos_abi=6`, `#289`): `browser.set_input_files` safe PNG `confirmed` in `226 ms` (`dom_diff`, `trustworthy: true`), `.env` path refused in `0.2 ms`, and `0` leaked Chrome processes; `v0.1.2` (`2026-12-31`, `macos_abi=5`): live website (`https://georgesamuelson.github.io/dracua/`) `dom_snapshot` 79.5 ms + `eval_readonly` 19.3 ms, 10-cycle isolated Chrome CDP form churn 10/10 (100%) OK at 1,056.8 ms median (994.8 ms min), `type` 90–94 ms, `click 'Apply Note'` 134 ms, automatic destructive refusal on `'Submit Order'` 51.2 ms, and 0 leaks (0 leaked temp dirs and 0 leaked Chrome processes); Rung 1, Rung 2, and Rung 4 remain Untested; macOS 27.2.1 (`26B131`), `arm64` | 2027-01-01, 0.1.3 |
 | Electron apps | Expected: Echo-risk | Expected: unreliable | Only with a debug port | Expected: Confirmed | `electron` | 3, then 1 | The tree can pause while the window is covered | Untested |
 | Other Catalyst apps | Expected: Echo-risk | Untested | N/A | Untested | `catalyst` | 1 | A placeholder can look like a value; see Messages (`com.apple.MobileSMS`) above for the one verified Catalyst row | Untested |
 | Spreadsheet cells in office suites | Expected: No-op on direct value writes | Untested | N/A | Untested | `sparse` | 1, then keys | Only visible cells may be listed | Untested |
@@ -77,12 +86,20 @@ were also looked up directly, outside dracua.
 - **`doctor` on a local build:** signing is `cdhash`, so a permission given to one build is not expected
   to carry over to the next (not tested). `direct_capture` is always `not_determined`, because only a real capture can tell.
 
-### What macOS ABI 5 can do
+### What macOS ABI 6 can do
 
-2026-12-31, macOS 27.2.1 (`26B131`), `arm64`, `dracua 0.1.2` (`macos_abi=5`, `12` symbols, `851` ASan/UBSan
-shim checks). These bullets describe the ABI 5 shim unit checks, which used made-up elements, windows, and
+2027-01-01, macOS 27.2.1 (`26B131`), `arm64`, `dracua 0.1.3` (`macos_abi=6`, `13` symbols, `1,039` ASan/UBSan
+shim checks). These bullets describe the ABI 6 shim unit checks, which used made-up elements, windows, and
 counters without sending live events; verified Tier 2 live macOS rows are recorded separately in the macOS
-table above and the Tier 2 section below.
+table above and the Tier 2 sections below.
+
+- **ABI v6 performance and lookup upgrades (`#285`, `#286`):** adds O(1) `dracua_macos_find_window_json`
+  wired into `MacWindows.find`, prefers `kAXVisibleChildrenAttribute` with `kAXChildrenAttribute` fallback
+  on virtualized containers, skips `AXUIElementCopyActionNames` on passive non-interactive roles while
+  preserving interactive roles and empty `AXGroup` collapse candidates (`#262`), short-circuits
+  zero-character `read_value` calls, caps collapsed `AXGroup` visits at `node_budget * 4`, adds a bounded
+  LRU+TTL `SCContentFilter` cache with live bounds verification and single error-retry invalidation, queries
+  `onScreenWindowsOnly:YES` first with `NO` fallback, and starts capture buffers at `128 KiB`.
 
 - **A click names its window.** `window_id` picks the window, so two windows of one app that overlap are no
   longer refused. The window must belong to the process, be on screen on the normal layer, and contain the
@@ -142,6 +159,28 @@ table above and the Tier 2 section below.
 
 ### Tier 2 live macOS 27.2.1 (`26B131`) results
 
+#### 2027-01-01 (`dracua 0.1.3`, `macos_abi=6`, 10/10 clean sweep)
+
+2027-01-01, macOS 27.2.1 (`26B131`), `arm64`, `dracua 0.1.3` (`macos_abi=6`). Built as a Developer ID
+signed, Apple-notarized release (zero Gatekeeper warnings, persistent Accessibility and Screen Recording
+grants, and zero-friction default `dracua start`). All checks ran under `background_only: true` with `0`
+focus steals across the 10/10 sweep:
+
+- **Finder AX inspect (`#285`):** `150.6 ms` MCP warm median (`148.5 ms` min) / `151.6 ms` CLI median
+  (`147.7 ms` min) across `270` elements (`truncated: false`) — `3.8×` faster than `v0.1.2` (`572.3 ms`).
+- **Screen capture (`#286`):** `75.2 ms` warm median (`44.0 KB` JPEG, Calculator) / `89.4 ms` warm median
+  (`104.4 KB` JPEG, TextEdit) — beating `v0.1.2` (`112.5 ms`).
+- **Calculator default window (`#288`) and case-insensitive bundle (`#256`):** picked `window_id=761`
+  (`37` elements, `70.6 ms`) without `--window-id`; `COM.APPLE.CALCULATOR` matched in `49.0 ms`.
+- **`computer.wait` (`#287`):** `outcome: confirmed` in `99 ms` (`103.7 ms` round-trip) without `view_id`
+  on `AXButton` predicate.
+- **`browser.set_input_files` (`#289`):** safe PNG `confirmed` in `226 ms` (`dom_diff`,
+  `trustworthy: true`); `.env` path refused in `0.2 ms`; `0` leaked Chrome processes.
+- **`dracua mcp` cold boot and daemon footprint:** `13.8 ms` median (`10.4 ms` min) cold boot, `3` tools /
+  `16,588` live wire bytes (`16,553`-byte schema under the `18 KB` ceiling), and `8.7 MB` daemon RSS.
+
+#### 2026-12-31 (`dracua 0.1.2`, `macos_abi=5`) and `2026-12-30` idle footprint
+
 2026-12-31, macOS 27.2.1 (`26B131`), `arm64`, `dracua 0.1.2` (`macos_abi=5`). Built as a Developer ID
 signed, Apple-notarized release (zero Gatekeeper warnings, persistent Accessibility and Screen Recording
 grants, and zero-friction default `dracua start`). All app checks ran under `background_only: true` with
@@ -190,17 +229,22 @@ grants, and zero-friction default `dracua start`). All app checks ran under `bac
 - **`Dracua.app` TCC inheritance and idle footprint (logged `2026-12-30`):** Verified `2026-12-30` at
   `40.2 MB` combined RSS (`32.4 MB` AppKit UI plus `7.8 MB` Blood daemon at `0.0%` CPU), confirming
   child-process TCC attribution under the app bundle's identity.
-- **Untested and unimplemented surfaces:** `Mail` (`com.apple.mail`), `System Settings`, Electron, other
-  Catalyst apps, mutating actions on `Finder`, `Safari`, and `Notes`, Rung 2 `Hover`, `Scroll`, and `Drag`,
-  Rung 4 foreground actions, mid-flight window move (`window_changed` halt), human takeover interruption
-  (`user_interference`), and Windows rows remain `Untested`; live Linux runtime rows remain
+- **Untested and unimplemented surfaces:** Windows and Linux land next in `v0.2` — no live Windows or live
+  Linux runs exist on `v0.1.3`. `Mail` (`com.apple.mail`), `System Settings`, Electron, other Catalyst apps,
+  mutating actions on `Finder`, `Safari`, and `Notes`, Rung 2 `Hover`, `Scroll`, and `Drag`, Rung 4
+  foreground actions, mid-flight window move (`window_changed` halt), human takeover interruption
+  (`user_interference`), live Windows rows, and mock-verified Linux X11/Xvfb/AT-SPI2 paths remain
+  `Untested`; production Wayland PipeWire MemFd capture and Wayland RemoteDesktop v2 EIS input remain
   `Not implemented` (fail closed).
 
-### Rung 3 browser CDP (Lifecycle, read, and web-form input verified; Electron and screen-point mapping Untested)
+### Rung 3 browser CDP (Lifecycle, read, web-form input, and file upload verified; Electron and screen-point mapping Untested)
 
-2026-12-31, `dracua 0.1.2` (`macos_abi=5`) on macOS 27.2.1 (`26B131`), `arm64`. Live website
+2027-01-01, `dracua 0.1.3` (`macos_abi=6`) on macOS 27.2.1 (`26B131`), `arm64`, extending the `2026-12-31`
+`dracua 0.1.2` (`macos_abi=5`) runs. On `v0.1.3` (`2027-01-01`), `browser.set_input_files` (`#289`)
+verified safe PNG upload `confirmed` in `226 ms` (`dom_diff`, `trustworthy: true`), refused `.env` paths in
+`0.2 ms`, and left `0` leaked Chrome processes. On `v0.1.2` (`2026-12-31`), live website
 (`https://georgesamuelson.github.io/dracua/`) runs verified `dom_snapshot` in `79.5 ms` and `eval_readonly`
-in `19.3 ms`. Live 10-cycle isolated Chrome CDP form churn verified `10/10` (`100%`) OK at `1,056.8 ms`
+in `19.3 ms`, and live 10-cycle isolated Chrome CDP form churn verified `10/10` (`100%`) OK at `1,056.8 ms`
 median (`994.8 ms` min), with `type` in `90–94 ms`, non-destructive `click 'Apply Note'` in `134 ms`,
 automatic destructive refusal on `'Submit Order'` in `51.2 ms`, and `0` leaks (`0` leaked temp dirs and `0`
 leaked Chrome processes). Tier 1 deterministic tests also cover pure CDP JSON-RPC framing, ARIA tree
@@ -235,10 +279,11 @@ profile cleanup.
   a panel). An existing minimized or other-Space window of the same PID and bundle that reappears on
   screen during post-action readback counts as newly visible.
 
-## Windows (Phase 3)
+## Windows (Phase 3 — landing next in `v0.2`)
 
-2026-12-31, `dracua 0.1.2`, Windows ABI v1 (`ffi/windows`). **All live Windows behavior remains
-Untested.** The pure-C11 ABI header, portable C11 core (`#49` non-overlapping Per-Monitor V2 transforms,
+2027-01-01, `dracua 0.1.3`, Windows ABI v1 (`ffi/windows`, `12` symbols, `418` C11+C++20 shim checks and
+`123` C++17 UIA worker checks). **All live Windows behavior remains Untested — Windows lands next in `v0.2`.**
+The pure-C11 ABI header, portable C11/C++20 core (`#49` non-overlapping Per-Monitor V2 transforms,
 UIPI RID matrix, secure-desktop and WTS session gate, low-level human-event hook gate, `PostMessageW`
 surface allowlist, modifier and UIA action validators, and UIA password redaction), portable C++17 UIA
 worker pool (`dracua_windows_worker.hpp`), and Blood `dracua.windows` platform decoders compile and pass
@@ -255,66 +300,59 @@ and live Windows desktop runs require Windows CI and remain Untested.
 | Secure desktop or locked session | Refused | Refused | N/A | Refused | | `screen_locked` (`ERR_WIN_SECURE_DESKTOP` / `ERR_SCREEN_LOCKED`) | Untested |
 | Minimized or cloaked windows | Untested | Untested | N/A | Untested | | No capture: `capture_unavailable` | Untested |
 
-## Linux (Phase 3)
+## Linux (Phase 3 — landing next in `v0.2`)
 
 | App or framework | Desktop | Rung 1 AT-SPI2 | Rung 2 background event | Rung 4 foreground | Surface kind | Notes | Verified |
 |---|---|---|---|---|---|---|---|
-| GTK 4 | X11 or Wayland | Not implemented | Not implemented | Not implemented | `atspi_gtk4` | Live AT-SPI2 walk and human-event monitor are not implemented yet | Not implemented |
-| GTK 3 | X11 | Not implemented | Not implemented | Not implemented | `atspi_gtk3` | Chunked BFS budget helpers are tested in C11; live AT-SPI2 walk is not implemented yet | Not implemented |
-| Qt | X11 or Wayland | Not implemented | Not implemented | Not implemented | `atspi_qt` | Live AT-SPI2 walk and human-event monitor are not implemented yet | Not implemented |
-| Chromium and Electron | Any | Not implemented | Not implemented | Not implemented | `chromium` | Use Rung 3 | Not implemented |
-| GNOME Mutter | Wayland | Not implemented | Refused (`background_unavailable`) | Not implemented (Portal EIS) | `portal` | Portal grant state machine is tested in C11; live EIS input and PipeWire capture are not implemented yet | Not implemented |
-| KDE KWin | Wayland | Not implemented | Refused (`background_unavailable`) | Not implemented (Portal EIS) | `portal` | Restore tokens stay redacted; live EIS input and PipeWire capture are not implemented yet | Not implemented |
-| wlroots compositors | Wayland | Not implemented | Refused | Refused (`background_unavailable`) | `portal` | ScreenCast only; no RemoteDesktop input | Not implemented |
-| Any app | Xvfb (non-`:0`) | Not implemented | Not implemented (requires live human-event monitor) | Not implemented (requires live human-event monitor) | | Host display `:0` is never treated as isolated Xvfb; live input fails closed without a monitor | Not implemented |
+| GTK 4 | X11 or Wayland | Untested | Untested (X11/Xvfb) / Refused (Wayland) | Untested (X11) / Not implemented (Wayland EIS) | `atspi_gtk4` | Modular AT-SPI2 walk/action, XInput2 monitor, and X11/Xvfb capture are mock-verified on macOS; live Linux runs remain Untested, and Wayland EIS plus PipeWire MemFd capture remain Not implemented | Untested |
+| GTK 3 | X11 | Untested | Untested (Xvfb) / Refused (host X11) | Untested | `atspi_gtk3` | Chunked BFS AT-SPI2 walk, XInput2 monitor, and X11/Xvfb capture are mock-verified on macOS; live Linux runs remain Untested | Untested |
+| Qt | X11 or Wayland | Untested | Untested (Xvfb) / Refused (Wayland) | Untested (X11) / Not implemented (Wayland EIS) | `atspi_qt` | Modular AT-SPI2 walk/action and XInput2 monitor are mock-verified on macOS; live Linux runs remain Untested, and Wayland EIS plus PipeWire MemFd capture remain Not implemented | Untested |
+| Chromium and Electron | Any | Untested | Refused | Untested (X11) / Not implemented (Wayland EIS) | `chromium` | Use Rung 3; `Cache.GetItems` is skipped for Chromium/Electron in AT-SPI2 | Untested |
+| GNOME Mutter | Wayland | Untested | Refused (`background_unavailable`) | Not implemented (Portal EIS) | `portal` | Portal grant state machine is tested in C11; production Wayland PipeWire MemFd capture and Wayland EIS input remain Not implemented (fail closed) | Not implemented |
+| KDE KWin | Wayland | Untested | Refused (`background_unavailable`) | Not implemented (Portal EIS) | `portal` | Restore tokens stay redacted; production Wayland PipeWire MemFd capture and Wayland EIS input remain Not implemented (fail closed) | Not implemented |
+| wlroots compositors | Wayland | Untested | Refused | Refused (`background_unavailable`) | `portal` | ScreenCast only; no RemoteDesktop input; production Wayland PipeWire MemFd capture remains Not implemented | Not implemented |
+| Any app | Xvfb (non-`:0`) | Untested | Untested | Untested | | Host display `:0` is never treated as isolated Xvfb; XInput2 monitor, AT-SPI2, and X11/Xvfb capture are mock-verified on macOS and Untested on live Linux | Untested |
 
-### What Linux ABI 1 implements today (Untested on live Linux)
+### What Linux ABI 1 implements today (Untested on live Linux; landing next in `v0.2`)
 
-2026-12-31, `dracua 0.1.2`, Linux ABI 1 (`ffi/linux`). **Untested on real Linux:** real Linux CI
-compilation and live desktop runs have not happened yet. Live AT-SPI2 tree walks and actions, PipeWire
-and X11 window capture, Wayland RemoteDesktop v2 EIS input, and live XInput2 or EIS human-event
-monitoring remain **Not implemented** and fail closed. On X11 and Xvfb, `dracua_linux_set_window_frame`
-ships with a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership check, C `int` frame bounds
-validation, `XMoveResizeWindow`, and 250 ms post-move geometry readback (accounting for 32-bit
-`_NET_FRAME_EXTENTS` borders on decorated windows, mock-verified on macOS), so live calls fail closed
-with `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) until a live human-event monitor ships (and always
-refuse Wayland and headless Wayland); real Linux remains **Untested**.
+2027-01-01, `dracua 0.1.3`, Linux ABI 1 (`ffi/linux`, `14` symbols, `4,887` C11 shim checks, and `5,134`
+POSIX mock checks under ASan and UBSan on macOS `arm64`). **Untested on real Linux — no live Linux runs
+exist on `v0.1.3`, and Linux lands next in `v0.2`.** Production Wayland PipeWire MemFd capture and Wayland
+RemoteDesktop v2 EIS input remain **Not implemented** and fail closed (`DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE`
+or `DRACUA_LINUX_ERR_PORTAL_GRANT_REQUIRED`).
 
-- **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux`:** the pure C11
-  header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as isolated Xvfb),
-  AT-SPI2 password role (`40`, distinct from `ATSPI_ROLE_ICON = 26`) and sensitive-descendant redaction,
-  GTK3 chunk, depth, and time budgets, Wayland portal grant state machine, opaque restore-token redaction,
-  input route selector, C `int` frame bounds validation, and monotonic 53-bit element ID table. All are
-  built and verified on macOS (`arm64`) under AddressSanitizer, UndefinedBehaviorSanitizer
-  (`ffi/linux/shim_unit_test.c`), and Tier 1 Blood tests.
-- **Mock-verified POSIX runtime (`dracua_linux_posix.c`):** compiled and tested on macOS under
-  AddressSanitizer and UndefinedBehaviorSanitizer against in-memory fake `dlopen` and `dlsym` handles for
-  `libdbus-1.so.3`, `libX11.so.6`, `libXtst.so.6`, and `libXi.so.6` (`ffi/linux/posix_mock_test.c`, run
-  inside `scripts/gate/ffi-linux.sh`). Verified behavior includes non-activating D-Bus `NameHasOwner` probes
-  for `org.a11y.Bus` and `org.freedesktop.portal.Desktop` (never `StartServiceByName`), portal version
-  propagation in `dracua_linux_doctor_probe` for both present and absent portals with call-counter and
-  zero-leak assertions, lazy `dlopen` loading with zero `$ORIGIN` flags (`dl` and `pthread` only), 32-bit
-  `_NET_WM_PID` and `_NET_ACTIVE_WINDOW` format, PID, and focus checks (including 8-bit and 16-bit
-  non-32-bit property rejection under AddressSanitizer), root-screen coordinate translation via
-  `XTranslateCoordinates`, modifier press and reverse-order release tracking with fail-closed cleanup and
-  `DRACUA_LINUX_ERR_ACTION_FAILED` reporting on mid-input X11 errors, `dracua_linux_set_window_frame`
-  enforcing a live human-event monitor gate, 32-bit `_NET_WM_PID` ownership verification,
-  `XMoveResizeWindow`, and 250 ms post-move geometry readback (including 32-bit `_NET_FRAME_EXTENTS`
-  decorated-window offsets) on X11 and Xvfb while refusing Wayland and headless Wayland with
-  `DRACUA_LINUX_ERR_UNSUPPORTED` (`-14`), and fail-closed refusal of `dracua_linux_human_events`,
-  `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and `dracua_linux_set_window_frame` with
-  `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) when no live human-event monitor is active.
-- **Not implemented on live Linux yet (fail closed):** live AT-SPI2 tree walk (`dracua_linux_ax_snapshot_json`)
-  and action execution (`dracua_linux_ax_perform`), Wayland ScreenCast / PipeWire MemFd and X11 window
-  capture (`dracua_linux_capture_window_jpeg`), Wayland RemoteDesktop v2 EIS input
-  (`dracua_linux_foreground_event` on Wayland), and the live XInput2 and EIS human-event monitor
-  (`dracua_linux_human_events`). Because no live human-event monitor is active yet, live
-  `dracua_linux_bg_event`, `dracua_linux_foreground_event`, and `dracua_linux_set_window_frame` fail closed
-  with `DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE` (`-46`) so user-interference detection is never blinded.
-- **Untested on real Linux:** native Linux CI compilation of `dracua_linux_posix.c` and all live desktop
-  runs on X11, Xvfb, and Wayland compositors (including live `dracua_linux_set_window_frame`,
-  `dracua_linux_doctor_probe`, `dracua_linux_list_displays`, `dracua_linux_list_windows_json`, and
-  `dracua_linux_frontmost_pid`).
+- **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux` (`4,887` C11 checks):**
+  the pure C11 header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as
+  isolated Xvfb), AT-SPI2 password role (`40`, distinct from `ATSPI_ROLE_ICON = 26`) and sensitive-descendant
+  redaction, GTK3 chunk, depth, and time budgets, Wayland portal grant state machine, opaque restore-token
+  redaction, input route selector, C `int` frame bounds validation, and monotonic 53-bit element ID table.
+- **Mock-verified POSIX, AT-SPI2, XInput2, and X11/Xvfb capture runtime (`5,134` POSIX mock checks):**
+  compiled and tested on macOS under AddressSanitizer and UndefinedBehaviorSanitizer against in-memory fake
+  `dlopen` and `dlsym` handles (`ffi/linux/posix_mock_test.c`, run inside `scripts/gate/ffi-linux.sh`;
+  links only `dl` and `pthread` with zero `$ORIGIN`):
+  - **D-Bus and AT-SPI2 (`dracua_linux_atspi.c`, `#194`):** non-activating `org.a11y.Bus` and
+    `org.freedesktop.portal.Desktop` `NameHasOwner` probes, official GNOME AT-SPI2 roles and states,
+    `Cache.GetItems` (`a(so)` and `ii`, skipped for Chromium/Electron), chunked BFS fallback, honest
+    truncation and pending counts, strict password/attribute/descendant fail-closed redaction, and a
+    4096-entry LRU monotonic ID table synchronized with live role and parent revalidation before
+    `DoAction` / `EditableText.SetTextContents`.
+  - **XInput2 monitor and X11/Xvfb input (`dracua_linux_posix.c`, `#193`):** dedicated XInput2 raw input
+    monitor thread excluding XTEST slave events with `XI_HierarchyChanged` refresh and 64-slot
+    `_NET_ACTIVE_WINDOW` attribution, X11 window metadata (`_NET_WM_NAME`/`WM_NAME`,
+    `_GTK_APPLICATION_ID`/`WM_CLASS`, RandR `display_id`, and bare-Xvfb `XQueryTree` fallback),
+    `EVENT_TEXT_UNICODE` keysym dispatch, additive Hover/Scroll/Drag event kinds, 32-bit `_NET_WM_PID` and
+    `_NET_ACTIVE_WINDOW` checks, `XTranslateCoordinates`, fail-closed modifier release, and
+    `dracua_linux_set_window_frame` with `XMoveResizeWindow` and 250 ms `_NET_FRAME_EXTENTS` geometry
+    readback on X11/Xvfb (refusing Wayland with `DRACUA_LINUX_ERR_UNSUPPORTED`).
+  - **X11/Xvfb capture (`dracua_linux_capture.c`, `#194`):** pure-C11 baseline sRGB JPEG encoder (zero
+    `libm`) and bilinear `max_edge` downscaler with X11/Xvfb `XComposite` + `XShm` and `XGetImage` fallback
+    (implemented and mock-verified on macOS; `Untested` on live Linux).
+- **Not implemented in production yet (fail closed):** production Wayland ScreenCast / PipeWire MemFd
+  capture (only portal grant enforcement, DMA-BUF-only refusal, and mock MemFd decoder/encoder tests exist
+  today; production Wayland capture fails closed with `DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE`) and Wayland
+  RemoteDesktop v2 EIS input (`dracua_linux_foreground_event` on Wayland).
+- **Untested on real Linux:** native Linux CI compilation and all live desktop runs on X11, Xvfb, and
+  Wayland compositors.
 
 ## Pacing
 
