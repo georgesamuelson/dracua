@@ -7,6 +7,7 @@ test "abi and protocol versions match core" {
 }
 
 test "version copy reports needed length and fills caller buffer" {
+    assert CONTRACT_VERSION == "0.2.0"
     let empty: Vec<u8> = []
     let needed: u64 = 0
     assert dracua_version_copy(mut empty, mut needed) == STATUS_ERR_BUFFER_TOO_SMALL

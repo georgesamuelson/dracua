@@ -37,7 +37,7 @@ int32_t dracua_abi_version(void);
 int32_t dracua_protocol_version(void);
 
 /*
- * Copies the UTF-8 contract version string (e.g. "0.2.0-draft") into caller-owned out_buf
+ * Copies the UTF-8 contract version string (e.g. "0.2.0") into caller-owned out_buf
  * and stores its byte length in *out_len. Pass (NULL, 0) for a size query.
  */
 int32_t dracua_version_copy(uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len);

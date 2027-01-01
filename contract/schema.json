@@ -3,7 +3,7 @@
   "$id": "https://github.com/georgesamuelson/dracua/contract/schema.json",
   "title": "dracua Contract Schema",
   "description": "Single source of truth for dracua daemon RPC, stdio MCP tools (apps, browser, and computer), versioned C ABI, and SDK bindings.",
-  "version": "0.2.0-draft",
+  "version": "0.2.0",
   "x-dracua-protocol": 1,
   "x-dracua-namespace": "dracua",
   "x-dracua-skills": [

@@ -185,7 +185,7 @@ int main(void) {
     assert(dracua_version_copy(ver_buf, sizeof(ver_buf) - 1, &ver_written) == DRACUA_OK);
     assert(ver_written == ver_len);
     ver_buf[ver_written] = '\0';
-    assert(strcmp((const char *)ver_buf, "0.2.0-draft") == 0);
+    assert(strcmp((const char *)ver_buf, "0.2.0") == 0);
 
     assert(dracua_outcome_exit_code((const uint8_t *)"confirmed", 9) == 0);
     assert(dracua_outcome_exit_code((const uint8_t *)"refused", 7) == 2);
