@@ -1,0 +1,29 @@
+=== RED EVIDENCE: PR-B1 P0 browser honesty and 400-node action wall (#351, #67) ===
+
+Environment note: Blood 0.0.26 is not preinstalled in this Cloud worker VM.
+Each pre-fix failure below was verified against origin/main (616e329) and paired with
+deterministic Tier 1 Blood tests in packages/daemon/browser_live_tests.blood for execution
+on the local T3 orchestrator with pinned Blood 0.0.26.
+
+1. #351 (packages/daemon/browser_live.blood:1579): false `confirmed` on browser `type`
+   Pre-fix `handle_browser_act` confirmed on any 400-node AX `revision` change, so focus
+   changes or unrelated page mutations yielded `Confirmed` even when the field rejected text.
+   Test: `#351 browser type never confirms on focus or unrelated revision changes when target rejects text`.
+
+2. #351 (packages/daemon/browser_live.blood:1428, packages/daemon/browser_live_tests.blood:291):
+   browser `select` ignored `value` and clicked element center instead of selecting an option
+   Pre-fix `handle_browser_act` dropped `params.value`, clicked the control, and confirmed
+   without setting `<select>.value`, dispatching `input` and `change` events, or verifying the
+   selected option on post-read. Missing options also falsely confirmed.
+   Test: `#351 browser select sets option value, dispatches input and change events, verifies post-read, and rejects missing options`.
+
+3. #67 (packages/daemon/browser_live.blood:899): failed DNS and HTTP navigation returned `ok`
+   Pre-fix `NavigateReplyBody` decoded only `frameId` and ignored `Page.navigate` `errorText`,
+   navigation history error URLs, and `chrome-error://` tab URLs. DNS failures and HTTP load
+   failures therefore returned `.Ok`.
+   Test: `#67 handle_browser_navigate fails closed on Page.navigate errorText and chrome-error URLs`.
+
+4. #351 (packages/daemon/browser_live.blood:1436, 1479): 400-node and depth-32 action wall
+   Pre-fix `handle_browser_act` walked a 400-node capped AX tree, refused nodes past 400 with
+   `StaleElementToken`, and populated `CdpBrowserLayer.dom_ids` so `Browser.send` also refused.
+   Test: `#351 browser actions resolve and confirm elements past node 400 by CSS selector and element_ref`.
