@@ -77,6 +77,14 @@ pub struct CaptureFrame {
     pub file_path: Option<str> = .None
 }
 
+/// What a background app launcher reports after invoking the OS launch path.
+@derive(Eq, Show)
+pub struct AppLaunchDispatch {
+    pub launched: bool = false
+    pub route: str = ""
+    pub activation_detected: bool = false
+}
+
 pub shareable service Ticker {
     fn now() -> Now;
 }
@@ -89,6 +97,9 @@ pub service Accessibility {
     fn ocr_window(_window_id: u64, _max_edge: u64, _budget: SnapshotBudget) -> Result<Vec<UIElement>, RefusalCode> {
         .Err(.UnsupportedAction)
     }
+    /// Whether on-device OCR fallback is available on this backend without triggering a capture.
+    /// Returns `.None` when the backend leaves availability to platform-level inference.
+    fn ocr_fallback_available() -> Option<bool> { .None }
     /// Waits until the tree stops changing or the deadline passes. It is a state wait, never a fixed one.
     fn wait_settled(window_id: u64, timeout_ms: u64);
     fn perform(window_id: u64, element_id: u64, action: str) -> Dispatch;
@@ -116,6 +127,15 @@ pub service Windows {
     fn traits_of(window_id: u64) -> SurfaceTraits;
     fn frontmost_pid() -> Option<u64>;
     fn set_frame(window_id: u64, frame: NormalizedRect) -> Dispatch;
+    /// Launches an allowlisted application strictly in the background without activating or
+    /// stealing focus. Platform or test layers override this; the default fails closed.
+    fn launch_app(
+        _bundle_id: str,
+        _new_instance: bool,
+        _urls: Vec<str>
+    ) -> Result<AppLaunchDispatch, RefusalCode> {
+        .Err(.UnsupportedAction)
+    }
 }
 
 /// Synthetic pointer and keyboard input.
@@ -147,3 +167,11 @@ pub service Browser {
 pub fn surface_may_echo(t: SurfaceTraits) -> bool {
     t.echo_risk
 }
+
+test "Windows.launch_app and Accessibility.ocr_fallback_available fail closed by default" {
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        assert Windows.launch_app("com.apple.TextEdit", false, []) == .Err(.UnsupportedAction)
+        assert Accessibility.ocr_fallback_available() == .None
+    }
+}
+

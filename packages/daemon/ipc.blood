@@ -590,6 +590,22 @@ pub fn dispatch_ipc_with_policy_and_xvfb(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
+    provide { WindowsAppLauncher } {
+        dispatch_ipc_with_policy_xvfb_and_launcher(mut st, line, policy)
+    }
+}
+
+/// Like `dispatch_ipc_with_policy_and_xvfb`, but forwards `launch_app` to the caller-provided
+/// `AppLauncher` layer (e.g. `LiveMacAppLauncher` in production macOS daemons).
+pub fn dispatch_ipc_with_policy_xvfb_and_launcher(
+    mut st: SessionStore,
+    line: str,
+    policy: IpcAuthPolicy
+) -> IpcResponse needs {
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner, AppLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} {
     let _ = st.tick_reap_idle_browsers()
     if line.len() > MAX_IPC_FRAME_BYTES {
         return msg_err(0, "IPC frame exceeds maximum size")
@@ -989,6 +1005,32 @@ pub fn dispatch_ipc_with_policy_and_xvfb(
         }
         return match handle_list_windows(mut st, sid, req.caller_token ?? "", filter) {
             .Ok(wins) => ok_resp(id, std.json.encode(wins)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "app_capabilities" {
+        let .Ok(filter) = try std.json.decode<AppCapabilitiesFilter>(req.params) else {
+            return msg_err(id, "invalid app_capabilities parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_app_capabilities(mut st, sid, req.caller_token ?? "", filter) {
+            .Ok(report) => ok_resp(id, std.json.encode(report)),
+            .Err(env) => env_err(id, env),
+        }
+    }
+    if m == "launch_app" {
+        let .Ok(launch_req) = try std.json.decode<LaunchAppRequest>(req.params) else {
+            return msg_err(id, "invalid launch_app parameters")
+        }
+        let sid = match resolve_session_id(st, req) {
+            .Ok(found) => found,
+            .Err(env) => { return env_err(id, env) }
+        }
+        return match handle_launch_app_with_launcher(mut st, sid, req.caller_token ?? "", launch_req) {
+            .Ok(res) => ok_resp(id, std.json.encode(res)),
             .Err(env) => env_err(id, env),
         }
     }
@@ -1835,7 +1877,7 @@ priv fn handle_client_line(
     cfg: IpcServerConfig,
     human_token_hash: Option<[u8; 32]>
 ) -> bool needs {
-    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner
+    std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner, AppLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -1857,7 +1899,7 @@ priv fn handle_client_line(
         }
         return false
     }
-    let resp = dispatch_ipc_with_policy_and_xvfb(
+    let resp = dispatch_ipc_with_policy_xvfb_and_launcher(
         mut st,
         trimmed,
         IpcAuthPolicy {
@@ -1884,7 +1926,7 @@ priv fn service_client_readable(
     cfg: IpcServerConfig,
     human_token_hash: Option<[u8; 32]>
 ) -> bool needs {
-    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, BrowserLauncher, XvfbRunner, AppLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
@@ -2054,6 +2096,24 @@ pub fn serve_unix_socket_with_xvfb(
 ) needs {
     std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random
     BrowserLauncher, XvfbRunner
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    provide { WindowsAppLauncher } {
+        serve_unix_socket_with_xvfb_and_launcher(mut st, path, raw_cfg, human)?
+    }
+}
+
+/// Like `serve_unix_socket_with_xvfb`, but forwards `launch_app` to the caller-provided
+/// `AppLauncher` layer (e.g. `LiveMacAppLauncher` on macOS).
+pub fn serve_unix_socket_with_xvfb_and_launcher(
+    mut st: SessionStore,
+    path: str,
+    raw_cfg: IpcServerConfig,
+    human: Option<HumanControlConfig>
+) needs {
+    std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random
+    BrowserLauncher, XvfbRunner, AppLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -2358,3 +2418,66 @@ pub fn human_ipc_call(
     }
     .Ok(resp)
 }
+
+test "IPC app_capabilities and launch_app enforce policy, background_only, and report honest outcomes" {
+    let base_win = dracua.core.fake_textedit().window
+    let cold_world = dracua.core.FakeWorld { window: .None, ..dracua.core.fake_textedit() }
+    let lstate = FakeAppLauncherState { spawn_window: base_win.clone() }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(cold_world), dracua.core.FakePlatform
+        FakeAppLauncherStore.Memory(move lstate)
+    } {
+        provide { LaunchRecordingWindows } {
+            let fixed: [u8; 16] = b"ipc-app-launch!!"
+            let st = SessionStore.new(std.crypto.SipKey.from_bytes(fixed))
+            let start_resp = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+                id: 1, method: "start", params: std.json.encode(StartParams { manifest: dracua.core.fake_manifest("qa") })
+            }))
+            assert start_resp.ok
+            let started: StartResult = std.json.decode(start_resp.result)?
+            let tok = started.caller_token.clone()
+
+            let caps_cold = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+                id: 2, method: "app_capabilities", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: std.json.encode(AppCapabilitiesFilter { bundle_id: .Some("com.apple.TextEdit") })
+            }))
+            assert caps_cold.ok
+            let rep1: dracua.core.AppCapabilitiesReport = std.json.decode(caps_cold.result)?
+            assert !rep1.running && rep1.surface_kind == .NativeAppkit && rep1.background_only && !rep1.platform_notes.is_empty()
+
+            let deny_caps = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+                id: 3, method: "app_capabilities", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: std.json.encode(AppCapabilitiesFilter { bundle_id: .Some("com.1password.1password") })
+            }))
+            assert !deny_caps.ok
+            let .Some(env_d) = deny_caps.error else { fail std.NotFound {} }
+            assert env_d.code == .AppDenylisted
+
+            let ref_act = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+                id: 4, method: "launch_app", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: std.json.encode(LaunchAppRequest { bundle_id: "com.apple.TextEdit", activate: true })
+            }))
+            assert !ref_act.ok
+            let .Some(env_bg) = ref_act.error else { fail std.NotFound {} }
+            assert env_bg.code == .BackgroundOnlyViolation && FakeAppLauncherStore.load().calls.is_empty()
+
+            let ok_launch = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+                id: 5, method: "launch_app", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: std.json.encode(LaunchAppRequest { bundle_id: "com.apple.TextEdit" })
+            }))
+            assert ok_launch.ok
+            let lr: dracua.core.AppLaunchResult = std.json.decode(ok_launch.result)?
+            assert lr.outcome == .Confirmed && lr.window_id == .Some(dracua.core.FAKE_WINDOW) && FakeAppLauncherStore.load().calls.len() == 1
+
+            let caps_live = dispatch_ipc(mut st, std.json.encode(IpcRequest {
+                id: 6, method: "app_capabilities", session_label: .Some("qa"), caller_token: .Some(tok.clone())
+                params: std.json.encode(AppCapabilitiesFilter { bundle_id: .Some("com.apple.TextEdit") })
+            }))
+            assert caps_live.ok
+            let rep2: dracua.core.AppCapabilitiesReport = std.json.decode(caps_live.result)?
+            assert rep2.running && rep2.ax_coverage == .Some(1.0) && rep2.supported_rungs == [.Accessibility, .BackgroundPixel]
+        }
+    }
+}
+

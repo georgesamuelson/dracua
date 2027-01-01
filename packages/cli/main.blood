@@ -633,6 +633,7 @@ priv fn daemon_cmd(
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs
     std.sys.Clock, std.sys.Random, dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner
+    dracua.daemon.AppLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -725,7 +726,7 @@ priv fn daemon_cmd(
         store.enable_xvfb_substrate(sub_key, xvfb_wal_path_for(path), dracua.daemon.current_linux_pid())
     }
     try {
-        dracua.daemon.serve_unix_socket_with_xvfb(
+        dracua.daemon.serve_unix_socket_with_xvfb_and_launcher(
             mut store, path, dracua.daemon.IpcServerConfig { require_human_start: o.require_human_start }, human_cfg
         )?
         let _ = store.panic_stop_with_xvfb()
@@ -1422,7 +1423,7 @@ priv fn run_with_mode(
 ) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
     std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
-    dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner
+    dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner, dracua.daemon.AppLauncher
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
@@ -1508,6 +1509,21 @@ priv fn run_with_mode(
     }
 }
 
+/// Production CLI entry point with caller-provided `AppLauncher`.
+priv fn run_cli_with_launcher(
+    args: [str],
+    mut store: dracua.daemon.SessionStore,
+    caller: str
+) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll
+    std.sys.Fs, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+    dracua.daemon.BrowserLauncher, dracua.daemon.XvfbRunner, dracua.daemon.AppLauncher
+    dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
+    dracua.core.Input, dracua.core.Browser
+} fails { std.sys.IoError } {
+    run_with_mode(args, mut store, caller, false)?
+}
+
 /// Production CLI entry point: always resolves the daemon socket uniformly.
 priv fn run_cli(
     args: [str],
@@ -1520,7 +1536,9 @@ priv fn run_cli(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
-    run_with_mode(args, mut store, caller, false)?
+    provide { dracua.daemon.WindowsAppLauncher } {
+        run_cli_with_launcher(args, mut store, caller)?
+    }
 }
 
 /// Test-local CLI entry point used by in-memory `FakeDesktop` unit tests.
@@ -1535,7 +1553,9 @@ priv fn run(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
-    run_with_mode(args, mut store, caller, true)?
+    provide { dracua.daemon.WindowsAppLauncher } {
+        run_with_mode(args, mut store, caller, true)?
+    }
 }
 
 pub fn main() -> u8 needs {
@@ -1556,19 +1576,21 @@ pub fn main() -> u8 needs {
             dracua.daemon.LiveBrowserLauncher
         } {
             match std.os.target() {
-                .MacOs => provide { dracua.macos.MacPlatform, dracua.daemon.NoopXvfbRunner } {
+                .MacOs => provide {
+                    dracua.macos.MacPlatform, dracua.daemon.NoopXvfbRunner, dracua.daemon.LiveMacAppLauncher
+                } {
                     provide { dracua.daemon.DaemonBrowser } {
-                        run_cli(std.os.args(), mut store, caller)?
+                        run_cli_with_launcher(std.os.args(), mut store, caller)?
                     }
                 },
                 .Windows => provide { dracua.windows.WinPlatform, dracua.daemon.NoopXvfbRunner } {
-                    provide { dracua.daemon.DaemonBrowser } {
-                        run_cli(std.os.args(), mut store, caller)?
+                    provide { dracua.daemon.WindowsAppLauncher, dracua.daemon.DaemonBrowser } {
+                        run_cli_with_launcher(std.os.args(), mut store, caller)?
                     }
                 },
                 .Linux => provide { dracua.linux.LinuxPlatform, dracua.daemon.LiveXvfbRunner } {
-                    provide { dracua.daemon.DaemonBrowser } {
-                        run_cli(std.os.args(), mut store, caller)?
+                    provide { dracua.daemon.WindowsAppLauncher, dracua.daemon.DaemonBrowser } {
+                        run_cli_with_launcher(std.os.args(), mut store, caller)?
                     }
                 },
                 .Wasm => {

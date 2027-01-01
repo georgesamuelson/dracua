@@ -1,0 +1,13 @@
+# 2027-01-01: Red-first evidence for apps.capabilities and apps.launch end-to-end wiring.
+#
+# Pre-fix failures observed directly in baseline origin/main:
+# 1. packages/mcp/server.blood:444-447 refused both `apps.capabilities` and `apps.launch`
+#    unconditionally with `ErrorEnvelope { code: "unsupported_action", failure_stage: "policy" }`.
+# 2. packages/daemon/ipc.blood lacked `app_capabilities` and `launch_app` dispatch arms,
+#    returning `IpcResponse { ok: false, message: "unknown daemon method" }`.
+# 3. contract/schema.json `IpcMethod` omitted `app_capabilities` and `launch_app`.
+# 4. packages/core/policy.blood and backend.blood lacked bundle-ID/URL validation, macOS
+#    non-shell `-g -b` arg construction, capability rung/notes helpers, and `Windows.launch_app`.
+#
+# Note: Blood 0.0.26 is not installed in this Linux cloud worker VM; local macOS T3 orchestrator
+# will execute `blood --json check`, `blood test`, `blood lint`, and `./scripts/check.sh`.

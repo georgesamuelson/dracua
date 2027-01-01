@@ -291,3 +291,172 @@ test "#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password m
     }
 }
 
+pub const MAX_LAUNCH_BUNDLE_ID_LEN: u64 = 255
+pub const MAX_LAUNCH_URLS: u64 = 8
+pub const MAX_LAUNCH_URL_LEN: u64 = 2_048
+
+priv fn is_bundle_ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// Strictly validates a bundle ID for `apps.launch`, rejecting empty values, leading hyphens,
+/// traversal segments, whitespace, control bytes, and shell metacharacters.
+pub fn validate_launch_bundle_id(raw: str) -> Result<str, RefusalCode> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_LAUNCH_BUNDLE_ID_LEN
+        || trimmed.contains("..") || trimmed.ends_with(".") || !is_bundle_ascii_alnum(trimmed.byte(0)) {
+        return .Err(.UnsupportedAction)
+    }
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if !is_bundle_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return .Err(.UnsupportedAction) }
+    }
+    .Ok(trimmed)
+}
+
+/// Strictly validates optional launch URLs, permitting only `http://` and `https://` URLs without
+/// whitespace or control bytes.
+pub fn validate_launch_urls(urls: Vec<str>) -> Result<Vec<str>, RefusalCode> {
+    if urls.len() > MAX_LAUNCH_URLS { return .Err(.UnsupportedAction) }
+    let out: Vec<str> = []
+    for raw in urls {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.len() > MAX_LAUNCH_URL_LEN { return .Err(.UnsupportedAction) }
+        for i in 0..trimmed.len() {
+            let c = trimmed.byte(i)
+            if c <= 32u8 || c == 127u8 { return .Err(.UnsupportedAction) }
+        }
+        let lower = std.text.ascii_lower_str(trimmed)
+        let ok = (lower.starts_with("http://") && trimmed.len() > 7 && trimmed.byte(7) != '/')
+            || (lower.starts_with("https://") && trimmed.len() > 8 && trimmed.byte(8) != '/')
+        if !ok { return .Err(.UnsupportedAction) }
+        out.push(trimmed)
+    }
+    .Ok(out)
+}
+
+/// Builds the non-shell argv vector for macOS `/usr/bin/open` in strict background mode (`-g`).
+pub fn macos_background_launch_args(
+    bundle_id: str, new_instance: bool, urls: Vec<str>
+) -> Result<Vec<str>, RefusalCode> {
+    let safe_id = validate_launch_bundle_id(bundle_id)?
+    if !safe_id.contains(".") { return .Err(.UnsupportedAction) }
+    if is_hard_denied_app(safe_id) { return .Err(.AppDenylisted) }
+    let safe_urls = validate_launch_urls(urls)?
+    let args: Vec<str> = ["-g"]
+    if new_instance { args.push("-n") }
+    args.push("-b")
+    args.push(safe_id)
+    for u in safe_urls { args.push(u.clone()) }
+    .Ok(args)
+}
+
+priv fn bundle_in(b: str, names: [str]) -> bool {
+    for n in names { if std.text.eq_ignore_ascii_case(b, n) { return true } }
+    false
+}
+
+/// Conservative surface traits inferred for an allowlisted app before a live window exists.
+pub fn inferred_surface_traits(bundle_id: str) -> SurfaceTraits {
+    let b = bundle_id.trim()
+    if bundle_in(b, ["com.apple.TextEdit", "com.apple.finder", "com.apple.calculator"]) {
+        return SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: false }
+    }
+    if bundle_in(b, ["com.apple.Safari", "com.apple.Notes", "com.apple.mail"]) {
+        return SurfaceTraits { surface_kind: .NativeAppkit, echo_risk: true }
+    }
+    if std.text.eq_ignore_ascii_case(b, "com.apple.MobileSMS") {
+        return SurfaceTraits { surface_kind: .Catalyst, echo_risk: false }
+    }
+    if bundle_in(b, [
+        "com.google.Chrome", "com.google.Chrome.canary", "org.chromium.Chromium"
+        "com.brave.Browser", "com.microsoft.edgemac", "company.thebrowser.Browser"
+    ]) {
+        return SurfaceTraits { surface_kind: .Chromium, echo_risk: true }
+    }
+    if bundle_in(b, ["com.microsoft.VSCode", "com.tinyspeck.slackmacgap", "com.hnc.Discord"]) {
+        return SurfaceTraits { surface_kind: .Electron, echo_risk: true }
+    }
+    SurfaceTraits { surface_kind: .Unknown, echo_risk: true }
+}
+
+/// Computes the ordered ladder rungs supported for `traits` under `m`.
+pub fn supported_rungs_for(
+    traits: SurfaceTraits, m: CapabilityManifest, guest_hid_lease_verified: bool
+) -> Vec<Rung> {
+    let out: Vec<Rung> = []
+    let ceiling = rung_number(m.rung_ceiling)
+    let web = traits.surface_kind == .Chromium || traits.surface_kind == .Electron
+    if web && traits.browser_channel && ceiling >= 3 { out.push(.BrowserCdp) }
+    if traits.surface_kind != .CanvasGpu && ceiling >= 1 { out.push(.Accessibility) }
+    if traits.accepts_background_events && !traits.pointer_reading
+        && traits.surface_kind != .CanvasGpu && ceiling >= 2 {
+        out.push(.BackgroundPixel)
+    }
+    let fg_ok = match m.foreground_grant { .Some(g) => g.enabled && g.max_actions > 0, .None => false }
+    if (!m.background_only && ceiling >= 4 && fg_ok) || (guest_hid_active(m) && guest_hid_lease_verified) {
+        out.push(.ForegroundHid)
+    }
+    out
+}
+
+/// Builds honest, deterministic capability notes from surface traits, manifest policy, and permissions.
+pub fn app_capability_notes(
+    running: bool, traits: SurfaceTraits, m: CapabilityManifest, perms: PermissionReport
+) -> Vec<str> {
+    let notes: Vec<str> = []
+    if !running { notes.push("App has no visible window yet; surface_kind and traits are inferred conservatively until inspected.") }
+    if traits.echo_risk { notes.push("echo_risk is true; value writes require independent trustworthy readback or report unverifiable.") }
+    if traits.pointer_reading { notes.push("App reads the real pointer; Rung 2 background clicks are refused with pointer_reading_toolkit.") }
+    if traits.surface_kind == .CanvasGpu { notes.push("Canvas or GPU surface has sparse accessibility; Rung 1 and Rung 2 are unavailable, and OCR fallback is read-only.") }
+    if (traits.surface_kind == .Chromium || traits.surface_kind == .Electron) && !traits.browser_channel {
+        notes.push("No Rung 3 DevTools channel is attached to this window; use the browser tool with an isolated profile for web content.")
+    }
+    if m.background_only { notes.push("Session enforces background_only; Rung 4 foreground actions are refused.") }
+    if perms.accessibility_scope == .None { notes.push("OS accessibility permission is not granted; Rung 1 readback and actions will be refused.") }
+    notes
+}
+
+test "validate_launch_bundle_id and macos_background_launch_args block injection and hard-denied apps" {
+    assert validate_launch_bundle_id("com.apple.TextEdit") == .Ok("com.apple.TextEdit")
+    assert validate_launch_bundle_id("  com.apple.calculator  ") == .Ok("com.apple.calculator")
+    for bad in [
+        "", "   ", "-a", "--args", ".com.apple.TextEdit", "com.apple.TextEdit.", "com.apple..TextEdit"
+        "com.apple.TextEdit;id", r#"com.apple.TextEdit$(id)"#, "com.apple.TextEdit|sh", "/Applications/TextEdit.app"
+        "com.apple.TextEdit\nid", "com.apple.TextEdit foo"
+    ] { assert validate_launch_bundle_id(bad) == .Err(.UnsupportedAction) }
+    let no_urls: Vec<str> = []
+    let .Ok(a1) = macos_background_launch_args("com.apple.TextEdit", false, no_urls) else { fail std.NotFound {} }
+    assert a1 == ["-g", "-b", "com.apple.TextEdit"]
+    let .Ok(a2) = macos_background_launch_args("com.apple.TextEdit", true, ["https://example.com"]) else { fail std.NotFound {} }
+    assert a2 == ["-g", "-n", "-b", "com.apple.TextEdit", "https://example.com"]
+    assert macos_background_launch_args("com.1password.1password", false, no_urls) == .Err(.AppDenylisted)
+    assert macos_background_launch_args("com.dracua.app", false, no_urls) == .Err(.AppDenylisted)
+    assert macos_background_launch_args("notepad", false, no_urls) == .Err(.UnsupportedAction)
+    for bad_url in ["file:///etc/passwd", "javascript:alert(1)", "-a", "https://example.com bad", "https://", "https:///etc/passwd"] {
+        assert macos_background_launch_args("com.apple.TextEdit", false, [bad_url.clone()]) == .Err(.UnsupportedAction)
+    }
+}
+
+test "supported_rungs_for and app_capability_notes reflect traits, rung_ceiling, and background_only" {
+    let bg_m = fake_manifest("qa")
+    let native = SurfaceTraits { surface_kind: .NativeAppkit, accepts_background_events: true }
+    assert supported_rungs_for(native, bg_m, false) == [.Accessibility, .BackgroundPixel]
+    assert supported_rungs_for(SurfaceTraits { pointer_reading: true, ..native }, bg_m, false) == [.Accessibility]
+    let gpu = SurfaceTraits { surface_kind: .CanvasGpu, accepts_background_events: true }
+    let empty_rungs: Vec<Rung> = []
+    assert supported_rungs_for(gpu, bg_m, false) == empty_rungs
+    let cdp = SurfaceTraits { surface_kind: .Chromium, browser_channel: true }
+    assert supported_rungs_for(cdp, bg_m, false) == [.BrowserCdp, .Accessibility]
+    assert supported_rungs_for(native, CapabilityManifest { rung_ceiling: .Accessibility, ..bg_m.clone() }, false) == [.Accessibility]
+    let fg_m = CapabilityManifest {
+        background_only: false, rung_ceiling: .ForegroundHid
+        foreground_grant: .Some(ForegroundGrantPolicy { enabled: true, max_actions: 1, require_human_approval: true })
+        ..bg_m.clone()
+    }
+    assert supported_rungs_for(native, fg_m, false) == [.Accessibility, .BackgroundPixel, .ForegroundHid]
+    let perms = PermissionReport { accessibility_scope: .None, screen_recording: .Denied, direct_capture: .NotDetermined }
+    assert app_capability_notes(false, gpu, bg_m, perms).len() >= 4
+}
+
+
