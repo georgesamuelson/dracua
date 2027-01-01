@@ -24,6 +24,9 @@
 #endif
 
 #define DRACUA_LINUX_JSON_SAFE_MASK 0x1FFFFFFFFFFFFFULL /* 2^53 - 1 */
+#define DRACUA_LINUX_DEFAULT_NODE_BUDGET 400u
+#define DRACUA_LINUX_DEFAULT_DEPTH_BUDGET 32u
+#define DRACUA_LINUX_DEFAULT_TIME_BUDGET_MS 500u
 #define DRACUA_LINUX_GTK3_CHUNK_MIN 4u
 #define DRACUA_LINUX_GTK3_CHUNK_MAX 8u
 #define DRACUA_LINUX_ID_TABLE_CAP 512u
@@ -128,6 +131,9 @@ DRACUA_LINUX_INTERNAL int32_t dracua_linux_select_input_route(
     int32_t session_kind, int32_t background_only, int32_t has_atspi_action,
     int32_t has_foreground_grant, const dracua_linux_portal_state_t *portal,
     int32_t *out_route);
+DRACUA_LINUX_INTERNAL int32_t dracua_linux_parse_drag_target(const uint8_t *text_utf8,
+                                                             size_t text_len, double *out_x,
+                                                             double *out_y);
 DRACUA_LINUX_INTERNAL int32_t dracua_linux_validate_event(const dracua_linux_event_t *event,
                                                           const uint8_t *text_utf8,
                                                           size_t text_len);

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # G2-FFI-LINUX: verifies dracua_linux_abi.h is pure C11 (only <stddef.h> and <stdint.h>, zero
 # X11/Wayland/D-Bus/PipeWire headers or types), verifies 4-way ABI symbol agreement across the
-# header, compiled dracua_linux_core.o, package.blood, and native.blood, verifies ABI version
-# parity and zero $ORIGIN linker flags, and runs ffi/linux/shim_unit_test.c under ASan + UBSan.
+# header, compiled object/shared library, package.blood, and native.blood, verifies ABI version
+# parity, zero $ORIGIN linker flags, and zero third-party links beyond dl and pthread, and runs
+# ffi/linux/shim_unit_test.c and ffi/linux/posix_mock_test.c under ASan + UBSan.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -38,6 +39,9 @@ grep -qE 'extern[[:space:]]+"C"' "$HDR" \
 if grep -qF '$ORIGIN' "$MANIFEST"; then
   fail "$MANIFEST must not use \$ORIGIN in ld_flags"
 fi
+if bad_lib=$(grep -nE 'libs:[[:space:]]*\[' "$MANIFEST" | grep -vE 'libs:[[:space:]]*\["dl",[[:space:]]*"pthread"\]'); then
+  fail "$MANIFEST may link only dl and pthread: $bad_lib"
+fi
 
 # 3. Compile checks under strict C11.
 clang -x c -fsyntax-only -std=c11 -Wall -Wextra -Werror "$HDR"
@@ -45,15 +49,38 @@ clang -std=c11 -Wall -Wextra -Werror -fsyntax-only -I"$DIR" "$POSIX"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-clang -std=c11 -Wall -Wextra -Werror -c -I"$DIR" "$CORE" -o "$TMP/dracua_linux_core.o"
 
-# 4. Four-way ABI symbol agreement: header, compiled object, package.blood, and native.blood.
+UNAME_S=$(uname -s 2>/dev/null || echo unknown)
 { grep -oE 'dracua_linux_[a-z0-9_]+[[:space:]]*\(' "$HDR" || true; } | tr -d ' (' | sort -u > "$TMP/header"
-nm -gU "$TMP/dracua_linux_core.o" | awk '{print $NF}' | sed 's/^_//' | grep -E '^dracua_linux_[a-z0-9_]+$' | sort -u > "$TMP/object"
 { grep -oE '"dracua_linux_[a-z0-9_]+"' "$MANIFEST" || true; } | tr -d '"' | sort -u > "$TMP/manifest"
 { grep -oE '= *"dracua_linux_[a-z0-9_]+"' "$NATIVE" || true; } | tr -d '= "' | sort -u > "$TMP/service"
-
 [ -s "$TMP/header" ] || fail "$HDR declares no dracua_linux_* function"
+
+if [ "$UNAME_S" = "Linux" ]; then
+  OBJS=()
+  for src in "$CORE" "$POSIX"; do
+    obj="$TMP/$(basename "$src" .c).o"
+    clang -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fvisibility=hidden -fPIC -c -I"$DIR" "$src" -o "$obj"
+    OBJS+=("$obj")
+  done
+  clang -shared "${OBJS[@]}" -ldl -pthread -lm -o "$TMP/libdracua_linux.so"
+  nm -g -D --defined-only "$TMP/libdracua_linux.so" | awk '{print $NF}' | grep -E '^dracua_linux_[a-z0-9_]+$' | sort -u > "$TMP/object"
+  if command -v readelf >/dev/null 2>&1; then
+    if readelf -d "$TMP/libdracua_linux.so" | grep -qE '\((RPATH|RUNPATH)\)'; then
+      fail "libdracua_linux.so must not contain RPATH or RUNPATH"
+    fi
+    bad_needed=$(readelf -d "$TMP/libdracua_linux.so" | sed -nE 's/.*\(NEEDED\).*\[([^]]+)\].*/\1/p' \
+      | grep -vE '^(libc|libdl|libpthread|libm|ld-linux)([.-]|$)' || true)
+    if [ -n "$bad_needed" ]; then
+      fail "libdracua_linux.so links forbidden library: $(echo "$bad_needed" | head -1)"
+    fi
+  fi
+else
+  clang -std=c11 -Wall -Wextra -Werror -c -I"$DIR" "$CORE" -o "$TMP/dracua_linux_core.o"
+  nm -gU "$TMP/dracua_linux_core.o" | awk '{print $NF}' | sed 's/^_//' | grep -E '^dracua_linux_[a-z0-9_]+$' | sort -u > "$TMP/object"
+fi
+
+# 4. Four-way ABI symbol agreement: header, compiled object/so, package.blood, and native.blood.
 for side in object manifest service; do
   diff "$TMP/header" "$TMP/$side" > "$TMP/diff" || { cat "$TMP/diff"; fail "header and $side disagree on ABI symbols"; }
 done
@@ -63,13 +90,17 @@ blood_version=$(sed -nE 's/^pub const EXPECTED_ABI_VERSION: i32 = ([0-9]+)$/\1/p
 [ -n "$c_version" ] && [ "$c_version" = "$blood_version" ] || fail "ABI version differs: header '$c_version', native.blood '$blood_version'"
 
 # 5. Build and execute the C11 unit and POSIX mock harnesses under ASan + UBSan.
-clang -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+SAN_CC=clang
+if ! printf 'int main(void){return 0;}\n' | clang -x c - -fsanitize=address,undefined -o "$TMP/san_probe" >/dev/null 2>&1; then
+  if command -v gcc >/dev/null 2>&1; then SAN_CC=gcc; fi
+fi
+"$SAN_CC" -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
   -I"$DIR" "$UNIT" -lm -o "$TMP/unit" || fail "$UNIT does not build"
 "$TMP/unit" > "$TMP/unit.log" 2>&1 || { cat "$TMP/unit.log"; fail "shim unit tests failed"; }
 units=$(tail -1 "$TMP/unit.log")
 [[ "$units" =~ ^[1-9][0-9]*\ shim\ checks,\ 0\ failed$ ]] || fail "shim unit tests printed no result: $units"
 
-clang -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+"$SAN_CC" -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
   -I"$DIR" "$POSIX_MOCK" -lm -pthread -o "$TMP/posix_mock" || fail "$POSIX_MOCK does not build"
 "$TMP/posix_mock" > "$TMP/posix_mock.log" 2>&1 || { cat "$TMP/posix_mock.log"; fail "posix mock tests failed"; }
 posix_units=$(tail -1 "$TMP/posix_mock.log")
