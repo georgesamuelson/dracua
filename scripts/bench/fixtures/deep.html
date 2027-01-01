@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Dracua Deep DOM Fixture</title></head>
+<body>
+  <h1>Deep DOM Fixture (&gt;500 nodes)</h1>
+  <p id="deep-status">pending</p>
+  <div id="deep-list"><!-- DEEP_NODES --></div>
+  <button id="deep-btn" type="button">Confirm Deep Action</button>
+  <script>
+    const list = document.getElementById("deep-list");
+    if (list.children.length < 500) {
+      const frag = document.createDocumentFragment();
+      for (let i = 1; i <= 520; i++) {
+        const d = document.createElement("div"); d.className = "node-item"; d.textContent = "Row " + i; frag.appendChild(d);
+      }
+      list.appendChild(frag);
+    }
+    document.getElementById("deep-btn").addEventListener("click", () => { document.getElementById("deep-status").textContent = "deep-clicked"; });
+  </script>
+</body>
+</html>

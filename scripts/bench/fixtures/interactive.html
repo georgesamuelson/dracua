@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Dracua Dialog, Error, and Upload Fixture</title></head>
+<body>
+  <h1>Dialog, Console/Network Error, and Upload Fixture</h1>
+  <section>
+    <button id="alert-btn" type="button">Trigger Alert</button>
+    <span id="alert-status">idle</span>
+  </section>
+  <section>
+    <button id="error-btn" type="button">Trigger Console and 404 Error</button>
+    <span id="error-status">clean</span>
+  </section>
+  <section>
+    <label for="file-upload">Select File</label>
+    <input id="file-upload" type="file">
+    <span id="upload-status">none</span>
+  </section>
+  <script>
+    document.getElementById("alert-btn").addEventListener("click", () => {
+      window.alert("dracua-bench-alert");
+      document.getElementById("alert-status").textContent = "dismissed";
+    });
+    document.getElementById("error-btn").addEventListener("click", () => {
+      console.error("dracua-bench-console-error");
+      fetch("/missing-404").then((r) => { document.getElementById("error-status").textContent = "status:" + r.status; });
+    });
+    document.getElementById("file-upload").addEventListener("change", (ev) => {
+      document.getElementById("upload-status").textContent = Array.from(ev.target.files || []).map((f) => f.name).join(",") || "none";
+    });
+  </script>
+</body>
+</html>

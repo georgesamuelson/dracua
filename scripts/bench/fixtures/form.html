@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Dracua Bench Form Fixture</title></head>
+<body>
+  <h1>Dracua Form &amp; Select Fixture</h1>
+  <form id="bench-form">
+    <label for="name-input">Editable Name</label>
+    <input id="name-input" name="name" type="text" placeholder="Enter name">
+    <label for="locked-input">Rejected Input</label>
+    <input id="locked-input" name="locked" type="text" value="immutable-seed" readonly>
+    <label for="plan-select">Tier Choice</label>
+    <select id="plan-select" name="plan">
+      <option value="starter">Starter</option>
+      <option value="pro">Pro</option>
+      <option value="team">Team</option>
+    </select>
+  </form>
+  <div>Extract value: <strong id="extract-value">DRACUA-BENCH-042</strong></div>
+  <p id="form-status">ready</p>
+  <script>
+    const locked = document.getElementById("locked-input"), seed = locked.value;
+    for (const ev of ["input", "change"]) locked.addEventListener(ev, () => { locked.value = seed; });
+    document.getElementById("plan-select").addEventListener("change", (e) => {
+      document.getElementById("form-status").textContent = "plan:" + e.target.value;
+    });
+  </script>
+</body>
+</html>
