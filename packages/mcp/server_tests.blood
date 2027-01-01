@@ -127,7 +127,7 @@ test "tools/call blocks grant_foreground_once and grant_destructive_once hard wa
     }
 }
 
-test "tools/call dispatches computer snapshot and step through FakeDesktop" {
+test "tools/call dispatches computer snapshot and single-step batch through FakeDesktop" {
     let check = dracua.core.FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
     let world = dracua.core.FakeWorld { script: [check], ..dracua.core.fake_textedit() }
     provide { McpTestDesk, dracua.core.FakeDesktop.Memory(world) } {
@@ -148,7 +148,7 @@ test "tools/call dispatches computer snapshot and step through FakeDesktop" {
 
         let tok = dracua.core.element_token_for(view.view_id, 3)
 
-        let step_req = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_token\":\"$tok\"}}}}"
+        let step_req = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"batch\",\"steps\":[{\"op\":\"ax_press\",\"element_token\":\"$tok\"}]}}}"
         let .Some(step_reply) = handle_line(cfg, mut st, step_req) else { fail std.NotFound {} }
         assert step_reply.contains("\"isError\":false")
         let step_frame = std.json.Value.parse(step_reply)?
@@ -251,7 +251,7 @@ test "tools/call honors compact default and json tree_format across computer.sna
         assert (apps_view.tree_text ?? "").contains("[2] text_area \"Document\"")
 
         let tok2 = dracua.core.element_token_for(apps_view.view_id, 2)
-        let set_req = "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"step\",\"step\":{\"op\":\"ax_set_value\",\"element_token\":\"$tok2\",\"value\":\"compact-driven\"}}}}"
+        let set_req = "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"batch\",\"steps\":[{\"op\":\"ax_set_value\",\"element_token\":\"$tok2\",\"value\":\"compact-driven\"}]}}}"
         let .Some(set_reply) = handle_line(cfg, mut st, set_req) else { fail std.NotFound {} }
         assert set_reply.contains("\"isError\":false")
         let set_text = std.json.Value.parse(set_reply)?.get("result")?.get("content")?.at(0)?.get("text")?.as_str() ?? ""
@@ -499,6 +499,10 @@ priv fn mcp_fake_cdp_send(
         st.name_val = "uploaded-${st.cdp_calls.len()}"
         McpFakeBrowserBus.store(st)
         return .Ok("{}")
+    }
+    if method == "Page.captureScreenshot" {
+        McpFakeBrowserBus.store(st)
+        return .Ok("{\"data\":\"/9j/4AAQSkZJRgABAQ==\"}")
     }
     McpFakeBrowserBus.store(st)
     .Ok("{}")
@@ -806,7 +810,7 @@ test "Rung 3 computer step via daemon IPC executes through attached live CDP tar
         let .Some(r_snap1) = handle_line(cfg, mut st, snap1_req) else { fail std.NotFound {} }
         let view1: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_snap1)?)?
 
-        let step_no_browser = "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"web\",\"action\":\"step\",\"view_id\":\"${view1.view_id}\",\"step\":{\"op\":\"click\",\"element_id\":501}}}}"
+        let step_no_browser = "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"web\",\"action\":\"batch\",\"view_id\":\"${view1.view_id}\",\"steps\":[{\"op\":\"click\",\"element_id\":501}]}}}"
         let .Some(r_no_br) = handle_line(cfg, mut st, step_no_browser) else { fail std.NotFound {} }
         assert r_no_br.contains("\"isError\":true")
         assert r_no_br.contains("browser_cdp_unavailable")
@@ -818,7 +822,7 @@ test "Rung 3 computer step via daemon IPC executes through attached live CDP tar
 
         let .Some(r_snap2) = handle_line(cfg, mut st, snap1_req) else { fail std.NotFound {} }
         let view2: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_snap2)?)?
-        let step_live = "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"web\",\"action\":\"step\",\"view_id\":\"${view2.view_id}\",\"step\":{\"op\":\"click\",\"element_id\":501}}}}"
+        let step_live = "{\"jsonrpc\":\"2.0\",\"id\":93,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"web\",\"action\":\"batch\",\"view_id\":\"${view2.view_id}\",\"steps\":[{\"op\":\"click\",\"element_id\":501}]}}}"
         let .Some(r_live) = handle_line(cfg, mut st, step_live) else { fail std.NotFound {} }
         assert r_live.contains("\"isError\":false")
         let ans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_live)?)?
@@ -1685,7 +1689,7 @@ test "MCP computer Rung 3 refuses paused browser target with zero CDP calls whil
         assert r_csnap1.contains("\"isError\":false")
         let cview1: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_csnap1)?)?
 
-        let chrome_step1 = "{\"jsonrpc\":\"2.0\",\"id\":203,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"step\",\"view_id\":\"${cview1.view_id}\",\"step\":{\"op\":\"click\",\"element_id\":603}}}}"
+        let chrome_step1 = "{\"jsonrpc\":\"2.0\",\"id\":203,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"batch\",\"view_id\":\"${cview1.view_id}\",\"steps\":[{\"op\":\"click\",\"element_id\":603}]}}}"
         let .Some(r_cstep1) = handle_line(cfg, mut st, chrome_step1) else { fail std.NotFound {} }
         assert r_cstep1.contains("\"isError\":true")
         let ans1: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_cstep1)?)?
@@ -1700,14 +1704,14 @@ test "MCP computer Rung 3 refuses paused browser target with zero CDP calls whil
         let tview: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_tsnap)?)?
         let ttok = dracua.core.element_token_for(tview.view_id, 3)
 
-        let te_step_req = "{\"jsonrpc\":\"2.0\",\"id\":205,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_token\":\"$ttok\"}}}}"
+        let te_step_req = "{\"jsonrpc\":\"2.0\",\"id\":205,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"batch\",\"steps\":[{\"op\":\"ax_press\",\"element_token\":\"$ttok\"}]}}}"
         let .Some(r_tstep) = handle_line(cfg, mut st, te_step_req) else { fail std.NotFound {} }
         assert r_tstep.contains("\"isError\":false")
         let tans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_tstep)?)?
         assert tans.outcome == .Confirmed
         assert McpFakeBrowserBus.load().cdp_calls.len() == cdp_before
 
-        // 4. After human confirms (ConfirmedReadyToResume) but BEFORE resume, computer step on Chromium STILL refuses with ZERO CDP calls.
+        // 4. After human confirms (ConfirmedReadyToResume) but BEFORE resume, computer batch on Chromium STILL refuses with ZERO CDP calls.
         let .Some(approval) = dracua.daemon.HumanApproval.record(.LocalTty, "george", dracua.daemon.wall_ms()) else {
             fail std.NotFound {}
         }
@@ -1717,7 +1721,7 @@ test "MCP computer Rung 3 refuses paused browser target with zero CDP calls whil
         assert r_csnap2.contains("\"isError\":false")
         let cview2: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_csnap2)?)?
 
-        let chrome_step2 = "{\"jsonrpc\":\"2.0\",\"id\":206,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"step\",\"view_id\":\"${cview2.view_id}\",\"step\":{\"op\":\"click\",\"element_id\":603}}}}"
+        let chrome_step2 = "{\"jsonrpc\":\"2.0\",\"id\":206,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"batch\",\"view_id\":\"${cview2.view_id}\",\"steps\":[{\"op\":\"click\",\"element_id\":603}]}}}"
         let .Some(r_cstep2) = handle_line(cfg, mut st, chrome_step2) else { fail std.NotFound {} }
         assert r_cstep2.contains("\"isError\":true")
         let ans2: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_cstep2)?)?
@@ -1725,7 +1729,7 @@ test "MCP computer Rung 3 refuses paused browser target with zero CDP calls whil
         assert ans2.refusal_code == .Some(.UserInterference)
         assert McpFakeBrowserBus.load().cdp_calls.len() == cdp_before
 
-        // 5. After browser resume, computer snapshot + computer step on Chromium succeeds over Rung 3 CDP.
+        // 5. After browser resume, computer snapshot + computer batch on Chromium succeeds over Rung 3 CDP.
         let resume_req = "{\"jsonrpc\":\"2.0\",\"id\":207,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"resume\",\"handoff_id\":\"$hid\"}}}"
         let .Some(r_res) = handle_line(cfg, mut st, resume_req) else { fail std.NotFound {} }
         assert r_res.contains("\"isError\":false")
@@ -1734,7 +1738,7 @@ test "MCP computer Rung 3 refuses paused browser target with zero CDP calls whil
         assert r_csnap3.contains("\"isError\":false")
         let cview3: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_csnap3)?)?
 
-        let chrome_step3 = "{\"jsonrpc\":\"2.0\",\"id\":208,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"step\",\"view_id\":\"${cview3.view_id}\",\"step\":{\"op\":\"click\",\"element_id\":603}}}}"
+        let chrome_step3 = "{\"jsonrpc\":\"2.0\",\"id\":208,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"ho-r3\",\"action\":\"batch\",\"view_id\":\"${cview3.view_id}\",\"steps\":[{\"op\":\"click\",\"element_id\":603}]}}}"
         let .Some(r_cstep3) = handle_line(cfg, mut st, chrome_step3) else { fail std.NotFound {} }
         assert r_cstep3.contains("\"isError\":false")
         let ans3: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_cstep3)?)?
@@ -1824,7 +1828,7 @@ test "#241 MCP apps.list, apps.windows, computer.wait, computer.verify, and comp
         assert wins[0].window_id == dracua.core.FAKE_WINDOW
 
         // 3. computer.wait (wait_for_window without view_id) confirms and issues view_id
-        let wait_req = "{\"jsonrpc\":\"2.0\",\"id\":403,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"},\"step\":{\"op\":\"wait_for_window\",\"expect\":[{\"label_contains\":\"Untitled.txt\"}],\"timeout_ms\":50}}}}"
+        let wait_req = "{\"jsonrpc\":\"2.0\",\"id\":403,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"},\"steps\":[{\"op\":\"wait_for_window\",\"expect\":[{\"label_contains\":\"Untitled.txt\"}],\"timeout_ms\":50}]}}}"
         let .Some(r_wait) = handle_line(cfg, mut st, wait_req) else { fail std.NotFound {} }
         assert r_wait.contains("\"isError\":false")
         let wait_ans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_wait)?)?
@@ -1860,12 +1864,12 @@ test "#241 MCP apps.list, apps.windows, computer.wait, computer.verify, and comp
         let bad_calls: Vec<str> = [
             "{\"jsonrpc\":\"2.0\",\"id\":408,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"predicates\":[{\"exists\":true}],\"timeout_ms\":5}}}"
             "{\"jsonrpc\":\"2.0\",\"id\":409,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"predicates\":[{\"exists\":true}],\"timeout_ms\":30001}}}"
-            "{\"jsonrpc\":\"2.0\",\"id\":410,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"step\":{\"op\":\"wait_for_settle\",\"stable_ms\":5}}}}"
-            "{\"jsonrpc\":\"2.0\",\"id\":411,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"step\":{\"op\":\"wait_for_settle\",\"stable_ms\":2001}}}}"
-            "{\"jsonrpc\":\"2.0\",\"id\":412,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"step\":{\"op\":\"wait_for_settle\",\"stable_samples\":11}}}}"
-            "{\"jsonrpc\":\"2.0\",\"id\":413,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"step\":{\"op\":\"ax_press\",\"element_id\":1}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":410,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"steps\":[{\"op\":\"wait_for_settle\",\"stable_ms\":5}]}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":411,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"steps\":[{\"op\":\"wait_for_settle\",\"stable_ms\":2001}]}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":412,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"steps\":[{\"op\":\"wait_for_settle\",\"stable_samples\":11}]}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":413,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"steps\":[{\"op\":\"ax_press\",\"element_id\":1}]}}}"
             "{\"jsonrpc\":\"2.0\",\"id\":414,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"verify\",\"predicates\":[]}}}"
-            "{\"jsonrpc\":\"2.0\",\"id\":415,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"verify\",\"step\":{\"op\":\"ax_press\",\"element_id\":1}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":415,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"verify\",\"steps\":[{\"op\":\"ax_press\",\"element_id\":1}]}}}"
         ]
         for bad_c in bad_calls {
             let .Some(r_bad) = handle_line(cfg, mut st, bad_c) else { fail std.NotFound {} }
@@ -2018,8 +2022,8 @@ test "#241 R1 B1 MCP computer.wait with capture_id refuses paused browser handof
         let .Some(r_ho) = handle_line(cfg, mut st, ho_req) else { fail std.NotFound {} }
         assert r_ho.contains("\"isError\":false")
 
-        // step.capture_id only
-        let w1 = "{\"jsonrpc\":\"2.0\",\"id\":603,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"mcp-r1-b1\",\"action\":\"wait\",\"step\":{\"op\":\"wait_for_element\",\"capture_id\":\"${cap.capture_id}\",\"expect\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}],\"timeout_ms\":50}}}}"
+        // steps[0].capture_id only
+        let w1 = "{\"jsonrpc\":\"2.0\",\"id\":603,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"mcp-r1-b1\",\"action\":\"wait\",\"steps\":[{\"op\":\"wait_for_element\",\"capture_id\":\"${cap.capture_id}\",\"expect\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}],\"timeout_ms\":50}]}}}"
         let .Some(r_w1) = handle_line(cfg, mut st, w1) else { fail std.NotFound {} }
         assert r_w1.contains("\"isError\":true")
         assert r_w1.contains("user_interference")
@@ -2170,5 +2174,196 @@ test "#307 zero-copy-paste persistent profile auto-resolves unique unexpired hum
         assert r_open.contains("\"isError\":false")
         let opened: dracua.daemon.BrowserTargetSummary = std.json.decode(extract_tool_text(r_open)?)?
         assert opened.profile_mode == .Persistent && opened.allowed_domains == ["example.com"]
+    }
+}
+
+priv layer Base64FakeCapture: dracua.core.Capture needs { dracua.core.FakeDesktop } {
+    fn capture_window(window_id: u64, max_edge: u64) -> Result<dracua.core.CaptureFrame, dracua.core.RefusalCode> {
+        let .Some(w) = dracua.core.FakeDesktop.load().window else { return .Err(.WindowChanged) }
+        if w.window_id != window_id { return .Err(.WindowChanged) }
+        let _ = max_edge
+        .Ok(dracua.core.CaptureFrame {
+            mime_type: .ImageJpeg
+            width: 840
+            height: 620
+            original_width: 1680
+            original_height: 1240
+            image_sha256: std.text.repeat("c", 64)
+            data_base64: .Some("/9j/fakeWinCapture==")
+        })
+    }
+}
+
+test "#350 computer.batch handles single step, wait/verify use steps or predicates, and legacy step action or field fails INVALID_PARAMS" {
+    let check = dracua.core.FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+    let world = dracua.core.FakeWorld { script: [check], ..dracua.core.fake_textedit() }
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(world) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "qa")
+        let cfg = local_cfg(.Some("qa"))
+
+        let snap_req = "{\"jsonrpc\":\"2.0\",\"id\":3501,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"snapshot\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(r_snap) = handle_line(cfg, mut st, snap_req) else { fail std.NotFound {} }
+        let view: dracua.core.ViewSnapshot = std.json.decode(extract_tool_text(r_snap)?)?
+        let tok = dracua.core.element_token_for(view.view_id, 3)
+
+        // Single step passed via action: "batch" with 1-element steps array succeeds.
+        let batch_single_req = "{\"jsonrpc\":\"2.0\",\"id\":3502,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"batch\",\"steps\":[{\"op\":\"ax_press\",\"element_token\":\"$tok\"}]}}}"
+        let .Some(r_batch) = handle_line(cfg, mut st, batch_single_req) else { fail std.NotFound {} }
+        assert r_batch.contains("\"isError\":false")
+        let ans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_batch)?)?
+        assert ans.outcome == .Confirmed
+
+        // Empty steps array, removed action: "step", and legacy "step" property all fail INVALID_PARAMS (-32602).
+        let rejected_reqs: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":3503,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"batch\",\"steps\":[]}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3504,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"step\",\"steps\":[{\"op\":\"ax_press\",\"element_id\":3}]}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3505,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"step\",\"step\":{\"op\":\"ax_press\",\"element_id\":3}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3506,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"batch\",\"step\":{\"op\":\"ax_press\",\"element_id\":3}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3507,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"batch\",\"step\":{\"op\":\"ax_press\",\"element_id\":3},\"steps\":[{\"op\":\"ax_press\",\"element_id\":3}]}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3508,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"},\"step\":{\"op\":\"wait_for_window\",\"expect\":[{\"label_contains\":\"Untitled.txt\"}],\"timeout_ms\":50}}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3509,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"verify\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"},\"step\":{\"op\":\"verify\",\"expect\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}}}}"
+        ]
+        for bad_req in rejected_reqs {
+            let .Some(r_bad) = handle_line(cfg, mut st, bad_req) else { fail std.NotFound {} }
+            assert r_bad.contains("\"code\":-32602")
+        }
+
+        // wait and verify accept 1-element steps array as well as predicates.
+        let wait_req = "{\"jsonrpc\":\"2.0\",\"id\":3515,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"wait\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"},\"steps\":[{\"op\":\"wait_for_window\",\"expect\":[{\"label_contains\":\"Untitled.txt\"}],\"timeout_ms\":50}]}}}"
+        let .Some(r_wait) = handle_line(cfg, mut st, wait_req) else { fail std.NotFound {} }
+        assert r_wait.contains("\"isError\":false")
+        let wait_ans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_wait)?)?
+        assert wait_ans.outcome == .Confirmed
+        let .Some(vid) = wait_ans.new_view_id else { fail std.NotFound {} }
+
+        let ver_steps_req = "{\"jsonrpc\":\"2.0\",\"id\":3516,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"verify\",\"view_id\":\"$vid\",\"steps\":[{\"op\":\"verify\",\"expect\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}]}}}"
+        let .Some(r_ver) = handle_line(cfg, mut st, ver_steps_req) else { fail std.NotFound {} }
+        assert r_ver.contains("\"isError\":false")
+        assert extract_tool_text(r_ver)?.contains("\"status\":\"satisfied\"")
+
+        let ver_preds_req = "{\"jsonrpc\":\"2.0\",\"id\":3517,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"verify\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"},\"predicates\":[{\"role\":\"AXButton\",\"label_contains\":\"Save\"}]}}}"
+        let .Some(r_ver_p) = handle_line(cfg, mut st, ver_preds_req) else { fail std.NotFound {} }
+        assert r_ver_p.contains("\"isError\":false")
+        assert extract_tool_text(r_ver_p)?.contains("\"status\":\"satisfied\"")
+    }
+}
+
+test "#350 browser.screenshot emits native MCP image block without dumping raw base64 in text block" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState {}), McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        let .Ok(_) = st.create_session(browser_mcp_manifest("shot-mcp"), TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("shot-mcp"))
+
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":3510,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"shot-mcp\",\"action\":\"open\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+        let opened: dracua.daemon.BrowserTargetSummary = std.json.decode(extract_tool_text(r_open)?)?
+
+        // Default JPEG screenshot emits text metadata (no base64) + native MCP image block.
+        let shot_req = "{\"jsonrpc\":\"2.0\",\"id\":3511,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"shot-mcp\",\"action\":\"screenshot\",\"target_id\":\"${opened.target_id}\"}}}"
+        let .Some(r_shot) = handle_line(cfg, mut st, shot_req) else { fail std.NotFound {} }
+        assert r_shot.contains("\"isError\":false")
+        let content = std.json.Value.parse(r_shot)?.get("result")?.get("content")?
+        assert (content.at(0)?.get("type")?.as_str() ?? "") == "text"
+        let meta_text = content.at(0)?.get("text")?.as_str() ?? ""
+        assert meta_text.contains("\"session_label\":\"shot-mcp\"")
+        assert meta_text.contains("\"mime_type\":\"image/jpeg\"")
+        assert !meta_text.contains("data_base64")
+        assert !meta_text.contains("/9j/4AAQSkZJRgABAQ==")
+
+        assert (content.at(1)?.get("type")?.as_str() ?? "") == "image"
+        assert (content.at(1)?.get("data")?.as_str() ?? "") == "/9j/4AAQSkZJRgABAQ=="
+        assert (content.at(1)?.get("mimeType")?.as_str() ?? "") == "image/jpeg"
+        assert (try content.at(2)).is_err()
+
+        // Explicit PNG format sets mimeType to image/png.
+        let png_req = "{\"jsonrpc\":\"2.0\",\"id\":3512,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"shot-mcp\",\"action\":\"screenshot\",\"target_id\":\"${opened.target_id}\",\"screenshot_format\":\"png\"}}}"
+        let .Some(r_png) = handle_line(cfg, mut st, png_req) else { fail std.NotFound {} }
+        assert r_png.contains("\"isError\":false")
+        let png_content = std.json.Value.parse(r_png)?.get("result")?.get("content")?
+        assert (png_content.at(1)?.get("type")?.as_str() ?? "") == "image"
+        assert (png_content.at(1)?.get("mimeType")?.as_str() ?? "") == "image/png"
+    }
+}
+
+test "#350 computer.capture and apps.capture emit native MCP image block and strip base64 from CaptureInfo text" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs, dracua.daemon.NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
+        dracua.core.Ticker.Fake, dracua.core.Accessibility.Fake, dracua.core.Windows.Fake
+        dracua.core.Input.Fake, Base64FakeCapture, dracua.core.Displays.Fake, dracua.core.Browser.Fake
+    } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "cap-mcp")
+        let cfg = local_cfg(.Some("cap-mcp"))
+
+        let comp_req = "{\"jsonrpc\":\"2.0\",\"id\":3520,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"cap-mcp\",\"action\":\"capture\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(r_comp) = handle_line(cfg, mut st, comp_req) else { fail std.NotFound {} }
+        assert r_comp.contains("\"isError\":false")
+        let c_content = std.json.Value.parse(r_comp)?.get("result")?.get("content")?
+        let c_text = c_content.at(0)?.get("text")?.as_str() ?? ""
+        assert !c_text.contains("/9j/fakeWinCapture==")
+        let cap: dracua.core.CaptureInfo = std.json.decode(c_text)?
+        assert cap.data_base64.is_none()
+        assert cap.width == 840
+        assert (c_content.at(1)?.get("type")?.as_str() ?? "") == "image"
+        assert (c_content.at(1)?.get("data")?.as_str() ?? "") == "/9j/fakeWinCapture=="
+        assert (c_content.at(1)?.get("mimeType")?.as_str() ?? "") == "image/jpeg"
+        assert (try c_content.at(2)).is_err()
+
+        let apps_req = "{\"jsonrpc\":\"2.0\",\"id\":3521,\"method\":\"tools/call\",\"params\":{\"name\":\"apps\",\"arguments\":{\"session_label\":\"cap-mcp\",\"action\":\"capture\",\"bundle_id\":\"$TEST_APP\"}}}"
+        let .Some(r_apps) = handle_line(cfg, mut st, apps_req) else { fail std.NotFound {} }
+        assert r_apps.contains("\"isError\":false")
+        let a_content = std.json.Value.parse(r_apps)?.get("result")?.get("content")?
+        let a_text = a_content.at(0)?.get("text")?.as_str() ?? ""
+        assert !a_text.contains("/9j/fakeWinCapture==")
+        assert (a_content.at(1)?.get("type")?.as_str() ?? "") == "image"
+        assert (a_content.at(1)?.get("data")?.as_str() ?? "") == "/9j/fakeWinCapture=="
+        assert (a_content.at(1)?.get("mimeType")?.as_str() ?? "") == "image/jpeg"
+    }
+
+    // When CaptureFrame has no data_base64, emit only the text block (no empty image block).
+    provide { McpTestDesk, dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()) } {
+        let st = mcp_test_store()
+        open_test_session(mut st, "cap-none")
+        let cfg = local_cfg(.Some("cap-none"))
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":3522,\"method\":\"tools/call\",\"params\":{\"name\":\"computer\",\"arguments\":{\"session_label\":\"cap-none\",\"action\":\"capture\",\"target\":{\"kind\":\"window\",\"app_bundle_id\":\"$TEST_APP\"}}}}"
+        let .Some(reply) = handle_line(cfg, mut st, req) else { fail std.NotFound {} }
+        assert reply.contains("\"isError\":false")
+        let content = std.json.Value.parse(reply)?.get("result")?.get("content")?
+        assert (content.at(0)?.get("type")?.as_str() ?? "") == "text"
+        assert (try content.at(1)).is_err()
+    }
+}
+
+test "#350 resources/read serves full compile-embedded playbook when running outside the repo" {
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs, dracua.daemon.NoopBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = mcp_test_store()
+        let cfg = local_cfg(.Some("outside"))
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":3530,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://dracua/SKILL.md\"}}"
+        let .Some(reply) = handle_line(cfg, mut st, req) else { fail std.NotFound {} }
+        let frame = std.json.Value.parse(reply)?
+        let text = frame.get("result")?.get("contents")?.at(0)?.get("text")?.as_str() ?? ""
+        assert text == EMBEDDED_SKILL_PLAYBOOK
+        assert !text.contains("Phase 1 is in progress")
+        assert !text.contains("action: \"step\"")
+        assert !text.contains("\"action\": \"step\"")
+        assert text.contains("## 1. Before you act")
+        assert text.contains("## 2. The loop")
+        assert text.contains("## 3. The ladder")
+        assert text.contains("## 4. Command line quickstart")
+        assert text.contains("## 5. Reporting")
     }
 }

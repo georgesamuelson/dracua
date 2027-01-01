@@ -1,0 +1,17 @@
+{
+  "expect_fail": {
+    "keyword": "enum",
+    "path": "/action",
+    "reason": "computer.step action was removed; single-step and multi-step calls both use action \"batch\" with steps (minItems: 1)."
+  },
+  "data": {
+    "session_label": "frontend-qa",
+    "action": "step",
+    "steps": [
+      {
+        "op": "ax_press",
+        "element_token": "v1.fqa001.1.4821:1"
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+# Red-First Evidence for PR-A0 (#350) Clean Deletion of computer.step — 2027-01-01
+
+## 1. Contract schema check before removing `"step"` from `ComputerToolRequest.properties.action.enum`
+$ node scripts/gate/schema-check.mjs
+contract/fixtures/invalid/ComputerToolRequest.step_action_forbidden.json: invalid fixture unexpectedly passed $defs.ComputerToolRequest
+1 problem(s)
+
+## 2. Tier 1 MCP tests before removing legacy `step` handling, `action: "step"`, and stale playbook copy
+$ blood test -k "#350" --no-color
+query-v2 test scope=workspace
+dracua.mcp.#350 computer.batch handles single step, wait/verify use steps or predicates, and legacy step action or field fails INVALID_PARAMS (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.#350 computer.batch handles single step, wait/verify use steps or predicates, and legacy step action or field fails INVALID_PARAMS (packages/mcp/server_tests.blood:2229)
+
+dracua.mcp.#350 resources/read serves full compile-embedded playbook when running outside the repo (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.#350 resources/read serves full compile-embedded playbook when running outside the repo (packages/mcp/server_tests.blood:2360)
+
+dracua.mcp.#350 tools/list deletes computer.step, advertises capture/inspect, aligns eval_readonly cap, and embeds current playbook (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.mcp:dracua.mcp.#350 tools/list deletes computer.step, advertises capture/inspect, aligns eval_readonly cap, and embeds current playbook (packages/mcp/mcp_tests.blood:109)
+
+listed=0 picked=5 executed=5 passed=2 failed=3 skipped=0 refused=0

@@ -1,0 +1,16 @@
+# Red-First Evidence for PR-A0 (#350) — 2027-01-01
+
+## Baseline tools/list size before folding computer.step into computer.steps
+$ node scripts/gate/mcp-schema-check.mjs
+3 MCP tool schemas match contract/schema.json; tools/list 16534 / 18000 bytes (<= 18 KB)
+
+## Failing contract schema check before fix
+$ node scripts/gate/schema-check.mjs
+contract/fixtures/valid/AppsToolRequest.capture.json: valid fixture failed (/action [enum] value "capture" is not in enum)
+contract/fixtures/valid/AppsToolRequest.inspect.json: valid fixture failed (/action [enum] value "inspect" is not in enum)
+contract/fixtures/valid/ComputerToolRequest.capture.json: valid fixture failed (/action [enum] value "capture" is not in enum)
+contract/fixtures/valid/IpcRequest.browser_act.json: valid fixture failed (/method [enum] value "browser_act" is not in enum)
+contract/fixtures/valid/IpcRequest.browser_handoff_resume.json: valid fixture failed (/method [enum] value "browser_handoff_resume" is not in enum)
+contract/fixtures/invalid/BrowserToolRequest.eval_readonly_too_long.json: invalid fixture unexpectedly passed $defs.BrowserToolRequest
+contract/fixtures/invalid/ComputerToolRequest.duplicate_step_forbidden.json: invalid fixture unexpectedly passed $defs.ComputerToolRequest
+7 problem(s)

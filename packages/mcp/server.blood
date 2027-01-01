@@ -88,18 +88,40 @@ priv struct ToolTextContent {
 }
 
 @derive(std.Json)
+priv struct ToolImageContent {
+    @std.Json(rename: "type") kind: str
+    data: str
+    @std.Json(rename: "mimeType") mime_type: str
+}
+
+@derive(std.Json)
 priv struct ToolCallResult {
     content: Vec<ToolTextContent>
     @std.Json(rename: "isError") is_error: bool
 }
 
-priv const SKILL_FALLBACK: str = """
-    # dracua playbook
+@derive(std.Json)
+priv struct ToolCallRawResult {
+    @std.Json(raw) content: str
+    @std.Json(rename: "isError") is_error: bool
+}
 
-    Use your session's label on every call and stay in the background. Take a snapshot, act on an element
-    by its token, and use the `new_view_id` from the response. Follow every `escalation` hint and never
-    look for a way around a refusal.
-    """
+@derive(std.Json)
+priv struct BrowserScreenshotMeta {
+    session_label: str
+    session_id: str
+    target_id: str
+    mime_type: str
+}
+
+@derive(Copy, Eq)
+priv enum ToolResultMode {
+    Plain
+    Action
+    Capture
+    Snapshot
+    BrowserScreenshot
+}
 
 priv const ACTION_SUPPORT_FALLBACK: str = """
     # What each app and OS really does
@@ -162,7 +184,7 @@ priv fn handle_resources_read(
         return .Err(RpcFault { code: INVALID_PARAMS, message: "resources/read requires a non-empty uri" })
     }
     let text = if params.uri == "skill://dracua/SKILL.md" {
-        read_resource_text(cfg.resource_root, ".agents/skills/dracua/SKILL.md", SKILL_FALLBACK)
+        read_resource_text(cfg.resource_root, ".agents/skills/dracua/SKILL.md", EMBEDDED_SKILL_PLAYBOOK)
     } else if params.uri == "skill://dracua/action-support.md" {
         read_resource_text(cfg.resource_root, "docs/action-support.md", ACTION_SUPPORT_FALLBACK)
     } else {
@@ -177,6 +199,74 @@ priv fn tool_text_result(text: str, is_error: bool) -> str {
         content: [ToolTextContent { kind: "text", text: text.clone() }]
         is_error: is_error
     })
+}
+
+priv fn tool_text_and_image_result(
+    text: str,
+    data_base64: str,
+    mime_type: str,
+    is_error: bool
+) -> str {
+    let txt_json = std.json.encode(ToolTextContent { kind: "text", text: text.clone() })
+    let img_json = std.json.encode(ToolImageContent {
+        kind: "image"
+        data: data_base64.clone()
+        mime_type: mime_type.clone()
+    })
+    std.json.encode(ToolCallRawResult {
+        content: "[$txt_json,$img_json]"
+        is_error: is_error
+    })
+}
+
+priv fn capture_info_to_tool_result(raw_result: str) -> str {
+    let .Ok(cap) = try std.json.decode<dracua.core.CaptureInfo>(raw_result) else {
+        return tool_text_result(raw_result, false)
+    }
+    if cap.data_base64 is .Some(b64) {
+        if !b64.is_empty() {
+            let mime = dracua.core.image_mime_type_name(cap.mime_type)
+            let clean = dracua.core.CaptureInfo { data_base64: .None, ..cap.clone() }
+            return tool_text_and_image_result(std.json.encode(clean), b64.clone(), mime, false)
+        }
+    }
+    tool_text_result(raw_result, false)
+}
+
+priv fn view_snapshot_to_tool_result(raw_result: str) -> str {
+    let .Ok(snap) = try std.json.decode<dracua.core.ViewSnapshot>(raw_result) else {
+        return tool_text_result(raw_result, false)
+    }
+    if snap.screenshot is .Some(cap) {
+        if cap.data_base64 is .Some(b64) {
+            if !b64.is_empty() {
+                let mime = dracua.core.image_mime_type_name(cap.mime_type)
+                let clean_cap = dracua.core.CaptureInfo { data_base64: .None, ..cap.clone() }
+                let clean_snap = dracua.core.ViewSnapshot {
+                    screenshot: .Some(clean_cap)
+                    ..snap.clone()
+                }
+                return tool_text_and_image_result(std.json.encode(clean_snap), b64.clone(), mime, false)
+            }
+        }
+    }
+    tool_text_result(raw_result, false)
+}
+
+priv fn browser_screenshot_to_tool_result(raw_result: str) -> str {
+    let .Ok(shot) = try std.json.decode<dracua.daemon.BrowserScreenshotResult>(raw_result) else {
+        return tool_text_result(raw_result, false)
+    }
+    if shot.data_base64.is_empty() {
+        return tool_text_result(raw_result, false)
+    }
+    let meta = BrowserScreenshotMeta {
+        session_label: shot.session_label.clone()
+        session_id: shot.session_id.clone()
+        target_id: shot.target_id.clone()
+        mime_type: shot.mime_type.clone()
+    }
+    tool_text_and_image_result(std.json.encode(meta), shot.data_base64.clone(), shot.mime_type.clone(), false)
 }
 
 priv fn tool_envelope(env: dracua.core.ErrorEnvelope) -> str {
@@ -271,7 +361,7 @@ priv fn send_backend(
 
 priv fn ipc_to_tool_result(
     resp_res: Result<dracua.daemon.IpcResponse, str>,
-    is_action: bool
+    mode: ToolResultMode
 ) -> str {
     match resp_res {
         .Err(msg) => tool_text_result(msg, true),
@@ -280,14 +370,19 @@ priv fn ipc_to_tool_result(
                 if resp.error is .Some(env) { return tool_envelope(env) }
                 return tool_text_result(resp.message ?? "daemon request failed", true)
             }
-            if is_action {
-                let is_refused = match try std.json.decode<dracua.core.ActionResponse>(resp.result) {
-                    .Ok(ans) => ans.outcome == .Refused,
-                    .Err(_) => false,
+            match mode {
+                .Plain => tool_text_result(resp.result, false),
+                .Action => {
+                    let is_refused = match try std.json.decode<dracua.core.ActionResponse>(resp.result) {
+                        .Ok(ans) => ans.outcome == .Refused,
+                        .Err(_) => false,
+                    }
+                    tool_text_result(resp.result, is_refused)
                 }
-                return tool_text_result(resp.result, is_refused)
+                .Capture => capture_info_to_tool_result(resp.result),
+                .Snapshot => view_snapshot_to_tool_result(resp.result),
+                .BrowserScreenshot => browser_screenshot_to_tool_result(resp.result),
             }
-            tool_text_result(resp.result, false)
         }
     }
 }
@@ -313,7 +408,7 @@ priv fn dispatch_apps(
             session_label: .Some(label.clone())
             caller_token: .Some(cfg.caller_token.clone())
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
     if action == "windows" {
         let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
@@ -334,7 +429,7 @@ priv fn dispatch_apps(
                 bundle_id: bundle_id, pid: pid, window_id: window_id
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
     if action == "inspect" {
         let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
@@ -368,7 +463,7 @@ priv fn dispatch_apps(
             caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.InspectParams { target: target, tree_format: tree_format })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Snapshot))
     }
     if action == "capture" {
         let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else {
@@ -377,7 +472,12 @@ priv fn dispatch_apps(
         let .Ok(window_id) = opt_u64_field(args, "window_id") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "window_id must be a whole number" })
         }
-        let target = dracua.core.TargetSelector { kind: .Window, window_id: window_id, app_bundle_id: bundle_id }
+        let .Ok(pid) = opt_u64_field(args, "pid") else {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "pid must be a whole number" })
+        }
+        let target = dracua.core.TargetSelector {
+            kind: .Window, pid: pid, window_id: window_id, app_bundle_id: bundle_id
+        }
         let req = dracua.daemon.IpcRequest {
             id: 1
             method: "capture"
@@ -385,7 +485,7 @@ priv fn dispatch_apps(
             caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.CaptureParams { target: target, max_image_edge: 1280 })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Capture))
     }
     if action == "set_window_frame" {
         let .Ok(frame_val) = try args.get("window_frame") else {
@@ -407,7 +507,7 @@ priv fn dispatch_apps(
             caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.ActParams { steps: [step] })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Action))
     }
     if action == "focus" {
         let .Ok(bundle_id) = opt_str_field(args, "bundle_id") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "bundle_id must be a string" }) }
@@ -426,7 +526,7 @@ priv fn dispatch_apps(
         let view_id = match send_backend(cfg, mut store, insp_req) {
             .Err(msg) => { return .Ok(tool_text_result(msg, true)) }
             .Ok(resp) => {
-                if !resp.ok { return .Ok(ipc_to_tool_result(.Ok(resp), false)) }
+                if !resp.ok { return .Ok(ipc_to_tool_result(.Ok(resp), .Plain)) }
                 match try std.json.decode<dracua.core.ViewSnapshot>(resp.result) {
                     .Ok(snap) => snap.view_id,
                     .Err(_) => { return .Ok(tool_text_result("daemon returned malformed snapshot", true)) }
@@ -439,7 +539,7 @@ priv fn dispatch_apps(
                 steps: [dracua.core.ActionStep { op: .FocusWindow, foreground_grant_id: fg }], view_id: .Some(view_id)
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, act_req), true))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, act_req), .Action))
     }
     if action == "launch" || action == "capabilities" || action == "trust" ||
         action == "menu" || action == "close_window" {
@@ -548,7 +648,7 @@ priv fn dispatch_browser(
                 session_label: .Some(label.clone())
                 caller_token: .Some(cfg.caller_token.clone())
             }
-            return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, list_req), false))
+            return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, list_req), .Plain))
         }
         let mode: dracua.core.BrowserProfileMode = if is_persistent {
             .Persistent
@@ -595,13 +695,13 @@ priv fn dispatch_browser(
                             .Ok(nr) => !nr.ok,
                         }
                         if nav_failed {
-                            return .Ok(ipc_to_tool_result(nav_res, false))
+                            return .Ok(ipc_to_tool_result(nav_res, .Plain))
                         }
                     }
                 }
             }
         }
-        return .Ok(ipc_to_tool_result(open_res, false))
+        return .Ok(ipc_to_tool_result(open_res, .Plain))
     }
 
     if action == "close" {
@@ -612,7 +712,7 @@ priv fn dispatch_browser(
             caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.BrowserCloseParams { target_id: target_id })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
 
     if action == "handoff" {
@@ -647,7 +747,7 @@ priv fn dispatch_browser(
                 url: url
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
 
     if action == "handoff_status" {
@@ -658,7 +758,7 @@ priv fn dispatch_browser(
             caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.BrowserHandoffStatusParams { target_id: target_id })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
 
     if action == "resume" {
@@ -681,7 +781,7 @@ priv fn dispatch_browser(
                 handoff_id: hid
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
 
     if action == "tabs" {
@@ -692,7 +792,7 @@ priv fn dispatch_browser(
             caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.BrowserTabsParams { target_id: target_id })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
 
     if action == "navigate" {
@@ -711,7 +811,7 @@ priv fn dispatch_browser(
                 target_id: target_id, tab_id: tab_id, url: url
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
 
     if action == "dom_snapshot" {
@@ -737,7 +837,7 @@ priv fn dispatch_browser(
                 include_boxes: include_boxes ?? false
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
 
     // Remaining actions: click, type, select, pointer, eval_readonly, screenshot.
@@ -812,9 +912,43 @@ priv fn dispatch_browser(
             files: files
         })
     }
-    let is_action_resp = action == "click" || action == "type" || action == "select"
-        || action == "pointer" || action == "set_input_files"
-    .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), is_action_resp))
+    let result_mode: ToolResultMode = if action == "screenshot" {
+        .BrowserScreenshot
+    } else if action == "click" || action == "type" || action == "select"
+        || action == "pointer" || action == "set_input_files" {
+        .Action
+    } else {
+        .Plain
+    }
+    .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), result_mode))
+}
+
+priv fn is_known_computer_arg(key: str) -> bool {
+    key == "session_label" || key == "action" || key == "target" || key == "view_id"
+        || key == "capture_id" || key == "foreground_grant_id" || key == "screenshot_policy"
+        || key == "include_bounds" || key == "query" || key == "since_view_id"
+        || key == "node_budget" || key == "depth_budget" || key == "time_budget_ms"
+        || key == "max_chars" || key == "max_image_edge" || key == "tree_format"
+        || key == "steps" || key == "script" || key == "predicates" || key == "timeout_ms"
+}
+
+priv fn parse_steps_arg(
+    args: std.json.Value
+) -> Result<Option<Vec<dracua.core.ActionStep>>, RpcFault> {
+    let has_steps = match try args.get("steps") { .Ok(v) => !v.is_null(), .Err(_) => false }
+    if !has_steps {
+        return .Ok(.None)
+    }
+    let .Ok(sv) = try args.get("steps") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "steps must be an array of ActionStep" })
+    }
+    let .Ok(many) = try std.json.decode<Vec<dracua.core.ActionStep>>(sv.encode()) else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "steps must be an array of ActionStep" })
+    }
+    if many.is_empty() {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "steps must contain at least 1 ActionStep" })
+    }
+    .Ok(.Some(many))
 }
 
 priv fn dispatch_computer(
@@ -828,6 +962,13 @@ priv fn dispatch_computer(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } {
+    if args is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !is_known_computer_arg(keys[i]) {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: "unexpected computer parameter" })
+            }
+        }
+    }
     if action == "session" {
         return .Ok(tool_refusal(.UnsupportedAction, .Policy, label))
     }
@@ -854,7 +995,7 @@ priv fn dispatch_computer(
                     target: target, max_image_edge: edge ?? 1280
                 })
             }
-            return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+            return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Capture))
         }
         let .Ok(raw_fmt) = opt_str_field(args, "tree_format") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "tree_format must be a string" })
@@ -907,31 +1048,21 @@ priv fn dispatch_computer(
                 query: query
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Snapshot))
     }
-    if action == "step" || action == "batch" {
+    if action == "batch" {
         let .Ok(view_id) = opt_str_field(args, "view_id") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "view_id must be a string" })
         }
         let .Ok(capture_id) = opt_str_field(args, "capture_id") else {
             return .Err(RpcFault { code: INVALID_PARAMS, message: "capture_id must be a string" })
         }
-        let steps: Vec<dracua.core.ActionStep> = if action == "step" {
-            let .Ok(sv) = try args.get("step") else {
-                return .Err(RpcFault { code: INVALID_PARAMS, message: "step action requires a step object" })
-            }
-            let .Ok(one) = try std.json.decode<dracua.core.ActionStep>(sv.encode()) else {
-                return .Err(RpcFault { code: INVALID_PARAMS, message: "step is not a valid ActionStep" })
-            }
-            [one]
-        } else {
-            let .Ok(sv) = try args.get("steps") else {
+        let steps = match parse_steps_arg(args) {
+            .Ok(.Some(parsed)) => parsed,
+            .Ok(.None) => {
                 return .Err(RpcFault { code: INVALID_PARAMS, message: "batch action requires a steps array" })
             }
-            let .Ok(many) = try std.json.decode<Vec<dracua.core.ActionStep>>(sv.encode()) else {
-                return .Err(RpcFault { code: INVALID_PARAMS, message: "steps must be an array of ActionStep" })
-            }
-            many
+            .Err(fault) => { return .Err(fault) }
         }
         let req = dracua.daemon.IpcRequest {
             id: 1
@@ -942,7 +1073,7 @@ priv fn dispatch_computer(
                 steps: steps, view_id: view_id, capture_id: capture_id
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Action))
     }
     if action == "wait" {
         let .Ok(view_id) = opt_str_field(args, "view_id") else {
@@ -969,28 +1100,22 @@ priv fn dispatch_computer(
                 }
             }
         }
-        let step_opt: Option<dracua.core.ActionStep> = match try args.get("step") {
-            .Err(_) => .None,
-            .Ok(sv) => {
-                if sv.is_null() {
-                    .None
-                } else {
-                    match try std.json.decode<dracua.core.ActionStep>(sv.encode()) {
-                        .Ok(s) => {
-                            if !dracua.core.is_wait_op(s.op) {
-                                return .Err(RpcFault {
-                                    code: INVALID_PARAMS
-                                    message: "wait step op must be wait_for_element, wait_for_settle, or wait_for_window"
-                                })
-                            }
-                            .Some(s)
-                        }
-                        .Err(_) => {
-                            return .Err(RpcFault { code: INVALID_PARAMS, message: "step is not a valid ActionStep" })
-                        }
-                    }
+        let step_opt: Option<dracua.core.ActionStep> = match parse_steps_arg(args) {
+            .Ok(.None) => .None,
+            .Ok(.Some(many)) => {
+                if many.len() != 1 {
+                    return .Err(RpcFault { code: INVALID_PARAMS, message: "steps must contain exactly 1 ActionStep" })
                 }
+                let s = many[0].clone()
+                if !dracua.core.is_wait_op(s.op) {
+                    return .Err(RpcFault {
+                        code: INVALID_PARAMS
+                        message: "wait step op must be wait_for_element, wait_for_settle, or wait_for_window"
+                    })
+                }
+                .Some(s)
             }
+            .Err(fault) => { return .Err(fault) }
         }
         let predicates: Vec<dracua.core.VerifyPredicate> = match try args.get("predicates") {
             .Err(_) => [],
@@ -1009,7 +1134,7 @@ priv fn dispatch_computer(
             }
         }
         if step_opt.is_none() && predicates.is_empty() {
-            return .Err(RpcFault { code: INVALID_PARAMS, message: "wait requires step or predicates" })
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "wait requires steps or predicates" })
         }
         if dracua.core.validate_wait_verify_params(predicates, timeout_ms, .None, .None) is .Err(why) {
             return .Err(RpcFault { code: INVALID_PARAMS, message: why })
@@ -1033,7 +1158,7 @@ priv fn dispatch_computer(
                 timeout_ms: timeout_ms
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Action))
     }
     if action == "verify" {
         let .Ok(view_id) = opt_str_field(args, "view_id") else {
@@ -1057,25 +1182,19 @@ priv fn dispatch_computer(
                 }
             }
         }
-        let step_opt: Option<dracua.core.ActionStep> = match try args.get("step") {
-            .Err(_) => .None,
-            .Ok(sv) => {
-                if sv.is_null() {
-                    .None
-                } else {
-                    match try std.json.decode<dracua.core.ActionStep>(sv.encode()) {
-                        .Ok(s) => {
-                            if s.op != .Verify {
-                                return .Err(RpcFault { code: INVALID_PARAMS, message: "verify step op must be verify" })
-                            }
-                            .Some(s)
-                        }
-                        .Err(_) => {
-                            return .Err(RpcFault { code: INVALID_PARAMS, message: "step is not a valid ActionStep" })
-                        }
-                    }
+        let step_opt: Option<dracua.core.ActionStep> = match parse_steps_arg(args) {
+            .Ok(.None) => .None,
+            .Ok(.Some(many)) => {
+                if many.len() != 1 {
+                    return .Err(RpcFault { code: INVALID_PARAMS, message: "steps must contain exactly 1 ActionStep" })
                 }
+                let s = many[0].clone()
+                if s.op != .Verify {
+                    return .Err(RpcFault { code: INVALID_PARAMS, message: "verify step op must be verify" })
+                }
+                .Some(s)
             }
+            .Err(fault) => { return .Err(fault) }
         }
         let predicates: Vec<dracua.core.VerifyPredicate> = match try args.get("predicates") {
             .Err(_) => [],
@@ -1118,7 +1237,7 @@ priv fn dispatch_computer(
                 predicates: predicates
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Plain))
     }
     if action == "run_script" {
         let .Ok(view_id) = opt_str_field(args, "view_id") else {
@@ -1160,7 +1279,7 @@ priv fn dispatch_computer(
                 target: target
             })
         }
-        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), true))
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), .Action))
     }
     .Err(RpcFault { code: INVALID_PARAMS, message: "unknown computer action" })
 }

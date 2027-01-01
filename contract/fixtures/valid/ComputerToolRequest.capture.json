@@ -1,0 +1,9 @@
+{
+  "session_label": "frontend-qa",
+  "action": "capture",
+  "target": {
+    "kind": "window",
+    "app_bundle_id": "com.apple.TextEdit"
+  },
+  "max_image_edge": 1280
+}

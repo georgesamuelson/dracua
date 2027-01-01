@@ -94,3 +94,35 @@ test "a reply is one line that keeps its id" {
     let lost = frame_error("", RpcFault { code: PARSE_ERROR, message: "the message is not JSON" })
     assert lost == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"the message is not JSON\"}}\n"
 }
+
+test "#350 tools/list deletes computer.step, advertises capture/inspect, aligns eval_readonly cap, and embeds current playbook" {
+    let text = tool_list_json()
+    assert text.len() <= 13_200
+    let tools = describe_tools()
+    assert tools[0].input_schema.contains("\"inspect\"")
+    assert tools[0].input_schema.contains("\"capture\"")
+    assert tools[1].input_schema.contains("\"maxLength\":${dracua.core.MAX_EVAL_READONLY_EXPRESSION_BYTES}")
+    assert dracua.core.MAX_EVAL_READONLY_EXPRESSION_BYTES == 512
+    assert tools[2].input_schema.contains("\"capture\"")
+    assert tools[2].input_schema.contains("\"steps\":{\"type\":\"array\",\"minItems\":1")
+    assert !tools[2].input_schema.contains("\"step\":{")
+    assert !tools[2].input_schema.contains("\"action\":{\"type\":\"string\",\"enum\":[\"snapshot\",\"capture\",\"step\",")
+    assert tools[2].input_schema.contains("\"action\":{\"type\":\"string\",\"enum\":[\"snapshot\",\"capture\",\"batch\",\"run_script\",\"verify\",\"wait\",\"session\"]}")
+
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("# dracua playbook")
+    assert !EMBEDDED_SKILL_PLAYBOOK.contains("Phase 1 is in progress")
+    assert !EMBEDDED_SKILL_PLAYBOOK.contains("action: \"step\"")
+    assert !EMBEDDED_SKILL_PLAYBOOK.contains("\"action\": \"step\"")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 1. Before you act")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 2. The loop")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 3. The ladder")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 4. Command line quickstart")
+    assert EMBEDDED_SKILL_PLAYBOOK.contains("## 5. Reporting")
+
+    provide { std.sys.SystemFs } {
+        let on_disk: Option<str> = try std.sys.Fs.read_text(".agents/skills/dracua/SKILL.md")
+        if on_disk is .Some(expected) {
+            assert EMBEDDED_SKILL_PLAYBOOK == expected
+        }
+    }
+}

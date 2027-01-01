@@ -1,0 +1,11 @@
+{
+  "id": 7,
+  "method": "browser_act",
+  "session_label": "frontend-qa",
+  "caller_token": "demo-caller-token",
+  "params": {
+    "target_id": "cdp_sess_1",
+    "action": "screenshot",
+    "screenshot_format": "jpeg"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "session_label": "frontend-qa",
+  "action": "batch",
+  "steps": [
+    {
+      "op": "ax_press",
+      "element_token": "v1.fqa001.1.4821:1"
+    }
+  ]
+}

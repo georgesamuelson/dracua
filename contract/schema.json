@@ -1854,7 +1854,7 @@
           "type": "string",
           "enum": [
             "snapshot",
-            "step",
+            "capture",
             "batch",
             "run_script",
             "verify",
@@ -1931,9 +1931,6 @@
           ],
           "default": "compact"
         },
-        "step": {
-          "$ref": "#/$defs/ActionStep"
-        },
         "steps": {
           "type": "array",
           "minItems": 1,
@@ -1979,6 +1976,8 @@
             "list",
             "launch",
             "windows",
+            "inspect",
+            "capture",
             "focus",
             "capabilities",
             "trust",
@@ -2212,7 +2211,7 @@
         "expression": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 4096
+          "maxLength": 512
         },
         "handoff_reason": {
           "type": "string",
@@ -2352,7 +2351,14 @@
         "run_script",
         "browser_open",
         "browser_list",
-        "browser_close"
+        "browser_close",
+        "browser_tabs",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_act",
+        "browser_handoff",
+        "browser_handoff_status",
+        "browser_handoff_resume"
       ]
     },
     "SessionState": {
