@@ -1,0 +1,13 @@
+Red-first evidence for Linux issue #194 (captured before implementation on Ubuntu 24.04 x86_64).
+
+1. Live Xvfb and D-Bus probe against baseline branch antigravity/linux-193-xinput2-x11-metadata:
+dracua_linux_ax_snapshot_json rc=-41
+dracua_linux_ax_perform rc=-13 ax_err=0
+dracua_linux_capture_window_jpeg rc=-8
+
+2. Baseline monotonic ID table capacity in ffi/linux/dracua_linux_internal.h:
+32:#define DRACUA_LINUX_ID_TABLE_CAP 512u
+84:    dracua_linux_id_entry_t entries[DRACUA_LINUX_ID_TABLE_CAP];
+
+3. Baseline ffi/linux/platform.blood lacks core_actions and shim_action translation:
+missing core_actions and shim_action

@@ -18,7 +18,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "dracua_linux_internal.h"
+#include "dracua_linux_runtime.h"
 
 #if defined(__linux__) || defined(DRACUA_LINUX_TEST_POSIX_MOCK)
 
@@ -52,148 +52,6 @@ static const char *dracua_mock_getenv(const char *name);
 #define getenv dracua_mock_getenv
 #endif
 
-/* ---------------------------------------------------------------- opaque external handles */
-
-typedef struct DBusConnection DBusConnection;
-typedef struct DBusMessage DBusMessage;
-
-typedef struct DBusError {
-    const char *name;
-    const char *message;
-    unsigned int dummy1 : 1;
-    unsigned int dummy2 : 1;
-    unsigned int dummy3 : 1;
-    unsigned int dummy4 : 1;
-    unsigned int dummy5 : 1;
-    void *padding1;
-} DBusError;
-
-typedef struct DBusMessageIter {
-    void *dummy1;
-    void *dummy2;
-    uint32_t dummy3;
-    int dummy4;
-    int dummy5;
-    int dummy6;
-    int dummy7;
-    int dummy8;
-    int dummy9;
-    int dummy10;
-    int dummy11;
-    int pad1;
-    void *pad2;
-    void *pad3;
-} DBusMessageIter;
-
-#define DRACUA_DBUS_BUS_SESSION 0
-#define DRACUA_DBUS_TYPE_BOOLEAN ((int)'b')
-#define DRACUA_DBUS_TYPE_UINT32 ((int)'u')
-#define DRACUA_DBUS_TYPE_STRING ((int)'s')
-#define DRACUA_DBUS_TYPE_VARIANT ((int)'v')
-#define DRACUA_DBUS_TYPE_ARRAY ((int)'a')
-#define DRACUA_DBUS_TYPE_STRUCT ((int)'r')
-#define DRACUA_DBUS_TYPE_INVALID 0
-
-typedef struct X11Display X11Display;
-typedef unsigned long X11Window;
-typedef unsigned long X11Atom;
-typedef int (*X11ErrorHandler)(X11Display *, void *);
-
-typedef struct X11WindowAttributes {
-    int x, y;
-    int width, height;
-    int border_width;
-    int depth;
-    void *visual;
-    X11Window root;
-    int c_class;
-    int bit_gravity;
-    int win_gravity;
-    int backing_store;
-    unsigned long backing_planes;
-    unsigned long backing_pixel;
-    int save_under;
-    unsigned long colormap;
-    int map_installed;
-    int map_state;
-    long all_event_masks;
-    long your_event_mask;
-    long do_not_propagate_mask;
-    int override_redirect;
-    void *screen;
-} X11WindowAttributes;
-
-typedef struct X11RRMonitorInfo {
-    X11Atom name;
-    int primary;
-    int automatic;
-    int noutput;
-    int x;
-    int y;
-    int width;
-    int height;
-    int mwidth;
-    int mheight;
-    unsigned long *outputs;
-} X11RRMonitorInfo;
-
-/* Xlib XGenericEventCookie and XEvent layouts verified against X11/Xlib.h on Linux LP64. */
-typedef struct X11GenericEventCookie {
-    int type;
-    unsigned long serial;
-    int send_event;
-    X11Display *display;
-    int extension;
-    int evtype;
-    unsigned int cookie;
-    void *data;
-} X11GenericEventCookie;
-
-typedef union X11Event {
-    int type;
-    X11GenericEventCookie xcookie;
-    long pad[24];
-} X11Event;
-
-/* XInput2 ABI layouts matching X11/extensions/XInput2.h on Linux LP64. */
-typedef struct X11IDeviceInfo {
-    int deviceid;
-    char *name;
-    int use;
-    int attachment;
-    int enabled;
-    int num_classes;
-    void **classes;
-} X11IDeviceInfo;
-
-typedef struct X11IEventMask {
-    int deviceid;
-    int mask_len;
-    unsigned char *mask;
-} X11IEventMask;
-
-typedef struct X11IValuatorState {
-    int mask_len;
-    unsigned char *mask;
-    double *values;
-} X11IValuatorState;
-
-typedef struct X11IRawEvent {
-    int type;
-    unsigned long serial;
-    int send_event;
-    X11Display *display;
-    int extension;
-    int evtype;
-    unsigned long time;
-    int deviceid;
-    int sourceid;
-    int detail;
-    int flags;
-    X11IValuatorState valuators;
-    double *raw_values;
-} X11IRawEvent;
-
 #define DRACUA_X11_GENERIC_EVENT 35
 #define DRACUA_XI_ALL_DEVICES 0
 #define DRACUA_XI_ALL_MASTER_DEVICES 1
@@ -211,99 +69,6 @@ typedef struct X11IRawEvent {
 #define DRACUA_X11_DRAG_STEPS 8
 #define DRACUA_X11_FRAME_SETTLE_MS 250
 #define DRACUA_X11_FRAME_POLL_MS 5
-
-/* ---------------------------------------------------------------- runtime dlopen tables */
-
-typedef struct dracua_dbus_api {
-    void *handle;
-    int32_t loaded;
-    void (*error_init)(DBusError *);
-    void (*error_free)(DBusError *);
-    int (*error_is_set)(const DBusError *);
-    DBusConnection *(*bus_get_private)(int, DBusError *);
-    DBusConnection *(*connection_open_private)(const char *, DBusError *);
-    int (*bus_register)(DBusConnection *, DBusError *);
-    void (*connection_set_exit_on_disconnect)(DBusConnection *, int);
-    void (*connection_close)(DBusConnection *);
-    void (*connection_unref)(DBusConnection *);
-    DBusMessage *(*message_new_method_call)(const char *, const char *, const char *, const char *);
-    void (*message_set_auto_start)(DBusMessage *, int);
-    int (*message_append_args)(DBusMessage *, int, ...);
-    DBusMessage *(*connection_send_with_reply_and_block)(DBusConnection *, DBusMessage *, int,
-                                                        DBusError *);
-    void (*message_unref)(DBusMessage *);
-    int (*message_iter_init)(DBusMessage *, DBusMessageIter *);
-    int (*message_iter_get_arg_type)(DBusMessageIter *);
-    void (*message_iter_get_basic)(DBusMessageIter *, void *);
-    void (*message_iter_recurse)(DBusMessageIter *, DBusMessageIter *);
-    int (*message_iter_next)(DBusMessageIter *);
-} dracua_dbus_api_t;
-
-typedef struct dracua_x11_api {
-    void *handle_x11;
-    void *handle_xtst;
-    void *handle_xi;
-    void *handle_xrandr;
-    int32_t loaded_x11;
-    int32_t loaded_xtst;
-    int32_t loaded_xi;
-    int32_t loaded_xi_monitor;
-    int32_t loaded_xrandr;
-
-    int (*init_threads)(void);
-    X11Display *(*open_display)(const char *);
-    int (*close_display)(X11Display *);
-    X11ErrorHandler (*set_error_handler)(X11ErrorHandler);
-    X11Window (*default_root_window)(X11Display *);
-    int (*default_screen)(X11Display *);
-    int (*display_width)(X11Display *, int);
-    int (*display_height)(X11Display *, int);
-    X11Atom (*intern_atom)(X11Display *, const char *, int);
-    int (*get_window_property)(X11Display *, X11Window, X11Atom, long, long, int, X11Atom,
-                               X11Atom *, int *, unsigned long *, unsigned long *,
-                               unsigned char **);
-    int (*get_window_attributes)(X11Display *, X11Window, X11WindowAttributes *);
-    int (*translate_coordinates)(X11Display *, X11Window, X11Window, int, int, int *, int *,
-                                 X11Window *);
-    int (*move_resize_window)(X11Display *, X11Window, int, int, unsigned int, unsigned int);
-    int (*query_tree)(X11Display *, X11Window, X11Window *, X11Window *, X11Window **,
-                      unsigned int *);
-    int (*query_extension)(X11Display *, const char *, int *, int *, int *);
-    int (*connection_number)(X11Display *);
-    int (*pending)(X11Display *);
-    int (*next_event)(X11Display *, X11Event *);
-    int (*get_event_data)(X11Display *, X11GenericEventCookie *);
-    void (*free_event_data)(X11Display *, X11GenericEventCookie *);
-    int (*display_keycodes)(X11Display *, int *, int *);
-    unsigned long *(*get_keyboard_mapping)(X11Display *, unsigned int, int, int *);
-    int (*flush)(X11Display *);
-    int (*sync)(X11Display *, int);
-    int (*free_mem)(void *);
-    unsigned long (*string_to_keysym)(const char *);
-    unsigned int (*keysym_to_keycode)(X11Display *, unsigned long);
-
-    int (*xtest_query_extension)(X11Display *, int *, int *, int *, int *);
-    int (*xtest_fake_motion_event)(X11Display *, int, int, int, unsigned long);
-    int (*xtest_fake_button_event)(X11Display *, unsigned int, int, unsigned long);
-    int (*xtest_fake_key_event)(X11Display *, unsigned int, int, unsigned long);
-
-    int (*xi_query_version)(X11Display *, int *, int *);
-    X11IDeviceInfo *(*xi_query_device)(X11Display *, int, int *);
-    void (*xi_free_device_info)(X11IDeviceInfo *);
-    int (*xi_select_events)(X11Display *, X11Window, X11IEventMask *, int);
-
-    X11RRMonitorInfo *(*xrr_get_monitors)(X11Display *, X11Window, int, int *);
-    void (*xrr_free_monitors)(X11RRMonitorInfo *);
-} dracua_x11_api_t;
-
-typedef struct dracua_pw_api {
-    void *handle_pw;
-    void *handle_ei;
-    int32_t loaded_pw;
-    int32_t loaded_ei;
-    void (*pw_init)(int *, char ***);
-    const char *(*pw_get_library_version)(void);
-} dracua_pw_api_t;
 
 typedef struct dracua_human_win_slot {
     uint64_t window_id;
@@ -325,12 +90,12 @@ typedef struct dracua_human_monitor {
 
 static pthread_once_t g_dl_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_mon_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
-static dracua_dbus_api_t g_dbus;
-static dracua_x11_api_t g_x11;
-static dracua_pw_api_t g_pw;
-static dracua_linux_portal_lifecycle_t g_portal_lc;
-static dracua_linux_id_table_t g_id_table;
+DRACUA_LINUX_RUNTIME_INTERNAL pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
+DRACUA_LINUX_RUNTIME_INTERNAL dracua_dbus_api_t g_dbus;
+DRACUA_LINUX_RUNTIME_INTERNAL dracua_x11_api_t g_x11;
+DRACUA_LINUX_RUNTIME_INTERNAL dracua_pw_api_t g_pw;
+DRACUA_LINUX_RUNTIME_INTERNAL dracua_linux_portal_lifecycle_t g_portal_lc;
+DRACUA_LINUX_RUNTIME_INTERNAL dracua_linux_id_table_t g_id_table;
 static int32_t g_state_initialized = 0;
 static int32_t g_human_monitor_active = 0;
 static uint64_t g_human_event_counter = 0u;
@@ -345,9 +110,9 @@ static dracua_human_monitor_t g_mon = {
 };
 
 /* Thread-local so background XInput2 monitor errors never race with caller-thread X11 calls. */
-static _Thread_local volatile int32_t g_x11_last_error = 0;
+DRACUA_LINUX_RUNTIME_INTERNAL _Thread_local volatile int32_t g_x11_last_error = 0;
 
-static int dracua_x11_nonfatal_error_handler(X11Display *dpy, void *ev) {
+DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_nonfatal_error_handler(X11Display *dpy, void *ev) {
     (void)dpy;
     (void)ev;
     g_x11_last_error = 1;
@@ -392,12 +157,15 @@ static int dracua_ascii_contains_ci_local(const char *haystack, const char *need
 
 /* ---------------------------------------------------------------- dynamic string builder */
 
-typedef struct dracua_strbuf {
-    char *data;
-    size_t len;
-    size_t cap;
-    int oom;
-} dracua_strbuf_t;
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_secure_zero(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0u) {
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t i = 0u; i < len; i++) {
+        p[i] = 0u;
+    }
+}
 
 static void dracua_sb_reserve(dracua_strbuf_t *sb, size_t extra) {
     if (sb->oom) {
@@ -428,7 +196,8 @@ static void dracua_sb_reserve(dracua_strbuf_t *sb, size_t extra) {
     sb->cap = next;
 }
 
-static void dracua_sb_append_len(dracua_strbuf_t *sb, const char *s, size_t n) {
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_sb_append_len(dracua_strbuf_t *sb, const char *s,
+                                                        size_t n) {
     if (n == 0u || sb->oom) {
         return;
     }
@@ -441,13 +210,13 @@ static void dracua_sb_append_len(dracua_strbuf_t *sb, const char *s, size_t n) {
     sb->data[sb->len] = '\0';
 }
 
-static void dracua_sb_append(dracua_strbuf_t *sb, const char *s) {
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_sb_append(dracua_strbuf_t *sb, const char *s) {
     if (s != NULL) {
         dracua_sb_append_len(sb, s, strlen(s));
     }
 }
 
-static void dracua_sb_append_char(dracua_strbuf_t *sb, char c) {
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_sb_append_char(dracua_strbuf_t *sb, char c) {
     dracua_sb_append_len(sb, &c, 1u);
 }
 
@@ -593,7 +362,8 @@ static size_t dracua_copy_utf8_sanitized(const unsigned char *src, size_t src_le
     return w;
 }
 
-static void dracua_sb_append_json_str(dracua_strbuf_t *sb, const char *s, size_t n) {
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_sb_append_json_str(dracua_strbuf_t *sb, const char *s,
+                                                             size_t n) {
     dracua_sb_append_char(sb, '"');
     if (s != NULL) {
         size_t i = 0u;
@@ -633,7 +403,7 @@ static void dracua_sb_append_json_str(dracua_strbuf_t *sb, const char *s, size_t
     dracua_sb_append_char(sb, '"');
 }
 
-static void dracua_sb_free(dracua_strbuf_t *sb) {
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_sb_free(dracua_strbuf_t *sb) {
     free(sb->data);
     sb->data = NULL;
     sb->len = 0u;
@@ -669,15 +439,20 @@ static void dracua_load_libs_once(void) {
             dracua_sym(g_dbus.handle, "dbus_message_append_args");
         *(void **)&g_dbus.connection_send_with_reply_and_block =
             dracua_sym(g_dbus.handle, "dbus_connection_send_with_reply_and_block");
+        *(void **)&g_dbus.message_get_type = dracua_sym(g_dbus.handle, "dbus_message_get_type");
         *(void **)&g_dbus.message_unref = dracua_sym(g_dbus.handle, "dbus_message_unref");
         *(void **)&g_dbus.message_iter_init = dracua_sym(g_dbus.handle, "dbus_message_iter_init");
         *(void **)&g_dbus.message_iter_get_arg_type =
             dracua_sym(g_dbus.handle, "dbus_message_iter_get_arg_type");
+        *(void **)&g_dbus.message_iter_get_element_type =
+            dracua_sym(g_dbus.handle, "dbus_message_iter_get_element_type");
         *(void **)&g_dbus.message_iter_get_basic =
             dracua_sym(g_dbus.handle, "dbus_message_iter_get_basic");
         *(void **)&g_dbus.message_iter_recurse =
             dracua_sym(g_dbus.handle, "dbus_message_iter_recurse");
         *(void **)&g_dbus.message_iter_next = dracua_sym(g_dbus.handle, "dbus_message_iter_next");
+        *(void **)&g_dbus.message_iter_get_fixed_array =
+            dracua_sym(g_dbus.handle, "dbus_message_iter_get_fixed_array");
 
         if (g_dbus.error_init && g_dbus.error_free && g_dbus.error_is_set &&
             g_dbus.bus_get_private && g_dbus.connection_set_exit_on_disconnect &&
@@ -719,6 +494,8 @@ static void dracua_load_libs_once(void) {
         *(void **)&g_x11.display_keycodes = dracua_sym(g_x11.handle_x11, "XDisplayKeycodes");
         *(void **)&g_x11.get_keyboard_mapping =
             dracua_sym(g_x11.handle_x11, "XGetKeyboardMapping");
+        *(void **)&g_x11.get_image = dracua_sym(g_x11.handle_x11, "XGetImage");
+        *(void **)&g_x11.free_pixmap = dracua_sym(g_x11.handle_x11, "XFreePixmap");
         *(void **)&g_x11.flush = dracua_sym(g_x11.handle_x11, "XFlush");
         *(void **)&g_x11.sync = dracua_sym(g_x11.handle_x11, "XSync");
         *(void **)&g_x11.free_mem = dracua_sym(g_x11.handle_x11, "XFree");
@@ -783,6 +560,38 @@ static void dracua_load_libs_once(void) {
         }
     }
 
+    /* libXext.so.6 (MIT-SHM fast capture path) */
+    g_x11.handle_xext = dlopen("libXext.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (g_x11.handle_xext != NULL) {
+        *(void **)&g_x11.xshm_query_extension =
+            dracua_sym(g_x11.handle_xext, "XShmQueryExtension");
+        *(void **)&g_x11.xshm_create_image = dracua_sym(g_x11.handle_xext, "XShmCreateImage");
+        *(void **)&g_x11.xshm_attach = dracua_sym(g_x11.handle_xext, "XShmAttach");
+        *(void **)&g_x11.xshm_detach = dracua_sym(g_x11.handle_xext, "XShmDetach");
+        *(void **)&g_x11.xshm_get_image = dracua_sym(g_x11.handle_xext, "XShmGetImage");
+        if (g_x11.xshm_query_extension && g_x11.xshm_create_image && g_x11.xshm_attach &&
+            g_x11.xshm_detach && g_x11.xshm_get_image) {
+            g_x11.loaded_xshm = 1;
+        }
+    }
+
+    /* libXcomposite.so.1 (offscreen window pixmap capture) */
+    g_x11.handle_xcomp = dlopen("libXcomposite.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (g_x11.handle_xcomp != NULL) {
+        *(void **)&g_x11.xcomp_query_extension =
+            dracua_sym(g_x11.handle_xcomp, "XCompositeQueryExtension");
+        *(void **)&g_x11.xcomp_redirect_window =
+            dracua_sym(g_x11.handle_xcomp, "XCompositeRedirectWindow");
+        *(void **)&g_x11.xcomp_unredirect_window =
+            dracua_sym(g_x11.handle_xcomp, "XCompositeUnredirectWindow");
+        *(void **)&g_x11.xcomp_name_window_pixmap =
+            dracua_sym(g_x11.handle_xcomp, "XCompositeNameWindowPixmap");
+        if (g_x11.xcomp_query_extension && g_x11.xcomp_redirect_window &&
+            g_x11.xcomp_unredirect_window && g_x11.xcomp_name_window_pixmap) {
+            g_x11.loaded_xcomp = 1;
+        }
+    }
+
     /* libpipewire-0.3.so.0 */
     g_pw.handle_pw = dlopen("libpipewire-0.3.so.0", RTLD_NOW | RTLD_LOCAL);
     if (g_pw.handle_pw != NULL) {
@@ -801,7 +610,7 @@ static void dracua_load_libs_once(void) {
     }
 }
 
-static int32_t dracua_detect_session_kind(void) {
+DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_detect_session_kind(void) {
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *x11 = getenv("DISPLAY");
     const char *xdg = getenv("XDG_SESSION_TYPE");
@@ -810,7 +619,7 @@ static int32_t dracua_detect_session_kind(void) {
     return dracua_linux_classify_session(wl, x11, xdg, is_xvfb);
 }
 
-static void dracua_ensure_runtime_init(void) {
+DRACUA_LINUX_RUNTIME_INTERNAL void dracua_ensure_runtime_init(void) {
     pthread_once(&g_dl_once, dracua_load_libs_once);
     pthread_mutex_lock(&g_state_mu);
     if (!g_state_initialized) {
@@ -1369,7 +1178,8 @@ static int32_t dracua_ensure_human_monitor_started(void) {
 
 /* ---------------------------------------------------------------- non-activating D-Bus probes */
 
-static int32_t dracua_dbus_name_has_owner(DBusConnection *conn, const char *bus_name) {
+DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_dbus_name_has_owner(DBusConnection *conn,
+                                                                 const char *bus_name) {
     if (!g_dbus.loaded || conn == NULL || bus_name == NULL) {
         return 0;
     }
@@ -1623,9 +1433,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_list_windows_json(uint32_t include_offs
     if (session_kind == DRACUA_LINUX_SESSION_WAYLAND ||
         session_kind == DRACUA_LINUX_SESSION_HEADLESS_WAYLAND) {
         /* Wayland has no global window list; AT-SPI2 enumerates accessible frames. */
-        const char *empty = "[]";
-        return dracua_linux_copy_out((const uint8_t *)empty, 2u, json_buf, json_cap,
-                                     bytes_written);
+        return dracua_atspi_list_wayland_windows_json(json_buf, json_cap, bytes_written);
     }
     if (!g_x11.loaded_x11) {
         return DRACUA_LINUX_ERR_DLOPEN_MISSING;
@@ -1816,91 +1624,6 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_frontmost_pid(int32_t *out_pid) {
     }
     *out_pid = (int32_t)pid_val;
     return DRACUA_LINUX_OK;
-}
-
-DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_req_t *req,
-                                                          dracua_linux_ax_stats_t *stats,
-                                                          uint8_t *json_buf, size_t json_cap) {
-    dracua_ensure_runtime_init();
-    if (stats == NULL) {
-        return DRACUA_LINUX_ERR_INVALID_ARG;
-    }
-    memset(stats, 0, sizeof(*stats));
-    int32_t vrc = dracua_linux_validate_ax_req(req);
-    if (vrc != DRACUA_LINUX_OK) {
-        return vrc;
-    }
-    if (json_buf == NULL && json_cap > 0u) {
-        return DRACUA_LINUX_ERR_INVALID_ARG;
-    }
-    if (!g_dbus.loaded) {
-        return DRACUA_LINUX_ERR_DLOPEN_MISSING;
-    }
-
-    DBusError err;
-    g_dbus.error_init(&err);
-    DBusConnection *session_conn = g_dbus.bus_get_private(DRACUA_DBUS_BUS_SESSION, &err);
-    if (session_conn == NULL || g_dbus.error_is_set(&err)) {
-        g_dbus.error_free(&err);
-        return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
-    }
-    g_dbus.connection_set_exit_on_disconnect(session_conn, 0);
-    int32_t has_a11y = dracua_dbus_name_has_owner(session_conn, "org.a11y.Bus");
-    g_dbus.connection_close(session_conn);
-    g_dbus.connection_unref(session_conn);
-
-    const char *atspi_addr = getenv("AT_SPI_BUS_ADDRESS");
-    if (!has_a11y && (atspi_addr == NULL || atspi_addr[0] == '\0')) {
-        return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
-    }
-
-    /* Budget engine bounds GTK3 chunked traversal and Cache.GetItems reads. */
-    dracua_linux_budget_t budget;
-    dracua_linux_budget_init(&budget, req, DRACUA_LINUX_GTK3_CHUNK_MAX);
-    (void)budget;
-
-    /* Live AT-SPI2 tree walk requires an open accessibility bus connection. */
-    if (atspi_addr == NULL || atspi_addr[0] == '\0' || g_dbus.connection_open_private == NULL) {
-        return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
-    }
-    g_dbus.error_init(&err);
-    DBusConnection *a11y_conn = g_dbus.connection_open_private(atspi_addr, &err);
-    if (a11y_conn == NULL || g_dbus.error_is_set(&err)) {
-        g_dbus.error_free(&err);
-        return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
-    }
-    g_dbus.connection_set_exit_on_disconnect(a11y_conn, 0);
-    g_dbus.connection_close(a11y_conn);
-    g_dbus.connection_unref(a11y_conn);
-    return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
-}
-
-DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_perform(int32_t pid, uint64_t window_id,
-                                                    const uint8_t *action_utf8, size_t action_len,
-                                                    const uint8_t *value_utf8, size_t value_len,
-                                                    uint64_t element_id, int32_t *out_ax_error) {
-    dracua_ensure_runtime_init();
-    if (out_ax_error == NULL) {
-        return DRACUA_LINUX_ERR_INVALID_ARG;
-    }
-    *out_ax_error = 0;
-    if (pid <= 0 || window_id == 0u || element_id == 0u ||
-        element_id > DRACUA_LINUX_JSON_SAFE_MASK || action_utf8 == NULL || action_len == 0u) {
-        return DRACUA_LINUX_ERR_INVALID_ARG;
-    }
-    if (value_len > 0u && value_utf8 == NULL) {
-        return DRACUA_LINUX_ERR_INVALID_ARG;
-    }
-    if (!g_dbus.loaded) {
-        return DRACUA_LINUX_ERR_DLOPEN_MISSING;
-    }
-    pthread_mutex_lock(&g_state_mu);
-    int32_t stale = dracua_linux_id_table_revalidate(&g_id_table, element_id, 0u, 0u);
-    pthread_mutex_unlock(&g_state_mu);
-    if (stale != DRACUA_LINUX_OK) {
-        return DRACUA_LINUX_ERR_ELEMENT_STALE;
-    }
-    return DRACUA_LINUX_ERR_ATSPI_UNAVAILABLE;
 }
 
 /* ---------------------------------------------------------------- X11 XTest dispatch */
@@ -2410,7 +2133,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_foreground_event(const dracua_linux_eve
     return DRACUA_LINUX_ERR_UNSUPPORTED;
 }
 
-static int64_t dracua_mono_ms(void) {
+DRACUA_LINUX_RUNTIME_INTERNAL int64_t dracua_mono_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return -1;
@@ -2592,44 +2315,6 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_human_events(uint64_t window_id, uint64
     return DRACUA_LINUX_ERR_MONITOR_UNAVAILABLE;
 }
 
-DRACUA_LINUX_EXPORT int32_t dracua_linux_capture_window_jpeg(uint64_t window_id, uint32_t max_edge,
-                                                             uint32_t quality, uint32_t timeout_ms,
-                                                             dracua_linux_capture_t *meta,
-                                                             uint8_t *jpeg_buf, size_t jpeg_cap) {
-    (void)max_edge;
-    dracua_ensure_runtime_init();
-    if (meta == NULL) {
-        return DRACUA_LINUX_ERR_INVALID_ARG;
-    }
-    memset(meta, 0, sizeof(*meta));
-    if (window_id == 0u || quality > 100u || timeout_ms == 0u || timeout_ms > 60000u) {
-        return DRACUA_LINUX_ERR_INVALID_ARG;
-    }
-    if (jpeg_buf == NULL && jpeg_cap > 0u) {
-        return DRACUA_LINUX_ERR_INVALID_ARG;
-    }
-
-    int32_t session_kind = dracua_detect_session_kind();
-    if (session_kind == DRACUA_LINUX_SESSION_WAYLAND) {
-        pthread_mutex_lock(&g_state_mu);
-        dracua_linux_portal_state_t pstate = g_portal_lc.state;
-        pthread_mutex_unlock(&g_state_mu);
-        int32_t grc = dracua_linux_portal_check_grant(&pstate, 0, 1);
-        if (grc != DRACUA_LINUX_OK) {
-            return grc;
-        }
-        if (!g_pw.loaded_pw) {
-            return DRACUA_LINUX_ERR_DLOPEN_MISSING;
-        }
-        return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
-    }
-
-    if (!g_x11.loaded_x11) {
-        return DRACUA_LINUX_ERR_DLOPEN_MISSING;
-    }
-    return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
-}
-
 DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_query(dracua_linux_portal_state_t *out) {
     dracua_ensure_runtime_init();
     if (out == NULL) {
@@ -2652,6 +2337,7 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_close(uint64_t session_handle) {
 #ifdef DRACUA_LINUX_TEST_POSIX_MOCK
 static void dracua_posix_test_reset(void) {
     dracua_stop_human_monitor();
+    dracua_atspi_reset_cache();
     g_dl_once = (pthread_once_t)PTHREAD_ONCE_INIT;
     pthread_mutex_lock(&g_state_mu);
     memset(&g_dbus, 0, sizeof(g_dbus));

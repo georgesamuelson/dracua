@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tier 2 live Linux Xvfb smoke verification for ffi/linux.
-# Links ONLY dl, pthread, and libm (zero $ORIGIN, zero hard desktop library links).
+# Tier 2 live Linux Xvfb + D-Bus AT-SPI2 smoke verification for ffi/linux.
+# Builds libdracua_linux.so linking ONLY dl and pthread (zero $ORIGIN, zero hard desktop links).
 # Never touches any real host display or user desktop window.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -37,6 +37,23 @@ static int g_failures = 0;
 static void wait_ms(long ms) {
     struct timespec ts = {0, ms * 1000000L};
     nanosleep(&ts, NULL);
+}
+
+static int check_jpeg_sof0(const uint8_t *buf, size_t len, uint32_t exp_w, uint32_t exp_h) {
+    if (len < 16u || buf[0] != 0xFFu || buf[1] != 0xD8u) {
+        return 0;
+    }
+    if (buf[len - 2u] != 0xFFu || buf[len - 1u] != 0xD9u) {
+        return 0;
+    }
+    for (size_t i = 0u; i + 9u < len; i++) {
+        if (buf[i] == 0xFFu && buf[i + 1u] == 0xC0u) {
+            uint32_t jh = ((uint32_t)buf[i + 5u] << 8) | (uint32_t)buf[i + 6u];
+            uint32_t jw = ((uint32_t)buf[i + 7u] << 8) | (uint32_t)buf[i + 8u];
+            return (jw == exp_w && jh == exp_h);
+        }
+    }
+    return 0;
 }
 
 static void pump_events(Display *dpy, Window win, int *clicks, int *keys, int *motions, int *scrolls) {
@@ -115,6 +132,7 @@ int main(void) {
                     (const unsigned char *)&win, 1);
 
     XMapWindow(dpy, win);
+    XClearWindow(dpy, win);
     XSync(dpy, False);
     wait_ms(20);
 
@@ -181,6 +199,16 @@ int main(void) {
     };
     CHECK(dracua_linux_set_window_frame(&fr) == DRACUA_LINUX_OK);
 
+    /* Live X11/Xvfb window capture (XComposite+XShm or XGetImage fallback) -> baseline JPEG. */
+    dracua_linux_capture_t cap_meta;
+    uint8_t jbuf[262144];
+    CHECK(dracua_linux_capture_window_jpeg((uint64_t)win, 200u, 80u, 3000u, &cap_meta,
+                                           jbuf, sizeof(jbuf)) == DRACUA_LINUX_OK);
+    CHECK(cap_meta.original_width == 400u && cap_meta.original_height == 300u);
+    CHECK(cap_meta.width == 200u && cap_meta.height == 150u);
+    CHECK(cap_meta.pixel_to_logical_x == 2.0 && cap_meta.pixel_to_logical_y == 2.0);
+    CHECK(check_jpeg_sof0(jbuf, cap_meta.bytes_written, 200u, 150u) == 1);
+
     XDestroyWindow(dpy, win);
     XCloseDisplay(dpy);
     printf("%d live xvfb checks, %d failed\n", g_checks, g_failures);
@@ -188,14 +216,287 @@ int main(void) {
 }
 EOF
 
-# Build the dracua Linux shim into a shared library linking ONLY dl, pthread, and m.
+# Build the dracua Linux shim into a shared library linking ONLY dl and pthread.
 clang -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fvisibility=hidden -fPIC -shared \
-  -Iffi/linux ffi/linux/dracua_linux_core.c ffi/linux/dracua_linux_posix.c \
-  -ldl -pthread -lm -o "$TMP/libdracua_linux.so"
+  -Iffi/linux \
+  ffi/linux/dracua_linux_core.c \
+  ffi/linux/dracua_linux_posix.c \
+  ffi/linux/dracua_linux_atspi.c \
+  ffi/linux/dracua_linux_capture.c \
+  -ldl -pthread -o "$TMP/libdracua_linux.so"
 
-# Build the test harness against the shared library (harness uses libX11 solely to create a test window).
+# Build the Xvfb smoke harness against the shared library.
 clang -std=c11 -Wall -Wextra -Werror -Iffi/linux "$TMP/xvfb_smoke.c" \
   "$TMP/libdracua_linux.so" -Wl,-rpath,"$TMP" -lX11 -o "$TMP/xvfb_smoke"
 
 DRACUA_XVFB=1 xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp +extension RANDR +extension MIT-SHM +extension XTEST" \
   "$TMP/xvfb_smoke"
+
+# Live D-Bus AT-SPI2 wire test (uses preinstalled python3 dbus + GLib inside dbus-run-session).
+if command -v dbus-run-session >/dev/null 2>&1 && /usr/bin/python3 -c 'import dbus, dbus.service, dbus.mainloop.glib; from gi.repository import GLib' >/dev/null 2>&1; then
+  cat <<'PYEOF' > "$TMP/mock_atspi_srv.py"
+import os, sys, dbus, dbus.service, dbus.mainloop.glib
+from gi.repository import GLib
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+my_name = bus.get_unique_name()
+reg_name = dbus.service.BusName("org.a11y.atspi.Registry", bus)
+a11y_name = dbus.service.BusName("org.a11y.Bus", bus)
+
+P_ROOT = "/org/a11y/atspi/accessible/root"
+P_APP = "/org/example/app/root"
+P_FRAME = "/org/a11y/atspi/accessible/frame1"
+P_BTN = "/org/a11y/atspi/accessible/btn1"
+P_PW = "/org/a11y/atspi/accessible/pw1"
+P_ENTRY = "/org/a11y/atspi/accessible/entry1"
+ALL_IFACES = ["org.a11y.atspi.Action", "org.a11y.atspi.Component", "org.a11y.atspi.Text", "org.a11y.atspi.EditableText"]
+STATE_OK = dbus.Array([dbus.UInt32((1 << 7) | (1 << 23) | (1 << 25)), dbus.UInt32(0)], signature="u")
+
+state = {"text": "initial-wire-text", "clicks": 0, "btn_role": 43, "cache_enabled": True}
+
+class A11yBus(dbus.service.Object):
+    @dbus.service.method("org.a11y.Bus", out_signature="s")
+    def GetAddress(self):
+        return os.environ["DBUS_SESSION_BUS_ADDRESS"]
+
+class CacheObj(dbus.service.Object):
+    @dbus.service.method("org.a11y.atspi.Cache", out_signature="a((so)(so)(so)a(so)assusau)")
+    def GetItems(self):
+        if not state["cache_enabled"]:
+            raise dbus.DBusException("cache disabled", name="org.freedesktop.DBus.Error.UnknownMethod")
+        app_ref = (my_name, dbus.ObjectPath(P_APP))
+        def item(path, parent, kids, ifaces, name, role, desc):
+            return (
+                (my_name, dbus.ObjectPath(path)),
+                app_ref,
+                (my_name, dbus.ObjectPath(parent)),
+                [(my_name, dbus.ObjectPath(k)) for k in kids],
+                ifaces, name, dbus.UInt32(role), desc, STATE_OK
+            )
+        return [
+            item(P_FRAME, P_APP, [P_BTN, P_PW, P_ENTRY], ["org.a11y.atspi.Component"], "Wire Window", 22, ""),
+            item(P_BTN, P_FRAME, [], ["org.a11y.atspi.Action", "org.a11y.atspi.Component"], "Apply", state["btn_role"], "Apply btn"),
+            item(P_PW, P_FRAME, [], ALL_IFACES, "Secret Field", 40, "secret-desc"),
+            item(P_ENTRY, P_FRAME, [], ALL_IFACES, "Notes", 77, "notes-desc"),
+        ]
+
+class NodeObj(dbus.service.Object):
+    def __init__(self, path, name, role, parent, kids):
+        super().__init__(bus, path)
+        self._path = path
+        self._name = name
+        self._role = role
+        self._parent = parent
+        self._kids = kids
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, iface, prop):
+        if iface == "org.a11y.atspi.Application" and prop == "ToolkitName":
+            return "gtk4"
+        if iface == "org.a11y.atspi.Accessible":
+            if prop == "Name": return self._name
+            if prop == "Description": return "desc"
+            if prop == "Parent": return dbus.Struct((my_name, dbus.ObjectPath(self._parent)), signature="so")
+        return ""
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        return {}
+
+    @dbus.service.method("org.a11y.atspi.Accessible", out_signature="a(so)")
+    def GetChildren(self):
+        return dbus.Array([(my_name, dbus.ObjectPath(k)) for k in self._kids], signature="(so)")
+
+    @dbus.service.method("org.a11y.atspi.Accessible", out_signature="u")
+    def GetRole(self):
+        return dbus.UInt32(state["btn_role"] if self._path == P_BTN else self._role)
+
+    @dbus.service.method("org.a11y.atspi.Accessible", out_signature="au")
+    def GetState(self):
+        return STATE_OK
+
+    @dbus.service.method("org.a11y.atspi.Accessible", out_signature="as")
+    def GetInterfaces(self):
+        if self._path == P_BTN:
+            return ["org.a11y.atspi.Action", "org.a11y.atspi.Component"]
+        return ALL_IFACES
+
+    @dbus.service.method("org.a11y.atspi.Accessible", out_signature="a{ss}")
+    def GetAttributes(self):
+        return dbus.Dictionary({}, signature="ss")
+
+    @dbus.service.method("org.a11y.atspi.Component", in_signature="u", out_signature="(iiii)")
+    def GetExtents(self, coord):
+        return (10, 20, 300, 200)
+
+    @dbus.service.method("org.a11y.atspi.Action", out_signature="a(sss)")
+    def GetActions(self):
+        if self._path == P_BTN:
+            return [("click", "Click", "")]
+        return []
+
+    @dbus.service.method("org.a11y.atspi.Action", in_signature="i", out_signature="b")
+    def DoAction(self, idx):
+        if self._path == P_BTN and idx == 0:
+            state["clicks"] += 1
+            return True
+        return False
+
+    @dbus.service.method("org.a11y.atspi.Text", in_signature="ii", out_signature="s")
+    def GetText(self, s, e):
+        if self._path == P_PW:
+            return "LIVE-WIRE-SECRET-SENTINEL"
+        return state["text"]
+
+    @dbus.service.method("org.a11y.atspi.EditableText", in_signature="s", out_signature="b")
+    def SetTextContents(self, val):
+        if self._path == P_ENTRY:
+            state["text"] = str(val)
+            return True
+        return False
+
+class CtrlObj(dbus.service.Object):
+    @dbus.service.method("org.dracua.Test", in_signature="b", out_signature="b")
+    def SetCache(self, enabled):
+        state["cache_enabled"] = bool(enabled)
+        return True
+    @dbus.service.method("org.dracua.Test", in_signature="s", out_signature="b")
+    def SetText(self, val):
+        state["text"] = str(val)
+        return True
+    @dbus.service.method("org.dracua.Test", in_signature="u", out_signature="b")
+    def SetBtnRole(self, role):
+        state["btn_role"] = int(role)
+        return True
+    @dbus.service.method("org.dracua.Test", out_signature="i")
+    def ClickCount(self):
+        return state["clicks"]
+
+a11y_obj = A11yBus(bus, "/org/a11y/bus")
+cache_obj = CacheObj(bus, "/org/a11y/atspi/cache")
+root_obj = NodeObj(P_ROOT, "desktop", 15, P_ROOT, [P_APP])
+app_obj = NodeObj(P_APP, "org.example.WireApp", 75, P_ROOT, [P_FRAME])
+frame_obj = NodeObj(P_FRAME, "Wire Window", 22, P_APP, [P_BTN, P_PW, P_ENTRY])
+btn_obj = NodeObj(P_BTN, "Apply", 43, P_FRAME, [])
+pw_obj = NodeObj(P_PW, "Secret Field", 40, P_FRAME, [])
+entry_obj = NodeObj(P_ENTRY, "Notes", 77, P_FRAME, [])
+ctrl_obj = CtrlObj(bus, "/org/dracua/Test")
+
+print(f"READY {os.getpid()}", flush=True)
+GLib.MainLoop().run()
+PYEOF
+
+  cat <<'EOF' > "$TMP/atspi_wire_smoke.c"
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "dracua_linux_abi.h"
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond) do { g_checks++; if (!(cond)) { g_failures++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+
+static uint64_t find_eid(const char *json, const char *role) {
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"role\":\"%s\"", role);
+    const char *hit = strstr(json, needle);
+    if (!hit) return 0u;
+    const char *p = hit;
+    while (p > json && strncmp(p, "\"element_id\":", 13u) != 0) p--;
+    return (strncmp(p, "\"element_id\":", 13u) == 0) ? (uint64_t)strtoull(p + 13u, NULL, 10) : 0u;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    int32_t srv_pid = (int32_t)atoi(argv[1]);
+    int stale_mode = (argc >= 3 && strcmp(argv[2], "stale") == 0);
+    CHECK(srv_pid > 0);
+
+    uint8_t wbuf[4096];
+    uint64_t wlen = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, wbuf, sizeof(wbuf) - 1u, &wlen) == DRACUA_LINUX_OK);
+    wbuf[wlen] = '\0';
+    CHECK(strstr((const char *)wbuf, "\"title\":\"Wire Window\"") != NULL);
+    CHECK(strstr((const char *)wbuf, "\"toolkit\":\"gtk4\"") != NULL);
+    const char *wp = strstr((const char *)wbuf, "\"window_id\":");
+    CHECK(wp != NULL);
+    uint64_t wid = wp ? (uint64_t)strtoull(wp + 12u, NULL, 10) : 0u;
+    CHECK(wid != 0u);
+
+    dracua_linux_ax_req_t req = {
+        .pid = srv_pid, .node_budget = 400u, .depth_budget = 32u, .time_budget_ms = 500u,
+        .window_id = wid
+    };
+    dracua_linux_ax_stats_t st;
+    uint8_t jbuf[16384];
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+    CHECK(st.nodes_visited == 4u);
+    CHECK(strstr((const char *)jbuf, "LIVE-WIRE-SECRET-SENTINEL") == NULL);
+    CHECK(strstr((const char *)jbuf, "\"value\":\"[redacted]\",\"value_redacted\":true") != NULL);
+
+    uint64_t btn = find_eid((const char *)jbuf, "push_button");
+    uint64_t entry = find_eid((const char *)jbuf, "entry");
+    CHECK(btn != 0u && entry != 0u);
+    int32_t ax_err = 0;
+    if (stale_mode) {
+        /* Mutate button role on live bus, then verify dracua retires token and returns -13. */
+        int r = system("/usr/bin/python3 -c 'import dbus; b=dbus.SessionBus(); o=b.get_object(\"org.a11y.atspi.Registry\",\"/org/dracua/Test\"); dbus.Interface(o,\"org.dracua.Test\").SetBtnRole(29)'");
+        CHECK(r == 0);
+        CHECK(dracua_linux_ax_perform(srv_pid, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    } else {
+        CHECK(strstr((const char *)jbuf, "\"value\":\"initial-wire-text\"") != NULL);
+        CHECK(dracua_linux_ax_perform(srv_pid, wid, (const uint8_t *)"press", 5u, NULL, 0u, btn, &ax_err) == DRACUA_LINUX_OK);
+        CHECK(dracua_linux_ax_perform(srv_pid, wid, (const uint8_t *)"set_value", 9u,
+                                      (const uint8_t *)"wire-updated", 12u, entry, &ax_err) == DRACUA_LINUX_OK);
+        CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+        jbuf[st.bytes_written] = '\0';
+        CHECK(strstr((const char *)jbuf, "\"value\":\"wire-updated\"") != NULL);
+    }
+
+    printf("%d live atspi-wire checks, %d failed\n", g_checks, g_failures);
+    return (g_failures == 0) ? 0 : 1;
+}
+EOF
+
+  clang -std=c11 -Wall -Wextra -Werror -Iffi/linux "$TMP/atspi_wire_smoke.c" \
+    "$TMP/libdracua_linux.so" -Wl,-rpath,"$TMP" -o "$TMP/atspi_wire_smoke"
+
+  dbus-run-session -- bash -c '
+    set -euo pipefail
+    TMP="$1"
+    /usr/bin/python3 "$TMP/mock_atspi_srv.py" > "$TMP/srv.out" 2> "$TMP/srv.err" &
+    SRV_PID=$!
+    trap "kill $SRV_PID 2>/dev/null || true; wait $SRV_PID 2>/dev/null || true" EXIT
+    for i in $(seq 1 50); do
+      if grep -q "^READY " "$TMP/srv.out"; then break; fi
+      sleep 0.05
+    done
+    grep -q "^READY " "$TMP/srv.out" || { cat "$TMP/srv.err"; exit 1; }
+    # Pass 1: Cache.GetItems over live D-Bus wire.
+    WAYLAND_DISPLAY=wayland-mock XDG_SESSION_TYPE=wayland AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+      "$TMP/atspi_wire_smoke" "$SRV_PID"
+    # Pass 2: BFS fallback + reset text.
+    /usr/bin/python3 -c "import dbus; b=dbus.SessionBus(); o=b.get_object(\"org.a11y.atspi.Registry\",\"/org/dracua/Test\"); i=dbus.Interface(o,\"org.dracua.Test\"); i.SetCache(False); i.SetText(\"initial-wire-text\")"
+    WAYLAND_DISPLAY=wayland-mock XDG_SESSION_TYPE=wayland AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+      "$TMP/atspi_wire_smoke" "$SRV_PID"
+    # Pass 3: Live role drift returns stale (-13).
+    /usr/bin/python3 -c "import dbus; b=dbus.SessionBus(); o=b.get_object(\"org.a11y.atspi.Registry\",\"/org/dracua/Test\"); dbus.Interface(o,\"org.dracua.Test\").SetCache(True)"
+    WAYLAND_DISPLAY=wayland-mock XDG_SESSION_TYPE=wayland AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+      "$TMP/atspi_wire_smoke" "$SRV_PID" stale
+  ' _ "$TMP"
+else
+  echo "SKIP live atspi-wire test: dbus-run-session or python3 dbus/GLib missing"
+fi
+
+# Conditional GI GTK 3/4 AT-SPI2 bridge check (requires at-spi-bus-launcher and gir1.2-gtk-*).
+if command -v at-spi-bus-launcher >/dev/null 2>&1 && /usr/bin/python3 -c 'import gi; gi.require_version("Gtk","3.0"); from gi.repository import Gtk' >/dev/null 2>&1; then
+  echo "INFO GI GTK 3 AT-SPI2 bridge available"
+else
+  echo "SKIP live GI GTK 3/4 AT-SPI2 bridge test: at-spi-bus-launcher or gir1.2-gtk-* not installed"
+fi
