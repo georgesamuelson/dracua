@@ -314,8 +314,78 @@ pub fn validate_launch_bundle_id(raw: str) -> Result<str, RefusalCode> {
     .Ok(trimmed)
 }
 
-/// Strictly validates optional launch URLs, permitting only `http://` and `https://` URLs without
-/// whitespace or control bytes.
+priv fn is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_ipv6_literal_byte(c: u8) -> bool {
+    is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.'
+}
+
+priv fn valid_url_port(port: str) -> bool {
+    if port.is_empty() { return false }
+    for i in 0..port.len() {
+        if !is_ascii_digit(port.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_url_authority(authority: str) -> bool {
+    if authority.is_empty() { return false }
+    let host_start: u64 = 0
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            host_start = i + 1
+            break
+        }
+    }
+    if host_start >= authority.len() { return false }
+    let hostport = authority[host_start..authority.len()]
+    for i in 0..hostport.len() {
+        if hostport.byte(i) == '@' { return false }
+    }
+    if hostport.byte(0) == '[' {
+        let close_idx: Option<u64> = .None
+        for i in 1..hostport.len() {
+            if hostport.byte(i) == ']' {
+                close_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(end_b) = close_idx else { return false }
+        if end_b <= 1 { return false }
+        let has_colon = false
+        for i in 1..end_b {
+            let c = hostport.byte(i)
+            if !is_ipv6_literal_byte(c) { return false }
+            if c == ':' { has_colon = true }
+        }
+        if !has_colon { return false }
+        let after = end_b + 1
+        if after < hostport.len() {
+            if hostport.byte(after) != ':' { return false }
+            return valid_url_port(hostport[after + 1..hostport.len()])
+        }
+        return true
+    }
+    let colon_idx: Option<u64> = .None
+    for i in 0..hostport.len() {
+        let c = hostport.byte(i)
+        if c == '[' || c == ']' { return false }
+        if c == ':' && colon_idx.is_none() { colon_idx = .Some(i) }
+    }
+    let host_end = match colon_idx {
+        .Some(ci) => {
+            if !valid_url_port(hostport[ci + 1..hostport.len()]) { return false }
+            ci
+        }
+        .None => hostport.len(),
+    }
+    if host_end == 0 { return false }
+    let first = hostport.byte(0)
+    first != '.' && first != ':'
+}
+
+/// Strictly validates optional launch URLs, permitting only `http://` and `https://` URLs with a
+/// valid non-empty host authority and without whitespace or control bytes.
 pub fn validate_launch_urls(urls: Vec<str>) -> Result<Vec<str>, RefusalCode> {
     if urls.len() > MAX_LAUNCH_URLS { return .Err(.UnsupportedAction) }
     let out: Vec<str> = []
@@ -327,12 +397,43 @@ pub fn validate_launch_urls(urls: Vec<str>) -> Result<Vec<str>, RefusalCode> {
             if c <= 32u8 || c == 127u8 { return .Err(.UnsupportedAction) }
         }
         let lower = std.text.ascii_lower_str(trimmed)
-        let ok = (lower.starts_with("http://") && trimmed.len() > 7 && trimmed.byte(7) != '/')
-            || (lower.starts_with("https://") && trimmed.len() > 8 && trimmed.byte(8) != '/')
-        if !ok { return .Err(.UnsupportedAction) }
+        let scheme_len: u64 = if lower.starts_with("http://") {
+            7
+        } else if lower.starts_with("https://") {
+            8
+        } else {
+            return .Err(.UnsupportedAction)
+        }
+        let auth_end = trimmed.len()
+        for i in scheme_len..trimmed.len() {
+            let c = trimmed.byte(i)
+            if c == '/' || c == '?' || c == '#' {
+                auth_end = i
+                break
+            }
+        }
+        if !valid_url_authority(trimmed[scheme_len..auth_end]) { return .Err(.UnsupportedAction) }
         out.push(trimmed)
     }
     .Ok(out)
+}
+
+/// Returns `true` when `bundle_id` names a known desktop web browser (ASCII case-insensitive).
+/// Used to keep `apps.launch` from opening URLs in a user's personal signed-in browser profile.
+pub fn is_browser_bundle_id(bundle_id: str) -> bool {
+    let b = bundle_id.trim()
+    if b.is_empty() { return false }
+    bundle_in(b, [
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview"
+        "com.google.Chrome", "com.google.Chrome.canary", "com.google.Chrome.beta", "com.google.Chrome.dev"
+        "org.chromium.Chromium"
+        "com.brave.Browser", "com.brave.Browser.beta", "com.brave.Browser.nightly"
+        "com.microsoft.edgemac", "com.microsoft.edgemac.Beta", "com.microsoft.edgemac.Dev", "com.microsoft.edgemac.Canary"
+        "company.thebrowser.Browser"
+        "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly"
+        "com.operasoftware.Opera", "com.operasoftware.OperaGX"
+        "com.vivaldi.Vivaldi"
+    ])
 }
 
 /// Builds the non-shell argv vector for macOS `/usr/bin/open` in strict background mode (`-g`).
@@ -457,6 +558,32 @@ test "supported_rungs_for and app_capability_notes reflect traits, rung_ceiling,
     assert supported_rungs_for(native, fg_m, false) == [.Accessibility, .BackgroundPixel, .ForegroundHid]
     let perms = PermissionReport { accessibility_scope: .None, screen_recording: .Denied, direct_capture: .NotDetermined }
     assert app_capability_notes(false, gpu, bg_m, perms).len() >= 4
+}
+
+test "#345 R1 validate_launch_urls rejects empty-host URLs and accepts valid hosts, ports, and IPv6" {
+    for bad_url in [
+        "https://?x", "https://:443/", "http://#a", "https://user@/"
+        "https://[]/", "https://[::1/", "https://.example.com/", "https://example.com:abc/", "https://example.com:/"
+    ] {
+        assert validate_launch_urls([bad_url.clone()]) == .Err(.UnsupportedAction)
+    }
+    let good: Vec<str> = [
+        "http://example.com", "https://localhost:8080/path?a=1#b", "https://[::1]:8080/"
+    ]
+    assert validate_launch_urls(good) == .Ok(good)
+}
+
+test "#345 R1 is_browser_bundle_id matches known desktop browsers case-insensitively" {
+    for browser_id in [
+        "com.apple.Safari", "COM.GOOGLE.CHROME", "com.google.Chrome.canary", "org.chromium.Chromium"
+        "com.brave.Browser", "com.microsoft.edgemac", "company.thebrowser.Browser"
+        "org.mozilla.firefox", "com.operasoftware.Opera", "com.vivaldi.Vivaldi"
+    ] {
+        assert is_browser_bundle_id(browser_id)
+    }
+    for non_browser in ["com.apple.TextEdit", "com.apple.Notes", "com.apple.finder", ""] {
+        assert !is_browser_bundle_id(non_browser)
+    }
 }
 
 
