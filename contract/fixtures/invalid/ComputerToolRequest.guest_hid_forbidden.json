@@ -6,7 +6,13 @@
   },
   "data": {
     "session_label": "vm-canvas-qa",
-    "action": "step",
+    "action": "batch",
+    "steps": [
+      {
+        "op": "ax_press",
+        "element_token": "v1.vm001.1.4821:1"
+      }
+    ],
     "guest_hid": true
   }
 }
