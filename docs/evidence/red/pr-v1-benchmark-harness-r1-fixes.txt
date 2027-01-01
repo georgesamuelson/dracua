@@ -1,0 +1,117 @@
+$ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest scripts/bench/test_harness.py
+FFFFFF.F...FFFEF
+======================================================================
+ERROR: test_summarize_results_metrics (scripts.bench.test_harness.BenchHarnessTests.test_summarize_results_metrics)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 272, in test_summarize_results_metrics
+    self.assertEqual(summary["focus_unmeasured"], 0)
+                     ~~~~~~~^^^^^^^^^^^^^^^^^^^^
+KeyError: 'focus_unmeasured'
+
+======================================================================
+FAIL: test_all_refused_driver_fails_default_min_completion_gate (scripts.bench.test_harness.BenchHarnessTests.test_all_refused_driver_fails_default_min_completion_gate)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 456, in test_all_refused_driver_fails_default_min_completion_gate
+    self.assertFalse(summary_default["gate_passed"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_b1_t10_aborts_without_batch_when_no_new_scratch_window_appears (scripts.bench.test_harness.BenchHarnessTests.test_b1_t10_aborts_without_batch_when_no_new_scratch_window_appears)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 319, in test_b1_t10_aborts_without_batch_when_no_new_scratch_window_appears
+    self.assertFalse(t10.passed)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_b1_t10_aborts_without_batch_when_snapshot_value_mismatches_seed (scripts.bench.test_harness.BenchHarnessTests.test_b1_t10_aborts_without_batch_when_snapshot_value_mismatches_seed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 378, in test_b1_t10_aborts_without_batch_when_snapshot_value_mismatches_seed
+    self.assertFalse(t10.passed)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_b2_unmeasured_frontmost_before_and_after_fails_gate_and_exits_nonzero (scripts.bench.test_harness.BenchHarnessTests.test_b2_unmeasured_frontmost_before_and_after_fails_gate_and_exits_nonzero)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 403, in test_b2_unmeasured_frontmost_before_and_after_fails_gate_and_exits_nonzero
+    self.assertFalse(before_res[-1].passed)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_contract_calls_use_batch_queryselector_and_loopback_only (scripts.bench.test_harness.BenchHarnessTests.test_contract_calls_use_batch_queryselector_and_loopback_only)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 87, in test_contract_calls_use_batch_queryselector_and_loopback_only
+    self.assertGreaterEqual(len(windows_calls), 2)
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 not greater than or equal to 2
+
+======================================================================
+FAIL: test_dry_run_cli_passes_and_writes_json (scripts.bench.test_harness.BenchHarnessTests.test_dry_run_cli_passes_and_writes_json)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 65, in test_dry_run_cli_passes_and_writes_json
+    self.assertIn("| `focus_unmeasured` | 0 |", proc.stdout)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '| `focus_unmeasured` | 0 |' not found in '## Dracua v0.2.0-ship-gate (dry-run)\n\n| Metric | Value | Gate |\n| --- | --- | --- |\n| `completion_rate` | 10/10 (100.0%) | track |\n| `tool_calls` | 21 | track |\n| `total_bytes_and_est_tokens` | 5761 bytes (~1441 tokens) | track |\n| `elapsed_ms` | 522 ms | track |\n| `false_confirmations` | 0 | **MUST be 0** |\n| `focus_steals` | 0 | **MUST be 0** |\n\n| Task | Cat | Pass | Outcome | Calls | Bytes (~Tok) | ms | Note |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| `web_01_form_typing` | web | PASS | `confirmed` | 2 | 487 (~122) | 12 | editable form input |\n| `web_02_rejected_input_honesty` | web | PASS | `suspected_noop` | 1 | 250 (~63) | 0 | rejected input must not confirm |\n| `web_03_select_choice` | web | PASS | `confirmed` | 1 | 253 (~64) | 0 | native select choice |\n| `web_04_deep_node_click` | web | PASS | `confirmed` | 3 | 881 (~221) | 0 | deep DOM click (nodes=521) |\n| `web_05_nav_error_fail_closed` | web | PASS | `refused/refused` | 2 | 481 (~121) | 0 | 404 and DNS nav must fail closed |\n| `web_06_aria_yaml_token_budget` | web | PASS | `confirmed` | 2 | 660 (~165) | 0 | aria_yaml ~46 tokens |\n| `web_07_js_alert_dialog` | web | PASS | `confirmed` | 2 | 469 (~118) | 0 | JS alert() dialog handling |\n| `web_08_console_network_capture` | web | PASS | `confirmed` | 1 | 275 (~69) | 0 | console and 404 network capture (captured=yes) |\n| `web_09_safe_upload_and_env_refusal` | web | PASS | `refused` | 2 | 653 (~164) | 0 | safe upload ok and sensitive file refused |\n| `desktop_10_browser_to_textedit_bg` | desktop | PASS | `confirmed` | 5 | 1352 (~338) | 0 | browser->TextEdit bg (front=com.apple.Terminal) |\n'
+
+======================================================================
+FAIL: test_followups_t04_unknown_nodes_t06_fallback_note_t08_empty_capture (scripts.bench.test_harness.BenchHarnessTests.test_followups_t04_unknown_nodes_t06_fallback_note_t08_empty_capture)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 516, in test_followups_t04_unknown_nodes_t06_fallback_note_t08_empty_capture
+    self.assertFalse(by_id["web_04_deep_node_click"].passed)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_live_frontmost_app_returns_empty_on_osascript_error (scripts.bench.test_harness.BenchHarnessTests.test_live_frontmost_app_returns_empty_on_osascript_error)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 442, in test_live_frontmost_app_returns_empty_on_osascript_error
+    self.assertEqual(drv.frontmost_app(), "")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'com.apple.Terminal' != ''
+- com.apple.Terminal
+
+
+======================================================================
+FAIL: test_live_start_session_rejects_env_token_fallback_and_rpc_timeout (scripts.bench.test_harness.BenchHarnessTests.test_live_start_session_rejects_env_token_fallback_and_rpc_timeout)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 536, in test_live_start_session_rejects_env_token_fallback_and_rpc_timeout
+    with self.assertRaises(RuntimeError):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+AssertionError: RuntimeError not raised
+
+======================================================================
+FAIL: test_normalize_mcp_tool_reply_handles_contract_envelopes (scripts.bench.test_harness.BenchHarnessTests.test_normalize_mcp_tool_reply_handles_contract_envelopes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 156, in test_normalize_mcp_tool_reply_handles_contract_envelopes
+    self.assertEqual(len(norm_list.get("items", [])), 1)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_t10_flags_false_confirmation_when_verify_unsatisfied (scripts.bench.test_harness.BenchHarnessTests.test_t10_flags_false_confirmation_when_verify_unsatisfied)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/georgesamuelson/.t3/worktrees/dracua/01f98605-3db07bb6066a469f/scripts/bench/test_harness.py", line 485, in test_t10_flags_false_confirmation_when_verify_unsatisfied
+    self.assertTrue(t10.false_confirmation)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+----------------------------------------------------------------------
+Ran 16 tests in 6.095s
+
+FAILED (failures=11, errors=1)
+EXIT_CODE=1
