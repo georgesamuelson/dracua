@@ -1,8 +1,12 @@
 namespace dracua.daemon
 
-// Local-only Unix domain socket IPC server and client framing.
-// Never listens on TCP or any network interface. The socket file is created with owner-only
-// mode 0600, and every accepted peer is checked against the current effective UID.
+// Local-only Unix domain socket IPC server and client framing (macOS and Linux).
+// Never listens on TCP or any network interface. On macOS and Linux, the socket file is created
+// with owner-only mode 0600, and every accepted peer is checked against `current_euid()`.
+// On Windows, this module provides local socket path resolution and validation only
+// (`%LOCALAPPDATA%\dracua\run\dracua.sock`, zero TCP); live Windows local daemon IPC transport
+// and Windows ACL enforcement remain `Not implemented` on Blood 0.0.26 (`std.sys.Unix` returns
+// `ENOSYS` with `UNIX_PATH_MAX == 0`, and `std.os.current_euid()` returns `.None` on Windows).
 
 /// Owner-only permissions (0600) for the local Unix socket file and advisory lockfile.
 pub const SOCKET_MODE: u32 = 384
@@ -265,31 +269,38 @@ pub fn is_normalized_abs_path_for(os: std.os.Os, path: str) -> bool {
 
 priv fn normalize_posix_dir(raw: str) -> Option<str> {
     let trimmed = raw.trim()
-    if trimmed.is_empty() || trimmed == "/" { return .None }
-    let clean = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed }
+    if trimmed.is_empty() || !trimmed.starts_with("/") { return .None }
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return .None }
+    let clean = trimmed[0..end].clone()
     if is_normalized_posix_abs_path(clean) { .Some(clean) } else { .None }
 }
 
 priv fn normalize_windows_dir(raw: str) -> Option<str> {
     let trimmed = raw.trim()
     if trimmed.len() < 4 || has_network_scheme(trimmed) { return .None }
-    let clean = if trimmed.ends_with("\\") || trimmed.ends_with("/") {
-        trimmed[0..trimmed.len() - 1].clone()
-    } else {
-        trimmed
+    let end = trimmed.len()
+    while end > 3 && (trimmed.byte(end - 1) == '\\' || trimmed.byte(end - 1) == '/') {
+        end -= 1
     }
+    let clean = trimmed[0..end].clone()
     if !is_normalized_windows_abs_path(clean) { return .None }
     .Some(clean.replace("/", "\\"))
 }
 
-/// Validates a local-only Unix / `AF_UNIX` daemon socket path for `os`.
+/// Validates a local-only daemon socket path for `os` (zero TCP or network URLs).
 /// Rejects TCP/URI schemes, UNC/device paths, traversal (`..`), relative paths, and control bytes.
+/// On macOS and Linux, the bound Unix domain socket enforces mode `0600` and `current_euid()`
+/// peer checks. On Windows, this performs local path validation only; live Windows local daemon
+/// IPC transport and Windows ACL enforcement remain `Not implemented` on Blood 0.0.26
+/// (`std.sys.Unix` returns `ENOSYS` with `UNIX_PATH_MAX == 0` and `current_euid()` returns `.None`).
 pub fn validate_socket_path_for(os: std.os.Os, path: str) -> Result<str, str> {
     let trimmed = path.trim()
     if trimmed.is_empty() { return .Err("socket path must not be empty") }
     if has_control_bytes(trimmed) { return .Err("socket path contains control characters") }
     if has_network_scheme(trimmed) {
-        return .Err("TCP and network URLs are forbidden; dracua binds local Unix sockets only")
+        return .Err("TCP and network URLs are forbidden; dracua permits local-only daemon sockets")
     }
     match os {
         .MacOs | .Linux => {
@@ -308,10 +319,12 @@ pub fn validate_socket_path_for(os: std.os.Os, path: str) -> Result<str, str> {
     }
 }
 
-/// Pure OS-parameterized resolution of the default local Unix / `AF_UNIX` daemon socket path:
+/// Pure OS-parameterized resolution of the default local daemon socket path (zero TCP):
 /// - macOS: `DRACUA_SOCKET` -> `$TMPDIR/dracua.sock` -> `$HOME/Library/Caches/dracua/dracua.sock` -> `/tmp/dracua.sock`
 /// - Linux: `DRACUA_SOCKET` -> `$XDG_RUNTIME_DIR/dracua/dracua.sock` -> `$HOME/.cache/dracua/dracua.sock` -> `$TMPDIR/dracua.sock` -> `/tmp/dracua.sock`
-/// - Windows: `DRACUA_SOCKET` -> `%LOCALAPPDATA%\dracua\run\dracua.sock` (refuses missing/empty/UNC/relative/traversal)
+/// - Windows (path resolution and validation only; live transport and Windows ACL enforcement
+///   remain `Not implemented` on Blood 0.0.26): `DRACUA_SOCKET` -> `%LOCALAPPDATA%\dracua\run\dracua.sock`
+///   (refuses missing/empty/UNC/relative/traversal)
 pub fn default_socket_path_for(
     os: std.os.Os,
     dracua_socket: Option<str>,

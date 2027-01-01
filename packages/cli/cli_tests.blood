@@ -1236,3 +1236,194 @@ test "#195 R1 B2 distinct --socket paths derive distinct Xvfb WAL paths instead 
         assert wal_b != default_wal
     }
 }
+
+priv layer CliWinTier2BrowserLauncher: dracua.daemon.BrowserLauncher needs { std.sys.Fs } {
+    fn launch(
+        _binary: str,
+        _args: Vec<str>,
+        profile_dir: str,
+        _debug_host: str,
+        _timeout_ms: u64
+    ) -> Result<dracua.daemon.SpawnedBrowser, dracua.core.RefusalCode> {
+        let _ = try std.sys.Fs.make_dir_all(profile_dir)
+        .Ok(dracua.daemon.SpawnedBrowser {
+            pid: 65_101
+            ws_url: "ws://127.0.0.1:55110/devtools/browser/win-tier2"
+        })
+    }
+    fn terminate(_pid: u64, _grace_ms: u64) -> bool { true }
+    fn cdp_list_targets(
+        _ws_url: str,
+        _timeout_ms: u64
+    ) -> Result<Vec<dracua.daemon.CdpPageTarget>, dracua.core.RefusalCode> {
+        .Ok([dracua.daemon.CdpPageTarget {
+            id: "tab-win-tier2"
+            kind: "page"
+            title: "about:blank"
+            url: "about:blank"
+            ws_url: .Some("ws://127.0.0.1:55110/devtools/page/tab-win-tier2")
+        }])
+    }
+    fn cdp_send(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        method: str,
+        _params_json: str,
+        _timeout_ms: u64
+    ) -> Result<str, dracua.core.RefusalCode> {
+        if method == "Accessibility.getFullAXTree" {
+            return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"backendDOMNodeId\":1,\"role\":{\"type\":\"role\",\"value\":\"RootWebArea\"},\"name\":{\"type\":\"computedString\",\"value\":\"about:blank\"}}]}")
+        }
+        .Ok("{\"frameId\":\"f1\"}")
+    }
+    fn cdp_resolve_selector(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _selector: str,
+        _timeout_ms: u64
+    ) -> Result<u64, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+    fn cdp_fetch_boxes(
+        _ws_url: str,
+        _tab_id: Option<str>,
+        _backend_ids: Vec<u64>,
+        _timeout_ms: u64
+    ) -> Result<Vec<dracua.daemon.CdpElementBox>, dracua.core.RefusalCode> {
+        .Ok([])
+    }
+}
+
+test "#192 R1 B3 windows-tier2 CLI shapes (windows --pid, inspect --elements, capture, positional act) and WPF refusal" {
+    let check1 = dracua.core.FakeStep { effect: .SetChecked { element_id: 3, state: .Checked } }
+    let check2 = dracua.core.FakeStep { effect: .SetChecked { element_id: 3, state: .Unchecked } }
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(desk_with([check1, check2])) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+
+        // 1. Discover fixture app_bundle_id and window_id via `windows --pid`.
+        assert run(["windows", "--session", "qa", "--pid", "${dracua.core.FAKE_PID}", "--json"], mut st, MINE)? == 0
+        let wins: Vec<dracua.core.WindowMeta> = std.json.decode(printed())?
+        assert wins.len() == 1
+        let app_id = wins[0].app_bundle_id.clone()
+        let win_id = "${wins[0].window_id}"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. Inspect via `--app --window-id --elements --json` and execute flat positional `ax_press` with element_token + view_id.
+        assert run(
+            ["inspect", "--session", "qa", "--app", app_id.clone(), "--window-id", win_id.clone(), "--elements", "--json"],
+            mut st, MINE
+        )? == 0
+        let view1: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        assert !view1.elements.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let elem3_tok = dracua.core.element_token_for(view1.view_id, 3)
+        let press_tok_json = "{\"op\":\"ax_press\",\"element_token\":\"$elem3_tok\",\"view_id\":\"${view1.view_id}\"}"
+        assert run(["act", "--session", "qa", press_tok_json, "--json"], mut st, MINE)? == 0
+        let ans1: dracua.core.ActionResponse = std.json.decode(printed())?
+        assert ans1.outcome == .Confirmed
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 3. Also verify flat positional `ax_press` with numeric `element_id` + `view_id`.
+        assert run(
+            ["inspect", "--session", "qa", "--app", app_id.clone(), "--window-id", win_id.clone(), "--elements", "--json"],
+            mut st, MINE
+        )? == 0
+        let view2: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        std.sys.Stdio.Capture.clear_stdout()
+        let press_id_json = "{\"op\":\"ax_press\",\"element_id\":3,\"view_id\":\"${view2.view_id}\"}"
+        assert run(["act", "--session", "qa", press_id_json, "--json"], mut st, MINE)? == 0
+        let ans2: dracua.core.ActionResponse = std.json.decode(printed())?
+        assert ans2.outcome == .Confirmed
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 4. Capture via `--app --json` and verify CaptureInfo fields (`capture_id`, `width`, `height`, `image_sha256`).
+        assert run(["capture", "--session", "qa", "--app", app_id, "--json"], mut st, MINE)? == 0
+        let cap: dracua.core.CaptureInfo = std.json.decode(printed())?
+        assert !cap.capture_id.is_empty() && cap.width > 0 && cap.height > 0 && !cap.image_sha256.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 5. Confirm broken pre-fix flags/payloads fail with exit 1 (CLI usage error), never exit 2 refusal.
+        assert run(["inspect", "--session", "qa", "--pid", "${dracua.core.FAKE_PID}", "--json"], mut st, MINE)? == 1
+        assert run(["capture", "--session", "qa", "--pid", "${dracua.core.FAKE_PID}", "--json"], mut st, MINE)? == 1
+        assert run(["act", "--session", "qa", "--json"], mut st, MINE)? == 1
+        assert run(
+            ["act", "--session", "qa", "{\"steps\":[{\"op\":\"click\",\"point\":{\"x\":100,\"y\":60,\"coord_space\":\"window_logical\"}}],\"view_id\":\"v1\"}", "--json"],
+            mut st, MINE
+        )? == 1
+    }
+
+    // 6. WPF/XAML background click returns exit 2 with structured JSON refusal (`outcome: "refused"`), NOT exit 1.
+    let wpf_base = dracua.core.fake_textedit()
+    let .Some(base_win) = wpf_base.window else { fail std.NotFound {} }
+    let wpf_world = dracua.core.FakeWorld {
+        window: .Some(dracua.core.WindowMeta { surface_kind: .UiaWpf, ..base_win })
+        traits_known: dracua.core.SurfaceTraits {
+            surface_kind: .UiaWpf, accepts_background_events: false, browser_channel: false
+        }
+        ..wpf_base
+    }
+    provide { TestDesk, dracua.core.FakeDesktop.Memory(wpf_world) } {
+        let st = test_store()
+        open_qa(mut st, MINE)
+        assert run(
+            ["inspect", "--session", "qa", "--app", APP, "--window-id", "${dracua.core.FAKE_WINDOW}", "--elements", "--json"],
+            mut st, MINE
+        )? == 0
+        let wpf_view: dracua.core.ViewSnapshot = std.json.decode(printed())?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let wpf_click = "{\"op\":\"click\",\"x\":100,\"y\":60,\"coord_space\":\"window_logical\",\"view_id\":\"${wpf_view.view_id}\"}"
+        let rc = run(["act", "--session", "qa", wpf_click, "--json"], mut st, MINE)?
+        assert rc == 2
+        let wpf_out = printed()
+        let wpf_ans: dracua.core.ActionResponse = std.json.decode(wpf_out)?
+        assert wpf_ans.outcome == .Refused
+        assert wpf_ans.refusal_code == .Some(.BackgroundUnavailable)
+        assert wpf_out.contains("\"outcome\":\"refused\"")
+        assert wpf_out.contains("\"refusal_code\":\"background_unavailable\"")
+    }
+}
+
+test "#192 R1 B3 windows-tier2 MCP browser open uses profile_strategy isolated_new and completes open-snapshot-close" {
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs
+        CliWinTier2BrowserLauncher, dracua.daemon.NoopXvfbRunner
+        dracua.core.FakePlatform, dracua.macos.Native, dracua.windows.Native, dracua.linux.Native
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit())
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = test_store()
+        assert st.create_session(
+            dracua.core.CapabilityManifest {
+                label: "win-tier2", mode: .Background, allow_apps: ["chrome.exe"], background_only: true
+            },
+            MINE
+        ).is_ok()
+
+        let mcp_lines = std.text.join([
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"win-tier2\",\"version\":\"1\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"win-tier2\",\"action\":\"open\",\"profile_strategy\":\"isolated_new\",\"url\":\"about:blank\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"win-tier2\",\"action\":\"dom_snapshot\"}}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"win-tier2\",\"action\":\"close\"}}}"
+        ], "\n")
+        std.sys.Stdio.Capture.feed_text("$mcp_lines\n")
+        assert run(["mcp", "--session", "win-tier2"], mut st, MINE)? == 0
+        let out = printed()
+        assert out.contains("\"id\":4")
+        assert !out.contains("\"isError\":true")
+        assert !out.contains("\"error\":")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Confirm the old invalid `"profile_strategy":"isolated"` produces JSON-RPC -32602 error.
+        let bad_line = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"win-tier2\",\"action\":\"open\",\"profile_strategy\":\"isolated\",\"url\":\"about:blank\"}}}\n"
+        std.sys.Stdio.Capture.feed_text(bad_line)
+        assert run(["mcp", "--session", "win-tier2"], mut st, MINE)? == 0
+        let bad_out = printed()
+        assert bad_out.contains("-32602")
+        assert bad_out.contains("unknown profile_strategy")
+    }
+}

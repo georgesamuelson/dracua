@@ -714,6 +714,9 @@ priv fn daemon_cmd(
     if store.browsers.persistent_profiles_root().is_none() {
         store.browsers.set_persistent_profiles_root(dracua.daemon.persistent_profiles_root_from_env())
     }
+    if store.browsers.isolated_temp_dir().is_none() {
+        store.browsers.set_isolated_temp_dir(dracua.daemon.default_isolated_temp_dir_from_env())
+    }
     store.browsers.set_chrome_candidates(dracua.daemon.chrome_candidate_paths_from_env())
     if std.os.target() == .Linux {
         let .Ok(sub_key) = try std.crypto.SipKey.random() else {
@@ -1544,6 +1547,7 @@ pub fn main() -> u8 needs {
         store.browsers.set_configured_binary(dracua.daemon.configured_chrome_binary_from_env())
         store.browsers.set_chrome_candidates(dracua.daemon.chrome_candidate_paths_from_env())
         store.browsers.set_persistent_profiles_root(dracua.daemon.persistent_profiles_root_from_env())
+        store.browsers.set_isolated_temp_dir(dracua.daemon.default_isolated_temp_dir_from_env())
         let caller = std.enc.hex_str(std.sys.Random.bytes(32)?)
         provide {
             dracua.macos.Native

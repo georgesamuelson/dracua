@@ -4,17 +4,29 @@
     Interactive Windows 11 Tier 2 live verification harness for dracua.
 
 .DESCRIPTION
+    STATUS NOTE (Blood 0.0.26): Live Windows local daemon IPC transport (Named Pipe or
+    ACL-protected AF_UNIX) and Windows ACL enforcement are currently `Not implemented` on
+    Blood 0.0.26 (`std.sys.Unix` returns `ENOSYS` with `UNIX_PATH_MAX == 0`, and
+    `std.os.current_euid()` returns `.None` on Windows). Today dracua implements Windows
+    local daemon socket path resolution and validation only (`%LOCALAPPDATA%\dracua\run\dracua.sock`,
+    zero TCP). This script is the interactive Windows 11 verification harness ready to run
+    once live Windows local daemon transport lands.
+
     Exercises dracua's real Windows 11 backend against disposable, allowlisted windows and
     isolated browser sessions while preserving hard safety boundaries:
       1. Zero-friction default local `dracua start` and opt-in `--require-human-start`.
-      2. Classic Win32 UIA snapshot and background Rung 1 action checks.
-      3. Windows.Graphics.Capture (WGC) JPEG window capture checks.
-      4. Background `PostMessageW` refusal on XAML/WPF surfaces.
-      5. UIPI elevated-window refusal (interactive; optional `-SkipElevated`).
-      6. Five-cycle isolated Chrome/Edge CDP open, navigate, snapshot, and close churn.
+      2. Classic Win32 UIA snapshot (`windows` -> `inspect --app --window-id --elements`)
+         and background Rung 1 action (`act` with positional flat `ActionStep` JSON).
+      3. Windows.Graphics.Capture (WGC) JPEG window capture (`capture --app`).
+      4. Background `PostMessageW` refusal on XAML/WPF surfaces (requiring structured JSON
+         refusal and explicitly failing on exit code 1 CLI usage errors).
+      5. UIPI elevated-window refusal via `dracua windows --pid` (interactive; optional
+         `-SkipElevated`).
+      6. Five-cycle isolated Chrome/Edge CDP open (`profile_strategy: "isolated_new"`),
+         snapshot, and close churn.
 
-    Runs only against windows and child processes launched by this script, binds local
-    AF_UNIX sockets under %LOCALAPPDATA%\dracua\run (zero TCP listeners), and never touches
+    Runs only against windows and child processes launched by this script, targets local
+    daemon paths under `%LOCALAPPDATA%\dracua\run` (zero TCP listeners), and never touches
     default personal browser profiles.
 
 .PARAMETER DracuaBin
@@ -43,7 +55,7 @@ if ($env:OS -ne "Windows_NT") {
 }
 
 if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-    Write-Error "LOCALAPPDATA is unset; cannot allocate a local AF_UNIX daemon socket."
+    Write-Error "LOCALAPPDATA is unset; cannot resolve a local daemon socket path."
     exit 1
 }
 
@@ -79,6 +91,19 @@ function New-RandomHex {
     return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
 }
 
+function Format-Win32Argv {
+    param([string[]]$Arguments)
+    $escaped = $Arguments | ForEach-Object {
+        if ($_ -eq "" -or $_ -match '[\s"]') {
+            $inner = ($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+            '"' + $inner + '"'
+        } else {
+            $_
+        }
+    }
+    return ($escaped -join " ")
+}
+
 function Invoke-Dracua {
     param(
         [string[]]$Arguments,
@@ -91,10 +116,7 @@ function Invoke-Dracua {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
-    $escaped = $Arguments | ForEach-Object {
-        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
-    }
-    $psi.Arguments = ($escaped -join " ")
+    $psi.Arguments = Format-Win32Argv -Arguments $Arguments
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
@@ -140,10 +162,7 @@ function Start-ManagedDaemon {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
-    $escaped = $argsList | ForEach-Object {
-        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
-    }
-    $psi.Arguments = ($escaped -join " ")
+    $psi.Arguments = Format-Win32Argv -Arguments ($argsList.ToArray())
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
@@ -159,12 +178,12 @@ function Start-ManagedDaemon {
             throw "dracua daemon exited prematurely (exit $($proc.ExitCode)): $($proc.StandardError.ReadToEnd())"
         }
         $probe = Invoke-Dracua -Arguments @("ps", "--socket", $SocketPath, "--json")
-        if (Test-Path -LiteralPath $SocketPath) {
+        if ($probe.ExitCode -eq 0 -or (Test-Path -LiteralPath $SocketPath)) {
             return $proc
         }
         Start-Sleep -Milliseconds 50
     }
-    throw "Timed out waiting for local AF_UNIX daemon socket at $SocketPath"
+    throw "Timed out waiting for local Windows daemon transport at $SocketPath (live Windows local daemon IPC transport is Not implemented on Blood 0.0.26)"
 }
 
 function Stop-ManagedDaemon {
@@ -186,6 +205,94 @@ function Stop-ManagedDaemon {
             $DaemonProc.Kill()
             [void]$DaemonProc.WaitForExit(2000)
         }
+    }
+}
+
+function Find-FixtureWindow {
+    param(
+        [string]$SocketPath,
+        [string]$SessionLabel,
+        [int]$TargetPid
+    )
+    $winRes = Invoke-Dracua -Arguments @(
+        "windows", "--socket", $SocketPath,
+        "--session", $SessionLabel,
+        "--pid", "$TargetPid",
+        "--json"
+    )
+    if ($winRes.ExitCode -ne 0) {
+        return [PSCustomObject]@{
+            Ok       = $false
+            ExitCode = $winRes.ExitCode
+            StdOut   = $winRes.StdOut
+            StdErr   = $winRes.StdErr
+            Window   = $null
+        }
+    }
+    $wins = @($winRes.StdOut | ConvertFrom-Json)
+    if ($wins.Count -eq 0) {
+        return [PSCustomObject]@{
+            Ok       = $false
+            ExitCode = 0
+            StdOut   = $winRes.StdOut
+            StdErr   = "no allowlisted window returned for PID $TargetPid"
+            Window   = $null
+        }
+    }
+    return [PSCustomObject]@{
+        Ok       = $true
+        ExitCode = 0
+        StdOut   = $winRes.StdOut
+        StdErr   = $winRes.StdErr
+        Window   = $wins[0]
+    }
+}
+
+function Test-StructuredRefusal {
+    param(
+        [PSCustomObject]$Result,
+        [string[]]$AllowedCodes
+    )
+    # Exit code 1 is a CLI usage or parse error and MUST NEVER count as a valid refusal.
+    if ($Result.ExitCode -eq 1) {
+        return [PSCustomObject]@{
+            IsRefusal = $false
+            Reason    = "CLI usage/parse error (exit 1): $($Result.StdErr)"
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($Result.StdOut)) {
+        return [PSCustomObject]@{
+            IsRefusal = $false
+            Reason    = "empty JSON stdout (exit=$($Result.ExitCode) err=$($Result.StdErr))"
+        }
+    }
+    try {
+        $parsed = $Result.StdOut | ConvertFrom-Json
+    } catch {
+        return [PSCustomObject]@{
+            IsRefusal = $false
+            Reason    = "non-JSON stdout (exit=$($Result.ExitCode)): $($Result.StdOut)"
+        }
+    }
+    $outcome = if ($parsed.PSObject.Properties["outcome"]) { [string]$parsed.outcome } else { "" }
+    $refCode = if ($parsed.PSObject.Properties["refusal_code"]) { [string]$parsed.refusal_code } elseif ($parsed.PSObject.Properties["code"]) { [string]$parsed.code } else { "" }
+    if ($outcome -eq "refused") {
+        if ($AllowedCodes.Count -eq 0 -or ($AllowedCodes -contains $refCode) -or [string]::IsNullOrWhiteSpace($refCode)) {
+            return [PSCustomObject]@{
+                IsRefusal = $true
+                Reason    = "outcome=refused refusal_code=$refCode"
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($refCode) -and ($AllowedCodes -contains $refCode)) {
+        return [PSCustomObject]@{
+            IsRefusal = $true
+            Reason    = "code=$refCode"
+        }
+    }
+    return [PSCustomObject]@{
+        IsRefusal = $false
+        Reason    = "unexpected JSON response (exit=$($Result.ExitCode)): $($Result.StdOut)"
     }
 }
 
@@ -271,6 +378,8 @@ $wpfProc = $null
 
 try {
     Write-Host "=== Dracua Windows 11 Tier 2 Verification ($runId) ==="
+    Write-Host "NOTE: Live Windows local daemon transport (Named Pipe or ACL-protected AF_UNIX) is"
+    Write-Host "      Not implemented on Blood 0.0.26; this harness is ready once Windows transport lands."
 
     # 0. Doctor sanity check (ABI v1, zero prompts).
     $doc = Invoke-Dracua -Arguments @("doctor", "--json")
@@ -302,10 +411,11 @@ try {
 
     # Unauthenticated shutdown on main socket must still be refused when operator auth is active.
     $unauthStop = Invoke-Dracua -Arguments @("daemon", "stop", "--socket", $mainSocket, "--json")
-    if ($unauthStop.ExitCode -ne 0) {
-        Record-Result -Name "operator-shutdown-wall" -Status "PASS" -Detail "unauthenticated main-socket shutdown refused"
+    $unauthCheck = Test-StructuredRefusal -Result $unauthStop -AllowedCodes @("unauthorized_caller")
+    if ($unauthCheck.IsRefusal) {
+        Record-Result -Name "operator-shutdown-wall" -Status "PASS" -Detail "unauthenticated main-socket shutdown refused ($($unauthCheck.Reason))"
     } else {
-        Record-Result -Name "operator-shutdown-wall" -Status "FAIL" -Detail "unauthenticated shutdown unexpectedly succeeded"
+        Record-Result -Name "operator-shutdown-wall" -Status "FAIL" -Detail $unauthCheck.Reason
     }
 
     # 1b. Opt-in `--require-human-start` refuses main-socket `dracua start`.
@@ -316,10 +426,11 @@ try {
         "--allow", "powershell.exe",
         "--json"
     )
-    if ($strictStart.ExitCode -eq 2 -and ($strictStart.StdOut + $strictStart.StdErr) -match "unauthorized_caller") {
-        Record-Result -Name "opt-in-require-human-start" -Status "PASS" -Detail "refused main-socket start with unauthorized_caller"
+    $strictCheck = Test-StructuredRefusal -Result $strictStart -AllowedCodes @("unauthorized_caller")
+    if ($strictStart.ExitCode -eq 2 -and $strictCheck.IsRefusal) {
+        Record-Result -Name "opt-in-require-human-start" -Status "PASS" -Detail "refused main-socket start ($($strictCheck.Reason))"
     } else {
-        Record-Result -Name "opt-in-require-human-start" -Status "FAIL" -Detail "exit=$($strictStart.ExitCode) out=$($strictStart.StdOut) err=$($strictStart.StdErr)"
+        Record-Result -Name "opt-in-require-human-start" -Status "FAIL" -Detail $strictCheck.Reason
     }
     Stop-ManagedDaemon -DaemonProc $strictDaemonProc -SocketPath $strictSocket -HumanSocketPath $strictHumanSocket -HumanAuthValue $humanAuth
     $strictDaemonProc = $null
@@ -329,82 +440,154 @@ try {
     $win32Proc = Start-DisposableWin32Fixture -Title $win32Title
     $env:DRACUA_TOKEN = $callerAuth
 
-    $inspectRes = Invoke-Dracua -Arguments @(
-        "inspect", "--socket", $mainSocket,
-        "--session", "win-tier2",
-        "--pid", "$($win32Proc.Id)",
-        "--json"
-    )
-    if ($inspectRes.ExitCode -eq 0) {
-        $view = $inspectRes.StdOut | ConvertFrom-Json
-        if ($view.view_id -and ($view.tree_text -match "Apply")) {
-            Record-Result -Name "win32-uia-snapshot" -Status "PASS" -Detail "view_id=$($view.view_id) captured classic Win32 controls"
-            $applyMatch = [regex]::Match($view.tree_text, '\[(\d+)\][^\r\n]*Apply')
-            if ($applyMatch.Success) {
-                $elemId = [int]$applyMatch.Groups[1].Value
-                $actBody = ('{{"steps":[{{"op":"ax_press","element_id":{0}}}],"view_id":"{1}"}}' -f $elemId, $view.view_id)
-                $actRes = Invoke-Dracua -Arguments @(
-                    "act", "--socket", $mainSocket,
-                    "--session", "win-tier2",
-                    "--json"
-                ) -StdinText $actBody
-                if ($actRes.ExitCode -eq 0 -and $actRes.StdOut -match '"outcome"\s*:\s*"confirmed"' -and $actRes.StdOut -match '"activation_detected"\s*:\s*false') {
-                    Record-Result -Name "win32-uia-background-act" -Status "PASS" -Detail "background ax_press confirmed without focus steal"
+    $win32Lookup = Find-FixtureWindow -SocketPath $mainSocket -SessionLabel "win-tier2" -TargetPid $win32Proc.Id
+    $win32AppId = $null
+    if (-not $win32Lookup.Ok) {
+        Record-Result -Name "win32-uia-snapshot" -Status "FAIL" -Detail "windows --pid lookup failed: exit=$($win32Lookup.ExitCode) err=$($win32Lookup.StdErr)"
+    } else {
+        $win32AppId = [string]$win32Lookup.Window.app_bundle_id
+        $win32WinId = [string]$win32Lookup.Window.window_id
+        $inspectRes = Invoke-Dracua -Arguments @(
+            "inspect", "--socket", $mainSocket,
+            "--session", "win-tier2",
+            "--app", $win32AppId,
+            "--window-id", $win32WinId,
+            "--elements",
+            "--json"
+        )
+        if ($inspectRes.ExitCode -eq 0) {
+            $view = $inspectRes.StdOut | ConvertFrom-Json
+            $applyElem = $null
+            if ($view.PSObject.Properties["elements"] -and $null -ne $view.elements) {
+                $applyElem = @($view.elements | Where-Object {
+                    ($_.PSObject.Properties["title"] -and $_.title -match "Apply") -or
+                    ($_.PSObject.Properties["ax_identifier"] -and $_.ax_identifier -eq "DracuaTier2Button")
+                }) | Select-Object -First 1
+            }
+            if ($view.view_id -and ($null -ne $applyElem -or ($view.tree_text -match "Apply"))) {
+                Record-Result -Name "win32-uia-snapshot" -Status "PASS" -Detail "view_id=$($view.view_id) captured classic Win32 controls (window_id=$win32WinId)"
+                $stepJson = $null
+                if ($null -ne $applyElem -and $applyElem.PSObject.Properties["element_token"] -and -not [string]::IsNullOrWhiteSpace($applyElem.element_token)) {
+                    $stepObj = [ordered]@{
+                        op            = "ax_press"
+                        element_token = [string]$applyElem.element_token
+                        view_id       = [string]$view.view_id
+                    }
+                    $stepJson = $stepObj | ConvertTo-Json -Compress
+                } elseif ($null -ne $applyElem -and $applyElem.PSObject.Properties["element_id"]) {
+                    $stepObj = [ordered]@{
+                        op         = "ax_press"
+                        element_id = [int64]$applyElem.element_id
+                        view_id    = [string]$view.view_id
+                    }
+                    $stepJson = $stepObj | ConvertTo-Json -Compress
                 } else {
-                    Record-Result -Name "win32-uia-background-act" -Status "FAIL" -Detail "exit=$($actRes.ExitCode) out=$($actRes.StdOut) err=$($actRes.StdErr)"
+                    $applyMatch = [regex]::Match([string]$view.tree_text, '\[(\d+)\][^\r\n]*Apply')
+                    if ($applyMatch.Success) {
+                        $stepObj = [ordered]@{
+                            op         = "ax_press"
+                            element_id = [int64]$applyMatch.Groups[1].Value
+                            view_id    = [string]$view.view_id
+                        }
+                        $stepJson = $stepObj | ConvertTo-Json -Compress
+                    }
+                }
+                if ($null -ne $stepJson) {
+                    $actRes = Invoke-Dracua -Arguments @(
+                        "act", "--socket", $mainSocket,
+                        "--session", "win-tier2",
+                        $stepJson,
+                        "--json"
+                    )
+                    if ($actRes.ExitCode -eq 0 -and $actRes.StdOut -match '"outcome"\s*:\s*"confirmed"' -and $actRes.StdOut -match '"activation_detected"\s*:\s*false') {
+                        Record-Result -Name "win32-uia-background-act" -Status "PASS" -Detail "background ax_press confirmed without focus steal"
+                    } else {
+                        Record-Result -Name "win32-uia-background-act" -Status "FAIL" -Detail "exit=$($actRes.ExitCode) out=$($actRes.StdOut) err=$($actRes.StdErr)"
+                    }
+                } else {
+                    Record-Result -Name "win32-uia-background-act" -Status "FAIL" -Detail "could not locate Apply button in inspect elements or tree_text"
                 }
             } else {
-                Record-Result -Name "win32-uia-background-act" -Status "FAIL" -Detail "could not locate Apply button element_id in snapshot"
+                Record-Result -Name "win32-uia-snapshot" -Status "FAIL" -Detail "snapshot missing expected Apply control: $($inspectRes.StdOut)"
             }
         } else {
-            Record-Result -Name "win32-uia-snapshot" -Status "FAIL" -Detail "snapshot missing expected Apply control: $($inspectRes.StdOut)"
+            Record-Result -Name "win32-uia-snapshot" -Status "FAIL" -Detail "exit=$($inspectRes.ExitCode) err=$($inspectRes.StdErr)"
         }
-    } else {
-        Record-Result -Name "win32-uia-snapshot" -Status "FAIL" -Detail "exit=$($inspectRes.ExitCode) err=$($inspectRes.StdErr)"
     }
 
     # 3. WGC JPEG capture checks.
-    $capRes = Invoke-Dracua -Arguments @(
-        "capture", "--socket", $mainSocket,
-        "--session", "win-tier2",
-        "--pid", "$($win32Proc.Id)",
-        "--json"
-    )
-    if ($capRes.ExitCode -eq 0) {
-        $cap = $capRes.StdOut | ConvertFrom-Json
-        if ($cap.capture_id -and $cap.width -gt 0 -and $cap.height -gt 0 -and $cap.image_bytes -gt 0) {
-            Record-Result -Name "wgc-jpeg-capture" -Status "PASS" -Detail ("capture_id={0} {1}x{2} bytes={3}" -f $cap.capture_id, $cap.width, $cap.height, $cap.image_bytes)
-        } else {
-            Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "incomplete capture metadata: $($capRes.StdOut)"
-        }
+    if ([string]::IsNullOrWhiteSpace($win32AppId)) {
+        Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "skipped capture because win32 app_bundle_id was not discovered"
     } else {
-        Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "exit=$($capRes.ExitCode) err=$($capRes.StdErr)"
+        $capRes = Invoke-Dracua -Arguments @(
+            "capture", "--socket", $mainSocket,
+            "--session", "win-tier2",
+            "--app", $win32AppId,
+            "--json"
+        )
+        if ($capRes.ExitCode -eq 0) {
+            $cap = $capRes.StdOut | ConvertFrom-Json
+            $hasHash = $cap.PSObject.Properties["image_sha256"] -and -not [string]::IsNullOrWhiteSpace([string]$cap.image_sha256)
+            $b64Len = if ($cap.PSObject.Properties["data_base64"] -and $null -ne $cap.data_base64) { ([string]$cap.data_base64).Length } else { 0 }
+            if ($cap.capture_id -and $cap.width -gt 0 -and $cap.height -gt 0 -and $hasHash) {
+                Record-Result -Name "wgc-jpeg-capture" -Status "PASS" -Detail ("capture_id={0} {1}x{2} sha256={3} b64_len={4}" -f $cap.capture_id, $cap.width, $cap.height, ([string]$cap.image_sha256).Substring(0, [Math]::Min(12, ([string]$cap.image_sha256).Length)), $b64Len)
+            } else {
+                Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "incomplete capture metadata: $($capRes.StdOut)"
+            }
+        } else {
+            Record-Result -Name "wgc-jpeg-capture" -Status "FAIL" -Detail "exit=$($capRes.ExitCode) err=$($capRes.StdErr)"
+        }
     }
 
     # 4. PostMessageW refusal on WPF/XAML surface (background_only stays enforced).
     $wpfTitle = "Dracua WPF Tier2 $runId"
     $wpfProc = Start-DisposableWpfFixture -Title $wpfTitle
-    $wpfInsp = Invoke-Dracua -Arguments @(
-        "inspect", "--socket", $mainSocket,
-        "--session", "win-tier2",
-        "--pid", "$($wpfProc.Id)",
-        "--json"
-    )
-    if ($wpfInsp.ExitCode -eq 0) {
-        $wpfView = $wpfInsp.StdOut | ConvertFrom-Json
-        $bgClick = ('{{"steps":[{{"op":"click","point":{{"x":100,"y":60,"coord_space":"window_logical"}}}}],"view_id":"{0}"}}' -f $wpfView.view_id)
-        $wpfAct = Invoke-Dracua -Arguments @(
-            "act", "--socket", $mainSocket,
-            "--session", "win-tier2",
-            "--json"
-        ) -StdinText $bgClick
-        if ($wpfAct.ExitCode -ne 0 -or $wpfAct.StdOut -match '"outcome"\s*:\s*"refused"') {
-            Record-Result -Name "postmessage-xaml-wpf-refusal" -Status "PASS" -Detail "background PostMessageW refused cleanly on WPF surface"
-        } else {
-            Record-Result -Name "postmessage-xaml-wpf-refusal" -Status "FAIL" -Detail "unexpected non-refusal on WPF surface: $($wpfAct.StdOut)"
-        }
+    $wpfLookup = Find-FixtureWindow -SocketPath $mainSocket -SessionLabel "win-tier2" -TargetPid $wpfProc.Id
+    if (-not $wpfLookup.Ok) {
+        Record-Result -Name "postmessage-xaml-wpf-refusal" -Status "FAIL" -Detail "WPF windows --pid lookup failed: exit=$($wpfLookup.ExitCode) err=$($wpfLookup.StdErr)"
     } else {
-        Record-Result -Name "postmessage-xaml-wpf-refusal" -Status "FAIL" -Detail "WPF inspect failed: exit=$($wpfInsp.ExitCode) err=$($wpfInsp.StdErr)"
+        $wpfAppId = [string]$wpfLookup.Window.app_bundle_id
+        $wpfWinId = [string]$wpfLookup.Window.window_id
+        $wpfInsp = Invoke-Dracua -Arguments @(
+            "inspect", "--socket", $mainSocket,
+            "--session", "win-tier2",
+            "--app", $wpfAppId,
+            "--window-id", $wpfWinId,
+            "--elements",
+            "--json"
+        )
+        if ($wpfInsp.ExitCode -eq 0) {
+            $wpfView = $wpfInsp.StdOut | ConvertFrom-Json
+            $bgClickObj = [ordered]@{
+                op          = "click"
+                x           = 100
+                y           = 60
+                coord_space = "window_logical"
+                view_id     = [string]$wpfView.view_id
+            }
+            $bgClick = $bgClickObj | ConvertTo-Json -Compress
+            $wpfAct = Invoke-Dracua -Arguments @(
+                "act", "--socket", $mainSocket,
+                "--session", "win-tier2",
+                $bgClick,
+                "--json"
+            )
+            $wpfRefusal = Test-StructuredRefusal -Result $wpfAct -AllowedCodes @(
+                "background_only_violation",
+                "unsupported_surface",
+                "unsupported",
+                "action_unsupported",
+                "unsupported_action",
+                "background_unavailable"
+            )
+            if ($wpfRefusal.IsRefusal) {
+                Record-Result -Name "postmessage-xaml-wpf-refusal" -Status "PASS" -Detail "background PostMessageW refused cleanly on WPF surface ($($wpfRefusal.Reason))"
+            } else {
+                Record-Result -Name "postmessage-xaml-wpf-refusal" -Status "FAIL" -Detail $wpfRefusal.Reason
+            }
+        } else {
+            Record-Result -Name "postmessage-xaml-wpf-refusal" -Status "FAIL" -Detail "WPF inspect failed: exit=$($wpfInsp.ExitCode) err=$($wpfInsp.StdErr)"
+        }
     }
 
     # 5. UIPI elevated-window refusal (interactive).
@@ -417,16 +600,59 @@ try {
         if ([string]::IsNullOrWhiteSpace($elevPidInput)) {
             Record-Result -Name "uipi-elevated-refusal" -Status "SKIP" -Detail "no elevated PID entered by operator"
         } else {
-            $elevInsp = Invoke-Dracua -Arguments @(
-                "inspect", "--socket", $mainSocket,
+            $elevPid = $elevPidInput.Trim()
+            $elevWinsRes = Invoke-Dracua -Arguments @(
+                "windows", "--socket", $mainSocket,
                 "--session", "win-tier2",
-                "--pid", $elevPidInput.Trim(),
+                "--pid", $elevPid,
                 "--json"
             )
-            if ($elevInsp.ExitCode -ne 0 -and ($elevInsp.StdOut + $elevInsp.StdErr) -match "permission_denied|unsupported|refused|window_not_found") {
-                Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "Medium-integrity daemon failed closed against elevated PID $($elevPidInput.Trim())"
+            if ($elevWinsRes.ExitCode -eq 1) {
+                Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "CLI usage/parse error (exit 1): $($elevWinsRes.StdErr)"
+            } elseif ($elevWinsRes.ExitCode -eq 0) {
+                $elevWins = @($elevWinsRes.StdOut | ConvertFrom-Json)
+                if ($elevWins.Count -eq 0) {
+                    Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "windows --pid returned 0 accessible allowlisted windows for elevated PID $elevPid"
+                } else {
+                    $ew = $elevWins[0]
+                    $elevInsp = Invoke-Dracua -Arguments @(
+                        "inspect", "--socket", $mainSocket,
+                        "--session", "win-tier2",
+                        "--app", [string]$ew.app_bundle_id,
+                        "--window-id", [string]$ew.window_id,
+                        "--json"
+                    )
+                    $elevCheck = Test-StructuredRefusal -Result $elevInsp -AllowedCodes @(
+                        "integrity_level_mismatch",
+                        "permission_missing",
+                        "permission_denied",
+                        "ax_tree_unavailable",
+                        "unsupported_surface",
+                        "unsupported_action",
+                        "unsupported",
+                        "window_not_found",
+                        "app_not_allowlisted"
+                    )
+                    if ($elevCheck.IsRefusal) {
+                        Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "Medium-integrity daemon failed closed against elevated PID $elevPid ($($elevCheck.Reason))"
+                    } else {
+                        Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail $elevCheck.Reason
+                    }
+                }
             } else {
-                Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail "exit=$($elevInsp.ExitCode) out=$($elevInsp.StdOut) err=$($elevInsp.StdErr)"
+                $elevWinCheck = Test-StructuredRefusal -Result $elevWinsRes -AllowedCodes @(
+                    "integrity_level_mismatch",
+                    "permission_missing",
+                    "permission_denied",
+                    "app_not_allowlisted",
+                    "window_not_found",
+                    "unsupported"
+                )
+                if ($elevWinCheck.IsRefusal) {
+                    Record-Result -Name "uipi-elevated-refusal" -Status "PASS" -Detail "Medium-integrity daemon refused elevated PID $elevPid ($($elevWinCheck.Reason))"
+                } else {
+                    Record-Result -Name "uipi-elevated-refusal" -Status "FAIL" -Detail $elevWinCheck.Reason
+                }
             }
         }
     }
@@ -437,18 +663,18 @@ try {
     for ($cycle = 1; $cycle -le $BrowserCycles; $cycle++) {
         $mcpLines = @(
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"win-tier2","version":"1"}}}'
-            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser","arguments":{"action":"open","profile_strategy":"isolated","url":"about:blank"}}}'
-            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser","arguments":{"action":"dom_snapshot"}}}'
-            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"browser","arguments":{"action":"close"}}}'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser","arguments":{"session_label":"win-tier2","action":"open","profile_strategy":"isolated_new","url":"about:blank"}}}'
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser","arguments":{"session_label":"win-tier2","action":"dom_snapshot"}}}'
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"browser","arguments":{"session_label":"win-tier2","action":"close"}}}'
         ) -join "`n"
         $mcpRes = Invoke-Dracua -Arguments @(
             "mcp", "--socket", $mainSocket,
             "--session", "win-tier2"
         ) -StdinText ($mcpLines + "`n")
-        if ($mcpRes.ExitCode -eq 0 -and $mcpRes.StdOut -match '"id":4' -and $mcpRes.StdOut -notmatch '"isError":true') {
+        if ($mcpRes.ExitCode -eq 0 -and $mcpRes.StdOut -match '"id":4' -and $mcpRes.StdOut -notmatch '"isError"\s*:\s*true' -and $mcpRes.StdOut -notmatch '"error"\s*:') {
             $cyclesOk++
         } else {
-            Write-Host ("  cycle {0} failed: exit={1} err={2}" -f $cycle, $mcpRes.ExitCode, $mcpRes.StdErr)
+            Write-Host ("  cycle {0} failed: exit={1} out={2} err={3}" -f $cycle, $mcpRes.ExitCode, $mcpRes.StdOut, $mcpRes.StdErr)
         }
     }
     $afterJobs = @(Get-ChildItem -Path $env:TEMP -Directory -Filter "dracua-cdp-job-*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)

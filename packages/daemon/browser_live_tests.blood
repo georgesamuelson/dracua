@@ -2496,3 +2496,75 @@ test "#192 terminate_windows_with_grace handles clean exit, deadline escalation,
         assert FakeWinProcBus.load().calls == ["taskkill_force:88004", "fallback_kill:88004"]
     }
 }
+
+test "#192 R1 B2 Windows isolated temp dir resolution, /tmp refusal, and OS-flavor path joining" {
+    // 1. BrowserOpenConfig defaults to empty base_temp_dir (never hardcoded POSIX /tmp).
+    assert BrowserOpenConfig {}.base_temp_dir == ""
+
+    // 2. default_isolated_temp_dir_for precedence and validation across macOS, Linux, Windows, and Wasm.
+    assert default_isolated_temp_dir_for(.MacOs, .None, .None, .None) == .Some("/tmp")
+    assert default_isolated_temp_dir_for(.Linux, .None, .None, .None) == .Some("/tmp")
+    assert default_isolated_temp_dir_for(.Wasm, .Some("C:\\Temp"), .None, .None).is_none()
+
+    assert default_isolated_temp_dir_for(
+        .Windows, .Some("C:/Users/alice/AppData/Local/Temp/"), .Some("D:\\Tmp"), .Some("C:\\Users\\alice\\AppData\\Local")
+    ) == .Some("C:\\Users\\alice\\AppData\\Local\\Temp")
+    assert default_isolated_temp_dir_for(
+        .Windows, .None, .Some("D:/Custom/Tmp/"), .Some("C:\\Users\\alice\\AppData\\Local")
+    ) == .Some("D:\\Custom\\Tmp")
+    assert default_isolated_temp_dir_for(
+        .Windows, .Some("\\\\server\\share\\Temp"), .Some("C:\\Users\\..\\evil"), .Some("C:/Users/alice/AppData/Local/")
+    ) == .Some("C:\\Users\\alice\\AppData\\Local\\Temp")
+    assert default_isolated_temp_dir_for(.Windows, .None, .None, .None).is_none()
+    assert default_isolated_temp_dir_for(
+        .Windows, .Some("relative\\Temp"), .Some(""), .Some("\\\\server\\share\\Local")
+    ).is_none()
+
+    // 3. resolve_isolated_temp_dir_for refuses /tmp and unconfigured defaults on Windows, falls back to /tmp on POSIX.
+    assert resolve_isolated_temp_dir_for(.MacOs, "", .None) == .Ok("/tmp")
+    assert resolve_isolated_temp_dir_for(.Linux, "", .None) == .Ok("/tmp")
+    assert resolve_isolated_temp_dir_for(.Windows, "", .None) == .Err(.BrowserEndpointMismatch)
+    assert resolve_isolated_temp_dir_for(.Windows, "/tmp", .Some("C:\\Users\\alice\\AppData\\Local\\Temp"))
+        == .Err(.BrowserEndpointMismatch)
+    assert resolve_isolated_temp_dir_for(.Windows, "", .Some("C:\\Users\\alice\\AppData\\Local\\Temp"))
+        == .Ok("C:\\Users\\alice\\AppData\\Local\\Temp")
+    assert resolve_isolated_temp_dir_for(.Windows, "D:/Dracua/Temp", .None)
+        == .Ok("D:\\Dracua\\Temp")
+
+    // 4. join_path_for, is_forbidden_shared_root_for, is_valid_job_root_path_for, and derive_isolated_job_root_for.
+    let win_temp = "C:\\Users\\alice\\AppData\\Local\\Temp"
+    let win_jr = join_path_for(.Windows, win_temp, "dracua-cdp-job-abc123")
+    assert win_jr == "C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-abc123"
+    let win_profile = join_path_for(.Windows, win_jr, "profile")
+    assert win_profile == "C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-abc123\\profile"
+    assert join_path_for(.MacOs, "/tmp/dracua-cdp-job-abc123", "profile") == "/tmp/dracua-cdp-job-abc123/profile"
+
+    assert is_forbidden_shared_root_for(.Windows, "C:\\Windows")
+    assert is_forbidden_shared_root_for(.Windows, "C:\\Windows\\Temp")
+    assert is_forbidden_shared_root_for(.Windows, "C:\\Users")
+    assert !is_forbidden_shared_root_for(.Windows, win_jr)
+    assert is_valid_job_root_path_for(.Windows, win_jr)
+    assert !is_valid_job_root_path_for(.Windows, "/tmp/dracua-cdp-job-abc123")
+    assert !is_valid_job_root_path_for(.Windows, "C:\\Windows\\Temp")
+    assert derive_isolated_job_root_for(.Windows, win_profile) == .Some(win_jr)
+    assert derive_isolated_job_root_for(.Windows, "/tmp/dracua-cdp-job-abc123/profile").is_none()
+}
+
+test "#192 R1 B2 create_isolated_job_root_for and verify_profile_inside_job_root_for succeed on Windows paths" {
+    provide { std.sys.MemFs } {
+        let win_temp = "C:\\Users\\alice\\AppData\\Local\\Temp"
+        let jr = create_isolated_job_root_for(.Windows, win_temp, "winjob01")?
+        assert jr == "C:\\Users\\alice\\AppData\\Local\\Temp\\dracua-cdp-job-winjob01"
+        let profile_dir = join_path_for(.Windows, jr, "profile")
+        std.sys.Fs.make_dir_all(profile_dir)?
+        assert verify_profile_inside_job_root_for(.Windows, profile_dir, jr, jr).is_ok()
+        // Mixed-separator POSIX path inside Windows job root is refused.
+        assert verify_profile_inside_job_root_for(.Windows, "$jr/profile", jr, jr).is_err()
+        // Cleanup removes profile and job root cleanly using Windows separators.
+        let cleaned = cleanup_isolated_profile_for(.Windows, profile_dir, jr)?
+        assert cleaned.removed_profile
+        assert cleaned.removed_job_root
+        // POSIX /tmp base_temp_dir is refused on .Windows.
+        assert create_isolated_job_root_for(.Windows, "/tmp", "winjob02").is_err()
+    }
+}

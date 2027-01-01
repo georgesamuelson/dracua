@@ -1595,6 +1595,16 @@ test "#192 cross-OS default_socket_path_for, validate_socket_path_for, and human
     assert default_socket_path_for(
         .MacOs, .None, .Some("/var/tmp/dracua-mac/"), .Some("/Users/alice"), .None, .None
     ) == .Ok("/var/tmp/dracua-mac/dracua.sock")
+    // Follow-up #1: TMPDIR with multiple trailing slashes normalizes cleanly (never falls back to HOME).
+    assert default_socket_path_for(
+        .MacOs, .None, .Some("/var/folders/xx/T//"), .Some("/Users/alice"), .None, .None
+    ) == .Ok("/var/folders/xx/T/dracua.sock")
+    assert default_socket_path_for(
+        .MacOs, .None, .Some("///"), .Some("/Users/alice"), .None, .None
+    ) == .Ok("/Users/alice/Library/Caches/dracua/dracua.sock")
+    assert default_socket_path_for(
+        .MacOs, .None, .Some("/"), .Some("/Users/alice"), .None, .None
+    ) == .Ok("/Users/alice/Library/Caches/dracua/dracua.sock")
     assert default_socket_path_for(
         .MacOs, .None, .None, .Some("/Users/alice/"), .None, .None
     ) == .Ok("/Users/alice/Library/Caches/dracua/dracua.sock")
