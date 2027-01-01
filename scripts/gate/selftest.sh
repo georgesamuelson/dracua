@@ -158,6 +158,8 @@ fresh; sed_i 's/if (sensitive) {/if (0 \&\& sensitive) {/' ffi/linux/dracua_linu
 catches "Linux AT-SPI2 password redaction bypass" "posix mock tests failed" $FFI_LINUX
 fresh; sed_i 's/if (ev == DRACUA_EI_EVENT_DEVICE_PAUSED)/if (0 \&\& ev == DRACUA_EI_EVENT_DEVICE_PAUSED)/' ffi/linux/dracua_linux_portal.c
 catches "Linux EIS EI_EVENT_DEVICE_PAUSED bypass" "posix mock tests failed" $FFI_LINUX
+fresh; sed_i 's/int prev_y = 0, prev_cb = 0, prev_cr = 0;/static int g_tsan_race_probe = 0; if (++g_tsan_race_probe < 0) return DRACUA_LINUX_ERR_INTERNAL; int prev_y = 0, prev_cb = 0, prev_cr = 0;/' ffi/linux/dracua_linux_capture.c
+catches "Linux TSan catches concurrent data race in JPEG encoder" "posix mock TSan tests failed" $FFI_LINUX
 
 # G3
 fresh; sed_i 's|"https://github.com/georgesamuelson/dracua/contract/schema.json"|"https://example.invalid/schema.json"|' contract/schema.json

@@ -6,9 +6,9 @@
  * and libXi.so.6 under ASan + UBSan.
  * Touches no real display server, D-Bus service, or desktop window.
  */
-/* glibc hides clock_gettime and nanosleep under strict -std=c11 unless POSIX is asked for first. */
-#if defined(__linux__) && !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
+/* glibc hides clock_gettime, nanosleep, memfd_create, and F_SEAL_* under strict -std=c11. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
 #endif
 #define DRACUA_LINUX_TEST_POSIX_MOCK 1
 
@@ -18,10 +18,14 @@
 #include "dracua_linux_capture.c"
 #include "dracua_linux_portal.c"
 
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 /* ---------------------------------------------------------------- test harness */
 
@@ -159,6 +163,13 @@ typedef struct mock_posix_state {
     int atspi_s7_tmo_children;
     int atspi_skip_cache_expected;
     const char *atspi_toolkit;
+    const char *atspi_toolkit_version;
+    int atspi_fail_parent_prop;
+    int atspi_custom_extents;
+    int32_t atspi_ext_x;
+    int32_t atspi_ext_y;
+    int32_t atspi_ext_w;
+    int32_t atspi_ext_h;
     int atspi_cache_calls;
     int atspi_text_calls_on_secret;
     int atspi_text_calls_on_normal;
@@ -178,6 +189,10 @@ typedef struct mock_posix_state {
     } x11_wins[8];
     int x11_win_count;
 
+    /* Optional _GTK_FRAME_EXTENTS [left, right, top, bottom] for target_win. */
+    int has_gtk_frame_extents;
+    long gtk_frame_ext[4];
+
     /* X11 capture & PipeWire mock configuration. */
     int x11_fail_xshm;
     int x11_fail_xcomp;
@@ -186,7 +201,7 @@ typedef struct mock_posix_state {
     int x11_xcomp_redirect_calls;
     int x11_xcomp_unredirect_calls;
     int x11_destroy_image_calls;
-    int pw_grab_mode; /* 0=none, 1=memfd, 2=dmabuf-only, 3=timeout, 4=short-file, 5=wrong-win */
+    int pw_grab_mode; /* 0=none, 1=memfd-sealed, 2=dmabuf-only, 3=timeout, 4=short-file, 5=wrong-win, 6=unsealed-memfd */
     int x11_de_keymap;
 
     /* XInput2 monitor mock configuration and pipe-backed raw event queue. */
@@ -321,6 +336,7 @@ static int g_fake_display_obj = 99;
 #define ATOM_WM_NAME 106ul
 #define ATOM_GTK_APP_ID 107ul
 #define ATOM_WM_CLASS 108ul
+#define ATOM_GTK_FRAME_EXTENTS 109ul
 
 /* Fake keysyms / keycodes. */
 #define KS_SUPER 0xFFEBul
@@ -1504,7 +1520,31 @@ static DBusMessage *mock_handle_atspi_r1_scenarios(DBusMessage *msg, DBusError *
             return r;
         }
         if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 && strcmp(msg->method, "Get") == 0 &&
+            strcmp(msg->arg0, "org.a11y.atspi.Application") == 0) {
+            if (strcmp(msg->arg1, "ToolkitName") == 0) {
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING,
+                                  g_mock.atspi_toolkit ? g_mock.atspi_toolkit : "gtk", 0u, 0, 0u);
+                return r;
+            }
+            if (strcmp(msg->arg1, "Version") == 0 && g_mock.atspi_toolkit_version != NULL) {
+                DBusMessage *r = mock_new_tree_reply();
+                int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+                mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, g_mock.atspi_toolkit_version,
+                                  0u, 0, 0u);
+                return r;
+            }
+        }
+        if (strcmp(msg->iface, "org.freedesktop.DBus.Properties") == 0 && strcmp(msg->method, "Get") == 0 &&
             strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0) {
+            if (strcmp(msg->arg1, "Parent") == 0 && g_mock.atspi_fail_parent_prop != 0) {
+                if (err != NULL) {
+                    err->name = "org.freedesktop.DBus.Error.NoReply";
+                    err->message = "Parent property unavailable";
+                }
+                return NULL;
+            }
             DBusMessage *r = mock_new_tree_reply();
             int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
             if (strcmp(msg->arg1, "Name") == 0) {
@@ -1514,7 +1554,11 @@ static DBusMessage *mock_handle_atspi_r1_scenarios(DBusMessage *msg, DBusError *
                            ? "S7 Window" : "Other Window"));
                 mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, nm, 0u, 0, 0u);
             } else if (strcmp(msg->arg1, "Parent") == 0) {
-                mock_add_ref(r, v, bus, (strcmp(msg->path, p_f) == 0) ? p_root : p_f);
+                const char *par = (strcmp(msg->path, p_f) == 0) ? p_root : p_f;
+                if (g_mock.atspi_live_parent_override != NULL) {
+                    par = g_mock.atspi_live_parent_override;
+                }
+                mock_add_ref(r, v, bus, par);
             } else {
                 mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, "", 0u, 0, 0u);
             }
@@ -1546,12 +1590,16 @@ static DBusMessage *mock_handle_atspi_r1_scenarios(DBusMessage *msg, DBusError *
         }
         if (strcmp(msg->iface, "org.a11y.atspi.Component") == 0 && strcmp(msg->method, "GetExtents") == 0) {
             int bad = (sc == 5 && g_mock.atspi_b2_subcase == 0);
+            int32_t ex = g_mock.atspi_custom_extents ? g_mock.atspi_ext_x : (bad ? 500 : 10);
+            int32_t ey = g_mock.atspi_custom_extents ? g_mock.atspi_ext_y : (bad ? 500 : 20);
+            int32_t ew = g_mock.atspi_custom_extents ? g_mock.atspi_ext_w : (bad ? 600 : 320);
+            int32_t eh = g_mock.atspi_custom_extents ? g_mock.atspi_ext_h : (bad ? 400 : 240);
             DBusMessage *r = mock_new_tree_reply();
             int st = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_STRUCT, NULL, 0u, 0, 0u);
-            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, bad ? 500 : 10, 0u);
-            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, bad ? 500 : 20, 0u);
-            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, bad ? 600 : 320, 0u);
-            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, bad ? 400 : 240, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, ex, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, ey, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, ew, 0u);
+            mock_msg_add_node(r, st, DRACUA_DBUS_TYPE_INT32, NULL, 0u, eh, 0u);
             return r;
         }
         if (strcmp(msg->iface, "org.a11y.atspi.Action") == 0) {
@@ -1614,6 +1662,14 @@ static DBusMessage *mock_handle_atspi_call(DBusMessage *msg, DBusError *err) {
                               g_mock.atspi_toolkit ? g_mock.atspi_toolkit : "gtk4", 0u, 0, 0u);
             return r;
         }
+        if (strcmp(msg->arg0, "org.a11y.atspi.Application") == 0 &&
+            strcmp(msg->arg1, "Version") == 0 && g_mock.atspi_toolkit_version != NULL) {
+            DBusMessage *r = mock_new_tree_reply();
+            int v = mock_msg_add_node(r, -1, DRACUA_DBUS_TYPE_VARIANT, NULL, 0u, 0, 0u);
+            mock_msg_add_node(r, v, DRACUA_DBUS_TYPE_STRING, g_mock.atspi_toolkit_version,
+                              0u, 0, 0u);
+            return r;
+        }
         if (strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0 &&
             strcmp(msg->arg1, "Name") == 0) {
             const char *nm = "Node";
@@ -1637,6 +1693,13 @@ static DBusMessage *mock_handle_atspi_call(DBusMessage *msg, DBusError *err) {
         }
         if (strcmp(msg->arg0, "org.a11y.atspi.Accessible") == 0 &&
             strcmp(msg->arg1, "Parent") == 0) {
+            if (g_mock.atspi_fail_parent_prop != 0) {
+                if (err != NULL) {
+                    err->name = "org.freedesktop.DBus.Error.NoReply";
+                    err->message = "Parent property unavailable";
+                }
+                return NULL;
+            }
             const char *par = p_frame;
             if (g_mock.atspi_live_parent_override != NULL) {
                 par = g_mock.atspi_live_parent_override;
@@ -2171,6 +2234,9 @@ static X11Atom mock_XInternAtom(X11Display *dpy, const char *name, int only_if_e
     if (strcmp(name, "_GTK_APPLICATION_ID") == 0) {
         return ATOM_GTK_APP_ID;
     }
+    if (strcmp(name, "_GTK_FRAME_EXTENTS") == 0) {
+        return ATOM_GTK_FRAME_EXTENTS;
+    }
     if (strcmp(name, "WM_CLASS") == 0) {
         return ATOM_WM_CLASS;
     }
@@ -2226,6 +2292,16 @@ static int mock_XGetWindowProperty(X11Display *dpy, X11Window w, X11Atom prop, l
                 *actual_fmt = 8;
                 *nitems = len;
                 *data = buf;
+                return 0;
+            }
+            if (prop == ATOM_GTK_FRAME_EXTENTS && g_mock.has_gtk_frame_extents != 0) {
+                long *buf = (long *)calloc(4u, sizeof(long));
+                if (buf == NULL) return 1;
+                for (int k = 0; k < 4; k++) buf[k] = g_mock.gtk_frame_ext[k];
+                *actual_type = 6ul;
+                *actual_fmt = 32;
+                *nitems = 4ul;
+                *data = (unsigned char *)buf;
                 return 0;
             }
             return 1;
@@ -2331,6 +2407,20 @@ static int mock_XGetWindowProperty(X11Display *dpy, X11Window w, X11Atom prop, l
         *actual_fmt = g_mock.frame_extents_fmt;
         *nitems = g_mock.frame_extents_nitems;
         *data = small;
+        return 0;
+    }
+    if (w == g_mock.target_win && prop == ATOM_GTK_FRAME_EXTENTS && g_mock.has_gtk_frame_extents != 0) {
+        long *buf = (long *)calloc(4u, sizeof(long));
+        if (buf == NULL) {
+            return 1;
+        }
+        for (int k = 0; k < 4; k++) {
+            buf[k] = g_mock.gtk_frame_ext[k];
+        }
+        *actual_type = 6ul;
+        *actual_fmt = 32;
+        *nitems = 4ul;
+        *data = (unsigned char *)buf;
         return 0;
     }
     if (w == g_mock.target_win && prop == ATOM_NET_WM_NAME && g_mock.win_net_wm_name != NULL) {
@@ -2475,6 +2565,45 @@ static int mock_XMoveResizeWindow(X11Display *dpy, X11Window w, int x, int y, un
         g_mock.move_resize_pending = 1;
     }
     return 1;
+}
+
+static int mock_XQueryTree(X11Display *dpy, X11Window w, X11Window *root_ret,
+                           X11Window *parent_ret, X11Window **children_ret,
+                           unsigned int *nchildren_ret) {
+    (void)dpy;
+    if (root_ret != NULL) *root_ret = g_mock.root_win;
+    if (parent_ret != NULL) *parent_ret = 0ul;
+    if (children_ret != NULL) *children_ret = NULL;
+    if (nchildren_ret != NULL) *nchildren_ret = 0u;
+
+    if (w == g_mock.root_win) {
+        if (g_mock.x11_win_count > 0) {
+            X11Window *arr = (X11Window *)calloc((size_t)g_mock.x11_win_count, sizeof(X11Window));
+            if (arr == NULL) return 0;
+            for (int i = 0; i < g_mock.x11_win_count; i++) {
+                arr[i] = g_mock.x11_wins[i].win;
+            }
+            if (children_ret != NULL) *children_ret = arr;
+            else free(arr);
+            if (nchildren_ret != NULL) *nchildren_ret = (unsigned int)g_mock.x11_win_count;
+            return 1;
+        }
+        if (g_mock.target_win != 0ul) {
+            X11Window *arr = (X11Window *)calloc(1u, sizeof(X11Window));
+            if (arr == NULL) return 0;
+            arr[0] = g_mock.target_win;
+            if (children_ret != NULL) *children_ret = arr;
+            else free(arr);
+            if (nchildren_ret != NULL) *nchildren_ret = 1u;
+            return 1;
+        }
+        return 1;
+    }
+    if ((g_mock.x11_win_count > 0 && mock_find_x11_win(w) >= 0) || w == g_mock.target_win) {
+        if (parent_ret != NULL) *parent_ret = g_mock.root_win;
+        return 1;
+    }
+    return 0;
 }
 
 static int mock_XFlush(X11Display *dpy) {
@@ -2966,11 +3095,18 @@ static int32_t mock_pw_grab_frame(uint64_t window_id, uint32_t timeout_ms,
         out->fd = -1;
         return DRACUA_LINUX_OK;
     }
-    if (g_mock.pw_grab_mode == 1 || g_mock.pw_grab_mode == 4 || g_mock.pw_grab_mode == 5) {
+    if (g_mock.pw_grab_mode == 1 || g_mock.pw_grab_mode == 4 || g_mock.pw_grab_mode == 5 ||
+        g_mock.pw_grab_mode == 6) {
+        int fd = -1;
+#if defined(__linux__) && defined(MFD_ALLOW_SEALING)
+        fd = memfd_create("dracua-pw-mock", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (fd < 0) return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
+#else
         char tmpl[] = "/tmp/dracua-pw-mock-XXXXXX";
-        int fd = mkstemp(tmpl);
+        fd = mkstemp(tmpl);
         if (fd < 0) return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
         unlink(tmpl);
+#endif
         uint32_t w = 16u, h = 16u;
         size_t stride = (size_t)w * 4u;
         size_t sz = stride * (size_t)h;
@@ -2981,6 +3117,14 @@ static int32_t mock_pw_grab_frame(uint64_t window_id, uint32_t timeout_ms,
         ssize_t wr = write(fd, buf, write_sz);
         free(buf);
         if (wr != (ssize_t)write_sz) { close(fd); return DRACUA_LINUX_ERR_INTERNAL; }
+#if defined(__linux__) && defined(F_ADD_SEALS) && defined(F_SEAL_SHRINK)
+        if (g_mock.pw_grab_mode != 6) {
+            if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+                close(fd);
+                return DRACUA_LINUX_ERR_INTERNAL;
+            }
+        }
+#endif
         out->window_id = (g_mock.pw_grab_mode == 5) ? (window_id + 1u) : window_id;
         out->data_type = DRACUA_PW_DATA_MEMFD;
         out->pixel_fmt = DRACUA_PW_FMT_BGRX;
@@ -2994,6 +3138,13 @@ static int32_t mock_pw_grab_frame(uint64_t window_id, uint32_t timeout_ms,
     }
     return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
 }
+
+#if !(defined(__linux__) && defined(F_GET_SEALS) && defined(F_SEAL_SHRINK))
+static int mock_pw_get_seals(int fd) {
+    (void)fd;
+    return (g_mock.pw_grab_mode == 6) ? 0 : DRACUA_PW_SEAL_SHRINK;
+}
+#endif
 
 static void mock_dbus_bus_add_match(DBusConnection *conn, const char *rule, DBusError *err) {
     (void)conn; (void)err;
@@ -3247,6 +3398,7 @@ static void *dracua_mock_dlsym(void *handle, const char *symbol) {
         if (strcmp(symbol, "XGetWindowAttributes") == 0) return (void *)mock_XGetWindowAttributes;
         if (strcmp(symbol, "XTranslateCoordinates") == 0) return (void *)mock_XTranslateCoordinates;
         if (strcmp(symbol, "XMoveResizeWindow") == 0) return (void *)mock_XMoveResizeWindow;
+        if (strcmp(symbol, "XQueryTree") == 0) return (void *)mock_XQueryTree;
         if (strcmp(symbol, "XQueryExtension") == 0) return (void *)mock_XQueryExtension;
         if (strcmp(symbol, "XConnectionNumber") == 0) return (void *)mock_XConnectionNumber;
         if (strcmp(symbol, "XPending") == 0) return (void *)mock_XPending;
@@ -5035,6 +5187,9 @@ static void test_194_capture_x11_xshm_fallback_and_pipewire(void) {
 
     /* 3b. Mock PipeWire MemFd capture decoder/encoder path (with active portal grant). */
     g_pw.grab_memfd_frame = mock_pw_grab_frame;
+#if !(defined(__linux__) && defined(F_GET_SEALS) && defined(F_SEAL_SHRINK))
+    g_pw.get_memfd_seals = mock_pw_get_seals;
+#endif
     g_mock.pw_grab_mode = 1; /* MemFd BGRx */
     CHECK(dracua_linux_capture_window_jpeg(1u, 1280u, 80u, 2000u, &meta, jbuf, sizeof(jbuf)) ==
           DRACUA_LINUX_OK);
@@ -5496,13 +5651,36 @@ static void test_324_per_session_xvfb_display_and_xauthority_routing(void) {
     CHECK(strcmp(g_mock.last_opened_xauthority, "/home/user/.Xauthority") == 0);
 }
 
+typedef struct jpeg_race_ctx {
+    const uint8_t *rgb;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int ready;
+} jpeg_race_ctx_t;
+
 static void *jpeg_race_worker(void *arg) {
-    const uint8_t *rgb = (const uint8_t *)arg;
-    uint8_t *jpeg = NULL;
-    size_t jlen = 0u;
-    int32_t rc = dracua_jpeg_encode_rgb24(rgb, 16u, 16u, 80u, &jpeg, &jlen);
-    free(jpeg);
-    return (rc == DRACUA_LINUX_OK && jlen > 32u) ? (void *)1 : NULL;
+    jpeg_race_ctx_t *ctx = (jpeg_race_ctx_t *)arg;
+    pthread_mutex_lock(&ctx->mu);
+    ctx->ready++;
+    if (ctx->ready >= 2) {
+        pthread_cond_broadcast(&ctx->cv);
+    } else {
+        while (ctx->ready < 2) {
+            pthread_cond_wait(&ctx->cv, &ctx->mu);
+        }
+    }
+    pthread_mutex_unlock(&ctx->mu);
+
+    for (int i = 0; i < 4; i++) {
+        uint8_t *jpeg = NULL;
+        size_t jlen = 0u;
+        int32_t rc = dracua_jpeg_encode_rgb24(ctx->rgb, 16u, 16u, 80u, &jpeg, &jlen);
+        free(jpeg);
+        if (rc != DRACUA_LINUX_OK || jlen <= 32u) {
+            return NULL;
+        }
+    }
+    return (void *)1;
 }
 
 static void test_313_concurrent_jpeg_tsan(void) {
@@ -5510,13 +5688,20 @@ static void test_313_concurrent_jpeg_tsan(void) {
     for (size_t i = 0u; i < sizeof(rgb); i++) {
         rgb[i] = (uint8_t)(i * 7u);
     }
+    jpeg_race_ctx_t ctx;
+    ctx.rgb = rgb;
+    ctx.ready = 0;
+    pthread_mutex_init(&ctx.mu, NULL);
+    pthread_cond_init(&ctx.cv, NULL);
     pthread_t t1, t2;
     void *r1 = NULL;
     void *r2 = NULL;
-    CHECK(pthread_create(&t1, NULL, jpeg_race_worker, rgb) == 0);
-    CHECK(pthread_create(&t2, NULL, jpeg_race_worker, rgb) == 0);
+    CHECK(pthread_create(&t1, NULL, jpeg_race_worker, &ctx) == 0);
+    CHECK(pthread_create(&t2, NULL, jpeg_race_worker, &ctx) == 0);
     pthread_join(t1, &r1);
     pthread_join(t2, &r2);
+    pthread_cond_destroy(&ctx.cv);
+    pthread_mutex_destroy(&ctx.mu);
     CHECK(r1 != NULL && r2 != NULL);
 }
 
@@ -5659,6 +5844,9 @@ static void test_310_311_312_313_atspi_capture_polish(void) {
     g_mock.pw_grab_mode = 4;
     dracua_ensure_runtime_init();
     g_pw.grab_memfd_frame = mock_pw_grab_frame;
+#if !(defined(__linux__) && defined(F_GET_SEALS) && defined(F_SEAL_SHRINK))
+    g_pw.get_memfd_seals = mock_pw_get_seals;
+#endif
     pthread_mutex_lock(&g_state_mu);
     g_portal_lc.state.session_kind = DRACUA_LINUX_SESSION_WAYLAND;
     g_portal_lc.state.portal_grant_state = DRACUA_LINUX_PORTAL_GRANTED;
@@ -5671,6 +5859,192 @@ static void test_310_311_312_313_atspi_capture_polish(void) {
     g_mock.pw_grab_mode = 5; /* stream bound to different window_id fails closed */
     CHECK(dracua_linux_capture_window_jpeg(0x2001ul, 1280u, 80u, 2000u, &cmeta, cbuf,
                                            sizeof(cbuf)) == DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+    CHECK(g_mock.dbus_live_messages == 0);
+}
+
+static void test_362_linux_x11_atspi_capture_hardening(void) {
+    /* 1. #362 AltGr: never cross-fallback between Mode_switch and ISO_Level3_Shift. */
+    mock_reset();
+    dracua_posix_test_set_human_monitor(1, 0u);
+    g_mock.x11_de_keymap = 1;
+    dracua_linux_event_t tev = {
+        .pid = 4242, .kind = DRACUA_LINUX_EVENT_TEXT_UNICODE, .window_id = g_mock.target_win,
+        .local_x = 0.0, .local_y = 0.0, .button = 0u, .click_count = 1u,
+        .modifiers = 0u, .flags = 0u,
+    };
+    const uint8_t euro_utf8[] = {0xE2u, 0x82u, 0xACu}; /* col 2: needs Mode_switch */
+    g_mock.unmappable_keysym = "Mode_switch";
+    CHECK(dracua_linux_foreground_event(&tev, euro_utf8, sizeof(euro_utf8)) ==
+          DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(g_mock.event_count == 0);
+
+    const uint8_t at_utf8[] = "@"; /* col 4: needs ISO_Level3_Shift */
+    g_mock.unmappable_keysym = "ISO_Level3_Shift";
+    CHECK(dracua_linux_foreground_event(&tev, at_utf8, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(g_mock.event_count == 0);
+
+    const uint8_t omega_utf8[] = {0xCEu, 0xA9u}; /* col 5: needs ISO_Level3_Shift + Shift */
+    CHECK(dracua_linux_foreground_event(&tev, omega_utf8, sizeof(omega_utf8)) ==
+          DRACUA_LINUX_ERR_UNSUPPORTED);
+    CHECK(g_mock.event_count == 0);
+
+    /* 2. #362 GTK 3 & GTK 4 CSD shadow bounds (_GTK_FRAME_EXTENTS) in AT-SPI2/X11 matching. */
+    dracua_linux_ax_stats_t st;
+    uint8_t jbuf[16384];
+    dracua_linux_ax_req_t req = {
+        .pid = 4242, .node_budget = 64u, .depth_budget = 8u, .time_budget_ms = 500u,
+        .window_id = 0x2001ul,
+    };
+    /* 2a. GTK 3 CSD window with _GTK_FRAME_EXTENTS [26,26,23,29] and shadow-inset AT-SPI2 rect. */
+    mock_setup_s7(2, 1);
+    g_mock.root_x = 74; g_mock.root_y = 97; g_mock.attr_w = 452; g_mock.attr_h = 399;
+    g_mock.has_gtk_frame_extents = 1;
+    g_mock.gtk_frame_ext[0] = 26; g_mock.gtk_frame_ext[1] = 26;
+    g_mock.gtk_frame_ext[2] = 23; g_mock.gtk_frame_ext[3] = 29;
+    g_mock.atspi_toolkit = "gtk";
+    g_mock.atspi_toolkit_version = "3.24.41";
+    g_mock.atspi_custom_extents = 1;
+    g_mock.atspi_ext_x = 100; g_mock.atspi_ext_y = 120;
+    g_mock.atspi_ext_w = 400; g_mock.atspi_ext_h = 347;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+
+    /* 2b. GTK 4 CSD window (ToolkitName="GTK", Version="4.14.5") with origin-less (0,0,400,300). */
+    mock_setup_s7(2, 1);
+    g_mock.root_x = 100; g_mock.root_y = 120; g_mock.attr_w = 428; g_mock.attr_h = 329;
+    g_mock.has_gtk_frame_extents = 1;
+    g_mock.gtk_frame_ext[0] = 14; g_mock.gtk_frame_ext[1] = 14;
+    g_mock.gtk_frame_ext[2] = 12; g_mock.gtk_frame_ext[3] = 17;
+    g_mock.atspi_toolkit = "GTK";
+    g_mock.atspi_toolkit_version = "4.14.5";
+    g_mock.atspi_custom_extents = 1;
+    g_mock.atspi_ext_x = 0; g_mock.atspi_ext_y = 0;
+    g_mock.atspi_ext_w = 400; g_mock.atspi_ext_h = 300;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+
+    /* 2c. GTK 4 with contradicting size still fails closed. */
+    g_mock.atspi_ext_w = 600; g_mock.atspi_ext_h = 400;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) ==
+          DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+
+    /* 2d. Non-GTK4 app at (100,120) must not match a (0,0) frame even with matching size. */
+    g_mock.atspi_toolkit = "gtk";
+    g_mock.atspi_toolkit_version = "3.24.41";
+    g_mock.atspi_ext_w = 400; g_mock.atspi_ext_h = 300;
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) ==
+          DRACUA_LINUX_ERR_WINDOW_NOT_FOUND);
+
+    /* 2e. Wayland AT-SPI2 window listing uses Version to distinguish GTK 4 ("GTK" 4.14.5) vs GTK 3. */
+    mock_reset();
+    g_mock.have_dbus = 1;
+    g_mock.dbus_own_a11y_bus = 1;
+    g_mock.atspi_mode = 1;
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.atspi_toolkit = "GTK";
+    g_mock.atspi_toolkit_version = "4.14.5";
+    uint8_t wbuf[4096];
+    uint64_t wlen = 0u;
+    CHECK(dracua_linux_list_windows_json(0u, wbuf, sizeof(wbuf) - 1u, &wlen) == DRACUA_LINUX_OK);
+    wbuf[wlen] = '\0';
+    CHECK(strstr((const char *)wbuf, "\"toolkit\":\"gtk4\"") != NULL);
+
+    g_mock.atspi_toolkit = "gtk";
+    g_mock.atspi_toolkit_version = "3.24.41";
+    CHECK(dracua_linux_list_windows_json(0u, wbuf, sizeof(wbuf) - 1u, &wlen) == DRACUA_LINUX_OK);
+    wbuf[wlen] = '\0';
+    CHECK(strstr((const char *)wbuf, "\"toolkit\":\"gtk3\"") != NULL);
+
+    /* 3. #362 AT-SPI2 root parent fallback fails closed when Parent cannot be read. */
+    mock_setup_s7(2, 1);
+    g_mock.atspi_fail_parent_prop = 1; /* Parent unreadable at snapshot AND action time */
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+    uint64_t root_eid = mock_find_element_id_by_role((const char *)jbuf, "frame");
+    CHECK(root_eid != 0u);
+    int32_t ax_err = 0;
+    CHECK(dracua_linux_ax_perform(4242, req.window_id, (const uint8_t *)"press", 5u, NULL, 0u,
+                                  root_eid, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    CHECK(g_mock.atspi_do_action_calls == 0);
+
+    /* Parent readable at snapshot time, then unreadable at action time -> fail closed. */
+    mock_setup_s7(2, 1);
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+    root_eid = mock_find_element_id_by_role((const char *)jbuf, "frame");
+    CHECK(root_eid != 0u);
+    g_mock.atspi_fail_parent_prop = 1;
+    CHECK(dracua_linux_ax_perform(4242, req.window_id, (const uint8_t *)"press", 5u, NULL, 0u,
+                                  root_eid, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE);
+    CHECK(g_mock.atspi_do_action_calls == 0);
+
+    /* Explicit /org/a11y/atspi/null parent readable at both snapshot and action time succeeds. */
+    mock_setup_s7(2, 1);
+    g_mock.atspi_live_parent_override = "/org/a11y/atspi/null";
+    CHECK(dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK);
+    jbuf[st.bytes_written] = '\0';
+    root_eid = mock_find_element_id_by_role((const char *)jbuf, "frame");
+    CHECK(root_eid != 0u);
+    CHECK(dracua_linux_ax_perform(4242, req.window_id, (const uint8_t *)"press", 5u, NULL, 0u,
+                                  root_eid, &ax_err) == DRACUA_LINUX_OK);
+    CHECK(g_mock.atspi_do_action_calls == 1);
+
+    /* 4. #362 Covered X11 window without Composite returns degraded status (not OK/black pixels). */
+    mock_reset();
+    g_mock.have_x11 = 1;
+    g_mock.have_xext = 1;
+    g_mock.have_xcomp = 1;
+    g_mock.x11_fail_xcomp = 1;
+    g_mock.x11_fail_xshm = 1;
+    g_mock.env_display = ":99";
+    g_mock.env_xvfb = "1";
+    g_mock.x11_win_count = 2;
+    /* Bottom-to-top: 0x101 (target) is below 0x102 (covering sibling). */
+    g_mock.x11_wins[0].win = 0x101ul; g_mock.x11_wins[0].pid = 4242;
+    g_mock.x11_wins[0].x = 10; g_mock.x11_wins[0].y = 20;
+    g_mock.x11_wins[0].w = 32; g_mock.x11_wins[0].h = 24;
+    g_mock.x11_wins[1].win = 0x102ul; g_mock.x11_wins[1].pid = 4243;
+    g_mock.x11_wins[1].x = 20; g_mock.x11_wins[1].y = 25;
+    g_mock.x11_wins[1].w = 32; g_mock.x11_wins[1].h = 24;
+    dracua_linux_capture_t cmeta;
+    uint8_t cbuf[65536];
+    CHECK(dracua_linux_capture_window_jpeg(0x101ul, 1280u, 80u, 2000u, &cmeta, cbuf,
+                                           sizeof(cbuf)) == DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE);
+    CHECK(g_mock.x11_xgetimage_calls == 0);
+
+    /* Non-overlapping sibling stacked above target still captures cleanly without Composite. */
+    g_mock.x11_wins[1].x = 500; g_mock.x11_wins[1].y = 500;
+    CHECK(dracua_linux_capture_window_jpeg(0x101ul, 1280u, 80u, 2000u, &cmeta, cbuf,
+                                           sizeof(cbuf)) == DRACUA_LINUX_OK);
+    CHECK(g_mock.x11_xgetimage_calls == 1);
+
+    /* Covered target WITH Composite active still captures cleanly via offscreen pixmap. */
+    g_mock.x11_wins[1].x = 20; g_mock.x11_wins[1].y = 25;
+    g_mock.x11_fail_xcomp = 0;
+    g_mock.x11_fail_xshm = 0;
+    CHECK(dracua_linux_capture_window_jpeg(0x101ul, 1280u, 80u, 2000u, &cmeta, cbuf,
+                                           sizeof(cbuf)) == DRACUA_LINUX_OK);
+
+    /* 5. #362 PipeWire MemFd capture requires F_SEAL_SHRINK before fstat/mmap. */
+    mock_reset();
+    g_mock.env_wayland = "wayland-0";
+    g_mock.env_xdg_session = "wayland";
+    g_mock.have_pw = 1;
+    g_mock.pw_grab_mode = 6; /* unsealed MemFd must be refused */
+    dracua_ensure_runtime_init();
+    g_pw.grab_memfd_frame = mock_pw_grab_frame;
+#if !(defined(__linux__) && defined(F_GET_SEALS) && defined(F_SEAL_SHRINK))
+    g_pw.get_memfd_seals = mock_pw_get_seals;
+#endif
+    pthread_mutex_lock(&g_state_mu);
+    g_portal_lc.state.session_kind = DRACUA_LINUX_SESSION_WAYLAND;
+    g_portal_lc.state.portal_grant_state = DRACUA_LINUX_PORTAL_GRANTED;
+    g_portal_lc.state.screencast_active = 1;
+    pthread_mutex_unlock(&g_state_mu);
+    CHECK(dracua_linux_capture_window_jpeg(0x2001ul, 1280u, 80u, 2000u, &cmeta, cbuf,
+                                           sizeof(cbuf)) == DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE);
+    g_mock.pw_grab_mode = 1; /* sealed MemFd succeeds */
+    CHECK(dracua_linux_capture_window_jpeg(0x2001ul, 1280u, 80u, 2000u, &cmeta, cbuf,
+                                           sizeof(cbuf)) == DRACUA_LINUX_OK);
     CHECK(g_mock.dbus_live_messages == 0);
 }
 
@@ -5704,6 +6078,7 @@ int main(void) {
     test_324_per_session_xvfb_display_and_xauthority_routing();
     test_300_301_302_x11_polish();
     test_310_311_312_313_atspi_capture_polish();
+    test_362_linux_x11_atspi_capture_hardening();
     mock_reset();
 
     printf("%d posix mock checks, %d failed\n", g_checks, g_failures);

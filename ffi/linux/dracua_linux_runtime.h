@@ -369,6 +369,8 @@ typedef struct dracua_pw_api {
     /* Mock-only single-frame grab hook (production PipeWire MemFd capture is Not implemented and fails closed). */
     int32_t (*grab_memfd_frame)(uint64_t window_id, uint32_t timeout_ms,
                                 dracua_pw_frame_info_t *out_frame);
+    /* Mock-only seal query hook for non-Linux test hosts where Linux F_GET_SEALS is absent. */
+    int (*get_memfd_seals)(int fd);
     /* Mock-only EIS hooks; production libei EIS input sending is Not implemented (dlopen checks library presence only and fails closed). */
     int32_t (*ei_attach_fd)(int fd);
     int32_t (*ei_poll_event)(void);
@@ -410,8 +412,9 @@ DRACUA_LINUX_RUNTIME_INTERNAL void dracua_sb_free(dracua_strbuf_t *sb);
 DRACUA_LINUX_RUNTIME_INTERNAL void dracua_secure_zero(void *ptr, size_t len);
 DRACUA_LINUX_RUNTIME_INTERNAL X11Display *dracua_x11_open_display(void);
 DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_window_info(uint64_t window_id, long *out_pid, int *ox,
-                                                         int *oy, int *ow, int *oh, char *title,
-                                                         size_t title_cap);
+                                                         int *oy, int *ow, int *oh,
+                                                         int out_gtk_ext[4], int *out_has_gtk_ext,
+                                                         char *title, size_t title_cap);
 #endif
 
 DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_atspi_list_wayland_windows_json(

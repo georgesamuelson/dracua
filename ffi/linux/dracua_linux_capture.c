@@ -12,8 +12,8 @@
  * - Pure-C11 baseline JPEG encoder avoids libjpeg struct-ABI mismatches and keeps zero extra links.
  * - Reports meta->pixel_to_logical_x/y as logical_size / out_size (points per pixel, matching macOS).
  */
-#if defined(__linux__) && !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
 #endif
 #include "dracua_linux_runtime.h"
 
@@ -24,6 +24,7 @@
 #include <string.h>
 
 #if defined(__linux__) || defined(DRACUA_LINUX_TEST_POSIX_MOCK)
+#include <fcntl.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
@@ -626,6 +627,97 @@ static int32_t dracua_encode_and_copy_capture(const uint8_t *src_rgb, uint32_t s
 
 /* ---------------------------------------------------------------- X11/Xvfb capture */
 
+static int dracua_x11_window_is_covered(X11Display *dpy, X11Window root, X11Window win, int cap_w,
+                                        int cap_h) {
+    if (dpy == NULL || root == 0ul || win == 0ul || cap_w <= 0 || cap_h <= 0 ||
+        g_x11.query_tree == NULL || g_x11.translate_coordinates == NULL) {
+        return 0;
+    }
+    int wx = 0;
+    int wy = 0;
+    X11Window child = 0ul;
+    g_x11_last_error = 0;
+    if (g_x11.translate_coordinates(dpy, win, root, 0, 0, &wx, &wy, &child) == 0 ||
+        g_x11_last_error != 0) {
+        return 0;
+    }
+
+    /* Walk up from win to its top-level ancestor directly under root (handles WM reparenting). */
+    X11Window top_win = win;
+    for (int hop = 0; hop < 32; hop++) {
+        X11Window r_ret = 0ul;
+        X11Window p_ret = 0ul;
+        X11Window *kids = NULL;
+        unsigned int nkids = 0u;
+        g_x11_last_error = 0;
+        int qrc = g_x11.query_tree(dpy, top_win, &r_ret, &p_ret, &kids, &nkids);
+        if (kids != NULL) {
+            g_x11.free_mem(kids);
+        }
+        if (qrc == 0 || g_x11_last_error != 0 || p_ret == 0ul) {
+            break;
+        }
+        if (p_ret == root) {
+            break;
+        }
+        top_win = p_ret;
+    }
+
+    X11Window r_ret = 0ul;
+    X11Window p_ret = 0ul;
+    X11Window *children = NULL;
+    unsigned int nchildren = 0u;
+    g_x11_last_error = 0;
+    if (g_x11.query_tree(dpy, root, &r_ret, &p_ret, &children, &nchildren) == 0 ||
+        children == NULL || g_x11_last_error != 0) {
+        if (children != NULL) {
+            g_x11.free_mem(children);
+        }
+        return 0;
+    }
+
+    int found = 0;
+    unsigned int top_idx = 0u;
+    for (unsigned int i = 0u; i < nchildren; i++) {
+        if (children[i] == top_win) {
+            found = 1;
+            top_idx = i;
+            break;
+        }
+    }
+
+    int covered = 0;
+    if (found) {
+        int64_t wx0 = (int64_t)wx;
+        int64_t wy0 = (int64_t)wy;
+        int64_t wx1 = wx0 + (int64_t)cap_w;
+        int64_t wy1 = wy0 + (int64_t)cap_h;
+        /* XQueryTree returns children bottom-to-top; indices > top_idx are stacked above top_win. */
+        for (unsigned int j = top_idx + 1u; j < nchildren; j++) {
+            X11WindowAttributes sa;
+            memset(&sa, 0, sizeof(sa));
+            g_x11_last_error = 0;
+            if (g_x11.get_window_attributes(dpy, children[j], &sa) == 0 || g_x11_last_error != 0) {
+                continue;
+            }
+            if (sa.map_state != 2 || sa.c_class == 2 || sa.width <= 0 || sa.height <= 0) {
+                continue;
+            }
+            int64_t sx0 = (int64_t)sa.x;
+            int64_t sy0 = (int64_t)sa.y;
+            int64_t sx1 = sx0 + (int64_t)sa.width;
+            int64_t sy1 = sy0 + (int64_t)sa.height;
+            if (!(sx1 <= wx0 || wx1 <= sx0 || sy1 <= wy0 || wy1 <= sy0)) {
+                covered = 1;
+                break;
+            }
+        }
+    }
+
+    g_x11.free_mem(children);
+    return covered;
+}
+
 static int32_t dracua_capture_x11(uint64_t window_id, uint32_t max_edge, uint32_t quality,
                                   dracua_linux_capture_t *meta, uint8_t *jpeg_buf,
                                   size_t jpeg_cap) {
@@ -640,6 +732,7 @@ static int32_t dracua_capture_x11(uint64_t window_id, uint32_t max_edge, uint32_
     g_x11_last_error = 0;
 
     X11Window win = (X11Window)window_id;
+    X11Window root = g_x11.default_root_window(dpy);
     X11WindowAttributes attrs;
     memset(&attrs, 0, sizeof(attrs));
     if (g_x11.get_window_attributes(dpy, win, &attrs) == 0 || g_x11_last_error != 0 ||
@@ -673,6 +766,18 @@ static int32_t dracua_capture_x11(uint64_t window_id, uint32_t max_edge, uint32_
                 }
             }
         }
+    }
+
+    /* Without Composite, reading an unviewable or occluded window returns black/covering pixels. */
+    if (comp_pix == 0ul &&
+        (attrs.map_state != 2 ||
+         dracua_x11_window_is_covered(dpy, root, win, attrs.width, attrs.height))) {
+        if (redirected) {
+            g_x11.xcomp_unredirect_window(dpy, win, DRACUA_X11_COMPOSITE_REDIRECT_AUTOMATIC);
+            g_x11.sync(dpy, 0);
+        }
+        g_x11.close_display(dpy);
+        return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
     }
 
     uint8_t *rgb = NULL;
@@ -725,7 +830,8 @@ static int32_t dracua_capture_x11(uint64_t window_id, uint32_t max_edge, uint32_
         g_x11_last_error = 0;
         X11Image *img = g_x11.get_image(dpy, drawable, 0, 0, cap_w, cap_h, DRACUA_X11_ALL_PLANES,
                                         DRACUA_X11_ZPIXMAP);
-        if (img == NULL && drawable != (unsigned long)win) {
+        if (img == NULL && drawable != (unsigned long)win && attrs.map_state == 2 &&
+            !dracua_x11_window_is_covered(dpy, root, win, attrs.width, attrs.height)) {
             g_x11_last_error = 0;
             img = g_x11.get_image(dpy, (unsigned long)win, 0, 0, cap_w, cap_h,
                                   DRACUA_X11_ALL_PLANES, DRACUA_X11_ZPIXMAP);
@@ -757,6 +863,22 @@ static int32_t dracua_capture_x11(uint64_t window_id, uint32_t max_edge, uint32_
 }
 
 /* ---------------------------------------------------------------- Wayland PipeWire capture */
+
+#define DRACUA_PW_SEAL_SHRINK 0x0002
+
+static int dracua_pw_has_shrink_seal(int fd) {
+#if defined(__linux__) && defined(F_GET_SEALS) && defined(F_SEAL_SHRINK)
+    int seals = fcntl(fd, F_GET_SEALS);
+    return (seals >= 0 && (seals & F_SEAL_SHRINK) != 0);
+#else
+    if (g_pw.get_memfd_seals != NULL) {
+        int seals = g_pw.get_memfd_seals(fd);
+        return (seals >= 0 && (seals & DRACUA_PW_SEAL_SHRINK) != 0);
+    }
+    (void)fd;
+    return 0;
+#endif
+}
 
 static int32_t dracua_capture_wayland(uint64_t window_id, uint32_t max_edge, uint32_t quality,
                                       uint32_t timeout_ms, dracua_linux_capture_t *meta,
@@ -825,6 +947,12 @@ static int32_t dracua_capture_wayland(uint64_t window_id, uint32_t max_edge, uin
             close(frame.fd);
         }
         return DRACUA_LINUX_ERR_PIPEWIRE_UNAVAILABLE;
+    }
+
+    /* Require F_SEAL_SHRINK BEFORE fstat so the producer cannot truncate the memfd after fstat. */
+    if (!dracua_pw_has_shrink_seal(frame.fd)) {
+        close(frame.fd);
+        return DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE;
     }
 
     /* Verify real MemFd backing file size via fstat before mmap to prevent SIGBUS. */

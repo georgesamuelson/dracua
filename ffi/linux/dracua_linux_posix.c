@@ -811,14 +811,61 @@ static size_t dracua_x11_read_text_prop(X11Display *dpy, X11Window win, const ch
     return len;
 }
 
+/*
+ * Reads a 32-bit 4-cardinal extents property [left, right, top, bottom] such as
+ * _NET_FRAME_EXTENTS or _GTK_FRAME_EXTENTS without over-reading non-32-bit buffers.
+ */
+static int dracua_x11_read_cardinal4_extents(X11Display *dpy, X11Window win,
+                                             const char *atom_name, long out[4]) {
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    X11Atom a_ext = g_x11.intern_atom(dpy, atom_name, 1);
+    if (a_ext == 0ul) {
+        return 0;
+    }
+    X11Atom et = 0ul;
+    int ef = 0;
+    unsigned long en = 0ul, ea = 0ul;
+    unsigned char *ep = NULL;
+    g_x11_last_error = 0;
+    int erc = g_x11.get_window_property(dpy, win, a_ext, 0l, 4l, 0, 0ul, &et, &ef, &en, &ea, &ep);
+    int ok = 0;
+    if (erc == 0 && ep != NULL && ef == 32 && en >= 4ul && g_x11_last_error == 0) {
+        const long *vals = (const long *)ep;
+        if (vals[0] >= 0 && vals[1] >= 0 && vals[2] >= 0 && vals[3] >= 0 &&
+            vals[0] <= INT_MAX && vals[1] <= INT_MAX && vals[2] <= INT_MAX &&
+            vals[3] <= INT_MAX) {
+            out[0] = vals[0];
+            out[1] = vals[1];
+            out[2] = vals[2];
+            out[3] = vals[3];
+            ok = 1;
+        }
+    }
+    if (ep != NULL) {
+        g_x11.free_mem(ep);
+    }
+    return ok;
+}
+
 DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_window_info(uint64_t window_id, long *out_pid, int *ox,
-                                                         int *oy, int *ow, int *oh, char *title,
-                                                         size_t title_cap) {
+                                                         int *oy, int *ow, int *oh,
+                                                         int out_gtk_ext[4], int *out_has_gtk_ext,
+                                                         char *title, size_t title_cap) {
     if (out_pid != NULL) *out_pid = 0;
     if (ox != NULL) *ox = 0;
     if (oy != NULL) *oy = 0;
     if (ow != NULL) *ow = 0;
     if (oh != NULL) *oh = 0;
+    if (out_gtk_ext != NULL) {
+        out_gtk_ext[0] = 0;
+        out_gtk_ext[1] = 0;
+        out_gtk_ext[2] = 0;
+        out_gtk_ext[3] = 0;
+    }
+    if (out_has_gtk_ext != NULL) *out_has_gtk_ext = 0;
     if (title != NULL && title_cap > 0u) title[0] = '\0';
 
     if (window_id == 0u || !g_x11.loaded_x11) {
@@ -851,6 +898,8 @@ DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_window_info(uint64_t window_id, lon
     }
 
     long pid_val = dracua_x11_window_pid(dpy, win);
+    long gext[4] = {0, 0, 0, 0};
+    int has_gext = dracua_x11_read_cardinal4_extents(dpy, win, "_GTK_FRAME_EXTENTS", gext);
     if (title != NULL && title_cap > 0u) {
         size_t tlen = dracua_x11_read_text_prop(dpy, win, "_NET_WM_NAME", title, title_cap);
         if (tlen == 0u) {
@@ -864,6 +913,13 @@ DRACUA_LINUX_RUNTIME_INTERNAL int dracua_x11_window_info(uint64_t window_id, lon
     if (oy != NULL) *oy = ry;
     if (ow != NULL) *ow = attrs.width;
     if (oh != NULL) *oh = attrs.height;
+    if (has_gext && out_gtk_ext != NULL) {
+        out_gtk_ext[0] = (int)gext[0];
+        out_gtk_ext[1] = (int)gext[1];
+        out_gtk_ext[2] = (int)gext[2];
+        out_gtk_ext[3] = (int)gext[3];
+    }
+    if (out_has_gtk_ext != NULL) *out_has_gtk_ext = has_gext;
     return 1;
 }
 
@@ -928,6 +984,14 @@ static const char *dracua_infer_x11_toolkit(const char *gtk_app_id, const char *
         return "electron";
     }
     if (gtk_app_id != NULL && gtk_app_id[0] != '\0') {
+        if (dracua_ascii_contains_ci_local(gtk_app_id, "gtk4") ||
+            dracua_ascii_contains_ci_local(bundle_id, "gtk4")) {
+            return "gtk4";
+        }
+        if (dracua_ascii_contains_ci_local(gtk_app_id, "gtk3") ||
+            dracua_ascii_contains_ci_local(bundle_id, "gtk3")) {
+            return "gtk3";
+        }
         return "gtk";
     }
     if (dracua_ascii_contains_ci_local(bundle_id, "qt")) {
@@ -2006,9 +2070,6 @@ static int32_t dracua_resolve_unicode_keys(X11Display *dpy, const uint8_t *text_
     if (rc == DRACUA_LINUX_OK && need_modesw) {
         unsigned int m_kc = dracua_x11_lookup_sym_kc(dpy, "Mode_switch");
         if (m_kc == 0u) {
-            m_kc = dracua_x11_lookup_sym_kc(dpy, "ISO_Level3_Shift");
-        }
-        if (m_kc == 0u) {
             rc = DRACUA_LINUX_ERR_UNSUPPORTED;
         } else {
             *out_modesw_kc = m_kc;
@@ -2016,9 +2077,6 @@ static int32_t dracua_resolve_unicode_keys(X11Display *dpy, const uint8_t *text_
     }
     if (rc == DRACUA_LINUX_OK && need_level3) {
         unsigned int l3_kc = dracua_x11_lookup_sym_kc(dpy, "ISO_Level3_Shift");
-        if (l3_kc == 0u) {
-            l3_kc = dracua_x11_lookup_sym_kc(dpy, "Mode_switch");
-        }
         if (l3_kc == 0u) {
             rc = DRACUA_LINUX_ERR_UNSUPPORTED;
         } else {

@@ -179,10 +179,12 @@ pub fn redact_portal_restore_token(raw_token: str) -> str {
 }
 
 /// Translates a toolkit name reported by the shim into a contract `SurfaceKind`.
+/// Plain `gtk` / `atspi_gtk` stays conservatively on `AtspiGtk3` so GTK 3 apps are never
+/// misclassified as GTK 4; explicit `gtk4` / `atspi_gtk4` selects `AtspiGtk4`.
 pub fn linux_surface_kind(toolkit: Option<str>) -> dracua.core.SurfaceKind {
     let raw = std.text.lower(toolkit ?? "")
-    if raw == "gtk3" || raw == "atspi_gtk3" { return .AtspiGtk3 }
-    if raw == "gtk" || raw == "gtk4" || raw == "atspi_gtk" || raw == "atspi_gtk4" { return .AtspiGtk4 }
+    if raw == "gtk4" || raw == "atspi_gtk4" { return .AtspiGtk4 }
+    if raw == "gtk" || raw == "gtk3" || raw == "atspi_gtk" || raw == "atspi_gtk3" { return .AtspiGtk3 }
     if raw == "qt" || raw == "qt5" || raw == "qt6" || raw == "atspi_qt" { return .AtspiQt }
     if raw == "portal" { return .Portal }
     if raw == "chromium" { return .Chromium }
@@ -376,8 +378,11 @@ priv fn infer_linux_surface_kind(w: dracua.core.WindowMeta) -> dracua.core.Surfa
     if id.contains("electron") || id.contains("vscode") || id.contains("code") || id.contains("slack") || id.contains("discord") {
         return .Electron
     }
-    if id.contains("gtk") || id.starts_with("org.gnome.") {
+    if id.contains("gtk4") {
         return .AtspiGtk4
+    }
+    if id.contains("gtk") || id.starts_with("org.gnome.") {
+        return .AtspiGtk3
     }
     if id.contains("qt") || id.starts_with("org.kde.") {
         return .AtspiQt
@@ -843,12 +848,12 @@ pub fn modifier_mask(held: Vec<dracua.core.Modifier>) -> u32 {
 
 priv const SCROLL_PIXELS_PER_NOTCH: f64 = 120.0
 
-priv fn scroll_notches(delta: f64) -> u32 {
+priv fn scroll_notches_rounded(delta: f64) -> u32 {
     let mag = if delta < 0.0 { 0.0 - delta } else { delta }
     if mag == 0.0 { return 0 }
     let scaled = (mag + (SCROLL_PIXELS_PER_NOTCH / 2.0)) / SCROLL_PIXELS_PER_NOTCH
     if scaled >= 100.0 { return 100 }
-    std.num.clamp(scaled.to_u64(), 1, 100).to_u32()
+    scaled.to_u64().to_u32()
 }
 
 /// Converts a core `InputAction` into a validated `InputEvent` for `dracua_linux_bg_event` or
@@ -921,10 +926,19 @@ pub fn plan_event(
         .Scroll => {
             let .Some(at) = a.at else { return .Err(.InvalidCoordinates) }
             if !a.delta_x.is_finite() || !a.delta_y.is_finite() { return .Err(.InvalidCoordinates) }
+            let abs_x = if a.delta_x < 0.0 { 0.0 - a.delta_x } else { a.delta_x }
+            let abs_y = if a.delta_y < 0.0 { 0.0 - a.delta_y } else { a.delta_y }
+            if abs_x == 0.0 && abs_y == 0.0 { return .Err(.InvalidCoordinates) }
             let (x, y) = dracua.core.logical_screen_to_window_local(at.0, at.1, window)
-            let nx = scroll_notches(a.delta_x)
-            let ny = scroll_notches(a.delta_y)
-            if nx == 0 && ny == 0 { return .Err(.InvalidCoordinates) }
+            let nx = scroll_notches_rounded(a.delta_x)
+            let ny = scroll_notches_rounded(a.delta_y)
+            if nx == 0 && ny == 0 {
+                if abs_y >= abs_x {
+                    ny = 1
+                } else {
+                    nx = 1
+                }
+            }
             if ny > 0 {
                 let vdir: u32 = if a.delta_y < 0.0 { 0 } else { 1 }
                 let sec = if nx > 0 {

@@ -1,0 +1,45 @@
+# Red-first evidence for issue #362 (Linux X11 AltGr, scroll drift, GTK 3/4 CSD matching,
+# AT-SPI2 root parent fallback, covered-window capture status, plain gtk mapping,
+# PipeWire MemFd F_SEAL_SHRINK, GrabFocus tests, and TSan selftest).
+# Captured before production fixes on Ubuntu 24.04 Linux x86_64 with Blood 0.0.26, clang ASan+UBSan,
+# and live Xvfb + AT-SPI2 + GTK 3.24.41 / GTK 4.14.5 probes.
+
+== 1. posix_mock_test (ASan+UBSan): 5343 posix mock checks, 15 failed ==
+# AltGr cross-fallback between Mode_switch and ISO_Level3_Shift:
+FAIL ffi/linux/posix_mock_test.c:5864 test_362_linux_x11_atspi_capture_hardening: dracua_linux_foreground_event(&tev, euro_utf8, sizeof(euro_utf8)) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:5866 test_362_linux_x11_atspi_capture_hardening: g_mock.event_count == 0
+FAIL ffi/linux/posix_mock_test.c:5870 test_362_linux_x11_atspi_capture_hardening: dracua_linux_foreground_event(&tev, at_utf8, 1u) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:5871 test_362_linux_x11_atspi_capture_hardening: g_mock.event_count == 0
+FAIL ffi/linux/posix_mock_test.c:5874 test_362_linux_x11_atspi_capture_hardening: dracua_linux_foreground_event(&tev, omega_utf8, sizeof(omega_utf8)) == DRACUA_LINUX_ERR_UNSUPPORTED
+FAIL ffi/linux/posix_mock_test.c:5876 test_362_linux_x11_atspi_capture_hardening: g_mock.event_count == 0
+# GTK 3 and GTK 4 CSD _GTK_FRAME_EXTENTS matching and Version-aware toolkit detection:
+FAIL ffi/linux/posix_mock_test.c:5896 test_362_linux_x11_atspi_capture_hardening: dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:5909 test_362_linux_x11_atspi_capture_hardening: dracua_linux_ax_snapshot_json(&req, &st, jbuf, sizeof(jbuf) - 1u) == DRACUA_LINUX_OK
+FAIL ffi/linux/posix_mock_test.c:5936 test_362_linux_x11_atspi_capture_hardening: strstr((const char *)wbuf, "\"toolkit\":\"gtk4\"") != NULL
+# AT-SPI2 root parent fallback when Parent cannot be read:
+FAIL ffi/linux/posix_mock_test.c:5952 test_362_linux_x11_atspi_capture_hardening: dracua_linux_ax_perform(4242, req.window_id, (const uint8_t *)"press", 5u, NULL, 0u, root_eid, &ax_err) == DRACUA_LINUX_ERR_ELEMENT_STALE
+FAIL ffi/linux/posix_mock_test.c:5954 test_362_linux_x11_atspi_capture_hardening: g_mock.atspi_do_action_calls == 0
+# Covered X11 window without Composite returned OK instead of degraded status:
+FAIL ffi/linux/posix_mock_test.c:5997 test_362_linux_x11_atspi_capture_hardening: dracua_linux_capture_window_jpeg(0x101ul, 1280u, 80u, 2000u, &cmeta, cbuf, sizeof(cbuf)) == DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE
+FAIL ffi/linux/posix_mock_test.c:5999 test_362_linux_x11_atspi_capture_hardening: g_mock.x11_xgetimage_calls == 0
+FAIL ffi/linux/posix_mock_test.c:6005 test_362_linux_x11_atspi_capture_hardening: g_mock.x11_xgetimage_calls == 1
+# PipeWire MemFd accepted unsealed fd without F_SEAL_SHRINK:
+FAIL ffi/linux/posix_mock_test.c:6027 test_362_linux_x11_atspi_capture_hardening: dracua_linux_capture_window_jpeg(0x2001ul, 1280u, 80u, 2000u, &cmeta, cbuf, sizeof(cbuf)) == DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE
+
+== 2. Blood 0.0.26 tests (dracua.linux): 2 failed ==
+dracua.linux.#303 and #306 gtk toolkit hint and non-ASCII X11 JSON round-trip through text_of (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.linux:dracua.linux.#303 and #306 gtk toolkit hint and non-ASCII X11 JSON round-trip through text_of (ffi/linux/platform_tests.blood:619)
+dracua.linux.#362 scroll drift does not emit spurious horizontal notch and plain gtk avoids GTK4 (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.linux:dracua.linux.#362 scroll drift does not emit spurious horizontal notch and plain gtk avoids GTK4 (ffi/linux/platform_tests.blood:648)
+"3,1" != ""
+
+== 3. Live Linux Xvfb + AT-SPI2 GTK 3.24.41 and GTK 4.14.5 CSD shadow bounds probe ==
+GTK 3.24.41 CSD (with _NET_WM_CM_S0 + _GTK_FRAME_EXTENTS):
+- X11 window: 452x399+74+97, _GTK_FRAME_EXTENTS = 26, 26, 23, 29
+- AT-SPI2 Application: ToolkitName='gtk', Version='3.24.41'
+- AT-SPI2 Component.GetExtents(SCREEN): (74, 97, 452, 399) (matches raw X11 bounds)
+
+GTK 4.14.5 CSD (with _NET_WM_CM_S0 + _GTK_FRAME_EXTENTS, moved via xdotool to 100,120):
+- X11 window: 428x329+100+120, _GTK_FRAME_EXTENTS = 14, 14, 12, 17 (content 400x300)
+- AT-SPI2 Application: ToolkitName='GTK', Version='4.14.5'
+- AT-SPI2 Component.GetExtents(SCREEN): (0, 0, 400, 300) (origin-less, shadow-inset size; failed matching before fix)

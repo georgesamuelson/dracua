@@ -546,6 +546,11 @@ test "AT-SPI2 core_actions and shim_action map semantic actions and refuse focus
     assert shim_action("AXFocus") == .Err(.BackgroundOnlyViolation)
     assert shim_action("SetFocus") == .Err(.BackgroundOnlyViolation)
     assert shim_action("set_focus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("set focus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("GrabFocus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("grabfocus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("grab_focus") == .Err(.BackgroundOnlyViolation)
+    assert shim_action("grab focus") == .Err(.BackgroundOnlyViolation)
     assert shim_action("set_value") == .Err(.UnsupportedAction)
 }
 
@@ -611,10 +616,13 @@ test "#303 and #306 gtk toolkit hint and non-ASCII X11 JSON round-trip through t
     let wins = decode_windows(json)
     assert wins.len() == 2
     assert wins[0].window_title == "Café 日本語"
-    assert wins[0].surface_kind == .AtspiGtk4
+    assert wins[0].surface_kind == .AtspiGtk3
     assert !traits_for_window(wins[0], .X11, true).echo_risk
     assert wins[1].window_title == "cafÃ©"
-    assert linux_surface_kind(.Some("gtk")) == .AtspiGtk4
+    assert linux_surface_kind(.Some("gtk")) == .AtspiGtk3
+    assert linux_surface_kind(.Some("atspi_gtk")) == .AtspiGtk3
+    assert linux_surface_kind(.Some("gtk3")) == .AtspiGtk3
+    assert linux_surface_kind(.Some("gtk4")) == .AtspiGtk4
 
     // Malformed UTF-8 bytes fail closed inside text_of with ERR_INTERNAL.
     let bad: Vec<u8> = [91, 123, 195, 125, 93]
@@ -624,4 +632,65 @@ test "#303 and #306 gtk toolkit hint and non-ASCII X11 JSON round-trip through t
         NativeError { status } => .Err(status),
     }
     assert bad_res == .Err(ERR_INTERNAL)
+}
+
+test "#362 scroll drift does not emit spurious horizontal notch and plain gtk avoids GTK4" {
+    let w = decode_windows(LINUX_WINDOWS_JSON)[0].window_bounds.clone()
+
+    // 1-pixel sideways drift during vertical scroll must not add a full horizontal notch.
+    let .Ok(vdrift) = plan_event(
+        1234, 4096,
+        dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_x: 1.0, delta_y: 360.0 },
+        w
+    ) else { fail std.NotFound {} }
+    assert vdrift.event.button == 1
+    assert vdrift.event.click_count == 3
+    assert vdrift.text == ""
+
+    // Small negative horizontal drift during upward scroll is also ignored.
+    let .Ok(vdrift_neg) = plan_event(
+        1234, 4096,
+        dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_x: -5.0, delta_y: -240.0 },
+        w
+    ) else { fail std.NotFound {} }
+    assert vdrift_neg.event.button == 0
+    assert vdrift_neg.event.click_count == 2
+    assert vdrift_neg.text == ""
+
+    // Tiny vertical scroll with tiny horizontal drift keeps only the dominant axis.
+    let .Ok(small_drift) = plan_event(
+        1234, 4096,
+        dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_x: 1.0, delta_y: 3.0 },
+        w
+    ) else { fail std.NotFound {} }
+    assert small_drift.event.button == 1
+    assert small_drift.event.click_count == 1
+    assert small_drift.text == ""
+
+    // Horizontal scroll with 1-pixel vertical drift emits only horizontal notches.
+    let .Ok(hdrift) = plan_event(
+        1234, 4096,
+        dracua.core.InputAction { op: .Scroll, at: .Some((-1900.0, 40.0)), delta_x: 360.0, delta_y: 1.0 },
+        w
+    ) else { fail std.NotFound {} }
+    assert hdrift.event.button == 3
+    assert hdrift.event.click_count == 3
+    assert hdrift.text == ""
+
+    // Bundle-ID inference avoids mislabeling GTK 3 apps (like org.gnome.gedit) as GTK 4.
+    let gedit = dracua.core.WindowMeta {
+        window_id: 9001, pid: 100, app_bundle_id: "org.gnome.gedit"
+        window_title: "Notes", display_id: "1"
+        window_bounds: w.clone(), surface_kind: .Unknown
+    }
+    let gedit_traits = traits_for_window(gedit, .X11, true)
+    assert gedit_traits.surface_kind == .AtspiGtk3
+    assert !gedit_traits.echo_risk
+
+    let gtk4_app = dracua.core.WindowMeta {
+        window_id: 9002, pid: 101, app_bundle_id: "org.example.gtk4.Editor"
+        window_title: "Editor", display_id: "1"
+        window_bounds: w, surface_kind: .Unknown
+    }
+    assert traits_for_window(gtk4_app, .X11, true).surface_kind == .AtspiGtk4
 }

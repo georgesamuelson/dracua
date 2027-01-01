@@ -1053,14 +1053,21 @@ static int dracua_atspi_lookup_wl_frame(uint64_t wid, int32_t pid, dracua_atspi_
     return found;
 }
 
-static const char *dracua_normalize_toolkit_str(const char *tk) {
+static const char *dracua_normalize_toolkit_str(const char *tk, const char *version) {
     if (tk == NULL || tk[0] == '\0') {
         return NULL;
     }
     if (dracua_ascii_contains_ci_atspi(tk, "gtk4")) {
         return "gtk4";
     }
+    if (dracua_ascii_contains_ci_atspi(tk, "gtk3")) {
+        return "gtk3";
+    }
     if (dracua_ascii_contains_ci_atspi(tk, "gtk")) {
+        if (version != NULL && version[0] == '4' &&
+            (version[1] == '.' || version[1] == '\0')) {
+            return "gtk4";
+        }
         return "gtk3";
     }
     if (dracua_ascii_contains_ci_atspi(tk, "qt")) {
@@ -1108,13 +1115,17 @@ DRACUA_LINUX_RUNTIME_INTERNAL int32_t dracua_atspi_list_wayland_windows_json(
         }
         char app_name[192];
         char tk_raw[64];
+        char tk_ver[32];
         dracua_atspi_get_str_prop(a11y, apps[i].bus_name, apps[i].object_path,
                                   DRACUA_ATSPI_IFACE_ACCESSIBLE, "Name", app_name, sizeof(app_name),
                                   DRACUA_ATSPI_DEFAULT_TIMEOUT_MS);
         dracua_atspi_get_str_prop(a11y, apps[i].bus_name, apps[i].object_path,
                                   DRACUA_ATSPI_IFACE_APPLICATION, "ToolkitName", tk_raw,
                                   sizeof(tk_raw), DRACUA_ATSPI_DEFAULT_TIMEOUT_MS);
-        const char *tk = dracua_normalize_toolkit_str(tk_raw);
+        dracua_atspi_get_str_prop(a11y, apps[i].bus_name, apps[i].object_path,
+                                  DRACUA_ATSPI_IFACE_APPLICATION, "Version", tk_ver,
+                                  sizeof(tk_ver), DRACUA_ATSPI_DEFAULT_TIMEOUT_MS);
+        const char *tk = dracua_normalize_toolkit_str(tk_raw, tk_ver);
 
         dracua_atspi_ref_t kids[32];
         size_t kid_count = dracua_atspi_get_children(a11y, apps[i].bus_name, apps[i].object_path,
@@ -1750,13 +1761,44 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
         } else {
             long x_pid = 0;
             int xx = 0, xy = 0, xw = 0, xh = 0;
+            int gtk_ext[4] = {0, 0, 0, 0};
+            int has_gtk_ext = 0;
             char x_title[1024];
-            if (!dracua_x11_window_info(req->window_id, &x_pid, &xx, &xy, &xw, &xh, x_title,
-                                        sizeof(x_title)) ||
+            if (!dracua_x11_window_info(req->window_id, &x_pid, &xx, &xy, &xw, &xh, gtk_ext,
+                                        &has_gtk_ext, x_title, sizeof(x_title)) ||
                 x_pid != (long)req->pid) {
                 dracua_atspi_close_bus(a11y);
                 return DRACUA_LINUX_ERR_WINDOW_NOT_FOUND;
             }
+            int has_csd_content = 0;
+            int cx = xx, cy = xy, cw = xw, ch = xh;
+            if (has_gtk_ext && gtk_ext[0] >= 0 && gtk_ext[1] >= 0 && gtk_ext[2] >= 0 &&
+                gtk_ext[3] >= 0) {
+                int64_t hpad = (int64_t)gtk_ext[0] + (int64_t)gtk_ext[1];
+                int64_t vpad = (int64_t)gtk_ext[2] + (int64_t)gtk_ext[3];
+                if (hpad < (int64_t)xw && vpad < (int64_t)xh) {
+                    cx = xx + gtk_ext[0];
+                    cy = xy + gtk_ext[2];
+                    cw = (int)((int64_t)xw - hpad);
+                    ch = (int)((int64_t)xh - vpad);
+                    has_csd_content = 1;
+                }
+            }
+            char app_tk[64];
+            char app_ver[32];
+            app_tk[0] = '\0';
+            app_ver[0] = '\0';
+            (void)dracua_atspi_get_str_prop(a11y, app_ref.bus_name, app_ref.object_path,
+                                            DRACUA_ATSPI_IFACE_APPLICATION, "ToolkitName", app_tk,
+                                            sizeof(app_tk),
+                                            dracua_remaining_timeout_ms(deadline_ms));
+            (void)dracua_atspi_get_str_prop(a11y, app_ref.bus_name, app_ref.object_path,
+                                            DRACUA_ATSPI_IFACE_APPLICATION, "Version", app_ver,
+                                            sizeof(app_ver),
+                                            dracua_remaining_timeout_ms(deadline_ms));
+            const char *norm_tk = dracua_normalize_toolkit_str(app_tk, app_ver);
+            int is_gtk4 = (norm_tk != NULL && strcmp(norm_tk, "gtk4") == 0);
+
             dracua_atspi_ref_t kids[64];
             size_t kids_omitted = 0u;
             size_t kc = dracua_atspi_get_children(a11y, app_ref.bus_name, app_ref.object_path,
@@ -1786,10 +1828,22 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_snapshot_json(const dracua_linux_ax_
                     dracua_remaining_timeout_ms(deadline_ms));
 
                 int have_both_geom = (has_k_ext && kw > 0 && kh > 0 && xw > 0 && xh > 0);
-                int geom_match = have_both_geom && dracua_i32_abs_diff_le2(kx, xx) &&
-                                 dracua_i32_abs_diff_le2(ky, xy) &&
-                                 dracua_i32_abs_diff_le2(kw, xw) &&
-                                 dracua_i32_abs_diff_le2(kh, xh);
+                int raw_geom_match = dracua_i32_abs_diff_le2(kx, xx) &&
+                                     dracua_i32_abs_diff_le2(ky, xy) &&
+                                     dracua_i32_abs_diff_le2(kw, xw) &&
+                                     dracua_i32_abs_diff_le2(kh, xh);
+                int csd_inset_match = has_csd_content && dracua_i32_abs_diff_le2(kx, cx) &&
+                                      dracua_i32_abs_diff_le2(ky, cy) &&
+                                      dracua_i32_abs_diff_le2(kw, cw) &&
+                                      dracua_i32_abs_diff_le2(kh, ch);
+                /* GTK 4 AT-SPI2 reports origin (0, 0) even for SCREEN coordinates, with CSD content size. */
+                int gtk4_zero_origin_match =
+                    is_gtk4 && kx == 0 && ky == 0 &&
+                    ((has_csd_content && dracua_i32_abs_diff_le2(kw, cw) &&
+                      dracua_i32_abs_diff_le2(kh, ch)) ||
+                     (dracua_i32_abs_diff_le2(kw, xw) && dracua_i32_abs_diff_le2(kh, xh)));
+                int geom_match =
+                    have_both_geom && (raw_geom_match || csd_inset_match || gtk4_zero_origin_match);
                 int geom_contradicts = have_both_geom && !geom_match;
 
                 int have_both_title = (x_title[0] != '\0' && k_title[0] != '\0');
@@ -2118,9 +2172,9 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_ax_perform(int32_t pid, uint64_t window
     dracua_atspi_ref_t live_parent;
     int got_parent = dracua_atspi_get_parent(a11y, meta.bus_name, meta.object_path, &live_parent,
                                              DRACUA_ATSPI_DEFAULT_TIMEOUT_MS);
-    int parent_ok = (meta.parent_path[0] != '\0')
-                        ? (got_parent && strcmp(live_parent.object_path, meta.parent_path) == 0)
-                        : (!got_parent || live_parent.object_path[0] == '\0');
+    /* Fail closed if parent could not be read at snapshot time OR at action time. */
+    int parent_ok = (meta.parent_path[0] != '\0' && got_parent &&
+                     strcmp(live_parent.object_path, meta.parent_path) == 0);
     if (!got_role || !parent_ok) {
         pthread_mutex_lock(&g_state_mu);
         dracua_linux_id_table_retire(&g_id_table, element_id);
