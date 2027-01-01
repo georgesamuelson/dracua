@@ -601,12 +601,223 @@ pub struct CdpEventRing {
     pub dialogs: Vec<CdpBufferedEvent> = []
     pub dropped: u64 = 0
     pub dialog_open: bool = false
+    pub dialog_open_seq: u64 = 0
+    pub dialog_closed_seq: u64 = 0
 }
 
 @derive(Eq, Show, std.Json)
 priv struct CdpEventMessage {
     method: str = ""
     @std.Json(omit_empty, raw) params: str = "{}"
+}
+
+pub const MAX_DIAG_TEXT_BYTES: u64 = 512
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubNetReqObj {
+    url: str = ""
+    method: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubNetRespObj {
+    url: str = ""
+    @std.Json(omit_empty) status: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ScrubNetEventParams {
+    requestId: str = ""
+    @std.Json(omit_empty, rename: "type") resource_type: Option<str> = .None
+    @std.Json(omit_empty) request: Option<ScrubNetReqObj> = .None
+    @std.Json(omit_empty) response: Option<ScrubNetRespObj> = .None
+    @std.Json(omit_empty) errorText: Option<str> = .None
+    @std.Json(omit_empty) redacted: Option<bool> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
+}
+
+priv fn diag_lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn diag_word_b(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn diag_match_ci(buf: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > buf.len() { return false }
+    for i in 0..needle.len() { if diag_lower_b(buf[at + i]) != needle.byte(i) { return false } }
+    true
+}
+
+priv fn diag_sensitive_header_len(buf: [u8], at: u64) -> u64 {
+    if diag_match_ci(buf, at, "proxy-authorization") { return 19 }
+    if diag_match_ci(buf, at, "authorization") { return 13 }
+    if diag_match_ci(buf, at, "set-cookie") { return 10 }
+    if diag_match_ci(buf, at, "x-api-key") { return 9 }
+    if diag_match_ci(buf, at, "cookie") { return 6 }
+    0
+}
+
+/// Redacts inline `Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization`, and `X-Api-Key`
+/// header values in diagnostic text while preserving surrounding JSON structure.
+pub fn redact_sensitive_header_kv(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let bnd = i == 0 || !diag_word_b(raw[i - 1])
+        let klen: u64 = if bnd { diag_sensitive_header_len(raw, i) } else { 0 }
+        if klen > 0 {
+            let p = i + klen
+            if p + 1 < raw.len() && raw[p] == '\\' && raw[p + 1] == '"' {
+                p += 2
+            } else if p < raw.len() && (raw[p] == '"' || raw[p] == '\'') {
+                p += 1
+            }
+            while p < raw.len() && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+            if p < raw.len() && (raw[p] == ':' || raw[p] == '=') {
+                p += 1
+                while p < raw.len() && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+                let escaped_q = p + 1 < raw.len() && raw[p] == '\\' && raw[p + 1] == '"'
+                let q: u8 = if escaped_q {
+                    p += 2
+                    '"'
+                } else if p < raw.len() && (raw[p] == '"' || raw[p] == '\'') {
+                    let c = raw[p]
+                    p += 1
+                    c
+                } else {
+                    0u8
+                }
+                out.push_bytes(raw[i..p])
+                let stop = p
+                while stop < raw.len() {
+                    let c = raw[stop]
+                    if escaped_q {
+                        if c == '\\' && stop + 1 < raw.len() && raw[stop + 1] == '"' { break }
+                        if c == '"' || c == '\r' || c == '\n' { break }
+                    } else if q != 0u8 {
+                        if c == '\\' && stop + 1 < raw.len() { stop += 2; continue }
+                        if c == q { break }
+                    } else if c == '\r' || c == '\n' || c == '&' || c == '"' || c == '\'' || c == '}' || c == ']' {
+                        break
+                    }
+                    stop += 1
+                }
+                if stop > p { out.push_str(dracua.core.REDACTED); i = stop } else { i = p }
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    out.to_str() ?? dracua.core.REDACTED
+}
+
+/// Redacts embedded URL userinfo (`scheme://user:pass@host`) inside arbitrary diagnostic text.
+pub fn redact_embedded_url_userinfo(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if i + 3 <= raw.len() && raw[i] == ':' && raw[i + 1] == '/' && raw[i + 2] == '/' {
+            out.push_bytes(raw[i..i + 3])
+            let apos = i + 3
+            let aend = apos
+            while aend < raw.len() {
+                let c = raw[aend]
+                if c == '/' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+                    || c == '"' || c == '\'' || c == ')' || c == ']' || c == '}' || c == ',' || c == '>' {
+                    break
+                }
+                aend += 1
+            }
+            let at_pos: Option<u64> = .None
+            for j in apos..aend { if raw[j] == '@' { at_pos = .Some(j) } }
+            if at_pos is .Some(ap) {
+                out.push_str(dracua.core.REDACTED)
+                out.push_bytes(raw[ap..aend])
+            } else {
+                out.push_bytes(raw[apos..aend])
+            }
+            i = aend
+            continue
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    out.to_str() ?? dracua.core.REDACTED
+}
+
+/// Applies session secret, credential shape, sensitive header, and URL userinfo redaction in memory.
+pub fn redact_diag_text_with_secrets(raw: str, raw_secrets: [str]) -> (str, bool) {
+    let step1 = dracua.core.redact_text(raw, raw_secrets)
+    let step2 = redact_sensitive_header_kv(step1)
+    let cleaned = redact_embedded_url_userinfo(step2)
+    (cleaned.clone(), cleaned != raw)
+}
+
+priv fn is_sensitive_query_key(lk: str) -> bool {
+    lk.contains("token") || lk.contains("secret") || lk.contains("key") || lk.contains("pass") || lk.contains("pwd")
+        || lk.contains("auth") || lk.contains("sig") || lk.contains("cookie") || lk.contains("session") || lk.contains("sid")
+        || lk.contains("jwt") || lk.contains("bearer") || lk.contains("cred") || lk.contains("oauth") || lk.contains("code")
+        || lk.contains("ticket") || lk.contains("nonce") || lk.contains("x-amz")
+}
+
+priv fn redact_query_pairs_with_secrets(qs: str, raw_secrets: [str]) -> str {
+    let out: Vec<str> = []
+    for part in qs.split("&") {
+        let eq: Option<u64> = for i in 0..part.len() { if part.byte(i) == '=' { break .Some(i) } } else { .None }
+        if eq is .Some(pos) {
+            let k = part[0..pos].clone()
+            let v = part[(pos + 1)..part.len()].clone()
+            if is_sensitive_query_key(std.text.ascii_lower_str(k.trim())) {
+                out.push("$k=${dracua.core.REDACTED}")
+            } else {
+                let (rv, _) = redact_diag_text_with_secrets(v, raw_secrets)
+                out.push("$k=$rv")
+            }
+        } else {
+            let (rp, _) = redact_diag_text_with_secrets(part, raw_secrets)
+            out.push(rp)
+        }
+    }
+    std.text.join(out, "&")
+}
+
+/// Redacts userinfo, sensitive query parameters, fragments, and session secrets from a browser URL.
+pub fn redact_browser_url_with_secrets(raw_url: str, raw_secrets: [str]) -> (str, bool) {
+    let work = raw_url.clone()
+    if (try work.find("://")) is .Ok(spos) {
+        let apos = spos + 3
+        let aend = for i in apos..work.len() {
+            let b = work.byte(i)
+            if b == '/' || b == '?' || b == '#' { break i }
+        } else { work.len() }
+        let at_pos: Option<u64> = .None
+        for i in apos..aend { if work.byte(i) == '@' { at_pos = .Some(i) } }
+        if at_pos is .Some(ap) {
+            work = "${work[0..apos]}${dracua.core.REDACTED}${work[ap..work.len()]}"
+        }
+    }
+    let hp: Option<u64> = for i in 0..work.len() { if work.byte(i) == '#' { break .Some(i) } } else { .None }
+    let pre = match hp { .Some(i) => work[0..i].clone(), .None => work.clone() }
+    let frag: Option<str> = match hp { .Some(i) => .Some(work[(i + 1)..work.len()].clone()), .None => .None }
+    let qp: Option<u64> = for i in 0..pre.len() { if pre.byte(i) == '?' { break .Some(i) } } else { .None }
+    let base_raw = match qp { .Some(i) => pre[0..i].clone(), .None => pre.clone() }
+    let q_opt: Option<str> = match qp { .Some(i) => .Some(pre[(i + 1)..pre.len()].clone()), .None => .None }
+    let (built, _) = redact_diag_text_with_secrets(base_raw, raw_secrets)
+    if q_opt is .Some(qs) { built = "$built?${redact_query_pairs_with_secrets(qs, raw_secrets)}" }
+    if frag is .Some(fr) {
+        let rf = if fr.contains("=") {
+            redact_query_pairs_with_secrets(fr, raw_secrets)
+        } else {
+            let (r, _) = redact_diag_text_with_secrets(fr, raw_secrets)
+            r
+        }
+        built = "$built#$rf"
+    }
+    let capped = dracua.core.truncate_utf8_bytes(built, MAX_DIAG_TEXT_BYTES)
+    (capped.clone(), capped != raw_url)
 }
 
 priv fn ring_push_bounded(mut buf: Vec<CdpBufferedEvent>, item: CdpBufferedEvent, cap: u64) -> bool {
@@ -628,16 +839,82 @@ priv fn has_sensitive_network_header_key(lower_params: str) -> bool {
         || lower_params.contains("\"x-api-key\"")
 }
 
+priv fn scrub_network_cdp_params(trimmed: str, raw_secrets: [str]) -> str {
+    let lower = std.text.ascii_lower_str(trimmed)
+    let had_sensitive_hdr = has_sensitive_network_header_key(lower)
+    let had_stripped_blob = had_sensitive_hdr || lower.contains("\"headers\"")
+        || lower.contains("\"postdata\"") || lower.contains("\"body\"")
+    let .Ok(parsed) = try std.json.decode<ScrubNetEventParams>(trimmed) else {
+        return if had_sensitive_hdr {
+            "{\"redacted\":true,\"reason\":\"sensitive_headers\"}"
+        } else {
+            "{\"redacted\":true}"
+        }
+    }
+    let any_red = had_stripped_blob
+    let clean_rid = dracua.core.redact_text(parsed.requestId, raw_secrets)
+    if clean_rid != parsed.requestId { any_red = true }
+    let clean_rtype: Option<str> = match parsed.resource_type {
+        .Some(rt) => {
+            let crt = dracua.core.redact_text(rt, raw_secrets)
+            if crt != rt { any_red = true }
+            .Some(crt)
+        }
+        .None => .None,
+    }
+    let clean_req: Option<ScrubNetReqObj> = match parsed.request {
+        .Some(req) => {
+            let (cu, ch) = redact_browser_url_with_secrets(req.url, raw_secrets)
+            if ch { any_red = true }
+            let cm = dracua.core.redact_text(req.method, raw_secrets)
+            if cm != req.method { any_red = true }
+            .Some(ScrubNetReqObj { url: cu, method: cm })
+        }
+        .None => .None,
+    }
+    let clean_resp: Option<ScrubNetRespObj> = match parsed.response {
+        .Some(resp) => {
+            let (cu, ch) = redact_browser_url_with_secrets(resp.url, raw_secrets)
+            if ch { any_red = true }
+            .Some(ScrubNetRespObj { url: cu, status: resp.status })
+        }
+        .None => .None,
+    }
+    let clean_err: Option<str> = match parsed.errorText {
+        .Some(et) => {
+            let (ce, ch) = redact_diag_text_with_secrets(et, raw_secrets)
+            if ch { any_red = true }
+            .Some(dracua.core.truncate_utf8_bytes(ce, MAX_DIAG_TEXT_BYTES))
+        }
+        .None => .None,
+    }
+    let scrubbed = ScrubNetEventParams {
+        requestId: clean_rid
+        resource_type: clean_rtype
+        request: clean_req
+        response: clean_resp
+        errorText: clean_err
+        redacted: if any_red { .Some(true) } else { .None }
+        reason: if had_sensitive_hdr { .Some("sensitive_headers") } else { .None }
+    }
+    let encoded = std.json.encode(scrubbed)
+    if encoded.len() > CDP_EVENT_MAX_PARAMS_BYTES {
+        return if had_sensitive_hdr {
+            "{\"truncated\":true,\"redacted\":true,\"reason\":\"sensitive_headers\"}"
+        } else {
+            "{\"truncated\":true,\"redacted\":true}"
+        }
+    }
+    encoded
+}
+
 priv fn redact_cdp_event_params(kind: CdpEventKind, raw_params: str, raw_secrets: [str]) -> str {
     let trimmed = raw_params.trim()
     if trimmed.is_empty() { return "{}" }
     if kind == .Network {
-        let lower = std.text.ascii_lower_str(trimmed)
-        if has_sensitive_network_header_key(lower) {
-            return "{\"redacted\":true,\"reason\":\"sensitive_headers\"}"
-        }
+        return scrub_network_cdp_params(trimmed, raw_secrets)
     }
-    let cleaned = dracua.core.redact_text(trimmed, raw_secrets)
+    let (cleaned, _) = redact_diag_text_with_secrets(trimmed, raw_secrets)
     if cleaned.len() > CDP_EVENT_MAX_PARAMS_BYTES {
         return "{\"truncated\":true}"
     }
@@ -660,8 +937,10 @@ pub fn record_cdp_event_with_secrets(
     if m.is_empty() { return .None }
     if m == "Page.javascriptDialogOpening" {
         ring.dialog_open = true
+        ring.dialog_open_seq = ring.dialog_open_seq.saturating_add(1)
     } else if m == "Page.javascriptDialogClosed" {
         ring.dialog_open = false
+        ring.dialog_closed_seq = ring.dialog_closed_seq.saturating_add(1)
     }
     let kind: Option<CdpEventKind> = if m == "Runtime.consoleAPICalled" || m == "Log.entryAdded" || m == "Runtime.exceptionThrown" {
         .Some(.Console)
@@ -962,11 +1241,13 @@ pub fn cdp_ws_call_outcome_with_deadline(
     conn.next_id = conn.next_id.saturating_add(1)
     let cmd = dracua.core.CdpCommand { id: id, method: method.clone(), params: params_json.clone() }
     let raw_secrets = expose_conn_secrets(conn.secrets)
+    let open_seq_before = conn.events.dialog_open_seq
     match ws_exchange_cmd_outcome_over_conn_state(
         conn.fd, mut conn.pending, mut conn.assembler, mut conn.events, raw_secrets, cmd, deadline_mono_ms
     ) {
         .Reply { reply } => {
-            if method == "Page.handleJavaScriptDialog" && reply.error.is_none() {
+            if method == "Page.handleJavaScriptDialog" && reply.error.is_none()
+                && conn.events.dialog_open_seq == open_seq_before {
                 conn.events.dialog_open = false
             }
             .Reply { reply: reply }
@@ -1109,13 +1390,36 @@ pub fn cdp_pool_evict_target(mut pool: CdpConnPool, target_id: str) {
 }
 
 pub fn cdp_pool_events(pool: CdpConnPool, target_id: str, tab_id: Option<str>) -> Option<CdpEventRing> {
+    let eff_tab: Option<str> = match tab_id {
+        .Some(t) => .Some(t.clone()),
+        .None => cdp_pool_active_tab(pool, target_id),
+    }
     for i in 0..pool.entries.len_linear() {
         if pool.entries[i].conn.dead { continue }
         if pool.entries[i].target_id != target_id { continue }
-        if tab_id is .Some(w) { if pool.entries[i].tab_id != w { continue } }
+        if eff_tab is .Some(w) { if pool.entries[i].tab_id != w { continue } }
         return .Some(pool.entries[i].conn.events.clone())
     }
     .None
+}
+
+pub fn cdp_pool_drain_target_with_secrets(
+    mut pool: CdpConnPool,
+    target_id: str,
+    tab_id: Option<str>,
+    secrets: Vec<std.Redacted<str>>
+) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let eff_tab: Option<str> = match tab_id {
+        .Some(t) => .Some(t.clone()),
+        .None => cdp_pool_active_tab(pool, target_id),
+    }
+    for i in 0..pool.entries.len_linear() {
+        if pool.entries[i].conn.dead || pool.entries[i].target_id != target_id { continue }
+        if eff_tab is .Some(w) { if pool.entries[i].tab_id != w { continue } }
+        pool.entries[i].conn.secrets = secrets.clone()
+        return cdp_ws_drain_nonblocking(mut pool.entries[i].conn)
+    }
+    0
 }
 
 priv fn cdp_pool_find_live(
@@ -2481,8 +2785,41 @@ pub fn verify_isolated_launch_dir(
     .Ok(())
 }
 
+/// Subdirectory inside an isolated `dracua-cdp-job-*` root reserved for browser downloads.
+pub const ISOLATED_DOWNLOADS_DIR: str = "downloads"
+
+/// Verifies `job_root` and ensures `<job_root>/downloads` exists as a non-symlink directory
+/// strictly contained inside `job_root`.
+pub fn ensure_isolated_downloads_dir(
+    job_root: str
+) -> Result<str, dracua.core.RefusalCode> needs { std.sys.Fs } {
+    let .Ok(resolved_root) = verify_job_root_fs(job_root) else {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    let dir = join_path_for(std.os.target(), job_root, ISOLATED_DOWNLOADS_DIR)
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) => {
+            if st.kind != .Dir { return .Err(.BrowserEndpointMismatch) }
+        }
+        .Err(e) => {
+            if e.kind != .NotFound { return .Err(.BrowserEndpointMismatch) }
+            if (try std.sys.Fs.create_dir_mode(dir, 448u32)).is_err() {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            let .Ok(created) = try std.sys.Fs.lstat(dir) else {
+                return .Err(.BrowserEndpointMismatch)
+            }
+            if created.kind != .Dir { return .Err(.BrowserEndpointMismatch) }
+        }
+    }
+    if verify_profile_inside_job_root(dir, job_root, resolved_root).is_err() {
+        return .Err(.BrowserEndpointMismatch)
+    }
+    .Ok(dir)
+}
+
 /// OS-parameterized cleanup of an isolated browser profile directory, its job-scoped
-/// `com.google.Chrome.*` or `scoped_dir*` artifacts, its marker file, and the now-empty `job_root`.
+/// `com.google.Chrome.*`, `scoped_dir*`, and `downloads` artifacts, its marker file, and `job_root`.
 pub fn cleanup_isolated_profile_for(
     os: std.os.Os,
     profile_dir: str,
@@ -2507,7 +2844,7 @@ pub fn cleanup_isolated_profile_for(
 
     let entries = std.sys.Fs.list(job_root)?
     for entry in entries {
-        if is_chrome_temp_artifact(entry.name) {
+        if is_chrome_temp_artifact(entry.name) || entry.name == ISOLATED_DOWNLOADS_DIR {
             let full = join_path_for(os, job_root, entry.name)
             if (try std.sys.Fs.lstat(full)) is .Ok(est) {
                 if est.kind == .Symlink || est.kind == .File {
@@ -2561,7 +2898,7 @@ pub fn cleanup_isolated_job_root(
 }
 
 @derive(Copy, Eq, Show)
-priv struct DualDrainSrvState { accepted: u64 = 0, burst_sent: bool = false, done: bool = false }
+priv struct DualDrainSrvState { accepted: u64 = 0, burst_sent: bool = false, dialog_is_open: bool = false, done: bool = false }
 
 priv fn b3_send_ws_text(fd: std.os.Fd, text: str, dl: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     net_send_with_deadline(
@@ -2635,12 +2972,27 @@ priv fn b3_serve_dual_drain(
                                 }
                                 if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
                             } else if cmd.method == "Input.dispatchMouseEvent" {
+                                std.sync.Shared.with_mutex(shared) { mut s => s.dialog_is_open = true }
                                 if !b3_send_ws_text(cfd, "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"Confirm sample-private-phrase\"}}", dl) { break }
                             } else if cmd.method == "Page.handleJavaScriptDialog" {
-                                if !b3_send_ws_text(cfd, "{\"method\":\"Page.javascriptDialogClosed\",\"params\":{\"result\":true}}", dl) { break }
-                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
-                                std.sys.Clock.sleep(std.time.millis(25))
-                                let _ = b3_send_ws_text(cfd, "{\"method\":\"Network.responseReceived\",\"params\":{\"status\":200,\"headers\":{\"Set-Cookie\":\"sid=abc\"}}}", dl)
+                                let was_open = std.sync.Shared.with_mutex(shared) { mut s =>
+                                    let w = s.dialog_is_open
+                                    s.dialog_is_open = false
+                                    w
+                                }
+                                if !was_open {
+                                    if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"No dialog is showing\"}}", dl) { break }
+                                } else {
+                                    if !b3_send_ws_text(cfd, "{\"method\":\"Page.javascriptDialogClosed\",\"params\":{\"result\":true}}", dl) { break }
+                                    if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                                    std.sys.Clock.sleep(std.time.millis(25))
+                                    let _ = b3_send_ws_text(cfd, "{\"method\":\"Network.responseReceived\",\"params\":{\"status\":200,\"headers\":{\"Set-Cookie\":\"sid=abc\"}}}", dl)
+                                }
+                            } else if cmd.method == "Page.navigate" {
+                                let _ = b3_send_ws_text(cfd, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"value\":\"Cookie: sid=sample-cookie-val Authorization: Bearer sample-auth-header Proxy-Authorization: Basic sample-proxy-val X-Api-Key: sample-api-val https://alice:sample-pass-val@example.com/p\"}]}}", dl)
+                                let _ = b3_send_ws_text(cfd, "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"r1\",\"type\":\"Fetch\",\"request\":{\"url\":\"https://alice:sample-pass-val@example.com/api?page=1&token=sample-query-val\",\"method\":\"POST\",\"headers\":{\"Cookie\":\"sid=sample-net-ck\",\"Authorization\":\"Bearer sample-net-auth\",\"Proxy-Authorization\":\"Basic sample-net-proxy\",\"X-Api-Key\":\"sample-net-key\"},\"postData\":\"sample-post-body\"}}}", dl)
+                                let _ = b3_send_ws_text(cfd, "{\"method\":\"Network.responseReceived\",\"params\":{\"requestId\":\"r1\",\"type\":\"Fetch\",\"response\":{\"url\":\"https://example.com/api\",\"status\":200,\"headers\":{\"Set-Cookie\":\"sid=sample-resp-ck\"},\"body\":\"sample-resp-body\"}}}", dl)
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{\"frameId\":\"f1\"}}", dl) { break }
                             } else {
                                 if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
                             }
@@ -2886,5 +3238,301 @@ test "PR-B3 R1 B5 cdp_pool_ensure_conn automatically enables Page, Runtime, Netw
         assert methods[4] == "Page.getFrameTree"
         assert fail_res == .Err(.BrowserCdpUnavailable)
         assert methods.len() == 6 && methods[5] == "Page.enable"
+    }
+}
+
+@derive(Eq, Show)
+priv struct B4PoolLauncherState {
+    page_url: str
+    tab1_url: str = "https://example.com/"
+    redirect_after_list_calls: u64 = 0
+    list_calls: u64 = 0
+}
+
+priv layer B4PoolLauncher(shared: std.sync.Shared<std.sync.Mutex<B4PoolLauncherState>>): BrowserLauncher needs { std.sys.Fs } {
+    fn launch(_b: str, _a: Vec<str>, dir: str, _h: str, _t: u64) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Err(.BrowserCdpUnavailable) }
+        let u = std.sync.Shared.with_mutex(shared) { mut s => s.page_url.clone() }
+        .Ok(SpawnedBrowser { pid: 78_354, ws_url: u })
+    }
+    fn terminate(_pid: u64, _g: u64) -> bool { true }
+    fn cdp_list_targets(_u: str, _t: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        let (pu, cur_u) = std.sync.Shared.with_mutex(shared) { mut s =>
+            s.list_calls += 1
+            if s.redirect_after_list_calls > 0 && s.list_calls >= s.redirect_after_list_calls {
+                s.tab1_url = "https://offlist.invalid/redirected"
+            }
+            (s.page_url.clone(), s.tab1_url.clone())
+        }
+        .Ok([
+            CdpPageTarget { id: "tab1", kind: "page", title: "App", url: cur_u, ws_url: .Some(pu.clone()) }
+            CdpPageTarget { id: "tab2", kind: "page", title: "Other", url: "https://example.com/other", ws_url: .Some(pu.replace("/tab1", "/tab2")) }
+        ])
+    }
+    fn cdp_send(_u: str, _tid: Option<str>, _m: str, _p: str, _t: u64) -> Result<str, dracua.core.RefusalCode> { .Ok("{}") }
+    fn cdp_resolve_selector(_u: str, _tid: Option<str>, _s: str, _t: u64) -> Result<u64, dracua.core.RefusalCode> { .Ok(1) }
+    fn cdp_fetch_boxes(_u: str, _tid: Option<str>, _ids: Vec<u64>, _t: u64) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> { .Ok([]) }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ChainedDialogSrvState {
+    handles_seen: u64 = 0
+    done: bool = false
+}
+
+priv fn b4_serve_chained_dialogs(
+    listener: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<ChainedDialogSrvState>>,
+    dl: u64
+) needs { std.sys.Net, std.sys.Clock } {
+    while mono_ms() < dl {
+        match try std.sys.Net.accept(listener) {
+            .Ok(cfd) => {
+                if (try std.sys.Net.set_nonblocking(cfd, true)).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let rx = std.bytes.Bytes.new()
+                let hend: Option<u64> = .None
+                while hend.is_none() && mono_ms() < dl {
+                    let ch = std.bytes.Bytes.new()
+                    let .Ok(n) = net_recv_with_deadline(cfd, mut ch, dl) else { break }
+                    if n == 0 { break }
+                    rx.push_bytes(ch.view_of())
+                    hend = find_header_end(rx.view_of())
+                }
+                let .Some(he) = hend else { std.sys.Net.close_quiet(move cfd); continue }
+                let hb = std.bytes.Bytes.with_capacity(he)
+                hb.push_bytes(rx.view_of()[0..he])
+                let .Ok(req) = try hb.to_str() else { std.sys.Net.close_quiet(move cfd); continue }
+                let key: Option<str> = for ln in req.split("\r\n") {
+                    if std.text.ascii_lower_str(ln).starts_with("sec-websocket-key:") {
+                        break .Some(ln[18..ln.len()].trim())
+                    }
+                } else { .None }
+                let .Some(k) = key else { std.sys.Net.close_quiet(move cfd); continue }
+                let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_compute_accept_key(k)}\r\n\r\n"
+                if net_send_with_deadline(cfd, std.bytes.of_str(hs).view_of(), dl).is_err() {
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                let rest = std.bytes.Bytes.with_capacity(rx.len() - he)
+                rest.push_bytes(rx.view_of()[he..rx.len()])
+                rx = rest
+                while mono_ms() < dl {
+                    match decode_ws_frame(rx.view_of()) {
+                        .Ok(dec) => {
+                            let tail = std.bytes.Bytes.with_capacity(rx.len() - dec.consumed)
+                            tail.push_bytes(rx.view_of()[dec.consumed..rx.len()])
+                            rx = tail
+                            if dec.frame.opcode == .Close { break }
+                            if dec.frame.opcode != .Text { continue }
+                            let .Ok(txt) = try std.text.from_utf8(dec.frame.payload) else { break }
+                            let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(txt) else { break }
+                            if cmd.method == "Input.dispatchMouseEvent" {
+                                if !b3_send_ws_text(cfd, "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"First alert\"}}", dl) { break }
+                            } else if cmd.method == "Page.handleJavaScriptDialog" {
+                                let nth = std.sync.Shared.with_mutex(shared) { mut s => s.handles_seen += 1; s.handles_seen }
+                                if !b3_send_ws_text(cfd, "{\"method\":\"Page.javascriptDialogClosed\",\"params\":{\"result\":true}}", dl) { break }
+                                if nth == 1 {
+                                    // Immediately chain a second dialog BEFORE the first handleJavaScriptDialog reply!
+                                    if !b3_send_ws_text(cfd, "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"confirm\",\"message\":\"Second chained dialog\"}}", dl) { break }
+                                }
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                            } else {
+                                if !b3_send_ws_text(cfd, "{\"id\":${cmd.id},\"result\":{}}", dl) { break }
+                            }
+                        }
+                        .Err(.Incomplete) => {
+                            let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+                            if is_done { break }
+                            let ch = std.bytes.Bytes.new()
+                            match try std.sys.Net.recv(cfd, mut ch) {
+                                .Ok(n) => { if n == 0 { break }; rx.push_bytes(ch.view_of()) }
+                                .Err(e) => { if e.kind == .WouldBlock { std.sys.Clock.sleep(std.time.millis(1)) } else { break } }
+                            }
+                        }
+                        .Err(_) => { break }
+                    }
+                }
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+                    if is_done { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else { break }
+            }
+        }
+    }
+}
+
+test "#354 pooled console/network redact cookies, auth headers, and bodies; dialog avoids deadlock and enforces pinned tab/domain" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab1"
+        let shared = std.sync.Shared.new_mutex(DualDrainSrvState {})
+        let launch_shared = std.sync.Shared.new_mutex(B4PoolLauncherState { page_url: page_url.clone() })
+        let dl = mono_ms().saturating_add(4_000)
+        let con_json = ""
+        let net_json = ""
+        let tab2_con_empty = false
+        let no_dlg_unverifiable = false
+        let acc_ok = false
+        let acc_no_echo = false
+        let dis_ok = false
+        let post_redir_refused = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { b3_serve_dual_drain(listener, shared, dl) }
+            provide { std.sys.MemFs, B4PoolLauncher(launch_shared) } {
+                let _ = try std.sys.Fs.make_dir_all("/usr/bin")
+                let _ = try std.sys.write_text("/usr/bin/chromium", "bin")
+                let st = SessionStore.new(std.crypto.SipKey.from_bytes([31u8; 16]))
+                let m = dracua.core.CapabilityManifest { label: "b4-pool", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+                if st.create_session(m, "tok-b4") is .Ok(sess) {
+                    let sid = sess.session_id.clone()
+                    if st.open_browser(sid, "tok-b4", BrowserOpenConfig { base_temp_dir: "/tmp/b4p", allowed_domains: ["example.com"] }) is .Ok(t) {
+                        let tid = t.target_id.clone()
+                        if handle_browser_navigate_pooled(mut st, mut pool, sid, "tok-b4", BrowserNavigateParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), url: "https://example.com/" }).is_ok() {
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "console", level: .Some("error"), limit: .Some(5) }) is .Ok(cj) { con_json = cj }
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "network", limit: .Some(5) }) is .Ok(nj) { net_json = nj }
+                            // Tab 2 must never receive Tab 1's console events.
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab2"), action: "console", limit: .Some(5) }) is .Ok(t2j) {
+                                if (try std.json.decode<BrowserConsoleResult>(t2j)) is .Ok(t2r) { tab2_con_empty = t2r.entries.is_empty() }
+                            }
+                            // Calling dialog when no dialog is open must NEVER falsely confirm.
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "dialog", dialog_action: .Some("dismiss") }) is .Ok(ndj) {
+                                if (try std.json.decode<dracua.core.ActionResponse>(ndj)) is .Ok(ndr) { no_dlg_unverifiable = ndr.outcome != .Confirmed }
+                            }
+                            // Open dialog via Input.dispatchMouseEvent, then accept with secret prompt_text.
+                            let _ = cdp_pool_dispatch_to_page_with_secrets(mut pool, tid, page_url, .Some("tab1"), [], "Input.dispatchMouseEvent", "{}", 2_000)
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "dialog", dialog_action: .Some("accept"), prompt_text: .Some("sample-private-phrase"), secret: true }) is .Ok(aj) {
+                                acc_no_echo = !aj.contains("sample-private-phrase")
+                                if (try std.json.decode<dracua.core.ActionResponse>(aj)) is .Ok(ar) { acc_ok = ar.outcome == .Confirmed && ar.redacted }
+                            }
+                            // Open dialog again, then dismiss.
+                            let _ = cdp_pool_dispatch_to_page_with_secrets(mut pool, tid, page_url, .Some("tab1"), [], "Input.dispatchMouseEvent", "{}", 2_000)
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "dialog", dialog_action: .Some("dismiss") }) is .Ok(dj) {
+                                if (try std.json.decode<dracua.core.ActionResponse>(dj)) is .Ok(dr) { dis_ok = dr.outcome == .Confirmed }
+                            }
+                            // Simulate mid-call off-list redirect between pre-read and post-read on browser.console.
+                            std.sync.Shared.with_mutex(launch_shared) { mut s => s.redirect_after_list_calls = s.list_calls + 2 }
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-b4", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "console", limit: .Some(5) }) is .Err(env) {
+                                post_redir_refused = env.code == .ProfileGrantRequired
+                            }
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move launch_shared)
+        assert tab2_con_empty && no_dlg_unverifiable && acc_ok && acc_no_echo && dis_ok && post_redir_refused
+        assert con_json.contains("[redacted]")
+        assert !con_json.contains("sample-cookie-val") && !con_json.contains("sample-auth-header")
+            && !con_json.contains("sample-proxy-val") && !con_json.contains("sample-api-val")
+            && !con_json.contains("sample-pass-val")
+        assert net_json.contains("\"status\":200") && net_json.contains("page=1") && net_json.contains("[redacted]")
+        assert !net_json.contains("sample-query-val") && !net_json.contains("sample-pass-val")
+            && !net_json.contains("sample-net-ck") && !net_json.contains("sample-net-auth")
+            && !net_json.contains("sample-net-proxy") && !net_json.contains("sample-net-key")
+            && !net_json.contains("sample-resp-ck") && !net_json.contains("sample-post-body")
+            && !net_json.contains("sample-resp-body") && !net_json.contains("Authorization")
+            && !net_json.contains("Cookie") && !net_json.contains("X-Api-Key")
+    }
+}
+
+test "#354 #386 chained JavaScript dialog keeps dialog_open true until second dialog is handled" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab1"
+        let shared = std.sync.Shared.new_mutex(ChainedDialogSrvState {})
+        let launch_shared = std.sync.Shared.new_mutex(B4PoolLauncherState { page_url: page_url.clone() })
+        let dl = mono_ms().saturating_add(4_000)
+        let first_unverifiable = false
+        let still_open_after_first = false
+        let blocked_while_second_open = false
+        let second_confirmed = false
+        let closed_after_second = false
+        let cmd_ok_after_second = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { b4_serve_chained_dialogs(listener, shared, dl) }
+            provide { std.sys.MemFs, B4PoolLauncher(launch_shared) } {
+                let _ = try std.sys.Fs.make_dir_all("/usr/bin")
+                let _ = try std.sys.write_text("/usr/bin/chromium", "bin")
+                let st = SessionStore.new(std.crypto.SipKey.from_bytes([71u8; 16]))
+                let m = dracua.core.CapabilityManifest { label: "b4-chain", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+                if st.create_session(m, "tok-ch") is .Ok(sess) {
+                    let sid = sess.session_id.clone()
+                    if st.open_browser(sid, "tok-ch", BrowserOpenConfig { base_temp_dir: "/tmp/b4ch", allowed_domains: ["example.com"] }) is .Ok(t) {
+                        let tid = t.target_id.clone()
+                        if cdp_pool_dispatch_to_page_with_secrets(mut pool, tid, page_url, .Some("tab1"), [], "Input.dispatchMouseEvent", "{}", 2_000) == .DialogOpening {
+                            // First handleJavaScriptDialog triggers DialogClosed(#1) + DialogOpening(#2) before reply.
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-ch", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "dialog", dialog_action: .Some("accept") }) is .Ok(r1) {
+                                if (try std.json.decode<dracua.core.ActionResponse>(r1)) is .Ok(a1) {
+                                    first_unverifiable = a1.outcome == .Unverifiable && r1.contains("subsequent JavaScript dialog")
+                                }
+                            }
+                            if cdp_pool_events(pool, tid, .Some("tab1")) is .Some(rg1) {
+                                still_open_after_first = rg1.dialog_open && rg1.dialog_open_seq == 2 && rg1.dialog_closed_seq == 1
+                            }
+                            // Next non-dialog command MUST fail closed immediately with .DialogOpening (no wire hang!).
+                            blocked_while_second_open = cdp_pool_dispatch_to_page_with_secrets(mut pool, tid, page_url, .Some("tab1"), [], "Page.getFrameTree", "{}", 2_000) == .DialogOpening
+                            // Handle the second chained dialog -> confirmed and dialog_open cleared.
+                            if handle_browser_act_pooled(mut st, mut pool, sid, "tok-ch", BrowserActParams { target_id: .Some(tid.clone()), tab_id: .Some("tab1"), action: "dialog", dialog_action: .Some("dismiss") }) is .Ok(r2) {
+                                if (try std.json.decode<dracua.core.ActionResponse>(r2)) is .Ok(a2) {
+                                    second_confirmed = a2.outcome == .Confirmed
+                                }
+                            }
+                            if cdp_pool_events(pool, tid, .Some("tab1")) is .Some(rg2) {
+                                closed_after_second = !rg2.dialog_open && rg2.dialog_open_seq == 2 && rg2.dialog_closed_seq == 2
+                            }
+                            cmd_ok_after_second = cdp_pool_send_to_page_with_secrets(mut pool, tid, page_url, .Some("tab1"), [], "Page.getFrameTree", "{}", 2_000).is_ok()
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move launch_shared)
+        assert first_unverifiable && still_open_after_first && blocked_while_second_open
+        assert second_confirmed && closed_after_second && cmd_ok_after_second
     }
 }

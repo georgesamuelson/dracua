@@ -1,0 +1,24 @@
+# Red-First Evidence: PR-B4 Redacted Browser Diagnostics, Dialog, and Isolated Download (Closes #354)
+# Date: 2027-01-01
+# Origin: Cloud Linux worker commit 789f51eed26820b1d0161f69872f2d4053fdfbd5 (based on 48095b0b)
+# Local rebase & hardening: macOS arm64 pinned Blood 0.0.26 on main commit e5c734e82856afd1a4a07bf7b840cfdb3b5a8605
+
+## Pre-fix defects at base commits 48095b0b / e5c734e8
+1. No browser diagnostic readback actions (`contract/schema.json`, `packages/mcp/catalog.blood`, `packages/mcp/server.blood`, `packages/daemon/browser_live.blood`):
+   - `BrowserToolRequest.action` lacked `console`, `network`, `dialog`, and `download`, leaving PR-B3's bounded `CdpEventRing` (`console`, `network`, and `dialogs`) unread by MCP callers.
+   - `redact_cdp_event_params` discarded all network fields when sensitive headers appeared instead of structurally scrubbing `headers`, `postData`, and `body` while preserving safe `requestId`, redacted `url`, `method`, and `status` metadata.
+2. No browser dialog action and chained-dialog state reset (`packages/daemon/browser_live.blood`, `packages/daemon/browser_cdp_client.blood`):
+   - Callers had no `browser.dialog` action to `accept` or `dismiss` active JavaScript alerts, confirms, or prompts with optional `prompt_text` and honest closure verification.
+   - `cdp_ws_call_outcome_with_deadline` unconditionally cleared `conn.events.dialog_open = false` on a `Page.handleJavaScriptDialog` reply even if a chained `Page.javascriptDialogOpening` event arrived before that reply (#386 item 2).
+   - The cloud branch's non-pooled `browser.dialog` fallback read the AX tree and could falsely confirm dismissal even when no dialog was open.
+3. No isolated browser download action or downloads cleanup (`packages/daemon/browser_cdp_client.blood`, `packages/daemon/browser_live.blood`):
+   - Isolated `dracua-cdp-job-*` roots had no verified `downloads` folder, filename sensitivity validation, post-read `allowed_domains` re-checks, or automatic `<job_root>/downloads` cleanup on browser close, session close, and idle reap.
+4. Scope & budget guard:
+   - `browser.batch` was intentionally excluded, and `packages/mcp/catalog.blood` descriptions were tightened without touching `packages/mcp/mcp_tests.blood`, keeping `tools/list` at 13,188 bytes (`<= 13,200` and `<= 18,000` bytes).
+
+## Tier 1 deterministic Blood 0.0.26 tests added and verified locally
+- `packages/daemon/browser_cdp_client.blood`: `#354 pooled console/network redact cookies, auth headers, and bodies; dialog avoids deadlock and enforces pinned tab/domain`
+- `packages/daemon/browser_cdp_client.blood`: `#354 #386 chained JavaScript dialog keeps dialog_open true until second dialog is handled`
+- `packages/daemon/browser_live_tests.blood`: `#354 console and network redaction strips cookies, auth headers, userinfo, query secrets, and bodies`
+- `packages/daemon/browser_live_tests.blood`: `#354 isolated download confines files, enforces takeover/handoff/domains, refuses symlinks and persistent profiles, and cleans up on close and idle reap`
+- `packages/mcp/server_tests.blood`: `#354 MCP browser console, network, dialog, isolated download, and no browser.batch`

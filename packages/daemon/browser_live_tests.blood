@@ -5794,3 +5794,114 @@ test "PR-B3 R2 Replan 7 Follow-up #6 cdp_enable_pool_domains fails closed on Run
         assert rt_err && net_err && log_err
     }
 }
+
+test "#354 console and network redaction strips cookies, auth headers, userinfo, query secrets, and bodies" {
+    let m = dracua.core.CapabilityManifest { label: "b4-red", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp }
+    let ctx = dracua.core.SessionContext { session_label: "b4-red", session_id: "s-red", manifest: m, last_activity_mono_ms: 0 }
+    ctx.remember_secret("sample-private-phrase")
+    let ring = CdpEventRing {}
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"value\":\"Cookie: sid=sample-cookie-val sample-private-phrase\"}]}}", 10, ctx.secret_values())
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"level\":\"warning\",\"text\":\"warn msg\",\"url\":\"https://example.com/a?code=sample-code-val&page=2\"}}}", 20, ctx.secret_values())
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Runtime.exceptionThrown\",\"params\":{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"Authorization: Bearer sample-auth-header\"}}}}", 30, ctx.secret_values())
+    let (errs, red_e) = summarize_console_ring(ring, "error", 10, ctx)
+    assert errs.len() == 1 && errs[0].level == "error" && red_e && !errs[0].text.contains("sample-auth-header")
+    let (all2, red_a) = summarize_console_ring(ring, "all", 2, ctx)
+    assert all2.len() == 2 && red_a && all2[0].level == "warning" && all2[1].level == "error"
+    let (all3, _) = summarize_console_ring(ring, "all", 10, ctx)
+    let cj = std.json.encode(all3)
+    assert !cj.contains("sample-cookie-val") && !cj.contains("sample-private-phrase") && !cj.contains("sample-code-val") && !cj.contains("sample-auth-header") && cj.contains("page=2")
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-1\",\"type\":\"Fetch\",\"request\":{\"url\":\"https://alice:sample-pass-val@example.com/v1?page=3&session=sample-sess-val&sig=sample-sig-val#code=sample-frag-val\",\"method\":\"POST\",\"headers\":{\"Cookie\":\"sid=sample-net-ck\",\"Authorization\":\"Bearer sample-net-auth\",\"Proxy-Authorization\":\"Basic sample-proxy-auth\",\"X-Api-Key\":\"sample-api-hdr\"},\"postData\":\"sample-post-body\"}}}", 100, ctx.secret_values())
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Network.responseReceived\",\"params\":{\"requestId\":\"req-1\",\"type\":\"Fetch\",\"response\":{\"url\":\"https://example.com/v1\",\"status\":201,\"headers\":{\"Set-Cookie\":\"sid=sample-resp-ck\"},\"body\":\"sample-resp-body\"}}}", 135, ctx.secret_values())
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Network.loadingFinished\",\"params\":{\"requestId\":\"req-1\"}}", 150, ctx.secret_values())
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"req-2\",\"type\":\"XHR\",\"request\":{\"url\":\"https://example.com/fail\",\"method\":\"GET\"}}}", 200, ctx.secret_values())
+    let _ = record_cdp_event_with_secrets(mut ring, "{\"method\":\"Network.loadingFailed\",\"params\":{\"requestId\":\"req-2\",\"errorText\":\"net::ERR_FAILED sample-private-phrase\"}}", 240, ctx.secret_values())
+    // Verify ring storage itself already dropped all sensitive headers, cookies, and bodies BEFORE summarization.
+    for ev in ring.network {
+        assert !ev.params_json.contains("sample-net-ck") && !ev.params_json.contains("sample-net-auth")
+            && !ev.params_json.contains("sample-proxy-auth") && !ev.params_json.contains("sample-api-hdr")
+            && !ev.params_json.contains("sample-resp-ck") && !ev.params_json.contains("sample-post-body")
+            && !ev.params_json.contains("sample-resp-body")
+    }
+    let (nets, red_n) = summarize_network_ring(ring, 10, ctx)
+    assert nets.len() == 2 && red_n && nets[0].method == .Some("POST") && nets[0].status == .Some(201) && nets[0].duration_ms == .Some(50) && nets[1].duration_ms == .Some(40)
+    let nj = std.json.encode(nets)
+    assert nj.contains("page=3") && nj.contains("[redacted]")
+    assert !nj.contains("sample-pass-val") && !nj.contains("sample-sess-val") && !nj.contains("sample-sig-val")
+        && !nj.contains("sample-frag-val") && !nj.contains("sample-net-ck") && !nj.contains("sample-net-auth")
+        && !nj.contains("sample-proxy-auth") && !nj.contains("sample-api-hdr") && !nj.contains("sample-post-body")
+        && !nj.contains("sample-resp-ck") && !nj.contains("sample-resp-body") && !nj.contains("sample-private-phrase")
+        && !nj.contains("Authorization") && !nj.contains("Cookie") && !nj.contains("X-Api-Key")
+}
+
+test "#354 isolated download confines files, enforces takeover/handoff/domains, refuses symlinks and persistent profiles, and cleans up on close and idle reap" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, SequenceRandom, NoopXvfbRunner, B3VerbBus.Memory(B3VerbState {}), B3VerbLauncher } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let m = dracua.core.CapabilityManifest { label: "b4-dl", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp, idle_timeout_seconds: 60 }
+        let .Ok(sess) = st.create_session(m, "tok-dl") else { fail std.NotFound {} }
+        let sid = sess.session_id.clone()
+        let .Ok(t) = st.open_browser(sid, "tok-dl", BrowserOpenConfig { base_temp_dir: "/tmp/b4dl", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }
+        let tid = t.target_id.clone()
+        let .Ok(r1) = handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download" }) else { fail std.NotFound {} }
+        let d1 = std.json.decode<BrowserDownloadResult>(r1)?
+        assert d1.isolated && d1.configured && d1.download_dir.contains("dracua-cdp-job-") && d1.files.is_empty()
+        std.sys.write_text("${d1.download_dir}/summary.csv", "a,b\n1,2\n")?
+        std.sys.write_text("${d1.download_dir}/.env", "x=1")?
+        std.sys.write_text("${d1.download_dir}/temp.crdownload", "partial")?
+        std.sys.Fs.make_dir_all("/tmp/outside")?
+        std.sys.write_text("/tmp/outside/sample.txt", "out")?
+        std.sys.Fs.symlink("/tmp/outside/sample.txt", "${d1.download_dir}/link.txt")?
+        let .Ok(r2) = handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download" }) else { fail std.NotFound {} }
+        let d2 = std.json.decode<BrowserDownloadResult>(r2)?
+        assert d2.files.len() == 1 && d2.files[0].filename == "summary.csv"
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some("link.txt") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some("../etc/passwd") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some("bad\0name.csv") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some(".env") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", filename: .Some("id_rsa") }).is_err()
+        assert handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "download", url: .Some("https://evil.com/f.csv") }).is_err()
+        // Persistent profiles and isolated targets missing job_root both fail closed.
+        assert prepare_isolated_download(BrowserTarget { target_id: "p1", session_id: sid.clone(), pid: 1, ws_url: "ws://127.0.0.1:9222/devtools/browser/p1", profile_mode: .Persistent, profile_dir: "/tmp/p1", started_at_ms: 0 }, BrowserActParams { action: "download" }, "b4-dl", sid).is_err()
+        assert prepare_isolated_download(BrowserTarget { target_id: "i1", session_id: sid.clone(), pid: 2, ws_url: "ws://127.0.0.1:9222/devtools/browser/i1", profile_mode: .Isolated, profile_dir: "/tmp/i1", job_root: .None, started_at_ms: 0 }, BrowserActParams { action: "download" }, "b4-dl", sid).is_err()
+
+        // Non-pooled dialog must NOT falsely confirm on generic `{}` reply, and secret prompt_text must be registered without echoing.
+        let .Ok(dlg_r) = handle_browser_act(mut st, sid, "tok-dl", BrowserActParams { target_id: .Some(tid.clone()), action: "dialog", dialog_action: .Some("accept"), prompt_text: .Some("sample-private-phrase"), secret: true }) else { fail std.NotFound {} }
+        let dlg_ans = std.json.decode<dracua.core.ActionResponse>(dlg_r)?
+        assert dlg_ans.outcome == .Unverifiable && dlg_ans.redacted && !dlg_r.contains("sample-private-phrase")
+
+        // Session close removes <job_root>/downloads and <job_root>, preserving outside symlink target.
+        let .Ok(_) = st.end_session_and_reap(sid, "tok-dl") else { fail std.NotFound {} }
+        assert !(try std.sys.Fs.exists(d1.download_dir)).unwrap_or(true)
+        assert (try std.sys.Fs.exists("/tmp/outside/sample.txt")).unwrap_or(false)
+
+        // Human takeover blocks console, network, dialog, and download with UserInterference, and human_stop_session cleans up.
+        let .Ok(sess_tk) = st.create_session(dracua.core.CapabilityManifest { label: "b4-tk", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp, idle_timeout_seconds: 60 }, "tok-tk") else { fail std.NotFound {} }
+        let sid_tk = sess_tk.session_id.clone()
+        let .Ok(t_tk) = st.open_browser(sid_tk, "tok-tk", BrowserOpenConfig { base_temp_dir: "/tmp/b4tk", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }
+        let tid_tk = t_tk.target_id.clone()
+        let .Ok(r_tk) = handle_browser_act(mut st, sid_tk, "tok-tk", BrowserActParams { target_id: .Some(tid_tk.clone()), action: "download" }) else { fail std.NotFound {} }
+        let d_tk = std.json.decode<BrowserDownloadResult>(r_tk)?
+        assert st.human_takeover(sid_tk).is_ok()
+        for act in ["console", "network", "dialog", "download"] {
+            let res = handle_browser_act(mut st, sid_tk, "tok-tk", BrowserActParams { target_id: .Some(tid_tk.clone()), action: act.clone(), dialog_action: .Some("dismiss") })
+            let .Err(env) = res else { fail std.NotFound {} }
+            assert env.code == .UserInterference
+        }
+        assert st.human_stop_session(sid_tk).is_ok()
+        assert !(try std.sys.Fs.exists(d_tk.download_dir)).unwrap_or(true)
+
+        // Idle reap also cleans up <job_root>/downloads and <job_root>.
+        let .Ok(sess2) = st.create_session(dracua.core.CapabilityManifest { label: "b4-idle", mode: .Background, allow_apps: ["com.google.Chrome"], background_only: true, rung_ceiling: .BrowserCdp, idle_timeout_seconds: 60 }, "tok-idle") else { fail std.NotFound {} }
+        let sid2 = sess2.session_id.clone()
+        let .Ok(t2) = st.open_browser(sid2, "tok-idle", BrowserOpenConfig { base_temp_dir: "/tmp/b4idle", allowed_domains: ["example.com"] }) else { fail std.NotFound {} }
+        let .Ok(ri) = handle_browser_act(mut st, sid2, "tok-idle", BrowserActParams { target_id: .Some(t2.target_id.clone()), action: "download" }) else { fail std.NotFound {} }
+        let di = std.json.decode<BrowserDownloadResult>(ri)?
+        std.sys.write_text("${di.download_dir}/report.csv", "1,2\n")?
+        assert (try std.sys.Fs.exists(di.download_dir)).unwrap_or(false)
+        std.sys.Clock.TestControl.advance(std.time.millis(65_000))
+        let reaped = st.tick_reap_idle_browsers()
+        assert reaped.targets_closed == 1
+        assert !(try std.sys.Fs.exists(di.download_dir)).unwrap_or(true)
+    }
+}

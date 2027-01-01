@@ -2446,3 +2446,55 @@ test "#353 #340 MCP browser verbs, frame_id, and confirm_token redemption" {
         assert r_rep.contains("\"isError\":true") && r_rep.contains("destructive_confirmation_required")
     }
 }
+
+test "#354 MCP browser console, network, dialog, isolated download, and no browser.batch" {
+    let lj = tool_list_json()
+    assert lj.len() <= 13_200 && lj.len() < TOOL_LIST_BUDGET_BYTES
+    assert lj.contains("\"console\"") && lj.contains("\"network\"") && lj.contains("\"dialog\"")
+        && lj.contains("\"download\"") && lj.contains("\"dialog_action\"")
+        && lj.contains("\"prompt_text\"") && lj.contains("\"filename\"")
+    let tools = describe_tools()
+    assert !tools[1].input_schema.contains("\"batch\"")
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true }), McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = mcp_test_store()
+        let m = dracua.core.CapabilityManifest { label: "mcp-354", mode: .Background, allow_apps: [TEST_APP], background_only: true, rung_ceiling: .BrowserCdp }
+        let .Ok(_) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("mcp-354"))
+        let .Some(r_open) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"open\"}}}") else { fail std.NotFound {} }
+        let tid = (std.json.decode<dracua.daemon.BrowserTargetSummary>(extract_tool_text(r_open)?)?).target_id
+        let .Some(r_batch) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"batch\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        assert r_batch.contains("-32602") && r_batch.contains("unknown browser action")
+        let .Some(r_con) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"console\",\"target_id\":\"$tid\",\"level\":\"error\",\"limit\":10}}}") else { fail std.NotFound {} }
+        assert r_con.contains("\"isError\":false") && (std.json.decode<dracua.daemon.BrowserConsoleResult>(extract_tool_text(r_con)?)?).level == "error"
+        let .Some(r_bad_lv) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"console\",\"target_id\":\"$tid\",\"level\":\"trace\"}}}") else { fail std.NotFound {} }
+        assert r_bad_lv.contains("-32602")
+        let .Some(r_bad_lim) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"console\",\"target_id\":\"$tid\",\"limit\":65}}}") else { fail std.NotFound {} }
+        assert r_bad_lim.contains("-32602")
+        let .Some(r_net) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"network\",\"target_id\":\"$tid\",\"limit\":10}}}") else { fail std.NotFound {} }
+        assert r_net.contains("\"isError\":false") && (std.json.decode<dracua.daemon.BrowserNetworkResult>(extract_tool_text(r_net)?)?).target_id == tid
+        let .Some(r_dlg_bad) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"dialog\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        assert r_dlg_bad.contains("-32602")
+        let .Some(r_dlg_unv) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"dialog\",\"target_id\":\"$tid\",\"dialog_action\":\"accept\",\"prompt_text\":\"hello\"}}}") else { fail std.NotFound {} }
+        assert r_dlg_unv.contains("\"isError\":false") && extract_tool_text(r_dlg_unv)?.contains("\"unverifiable\"")
+        let .Some(r_dl1) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"download\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        assert r_dl1.contains("\"isError\":false")
+        let dl1 = std.json.decode<dracua.daemon.BrowserDownloadResult>(extract_tool_text(r_dl1)?)?
+        assert dl1.isolated && dl1.configured && dl1.download_dir.contains("dracua-cdp-job-")
+        std.sys.write_text("${dl1.download_dir}/invoice.csv", "a,b\n1,2\n")?
+        std.sys.write_text("${dl1.download_dir}/credentials.json", "blocked")?
+        let .Some(r_dl2) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"download\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        let dl2 = std.json.decode<dracua.daemon.BrowserDownloadResult>(extract_tool_text(r_dl2)?)?
+        assert dl2.files.len() == 1 && dl2.files[0].filename == "invoice.csv"
+        let .Some(r_dl_trav) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"download\",\"target_id\":\"$tid\",\"filename\":\"../escape.txt\"}}}") else { fail std.NotFound {} }
+        assert r_dl_trav.contains("\"isError\":true") && r_dl_trav.contains("unsupported_action")
+        let .Some(r_close) = handle_line(cfg, mut st, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-354\",\"action\":\"close\",\"target_id\":\"$tid\"}}}") else { fail std.NotFound {} }
+        assert r_close.contains("\"isError\":false")
+        assert !(try std.sys.Fs.exists(dl1.download_dir)).unwrap_or(true)
+    }
+}

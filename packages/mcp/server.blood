@@ -621,6 +621,7 @@ priv fn dispatch_browser(
         action == "find" || action == "click" || action == "type" || action == "select" || action == "pointer" ||
         action == "key" || action == "scroll" || action == "back" || action == "wait" ||
         action == "new_tab" || action == "close_tab" || action == "switch_tab" ||
+        action == "console" || action == "network" || action == "dialog" || action == "download" ||
         action == "set_input_files" || action == "eval_readonly" || action == "screenshot" ||
         action == "close" || action == "handoff" || action == "handoff_status" || action == "resume"
     if !valid {
@@ -987,6 +988,44 @@ priv fn dispatch_browser(
     let .Ok(confirm_token) = opt_str_field(args, "confirm_token") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "confirm_token must be a string" })
     }
+    let .Ok(level) = opt_str_field(args, "level") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "level must be a string" })
+    }
+    let .Ok(limit) = opt_u64_field(args, "limit") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "limit must be a whole number" })
+    }
+    let .Ok(dialog_action) = opt_str_field(args, "dialog_action") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "dialog_action must be a string" })
+    }
+    let .Ok(prompt_text) = opt_str_field(args, "prompt_text") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "prompt_text must be a string" })
+    }
+    let .Ok(filename) = opt_str_field(args, "filename") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "filename must be a string" })
+    }
+    if limit is .Some(lim) {
+        if lim == 0 || lim > 64 {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "limit must be between 1 and 64" })
+        }
+    }
+    if level is .Some(lv) {
+        if lv != "error" && lv != "warning" && lv != "info" && lv != "all" {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "unknown console level" })
+        }
+    }
+    if dialog_action is .Some(da) {
+        if da != "accept" && da != "dismiss" {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "dialog_action must be accept or dismiss" })
+        }
+    }
+    if filename is .Some(fn_s) {
+        if fn_s.trim().is_empty() {
+            return .Err(RpcFault { code: INVALID_PARAMS, message: "filename must not be empty" })
+        }
+    }
+    if action == "dialog" && dialog_action.is_none() {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "dialog requires dialog_action" })
+    }
     if action == "set_input_files" {
         let missing_target = match target_id {
             .None => true,
@@ -1033,13 +1072,18 @@ priv fn dispatch_browser(
             screenshot_quality: screenshot_quality
             files: files
             confirm_token: confirm_token
+            level: level
+            limit: limit
+            dialog_action: dialog_action
+            prompt_text: prompt_text
+            filename: filename
         })
     }
     let result_mode: ToolResultMode = if action == "screenshot" {
         .BrowserScreenshot
     } else if action == "click" || action == "type" || action == "select"
         || action == "pointer" || action == "key" || action == "scroll"
-        || action == "wait" || action == "set_input_files" {
+        || action == "wait" || action == "dialog" || action == "set_input_files" {
         .Action
     } else {
         .Plain
