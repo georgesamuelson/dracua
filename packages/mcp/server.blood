@@ -460,7 +460,7 @@ priv fn dispatch_browser(
     dracua.core.Input, dracua.core.Browser
 } {
     let valid = action == "open" || action == "tabs" || action == "navigate" || action == "dom_snapshot" ||
-        action == "click" || action == "type" || action == "select" || action == "pointer" ||
+        action == "find" || action == "click" || action == "type" || action == "select" || action == "pointer" ||
         action == "set_input_files" || action == "eval_readonly" || action == "screenshot" ||
         action == "close" || action == "handoff" || action == "handoff_status" || action == "resume"
     if !valid {
@@ -696,51 +696,64 @@ priv fn dispatch_browser(
     }
 
     if action == "navigate" {
-        let .Ok(maybe_url) = opt_str_field(args, "url") else {
-            return .Err(RpcFault { code: INVALID_PARAMS, message: "url must be a string" })
-        }
-        let .Some(url) = maybe_url else {
-            return .Err(RpcFault { code: INVALID_PARAMS, message: "navigate requires url" })
-        }
+        let .Ok(maybe_url) = opt_str_field(args, "url") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "url must be a string" }) }
+        let .Some(url) = maybe_url else { return .Err(RpcFault { code: INVALID_PARAMS, message: "navigate requires url" }) }
+        let .Ok(include_snapshot) = opt_bool_field(args, "include_snapshot") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "include_snapshot must be a boolean" }) }
+        let .Ok(snapshot_format) = opt_str_field(args, "snapshot_format") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "snapshot_format must be a string" }) }
         let req = dracua.daemon.IpcRequest {
-            id: 1
-            method: "browser_navigate"
-            session_label: .Some(label.clone())
-            caller_token: .Some(cfg.caller_token.clone())
+            id: 1, method: "browser_navigate", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.BrowserNavigateParams {
                 target_id: target_id, tab_id: tab_id, url: url
+                include_snapshot: include_snapshot ?? false, snapshot_format: snapshot_format
             })
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
     }
 
     if action == "dom_snapshot" {
-        let .Ok(depth) = opt_u64_field(args, "depth") else {
-            return .Err(RpcFault { code: INVALID_PARAMS, message: "depth must be a whole number" })
+        let .Ok(depth) = opt_u64_field(args, "depth") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "depth must be a whole number" }) }
+        let .Ok(snapshot_format) = opt_str_field(args, "snapshot_format") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "snapshot_format must be a string" }) }
+        if snapshot_format is .Some(fmt) {
+            if fmt != "aria_yaml" && fmt != "semantic_v2" && fmt != "dom_refs" && fmt != "json" {
+                return .Err(RpcFault { code: INVALID_PARAMS, message: "unknown snapshot_format" })
+            }
         }
-        let .Ok(snapshot_format) = opt_str_field(args, "snapshot_format") else {
-            return .Err(RpcFault { code: INVALID_PARAMS, message: "snapshot_format must be a string" })
-        }
-        let .Ok(include_boxes) = opt_bool_field(args, "include_boxes") else {
-            return .Err(RpcFault { code: INVALID_PARAMS, message: "include_boxes must be a boolean" })
-        }
+        let .Ok(include_boxes) = opt_bool_field(args, "include_boxes") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "include_boxes must be a boolean" }) }
+        let .Ok(root_ref) = opt_str_field(args, "root_ref") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "root_ref must be a string" }) }
+        let .Ok(query) = opt_str_field(args, "query") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "query must be a string" }) }
+        if query is .Some(q) { if q.len() > dracua.core.MAX_QUERY_LEN { return .Err(RpcFault { code: INVALID_PARAMS, message: "query must be at most 256 characters" }) } }
         let req = dracua.daemon.IpcRequest {
-            id: 1
-            method: "browser_snapshot"
-            session_label: .Some(label.clone())
-            caller_token: .Some(cfg.caller_token.clone())
+            id: 1, method: "browser_snapshot", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
             params: std.json.encode(dracua.daemon.BrowserSnapshotParams {
-                target_id: target_id
-                tab_id: tab_id
-                depth: depth
-                snapshot_format: snapshot_format
-                include_boxes: include_boxes ?? false
+                target_id: target_id, tab_id: tab_id, depth: depth, snapshot_format: snapshot_format
+                include_boxes: include_boxes ?? false, root_ref: root_ref, query: query
             })
         }
         return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
     }
 
-    // Remaining actions: click, type, select, pointer, eval_readonly, screenshot.
+    if action == "find" {
+        let .Ok(query) = opt_str_field(args, "query") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "query must be a string" }) }
+        let .Ok(text) = opt_str_field(args, "text") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "text must be a string" }) }
+        let .Ok(role) = opt_str_field(args, "role") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "role must be a string" }) }
+        let .Ok(root_ref) = opt_str_field(args, "root_ref") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "root_ref must be a string" }) }
+        let .Ok(depth) = opt_u64_field(args, "depth") else { return .Err(RpcFault { code: INVALID_PARAMS, message: "depth must be a whole number" }) }
+        let q_eff = if query.is_some() { query.clone() } else { text.clone() }
+        let has_q = match q_eff { .Some(s) => !s.trim().is_empty(), .None => false }
+        let has_r = match role { .Some(s) => !s.trim().is_empty(), .None => false }
+        if !has_q && !has_r { return .Err(RpcFault { code: INVALID_PARAMS, message: "find requires query, text, or role" }) }
+        if q_eff is .Some(q) { if q.len() > dracua.core.MAX_QUERY_LEN { return .Err(RpcFault { code: INVALID_PARAMS, message: "query must be at most 256 characters" }) } }
+        let req = dracua.daemon.IpcRequest {
+            id: 1, method: "browser_act", session_label: .Some(label.clone()), caller_token: .Some(cfg.caller_token.clone())
+            params: std.json.encode(dracua.daemon.BrowserActParams {
+                target_id: target_id, tab_id: tab_id, action: "find"
+                root_ref: root_ref, query: query, role: role, depth: depth, text: text
+            })
+        }
+        return .Ok(ipc_to_tool_result(send_backend(cfg, mut store, req), false))
+    }
+
+    // Remaining actions: click, type, select, pointer, set_input_files, eval_readonly, screenshot.
     let .Ok(element_ref) = opt_str_field(args, "element_ref") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "element_ref must be a string" })
     }
@@ -764,6 +777,12 @@ priv fn dispatch_browser(
     }
     let .Ok(expression) = opt_str_field(args, "expression") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "expression must be a string" })
+    }
+    let .Ok(snapshot_format) = opt_str_field(args, "snapshot_format") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "snapshot_format must be a string" })
+    }
+    let .Ok(include_snapshot) = opt_bool_field(args, "include_snapshot") else {
+        return .Err(RpcFault { code: INVALID_PARAMS, message: "include_snapshot must be a boolean" })
     }
     let .Ok(screenshot_format) = opt_str_field(args, "screenshot_format") else {
         return .Err(RpcFault { code: INVALID_PARAMS, message: "screenshot_format must be a string" })
@@ -807,6 +826,8 @@ priv fn dispatch_browser(
             value: value
             secret: secret ?? false
             expression: expression
+            snapshot_format: snapshot_format
+            include_snapshot: include_snapshot ?? true
             screenshot_format: screenshot_format
             screenshot_quality: screenshot_quality
             files: files
