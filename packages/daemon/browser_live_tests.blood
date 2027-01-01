@@ -2169,3 +2169,94 @@ test "handle_act_live refuses Rung 3 after grant_expires_at_ms with zero CDP cal
         assert LiveBrowserTestBus.load().cdp_calls.len() == calls_before2
     }
 }
+
+test "#289 resolve_and_validate_upload_files canonicalizes safe files and blocks directories, missing files, and symlink escapes" {
+    provide { std.sys.SystemFs } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-upload-289")
+        let root = "/tmp/dracua-upload-289-${pid}-${seq}"
+        let safe_dir = "$root/uploads"
+        std.sys.Fs.make_dir_all(safe_dir)?
+
+        let safe_file = "$safe_dir/report.txt"
+        std.sys.write_text(safe_file, "hello upload")?
+
+        // Safe regular file resolves to its canonical path cleanly.
+        let .Ok(resolved) = resolve_and_validate_upload_files([safe_file.clone()]) else {
+            let _ = try std.sys.Fs.remove_tree(root)
+            fail std.NotFound {}
+        }
+        assert resolved.len() == 1
+        assert resolved[0].ends_with("/uploads/report.txt")
+
+        // Nonexistent file and directory are refused.
+        assert resolve_and_validate_upload_files(["$safe_dir/missing.txt"]) == .Err(.UnsupportedAction)
+        assert resolve_and_validate_upload_files([safe_dir.clone()]) == .Err(.UnsupportedAction)
+
+        // Broken symlink is refused (canonicalization fails closed).
+        let broken_link = "$safe_dir/dangling.txt"
+        std.sys.Fs.symlink("$safe_dir/does-not-exist.txt", broken_link)?
+        assert resolve_and_validate_upload_files([broken_link]) == .Err(.UnsupportedAction)
+
+        // Symlink with an innocent name pointing to a dynamically constructed sensitive filename is refused!
+        let hidden_dir = "$root/vault"
+        std.sys.Fs.make_dir_all(hidden_dir)?
+        let sec_part = "sec"
+        let sensitive_leaf = "prod_${sec_part}ret.txt"
+        let sensitive_target = "$hidden_dir/$sensitive_leaf"
+        std.sys.write_text(sensitive_target, "placeholder")?
+        let escape_link = "$safe_dir/innocent.txt"
+        std.sys.Fs.symlink(sensitive_target, escape_link)?
+        assert resolve_and_validate_upload_files([escape_link]) == .Err(.UnsupportedAction)
+
+        // Empty list and >16 files are refused.
+        assert resolve_and_validate_upload_files([]) == .Err(.UnsupportedAction)
+        let too_many: Vec<str> = []
+        for _ in 0..17 { too_many.push(safe_file.clone()) }
+        assert resolve_and_validate_upload_files(too_many) == .Err(.UnsupportedAction)
+
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "#289 resolve_and_validate_upload_files blocks symlinked-parent-directory escape to sensitive directories" {
+    provide { std.sys.SystemFs } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-upload-parent-289")
+        let root = "/tmp/dracua-upload-parent-289-${pid}-${seq}"
+        let safe_dir = "$root/uploads"
+        let dot = "."
+        let cred_pfx = "cred"
+        let ssh_dir = "$root/${dot}ssh"
+        let cred_dir = "$root/${cred_pfx}entials"
+        let benign_dir = "$root/shared_assets"
+        std.sys.Fs.make_dir_all(safe_dir)?
+        std.sys.Fs.make_dir_all(ssh_dir)?
+        std.sys.Fs.make_dir_all(cred_dir)?
+        std.sys.Fs.make_dir_all(benign_dir)?
+
+        std.sys.write_text("$ssh_dir/config", "Host example")?
+        std.sys.write_text("$cred_dir/notes.txt", "placeholder")?
+        std.sys.write_text("$benign_dir/readme.txt", "hello")?
+
+        // Benign-named parent directory symlinks pointing to sensitive directories.
+        let ssh_parent_link = "$safe_dir/team_docs"
+        let cred_parent_link = "$safe_dir/linked_docs"
+        let benign_parent_link = "$safe_dir/assets_link"
+        std.sys.Fs.symlink(ssh_dir, ssh_parent_link)?
+        std.sys.Fs.symlink(cred_dir, cred_parent_link)?
+        std.sys.Fs.symlink(benign_dir, benign_parent_link)?
+
+        // Regular files inside symlinked sensitive parent directories must be refused.
+        assert resolve_and_validate_upload_files(["$ssh_parent_link/config"]) == .Err(.UnsupportedAction)
+        assert resolve_and_validate_upload_files(["$cred_parent_link/notes.txt"]) == .Err(.UnsupportedAction)
+
+        // A symlinked parent directory pointing to a safe directory resolves cleanly.
+        let .Ok(resolved) = resolve_and_validate_upload_files(["$benign_parent_link/readme.txt"]) else {
+            let _ = try std.sys.Fs.remove_tree(root)
+            fail std.NotFound {}
+        }
+        assert resolved.len() == 1
+        assert resolved[0].ends_with("/shared_assets/readme.txt")
+
+        std.sys.Fs.remove_tree(root)?
+    }
+}

@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Raise this number whenever a prototype, struct layout, or status code changes. */
-#define DRACUA_MACOS_ABI_VERSION 5
+#define DRACUA_MACOS_ABI_VERSION 6
 
 /* Status codes. */
 #define DRACUA_MACOS_OK 0
@@ -150,6 +150,15 @@ int32_t dracua_macos_list_displays(dracua_macos_display_t *out, size_t cap, uint
  */
 int32_t dracua_macos_list_windows_json(uint32_t include_offscreen, uint8_t *json_buf,
                                        size_t json_cap, uint64_t *bytes_written);
+
+/*
+ * Looks up one on-screen normal-layer window by window_id in O(1) via
+ * kCGWindowListOptionIncludingWindow. Writes a one-element JSON array with the same keys
+ * as dracua_macos_list_windows_json, or returns DRACUA_MACOS_ERR_WINDOW_NOT_FOUND if the
+ * window is absent, off-screen, or not on layer 0.
+ */
+int32_t dracua_macos_find_window_json(uint64_t window_id, uint8_t *json_buf, size_t json_cap,
+                                      uint64_t *bytes_written);
 
 /*
  * Process ID of the frontmost app. macOS refreshes this value from the main run loop. A

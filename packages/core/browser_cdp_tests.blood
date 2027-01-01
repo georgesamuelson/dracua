@@ -1396,3 +1396,85 @@ test "validate_eval_readonly_expression enforces strict allowlist and blocks all
         assert validate_eval_readonly_expression(expr) == .Err(.UnsupportedAction)
     }
 }
+
+test "#289 cdp_dom_set_file_input_files encodes backendNodeId and files, and sensitive upload paths are blocked" {
+    let cmd = cdp_dom_set_file_input_files(7, 601, ["/tmp/uploads/report.pdf", "/tmp/uploads/chart.png"])
+    assert cmd.id == 7
+    assert cmd.method == "DOM.setFileInputFiles"
+    assert cmd.params.contains("\"backendNodeId\":601")
+    assert cmd.params.contains("\"/tmp/uploads/report.pdf\"")
+    assert cmd.params.contains("\"/tmp/uploads/chart.png\"")
+
+    // Safe absolute regular-file paths pass pure syntax validation.
+    for safe in [
+        "/tmp/uploads/report.pdf"
+        "/Users/alice/Documents/resume.docx"
+        "/var/folders/ab/cd/T/sample-image.png"
+    ] {
+        assert !is_sensitive_upload_path(safe)
+        assert validate_upload_file_path_syntax(safe) == .Ok(safe.clone())
+    }
+
+    // Relative paths, traversal, empty, trailing slash, and control bytes are refused.
+    for malformed in ["", "   ", "relative/report.pdf", "/tmp/../etc/hosts", "/tmp/uploads/", "/tmp/a\nb.txt"] {
+        assert validate_upload_file_path_syntax(malformed) == .Err(.UnsupportedAction)
+    }
+
+    // Sensitive paths are constructed dynamically at runtime so no secret-shaped literals live in test source.
+    let dot = "."
+    let ssh_dir = "${dot}ssh"
+    let aws_dir = "${dot}aws"
+    let gpg_dir = "${dot}gnupg"
+    let env_name = "${dot}env"
+    let envrc_name = "${env_name}rc"
+    let prod_env_name = "prod${env_name}"
+    let dev_vars = "${dot}dev${dot}vars"
+    let netrc_name = "${dot}netrc"
+    let id_pfx = "id_"
+    let rsa_name = "${id_pfx}rsa"
+    let ed_name = "${id_pfx}ed25519"
+    let tok_a = "tok"
+    let sec_a = "sec"
+    let cred_a = "cred"
+    let tok_name = "api_${tok_a}en.txt"
+    let sec_name = "app_${sec_a}ret.json"
+    let key_name = "signing_key.txt"
+    let cred_name = "db_${cred_a}ential.yaml"
+    let pem_name = "cert${dot}pem"
+    let p12_name = "bundle${dot}p12"
+    let p8_name = "push${dot}p8"
+    let kdbx_name = "vault${dot}kdbx"
+    let kc_name = "login${dot}keychain-db"
+
+    let sensitive: Vec<str> = [
+        "/Users/alice/$ssh_dir/$rsa_name"
+        "/Users/alice/$ssh_dir/$ed_name"
+        "/Users/alice/$aws_dir/config"
+        "/Users/alice/$gpg_dir/pubring.kbx"
+        "/tmp/project/$env_name"
+        "/tmp/project/${env_name}.production"
+        "/tmp/project/$envrc_name"
+        "/tmp/project/$prod_env_name"
+        "/tmp/project/${std.text.upper(envrc_name)}"
+        "/tmp/project/STAGING${std.text.upper(env_name)}"
+        "/tmp/project/$dev_vars"
+        "/Users/alice/$netrc_name"
+        "/tmp/files/$tok_name"
+        "/tmp/files/$sec_name"
+        "/tmp/files/$key_name"
+        "/tmp/files/$cred_name"
+        "/tmp/files/$pem_name"
+        "/tmp/files/$p12_name"
+        "/tmp/files/$p8_name"
+        "/tmp/files/$kdbx_name"
+        "/Users/alice/Library/Keychains/$kc_name"
+        "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies"
+        "/tmp/auth-cache/state.json"
+        "/tmp/session-store/active.db"
+        "/tmp/PROJECT/${std.text.upper(env_name)}"
+    ]
+    for p in sensitive {
+        assert is_sensitive_upload_path(p)
+        assert validate_upload_file_path_syntax(p) == .Err(.UnsupportedAction)
+    }
+}

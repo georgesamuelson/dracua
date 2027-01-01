@@ -2,7 +2,7 @@ namespace dracua.macos
 
 /// ABI version this package was written against. Keep equal to
 /// `DRACUA_MACOS_ABI_VERSION` in `dracua_macos_abi.h`.
-pub const EXPECTED_ABI_VERSION: i32 = 5
+pub const EXPECTED_ABI_VERSION: i32 = 6
 
 /// Status codes from `dracua_macos_abi.h`.
 pub const OK: i32 = 0
@@ -44,7 +44,8 @@ pub const WINDOWS_OFFSCREEN: u32 = 1
 pub const WINDOWS_ALL_LAYERS: u32 = 2
 
 const FIRST_TEXT_BYTES: u64 = 65536
-const FIRST_JPEG_BYTES: u64 = 1048576
+const FIRST_FIND_WINDOW_BYTES: u64 = 4096
+const FIRST_JPEG_BYTES: u64 = 131072
 const MAX_BUFFER_BYTES: u64 = 67108864
 
 /// A shim call that did not return `OK`.
@@ -114,6 +115,7 @@ pub extern service Native {
     fn doctor_probe(mut out: Doctor, mut bundle: [u8], mut bundle_len: u64) -> i32 = "dracua_macos_doctor_probe"
     fn list_displays(mut out: [Display], mut out_count: u64) -> i32 = "dracua_macos_list_displays"
     fn list_windows_json(include_offscreen: u32, mut json: [u8], mut bytes_written: u64) -> i32 = "dracua_macos_list_windows_json"
+    fn find_window_json(window_id: u64, mut json: [u8], mut bytes_written: u64) -> i32 = "dracua_macos_find_window_json"
     fn frontmost_pid(mut out_pid: i32) -> i32 = "dracua_macos_frontmost_pid"
     fn ax_snapshot_json(req: AxRequest, mut stats: AxStats, mut json: [u8]) -> i32 = "dracua_macos_ax_snapshot_json"
     fn ax_perform(pid: i32, window_id: u64, action: [u8], value: [u8], element_id: u64, mut out_ax_error: i32) -> i32 = "dracua_macos_ax_perform"
@@ -205,6 +207,24 @@ pub fn windows_json(flags: u32) -> str needs { Native } fails { NativeError } {
         }
         require_ok(status)?
         return text_of(buffer, len)?
+    }
+}
+
+/// Looks up one on-screen normal-layer window in O(1) as a single-element JSON array.
+/// Returns `.None` when the window is absent, off-screen, or not on layer 0.
+pub fn find_window_json(window_id: u64) -> Option<str> needs { Native } fails { NativeError } {
+    let size = FIRST_FIND_WINDOW_BYTES
+    loop {
+        let buffer = Vec.filled<u8>(size, 0)
+        let len: u64 = 0
+        let status = Native.find_window_json(window_id, mut buffer, mut len)
+        if status == ERR_WINDOW_NOT_FOUND { return .None }
+        if status == ERR_BUFFER_TOO_SMALL && len > size && len <= MAX_BUFFER_BYTES / 2 {
+            size = len * 2
+            continue
+        }
+        require_ok(status)?
+        return .Some(text_of(buffer, len)?)
     }
 }
 
@@ -381,4 +401,9 @@ test "macos list_displays returns consistent geometry" {
         }
         assert found.len() == 0 || mains == 1
     }
+}
+
+test "#285 #286 macOS shim expects ABI v6 and 128 KiB initial JPEG buffer" {
+    assert EXPECTED_ABI_VERSION == 6
+    assert FIRST_JPEG_BYTES == 131_072
 }

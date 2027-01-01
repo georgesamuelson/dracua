@@ -151,6 +151,7 @@ pub struct MacEventCaps {
 /// against canned shim responses without touching the live desktop.
 priv service MacShim {
     fn list_windows_json(flags: u32) -> Result<str, i32>;
+    fn find_window_json(window_id: u64) -> Result<str, i32>;
     fn frontmost_pid() -> Result<i32, i32>;
     fn snapshot_ax_json(req: AxRequest) -> Result<AxSnapshot, i32>;
     fn perform_ax(pid: i32, window_id: u64, action: str, value: str, element_id: u64) -> AxOutcome;
@@ -161,6 +162,16 @@ priv service MacShim {
 priv layer LiveMacShim: MacShim needs { Native } {
     fn list_windows_json(flags: u32) -> Result<str, i32> {
         try { .Ok(windows_json(flags)?) } catch { NativeError { status } => .Err(status) }
+    }
+    fn find_window_json(window_id: u64) -> Result<str, i32> {
+        try {
+            match find_window_json(window_id)? {
+                .Some(json) => .Ok(json),
+                .None => .Err(ERR_WINDOW_NOT_FOUND),
+            }
+        } catch {
+            NativeError { status } => .Err(status),
+        }
     }
     fn frontmost_pid() -> Result<i32, i32> {
         try { .Ok(frontmost_pid()?) } catch { NativeError { status } => .Err(status) }
@@ -209,7 +220,8 @@ priv fn read_windows_shim(flags: u32) -> Vec<dracua.core.WindowMeta> needs { Mac
 }
 
 priv fn find_window_shim(window_id: u64) -> Option<dracua.core.WindowMeta> needs { MacShim } {
-    for w in read_windows_shim(0) { if w.window_id == window_id { return .Some(w.clone()) } }
+    let .Ok(json) = MacShim.find_window_json(window_id) else { return .None }
+    for w in decode_windows(json) { if w.window_id == window_id { return .Some(w.clone()) } }
     .None
 }
 

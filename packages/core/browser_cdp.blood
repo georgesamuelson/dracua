@@ -185,6 +185,95 @@ priv fn is_normalized_abs_core_path(path: str) -> bool {
     true
 }
 
+/// Maximum number of local file paths accepted in a single `browser.set_input_files` call.
+pub const MAX_UPLOAD_FILES: u64 = 16
+
+priv fn is_sensitive_upload_segment(seg: str) -> bool {
+    if seg == ".ssh" || seg == ".aws" || seg == ".gnupg" || seg == ".kube"
+        || seg == ".docker" || seg == ".gcloud" || seg == ".azure"
+        || seg == ".password-store" || seg == "keychains" || seg == "cookies"
+        || seg == "session storage" || seg == "local storage" || seg == "indexeddb"
+        || seg == "auth-cache" || seg == "auth_cache" || seg == "authcache"
+        || seg == "sessions" || seg == "sessionstore" || seg == "session-store"
+        || seg == "session_store" || seg == "credentials" {
+        return true
+    }
+    seg.contains("keychain") || seg.contains("credential") || seg.contains("secret")
+        || seg.contains("token") || seg.contains("cookie")
+}
+
+priv fn is_sensitive_upload_basename(base: str) -> bool {
+    if base == ".env" || base.starts_with(".env.") || base.ends_with(".env")
+        || base == ".envrc" || base.starts_with(".envrc.")
+        || base == ".dev.vars" || base.starts_with(".dev.vars.")
+        || base == ".netrc" || base == ".npmrc" || base == ".pypirc"
+        || base == ".pgpass" || base == ".my.cnf" || base == ".git-credentials"
+        || base == "authorized_keys" || base == "known_hosts"
+        || base == "cookies.sqlite" || base == "login data" || base == "web data"
+        || base == "local state" || base == "key4.db" || base == "key3.db"
+        || base == "logins.json" || base == "auth.json"
+        || base == "id_rsa" || base.starts_with("id_rsa.")
+        || base == "id_dsa" || base.starts_with("id_dsa.")
+        || base == "id_ecdsa" || base.starts_with("id_ecdsa.")
+        || base == "id_ed25519" || base.starts_with("id_ed25519.") {
+        return true
+    }
+    if base.ends_with(".pem") || base.ends_with(".p12") || base.ends_with(".pfx")
+        || base.ends_with(".p8") || base.ends_with(".kdbx") || base.ends_with(".key")
+        || base.ends_with(".keychain") || base.ends_with(".keychain-db")
+        || base.ends_with(".keystore") || base.ends_with(".jks")
+        || base.ends_with(".ppk") || base.ends_with(".ovpn") {
+        return true
+    }
+    base.contains("token") || base.contains("secret") || base.contains("key")
+        || base.contains("credential") || base.contains("passwd") || base.contains("password")
+        || base.contains("cookie") || base.contains("session_store")
+        || base.contains("session-store") || base.contains("sessionstore")
+        || base.contains("auth_cache") || base.contains("auth-cache")
+        || base.contains("authcache")
+}
+
+/// Returns `true` when `path` targets a credential, key, secret, token, dotfile secret,
+/// keychain, default browser profile, or auth/session store (ASCII case-insensitive).
+pub fn is_sensitive_upload_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return true }
+    if is_forbidden_default_chrome_profile_dir(trimmed) { return true }
+    let norm = std.text.ascii_lower_str(trimmed).replace("\\", "/")
+    if norm.contains("/.ssh/") || norm.contains("/.aws/") || norm.contains("/.gnupg/")
+        || norm.contains("/library/keychains/")
+        || norm.contains("/library/application support/firefox/")
+        || norm.contains("/library/application support/safari/")
+        || norm.contains("/.mozilla/firefox/")
+        || norm == "/etc/shadow" || norm == "/etc/master.passwd" {
+        return true
+    }
+    let segs = normalized_path_segments_lower(trimmed)
+    if segs.is_empty() { return true }
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if is_sensitive_upload_segment(seg) { return true }
+        if i + 1 == segs.len() && is_sensitive_upload_basename(seg) { return true }
+    }
+    false
+}
+
+/// Pure core syntax and sensitivity check for a single `browser.set_input_files` path.
+/// Requires a normalized absolute path (no relative paths, `..`, `.`, NUL/control bytes, or
+/// trailing `/`) and refuses any path matching `is_sensitive_upload_path`.
+pub fn validate_upload_file_path_syntax(path: str) -> Result<str, RefusalCode> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed.len() > 4_096 { return .Err(.UnsupportedAction) }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err(.UnsupportedAction) }
+    }
+    if !is_normalized_abs_core_path(trimmed) || is_sensitive_upload_path(trimmed) {
+        return .Err(.UnsupportedAction)
+    }
+    .Ok(trimmed)
+}
+
 /// Returns `true` only when `name` is 1..=64 ASCII `[a-zA-Z0-9_-]` characters.
 pub fn is_valid_persistent_profile_name(name: str) -> bool {
     if name.is_empty() || name.len() > 64 { return false }
@@ -685,6 +774,12 @@ priv struct KeyEventParams {
 priv struct InsertTextParams { text: str }
 
 @derive(Eq, Show, std.Json)
+priv struct SetFileInputFilesParams {
+    backendNodeId: u64
+    files: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
 priv struct RuntimeEvaluateParams {
     expression: str
     returnByValue: bool = true
@@ -764,6 +859,18 @@ pub fn cdp_dom_focus(id: u64, backend_node_id: u64) -> CdpCommand {
         id: id
         method: "DOM.focus"
         params: std.json.encode(BackendNodeParams { backendNodeId: backend_node_id })
+    }
+}
+
+/// Builds a `DOM.setFileInputFiles` command for a `backendDOMNodeId` and canonicalized file paths.
+pub fn cdp_dom_set_file_input_files(id: u64, backend_node_id: u64, files: Vec<str>) -> CdpCommand {
+    CdpCommand {
+        id: id
+        method: "DOM.setFileInputFiles"
+        params: std.json.encode(SetFileInputFilesParams {
+            backendNodeId: backend_node_id
+            files: files.clone()
+        })
     }
 }
 

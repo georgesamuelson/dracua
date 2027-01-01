@@ -1,0 +1,13 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/files",
+    "reason": "Browser set_input_files requests require files."
+  },
+  "data": {
+    "session_label": "work-web",
+    "action": "set_input_files",
+    "target_id": "cdp_sess_1_52001",
+    "selector": "input[type=file]"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "session_label": "work-web",
+  "action": "set_input_files",
+  "target_id": "cdp_sess_1_52001",
+  "selector": "input[type=file]",
+  "files": [
+    "/tmp/uploads/report.pdf"
+  ]
+}

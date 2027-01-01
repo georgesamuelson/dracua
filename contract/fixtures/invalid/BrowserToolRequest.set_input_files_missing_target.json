@@ -1,0 +1,15 @@
+{
+  "expect_fail": {
+    "keyword": "required",
+    "path": "/target_id",
+    "reason": "Browser set_input_files requests require target_id."
+  },
+  "data": {
+    "session_label": "work-web",
+    "action": "set_input_files",
+    "selector": "input[type=file]",
+    "files": [
+      "/tmp/uploads/report.pdf"
+    ]
+  }
+}

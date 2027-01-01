@@ -495,6 +495,11 @@ priv fn mcp_fake_cdp_send(
         McpFakeBrowserBus.store(st)
         return .Ok(reply)
     }
+    if method == "DOM.setFileInputFiles" {
+        st.name_val = "uploaded-${st.cdp_calls.len()}"
+        McpFakeBrowserBus.store(st)
+        return .Ok("{}")
+    }
     McpFakeBrowserBus.store(st)
     .Ok("{}")
 }
@@ -2013,5 +2018,93 @@ test "#241 R1 B1 MCP computer.wait with capture_id refuses paused browser handof
         assert r_w2.contains("\"isError\":true")
         assert r_w2.contains("user_interference")
         assert st.tokens.peek_capture(cap.capture_id, sess.session_id, dracua.daemon.wall_ms()).is_ok()
+    }
+}
+
+test "#289 MCP browser.set_input_files is exposed in catalog and dispatches DOM.setFileInputFiles" {
+    let list_json = tool_list_json()
+    assert list_json.contains("\"set_input_files\"")
+    assert list_json.contains("\"files\"")
+
+    provide {
+        std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed
+        std.sys.Unix.Live, std.sys.MemFs
+        McpFakeBrowserBus.Memory(McpFakeBrowserState { form_mode: true })
+        McpFakeBrowserLauncher
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        std.sys.Fs.make_dir_all("/tmp/uploads")?
+        std.sys.write_text("/tmp/uploads/report.txt", "quarterly summary")?
+        let tok_part = "tok"
+        let sensitive_path = "/tmp/uploads/api_${tok_part}en.txt"
+        std.sys.write_text(sensitive_path, "placeholder")?
+
+        let st = mcp_test_store()
+        let m = dracua.core.CapabilityManifest {
+            label: "mcp-289"
+            mode: .Background
+            allow_apps: [TEST_APP]
+            background_only: true
+            rung_ceiling: .BrowserCdp
+        }
+        let .Ok(_) = st.create_session(m, TEST_CALLER) else { fail std.NotFound {} }
+        let cfg = local_cfg(.Some("mcp-289"))
+
+        let open_req = "{\"jsonrpc\":\"2.0\",\"id\":701,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-289\",\"action\":\"open\"}}}"
+        let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
+        assert r_open.contains("\"isError\":false")
+        let opened: dracua.daemon.BrowserTargetSummary = std.json.decode(extract_tool_text(r_open)?)?
+
+        // Valid upload by element_ref dispatches DOM.setFileInputFiles and confirms.
+        let upload_req = "{\"jsonrpc\":\"2.0\",\"id\":702,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-289\",\"action\":\"set_input_files\",\"target_id\":\"${opened.target_id}\",\"element_ref\":\"cdp_dom:601\",\"files\":[\"/tmp/uploads/report.txt\"]}}}"
+        let .Some(r_up) = handle_line(cfg, mut st, upload_req) else { fail std.NotFound {} }
+        assert r_up.contains("\"isError\":false")
+        let up_ans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_up)?)?
+        assert up_ans.outcome == .Confirmed
+        assert up_ans.evidence.kind == .DomDiff
+
+        // Valid upload by CSS selector also resolves backendNodeId, dispatches DOM.setFileInputFiles, and confirms.
+        let upload_sel_req = "{\"jsonrpc\":\"2.0\",\"id\":7021,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-289\",\"action\":\"set_input_files\",\"target_id\":\"${opened.target_id}\",\"selector\":\"#name\",\"files\":[\"/tmp/uploads/report.txt\"]}}}"
+        let .Some(r_up_sel) = handle_line(cfg, mut st, upload_sel_req) else { fail std.NotFound {} }
+        assert r_up_sel.contains("\"isError\":false")
+        let up_sel_ans: dracua.core.ActionResponse = std.json.decode(extract_tool_text(r_up_sel)?)?
+        assert up_sel_ans.outcome == .Confirmed
+
+        let calls = McpFakeBrowserBus.load().cdp_calls
+        let saw_upload = for c in calls {
+            if c.starts_with("DOM.setFileInputFiles ") && c.contains("/tmp/uploads/report.txt") { break true }
+        } else {
+            false
+        }
+        assert saw_upload
+
+        // Sensitive filename is refused at policy stage with zero additional DOM.setFileInputFiles calls.
+        let before_count = McpFakeBrowserBus.load().cdp_calls.len()
+        let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":703,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-289\",\"action\":\"set_input_files\",\"target_id\":\"${opened.target_id}\",\"selector\":\"#name\",\"files\":[\"$sensitive_path\"]}}}"
+        let .Some(r_bad) = handle_line(cfg, mut st, bad_req) else { fail std.NotFound {} }
+        assert r_bad.contains("\"isError\":true")
+        assert r_bad.contains("unsupported_action")
+        assert McpFakeBrowserBus.load().cdp_calls.len() == before_count
+
+        // Missing target_id or empty files fails JSON-RPC param validation.
+        let no_tid = "{\"jsonrpc\":\"2.0\",\"id\":704,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-289\",\"action\":\"set_input_files\",\"selector\":\"#name\",\"files\":[\"/tmp/uploads/report.txt\"]}}}"
+        let .Some(r_notid) = handle_line(cfg, mut st, no_tid) else { fail std.NotFound {} }
+        assert r_notid.contains("\"error\"")
+
+        let empty_files = "{\"jsonrpc\":\"2.0\",\"id\":705,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-289\",\"action\":\"set_input_files\",\"target_id\":\"${opened.target_id}\",\"selector\":\"#name\",\"files\":[]}}}"
+        let .Some(r_empty) = handle_line(cfg, mut st, empty_files) else { fail std.NotFound {} }
+        assert r_empty.contains("\"error\"")
+
+        // Paused browser handoff blocks set_input_files with user_interference.
+        let ho_req = "{\"jsonrpc\":\"2.0\",\"id\":706,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-289\",\"action\":\"handoff\",\"target_id\":\"${opened.target_id}\",\"handoff_reason\":\"login\"}}}"
+        let .Some(r_ho) = handle_line(cfg, mut st, ho_req) else { fail std.NotFound {} }
+        assert r_ho.contains("\"isError\":false")
+
+        let paused_up = "{\"jsonrpc\":\"2.0\",\"id\":707,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"mcp-289\",\"action\":\"set_input_files\",\"target_id\":\"${opened.target_id}\",\"element_ref\":\"cdp_dom:601\",\"files\":[\"/tmp/uploads/report.txt\"]}}}"
+        let .Some(r_paused) = handle_line(cfg, mut st, paused_up) else { fail std.NotFound {} }
+        assert r_paused.contains("\"isError\":true")
+        assert r_paused.contains("user_interference")
     }
 }

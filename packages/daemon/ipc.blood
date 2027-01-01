@@ -763,7 +763,8 @@ pub fn dispatch_ipc_with_policy(
                 }
                 let op: dracua.core.ActionOp = if params.view_id.is_none()
                     && params.capture_id.is_none()
-                    && params.target.is_some() {
+                    && params.target.is_some()
+                    && !dracua.core.predicates_have_element_criteria(params.predicates) {
                     .WaitForWindow
                 } else {
                     .WaitForElement

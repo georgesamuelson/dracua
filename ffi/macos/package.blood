@@ -8,6 +8,7 @@ Package {
             "dracua_macos_doctor_probe"
             "dracua_macos_list_displays"
             "dracua_macos_list_windows_json"
+            "dracua_macos_find_window_json"
             "dracua_macos_frontmost_pid"
             "dracua_macos_ax_snapshot_json"
             "dracua_macos_ax_perform"

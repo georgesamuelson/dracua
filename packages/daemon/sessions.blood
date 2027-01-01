@@ -1457,7 +1457,7 @@ pub fn handle_wait(
         return .Ok(clean)
     }
 
-    if req.step.op == .WaitForWindow {
+    if req.step.op == .WaitForWindow || req.step.op == .WaitForElement {
         if req.target is .Some(target) {
             if target.app_bundle_id is .Some(app) {
                 if dracua.core.check_app(ctx.manifest, app) is .Err(code) {
@@ -1472,7 +1472,11 @@ pub fn handle_wait(
                 }
             }
             let ans = provide { HostTicker } {
-                dracua.core.execute_wait_for_window(mut st.tokens, mut ctx, target, req.step)
+                if req.step.op == .WaitForWindow {
+                    dracua.core.execute_wait_for_window(mut st.tokens, mut ctx, target, req.step)
+                } else {
+                    dracua.core.execute_wait_for_target_element(mut st.tokens, mut ctx, target, req.step)
+                }
             }
             let clean = redact_action_response(ctx, ans)
             update_session_context_of(mut st, session_id, ctx, wall_ms())
@@ -1512,7 +1516,14 @@ pub fn handle_wait_live(
     }
     let bound_pid: Option<u64> = call_window_pids(st, session_id, probe_call).get_cloned(0)
     if bound_pid.is_none() {
-        if req.target is .Some(t) { bound_pid = t.pid }
+        if req.target is .Some(t) {
+            bound_pid = t.pid
+            if bound_pid.is_none() {
+                if session_context_of(st, session_id) is .Some(ctx) {
+                    bound_pid = pids_matching_target(ctx.manifest, t).get_cloned(0)
+                }
+            }
+        }
     }
     if bound_pid is .Some(bpid) {
         if st.browsers.has_expired_grant_for_pid(session_id, bpid) {
