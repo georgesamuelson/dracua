@@ -21,7 +21,7 @@ model inside it.
 > and [`SHA256SUMS.txt`](https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/SHA256SUMS.txt)
 > on the [v0.1.3 release page](https://github.com/georgesamuelson/dracua/releases/tag/v0.1.3)) · Blood
 > `0.0.26` · MIT License · Protocol `1` (`contract/schema.json` `0.2.0-draft`) · macOS ABI `v8` (`main` after
-> `v0.1.3`) · Windows ABI `v1` · Linux ABI `v3` (`main` after `v0.1.3`) · C embedding ABI `v1` · **`637`
+> `v0.1.3`) · Windows ABI `v1` · Linux ABI `v3` (`main` after `v0.1.3`) · C embedding ABI `v1` · **`653`
 > Tier 1 Blood tests on `main`** · **`62` Swift tests** · **`17` blocking gate rows (`FAILS: 0`)**.
 >
 > All deterministic Tier 1 tests, sanitizer checks, schema checks, C11 smoke tests, and `Dracua.app` bundle
@@ -186,7 +186,7 @@ Exit codes match the contract: `0` ok or `confirmed`, `1` command error, `2` `re
 | `packages/cabi` | `dracua.cabi` | Pure-C11 caller-buffer embedding ABI (`include/dracua_abi.h`, ABI `v1`, `7` symbols, staticlib + cdylib verified by `G4-CABI`) |
 | `ffi/macos` | `dracua.macos` | Thin Objective-C shim behind pure C11 header (`main` after `v0.1.3`: ABI `v8`, `15` symbols, `1,105` ASan/UBSan shim checks: Accessibility with visible-children pruning and O(1) `find_window_json`, Apple Vision OCR fallback, SkyLight per-PID events, cached ScreenCaptureKit, window frames, window-level `focus_window`, and one-shot foreground input) |
 | `ffi/windows` | `dracua.windows` | Pure-C11/C++20 Windows backend (ABI `v1`, `12` symbols, `419` C11+C++20 shim checks + `123` C++17 UIA worker checks, pairwise disjoint Per-Monitor V2 DPI math; live Win32/WGC runtime and local daemon IPC transport remain `Untested` / `Not implemented`, landing next in `v0.2`) |
-| `ffi/linux` | `dracua.linux` | Pure-C11 Linux backend (`main` after `v0.1.3`: ABI `v3`, `16` symbols, `4,900` macOS / `4,878` Linux C11 shim checks + `5,265` POSIX mock checks, `dlopen`-only linking `dl` and `pthread` with zero `$ORIGIN`; AT-SPI2, XInput2, per-session Xvfb display context, and X11/Xvfb capture are mock-verified and C-harness-tested on Ubuntu 24.04 while live Linux desktop runs remain `Untested`, and production Wayland PipeWire MemFd capture, Wayland EIS input, and daemon-side `--substrate xvfb` routing remain `Not implemented`) |
+| `ffi/linux` | `dracua.linux` | Pure-C11 Linux backend (`main` after `v0.1.3`: ABI `v3`, `16` symbols, `4,905` macOS C11 shim checks + `5,309` POSIX mock checks + `5,309` TSan POSIX mock checks, `dlopen`-only linking `dl` and `pthread` with zero `$ORIGIN`; AT-SPI2, XInput2, per-session Xvfb display context, and X11/Xvfb capture are mock-verified and C-harness-tested on Ubuntu 24.04 while live Linux desktop runs remain `Untested`, and production Wayland PipeWire MemFd capture, Wayland EIS input, and daemon-side `--substrate xvfb` routing remain `Not implemented`) |
 
 Contract and C header artifacts live alongside the workspace in `contract/schema.json` (`63` `$defs`, with
 `36` valid and `37` invalid fixtures) and `include/dracua_abi.h`.

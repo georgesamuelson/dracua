@@ -100,7 +100,7 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Deterministic Suite</span>
-            <span class="telemetry-value">637 Tier 1 Tests</span>
+            <span class="telemetry-value">653 Tier 1 Tests</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">ASan / UBSan</span>
@@ -122,7 +122,7 @@
 
         <p class="telemetry-status-note" data-mode-only="pro" hidden>
           <span class="status-tag">Verification status</span>
-          Tier 1 deterministic tests pass on <code>main</code> (637 Blood tests on <code>main</code> vs. 579 at tag <code>v0.1.3</code>, 62 Swift tests, and 1,105 macOS ABI v8 C shim checks across all 17 gate rows at <code>FAILS: 0</code>), and 2027-01-01 live macOS 27.2.1 (<code>dracua 0.1.3</code>, <code>macos_abi=6</code>) plus 2026-12-31 <code>v0.1.2</code> Tier 2 runs are logged below and in <code>docs/action-support.md</code>. Windows and Linux land next in <code>v0.2</code>: live Windows, live Linux, live <code>Dracua.app</code> <code>#327</code> GUI interaction, <code>apps.focus</code> / <code>human_reveal</code>, macOS Vision OCR, and untested macOS rows remain <code>Untested</code>, and production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code> (fail closed).
+          Tier 1 deterministic tests pass on <code>main</code> (653 Blood tests on <code>main</code> vs. 579 at tag <code>v0.1.3</code>, 62 Swift tests, and 1,105 macOS ABI v8 C shim checks across all 17 gate rows at <code>FAILS: 0</code>), and 2027-01-01 live macOS 27.2.1 (<code>dracua 0.1.3</code>, <code>macos_abi=6</code>) plus 2026-12-31 <code>v0.1.2</code> Tier 2 runs are logged below and in <code>docs/action-support.md</code>. Windows and Linux land next in <code>v0.2</code>: live Windows, live Linux, live <code>Dracua.app</code> <code>#327</code> GUI interaction, <code>apps.focus</code> / <code>human_reveal</code>, macOS Vision OCR, and untested macOS rows remain <code>Untested</code>, and production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code> (fail closed).
         </p>
 
         <section class="comparison-card" aria-labelledby="comparison-heading" data-mode-only="plain">
@@ -164,7 +164,7 @@
             </tbody>
           </table>
           <p class="comparison-footnote">
-            Live timings were measured on Apple Silicon macOS 27.2.1 (2027-01-01 <code>dracua 0.1.3</code> sweep, plus 2026-12-31 <code>v0.1.2</code> runs and 2026-12-30 idle footprint), alongside 637 deterministic Blood tests on <code>main</code> (579 at tag <code>v0.1.3</code>) and 62 Swift tests. No live Windows or live Linux desktop runs exist on <code>v0.1.3</code> (both land next in <code>v0.2</code>), production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code>, and live desktop human takeover, Rung 4 foreground actions, live <code>Dracua.app</code> <code>#327</code> GUI interaction, and untested macOS apps and actions, including changes in Finder, remain <code>Untested</code>. Switch to Pro Mode for full benchmarks and limits.
+            Live timings were measured on Apple Silicon macOS 27.2.1 (2027-01-01 <code>dracua 0.1.3</code> sweep, plus 2026-12-31 <code>v0.1.2</code> runs and 2026-12-30 idle footprint), alongside 653 deterministic Blood tests on <code>main</code> (579 at tag <code>v0.1.3</code>) and 62 Swift tests. No live Windows or live Linux desktop runs exist on <code>v0.1.3</code> (both land next in <code>v0.2</code>), production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code>, and live desktop human takeover, Rung 4 foreground actions, live <code>Dracua.app</code> <code>#327</code> GUI interaction, and untested macOS apps and actions, including changes in Finder, remain <code>Untested</code>. Switch to Pro Mode for full benchmarks and limits.
           </p>
         </section>
 
@@ -613,7 +613,7 @@ brew install georgesamuelson/tap/dracua</code></pre>
               <h3 class="pkg-name">dracua.linux</h3>
               <span class="pkg-cap">16 symbols · ABI v3</span>
             </div>
-            <p>Isolated <code>ffi/linux</code> pure-C11 core and <code>dlopen</code>-only POSIX runtime on <code>main</code> after <code>v0.1.3</code> (4,900 macOS / 4,878 Linux C11 checks + 5,265 POSIX mock checks under ASan/UBSan); AT-SPI2, XInput2, per-session Xvfb display context, and X11/Xvfb capture are mock-verified and C-harness-tested on Ubuntu 24.04 while live Linux desktop runs remain <code>Untested</code> (landing next in <code>v0.2</code>), and production Wayland PipeWire MemFd capture, Wayland EIS input, and daemon-side <code>--substrate xvfb</code> routing remain <code>Not implemented</code> (fail closed).</p>
+            <p>Isolated <code>ffi/linux</code> pure-C11 core and <code>dlopen</code>-only POSIX runtime on <code>main</code> after <code>v0.1.3</code> (4,905 macOS C11 checks + 5,309 POSIX mock checks under ASan/UBSan + 5,309 TSan POSIX mock checks); AT-SPI2, XInput2, per-session Xvfb display context, and X11/Xvfb capture are mock-verified and C-harness-tested on Ubuntu 24.04 while live Linux desktop runs remain <code>Untested</code> (landing next in <code>v0.2</code>), and production Wayland PipeWire MemFd capture, Wayland EIS input, and daemon-side <code>--substrate xvfb</code> routing remain <code>Not implemented</code> (fail closed).</p>
           </article>
         </div>
       </div>

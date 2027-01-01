@@ -313,8 +313,8 @@ profile cleanup.
 
 ## Windows (Phase 3 — `main` after `v0.1.3`, landing next in `v0.2`)
 
-2027-01-01, `main` after tag `v0.1.3` (`d0b9157`, `579` Blood tests at release; `637` Blood tests on `main`
-through Windows PR `#330`, Linux PR `#333`, `#316`, `#326`, `#327`, and `#358`), Windows ABI v1 (`ffi/windows`, `12`
+2027-01-01, `main` after tag `v0.1.3` (`d0b9157`, `579` Blood tests at release; `653` Blood tests on `main`
+through Windows PR `#330`, Linux PR `#333`, `#316`, `#326`, `#327`, `#358`, `#361`, and `#364`), Windows ABI v1 (`ffi/windows`, `12`
 symbols, `419` C11+C++20 shim checks and `123` C++17 UIA worker checks). **All live Windows 11 desktop
 behavior remains Untested — Windows lands next in `v0.2`.** The pure-C11 ABI header, portable C11/C++20 core (`#49`
 non-overlapping Per-Monitor V2 transforms, UIPI RID matrix, secure-desktop and WTS session gate, low-level
@@ -351,10 +351,10 @@ and live Windows 11 desktop runs (`scripts/verify/windows-tier2.ps1`) require Wi
 
 ### What Linux ABI 3 implements and verifies today (`main` after `v0.1.3`, landing next in `v0.2`)
 
-2027-01-01, `main` after tag `v0.1.3` (`d0b9157`, `579` Blood tests at release; `637` Blood tests on `main`
-after Linux PRs `#299`, `#308`, `#320`, and `#333`, Windows PR `#330`, `#316`, `#326`, `#327`, and `#358`), Linux
-ABI 3 (`ffi/linux`, `16` ABI symbols, `4,900` macOS / `4,878` Linux C11 shim checks, and `5,265` POSIX mock
-checks under ASan and UBSan, plus Cloud Ubuntu 24.04 `x86_64` C harness smoke verification on `2027-01-01`). **No live Linux
+2027-01-01, `main` after tag `v0.1.3` (`d0b9157`, `579` Blood tests at release; `653` Blood tests on `main`
+after Linux PRs `#299`, `#308`, `#320`, `#333`, and `#364`, Windows PR `#330`, `#316`, `#326`, `#327`, `#358`, and `#361`), Linux
+ABI 3 (`ffi/linux`, `16` ABI symbols, `4,905` macOS C11 shim checks, `5,309` POSIX mock checks under ASan and
+UBSan, and `5,309` TSan POSIX mock checks, plus Cloud Ubuntu 24.04 `x86_64` C harness smoke verification on `2027-01-01`). **No live Linux
 desktop runs were executed on macOS.** On Ubuntu 24.04 (`x86_64`), the native shared library
 `libdracua_linux.so` compiles under `clang -std=c11 -Wall -Wextra -Werror`, links strictly `dl` and
 `pthread` (zero `-lm`, zero `$ORIGIN`, and zero `RPATH`/`RUNPATH`), and passes `G2-FFI-LINUX` under
@@ -363,8 +363,7 @@ production Wayland PipeWire MemFd capture, and daemon-side `--substrate xvfb` di
 (`packages/daemon/sessions.blood` `xvfb_display_routed` wiring) remain **`Not implemented`** and fail
 closed.
 
-- **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux` (`4,900` macOS /
-  `4,878` Linux C11 checks):**
+- **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux` (`4,905` macOS C11 checks):**
   the pure C11 header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as
   isolated Xvfb), per-session `DISPLAY` and `XAUTHORITY` validator (`dracua_linux_validate_display_context`,
   rejecting host `:0`/`:0.0` as Xvfb and relative or `..` `XAUTHORITY` paths), AT-SPI2 password role (`40`,
@@ -373,8 +372,8 @@ closed.
   machine, opaque restore-token redaction, input route selector, C `int` frame bounds validation, pure-C11
   baseline sRGB JPEG encoder (zero `libm`) and bilinear `max_edge` downscaler, and monotonic 4,096-entry LRU
   53-bit element ID table.
-- **Mock-verified POSIX, AT-SPI2, XInput2, X11/Xvfb capture, and Wayland portal handshake runtime (`5,265`
-  POSIX mock checks):** compiled and tested under AddressSanitizer and UndefinedBehaviorSanitizer against
+- **Mock-verified POSIX, AT-SPI2, XInput2, X11/Xvfb capture, and Wayland portal handshake runtime (`5,309`
+  POSIX mock checks under ASan/UBSan and `5,309` under TSan):** compiled and tested under AddressSanitizer, UndefinedBehaviorSanitizer, and ThreadSanitizer against
   in-memory fake `dlopen` and `dlsym` handles (`ffi/linux/posix_mock_test.c`, run inside
   `scripts/gate/ffi-linux.sh`; links only `dl` and `pthread` with zero `$ORIGIN`):
   - **D-Bus and AT-SPI2 (`dracua_linux_atspi.c`, `#194`, `#309`):** non-activating `org.a11y.Bus` and
