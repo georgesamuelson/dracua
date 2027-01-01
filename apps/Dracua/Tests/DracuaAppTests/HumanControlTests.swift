@@ -6,10 +6,17 @@ import Testing
 private actor FakeHumanControl: HumanControlChannel {
     var sessions: [SessionSummary]
     var handoffs: [HumanHandoffEntry]
+    var approvals: [PendingApproval] = []
     var nextExpiresAtMs: UInt64
     private(set) var psCalls = 0
     private(set) var startCalls: [SessionManifest] = []
     private(set) var shutdownCalls = 0
+    private(set) var stopCalls: [String] = []
+    private(set) var updateLimitsCalls: [(sessionId: String, patch: SessionLimitsPatch)] = []
+    private(set) var listApprovalsCalls = 0
+    private(set) var decideApprovalCalls: [(id: String, approved: Bool, approvedBy: String)] = []
+    private(set) var takeoverCalls: [(sessionId: String, reason: String?)] = []
+    private(set) var revealCalls: [(sessionId: String, windowId: UInt64?, targetId: String?, approvedBy: String)] = []
     private(set) var confirmCalls: [(sessionId: String, handoffId: String, approvedBy: String)] = []
     private(set) var grantCalls: [(sessionId: String, profileName: String, domains: [String], allowVisible: Bool)] = []
 
@@ -26,12 +33,16 @@ private actor FakeHumanControl: HumanControlChannel {
             )
         ],
         handoffs: [HumanHandoffEntry] = [],
+        approvals: [PendingApproval] = [],
         nextExpiresAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000) + BrowserApprovalController.defaultProfileGrantTtlMs
     ) {
         self.sessions = sessions
         self.handoffs = handoffs
+        self.approvals = approvals
         self.nextExpiresAtMs = nextExpiresAtMs
     }
+
+    func setApprovals(_ next: [PendingApproval]) { approvals = next }
 
     func ps() async throws -> [SessionSummary] {
         psCalls += 1
@@ -56,6 +67,45 @@ private actor FakeHumanControl: HumanControlChannel {
     func shutdown() async throws -> Bool {
         shutdownCalls += 1
         return true
+    }
+
+    func stopSession(sessionId: String) async throws -> StopResult {
+        stopCalls.append(sessionId)
+        if let i = sessions.firstIndex(where: { $0.sessionId == sessionId }) {
+            let s = sessions[i]
+            sessions[i] = SessionSummary(sessionLabel: s.sessionLabel, sessionId: s.sessionId, mode: s.mode, state: "ended", backgroundOnly: s.backgroundOnly, createdAtMs: s.createdAtMs, lastActivityMs: s.lastActivityMs + 1, allowApps: s.allowApps, maxActionsPerMinute: s.maxActionsPerMinute, maxStepsPerBatch: s.maxStepsPerBatch, idleTimeoutSeconds: s.idleTimeoutSeconds, allowDestructive: s.allowDestructive, browsers: [])
+        }
+        return StopResult(stopped: true, sessions: 1, tokens: 0, leases: 0, browsers: 0)
+    }
+
+    func updateLimits(sessionId: String, patch: SessionLimitsPatch) async throws -> SessionSummary {
+        updateLimitsCalls.append((sessionId, patch))
+        guard let i = sessions.firstIndex(where: { $0.sessionId == sessionId }) else {
+            throw DaemonError.refused(code: "unknown_session", message: "No session", hint: "Check session id")
+        }
+        let s = sessions[i]
+        let updated = SessionSummary(sessionLabel: s.sessionLabel, sessionId: s.sessionId, mode: s.mode, state: s.state, backgroundOnly: s.backgroundOnly, createdAtMs: s.createdAtMs, lastActivityMs: s.lastActivityMs, allowApps: patch.allowApps ?? s.allowApps, maxActionsPerMinute: patch.maxActionsPerMinute ?? s.maxActionsPerMinute, maxStepsPerBatch: patch.maxStepsPerBatch ?? s.maxStepsPerBatch, idleTimeoutSeconds: patch.idleTimeoutSeconds ?? s.idleTimeoutSeconds, allowDestructive: patch.allowDestructive ?? s.allowDestructive, browsers: s.browsers)
+        sessions[i] = updated
+        return updated
+    }
+
+    func listApprovals() async throws -> [PendingApproval] { listApprovalsCalls += 1; return approvals }
+
+    func decideApproval(approvalRequestId: String, approved: Bool, allowedDomains: [String]?, ttlMs: UInt64?, allowVisible: Bool?, approvedBy: String) async throws -> HumanApprovalDecision {
+        decideApprovalCalls.append((approvalRequestId, approved, approvedBy))
+        let kind = approvals.first(where: { $0.approvalRequestId == approvalRequestId })?.kind ?? .foreground
+        approvals.removeAll { $0.approvalRequestId == approvalRequestId }
+        return HumanApprovalDecision(approvalRequestId: approvalRequestId, sessionId: "s-1", kind: kind, approved: approved)
+    }
+
+    func takeover(sessionId: String, reason: String?) async throws -> HumanTakeoverResult {
+        takeoverCalls.append((sessionId, reason))
+        return HumanTakeoverResult(sessionId: sessionId, sessionLabel: "demo", paused: true, revokedViews: 2, revokedForegroundGrants: 1, clearedPendingApprovals: 1)
+    }
+
+    func reveal(sessionId: String, windowId: UInt64?, targetId: String?, approvedBy: String) async throws -> HumanRevealResult {
+        revealCalls.append((sessionId, windowId, targetId, approvedBy))
+        return HumanRevealResult(kind: "browser", sessionId: sessionId, revealed: true, windowId: windowId, browser: nil, urls: ["https://example.com"])
     }
 
     func listHandoffs() async throws -> [HumanHandoffEntry] { handoffs }
@@ -225,12 +275,11 @@ private actor FakeHumanControl: HumanControlChannel {
                 panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer }
             )
             // When humanControl is nil, statusNote tells the user honestly to restart the daemon from this app.
-            #expect(status.statusNote.contains(StatusItemController.restartForBrowserApprovalsNote))
-            #expect(status.statusNote.contains("takeover"))
+            #expect(status.statusNote == StatusItemController.restartForBrowserApprovalsNote)
 
-            // Attach humanControl and refresh sessions + handoffs.
+            // Attach humanControl and refresh sessions + handoffs; statusNote clears completely.
             status.humanControl = fakeChannel
-            #expect(!status.statusNote.contains(StatusItemController.restartForBrowserApprovalsNote))
+            #expect(status.statusNote.isEmpty)
             await status.monitor.refresh()
             await status.refreshBrowserHandoffs()
             #expect(status.badge == .approvalPending(1))
@@ -934,5 +983,225 @@ private actor FakeHumanControl: HumanControlChannel {
         var result: [NSView] = [root]
         for child in root.subviews { result.append(contentsOf: collectViews(in: child)) }
         return result
+    }
+}
+
+@Suite @MainActor struct LiveDracuaApp327Tests {
+    private let validToken = String(repeating: "0a", count: 32)
+    private let humanClick = ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 0.05, inApprovalPanel: true, inApprovalButton: true)
+
+    private func collect(_ root: NSView) -> [NSView] {
+        [root] + root.subviews.flatMap(collect)
+    }
+
+    @Test func allSixNewHumanControlRpcsRoundTripAndEnforceDenyUnknownFields() async throws {
+        let token = validToken
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path) { request in
+                guard request["human_token"] as? String == token else { return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"bad token\"}" }
+                let params = request["params"] as? [String: Any]
+                switch request["method"] as? String {
+                case "human_ps":
+                    return ok(request, "[{\"session_label\":\"work\",\"session_id\":\"s-1\",\"mode\":\"background\",\"state\":\"active\",\"background_only\":true,\"created_at_ms\":10,\"last_activity_ms\":20,\"allow_apps\":[\"com.apple.TextEdit\"],\"max_actions_per_minute\":90,\"max_steps_per_batch\":12,\"idle_timeout_seconds\":600,\"allow_destructive\":true,\"browsers\":[{\"target_id\":\"cdp_1\",\"session_id\":\"s-1\",\"profile_mode\":\"isolated\",\"started_at_ms\":15}]}]")
+                case "human_stop_session":
+                    guard params?["session_id"] as? String == "s-1" else { return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"bad stop\"}" }
+                    return ok(request, "{\"stopped\":true,\"sessions\":1,\"tokens\":2,\"leases\":1,\"browsers\":1}")
+                case "human_update_limits":
+                    let allowed: Set<String> = ["session_id", "allow_apps", "max_actions_per_minute", "max_steps_per_batch", "idle_timeout_seconds", "allow_destructive"]
+                    guard let p = params, Set(p.keys).isSubset(of: allowed), p["background_only"] == nil, p["deny_apps"] == nil else {
+                        return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"unknown field\"}"
+                    }
+                    return ok(request, "{\"session_label\":\"work\",\"session_id\":\"s-1\",\"mode\":\"background\",\"state\":\"active\",\"background_only\":true,\"created_at_ms\":10,\"last_activity_ms\":25,\"allow_apps\":[\"com.apple.Notes\"],\"max_actions_per_minute\":60,\"max_steps_per_batch\":8,\"idle_timeout_seconds\":300,\"allow_destructive\":false,\"browsers\":[]}")
+                case "human_list_approvals":
+                    return ok(request, "[{\"approval_request_id\":\"ap_1\",\"session_id\":\"s-1\",\"session_label\":\"work\",\"kind\":\"foreground\",\"summary\":\"Focus Notes\",\"created_at_ms\":1000,\"expires_at_ms\":16000},{\"approval_request_id\":\"ap_2\",\"session_id\":\"s-1\",\"session_label\":\"work\",\"kind\":\"persistent_profile\",\"summary\":\"Open profile\",\"profile_name\":\"corp\",\"requested_domains\":[\"example.com\"],\"requested_visible\":true,\"created_at_ms\":1000,\"expires_at_ms\":21000}]")
+                case "human_decide_approval":
+                    guard params?["source"] as? String == "menu_bar", params?["approval_request_id"] as? String == "ap_1" else {
+                        return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"bad decide\"}"
+                    }
+                    return ok(request, "{\"approval_request_id\":\"ap_1\",\"session_id\":\"s-1\",\"kind\":\"foreground\",\"approved\":true,\"foreground_grant_id\":\"fg_1\",\"expires_at_ms\":31000}")
+                case "human_takeover":
+                    guard params?["session_id"] as? String == "s-1", params?["reason"] as? String == "user_interference" else {
+                        return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"bad takeover\"}"
+                    }
+                    return ok(request, "{\"session_id\":\"s-1\",\"session_label\":\"work\",\"paused\":true,\"revoked_views\":3,\"revoked_captures\":1,\"revoked_foreground_grants\":1,\"revoked_leases\":1,\"cleared_pending_approvals\":2}")
+                case "human_reveal":
+                    guard params?["source"] as? String == "menu_bar", params?["session_id"] as? String == "s-1", params?["target_id"] as? String == "cdp_1" else {
+                        return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"bad reveal\"}"
+                    }
+                    return ok(request, "{\"kind\":\"browser\",\"session_id\":\"s-1\",\"revealed\":true,\"browser\":{\"target_id\":\"cdp_2\",\"session_id\":\"s-1\",\"profile_mode\":\"isolated\",\"started_at_ms\":30,\"headless\":false}}")
+                default:
+                    return "{\"id\":\(request["id"] ?? 0),\"ok\":false,\"message\":\"unknown human control method\"}"
+                }
+            }
+            defer { daemon.stop() }
+            let hc = HumanControlClient(socketPath: path, humanToken: token)
+
+            let ps = try await hc.ps()
+            #expect(ps.count == 1 && ps[0].allowApps == ["com.apple.TextEdit"] && ps[0].maxActionsPerMinute == 90 && ps[0].allowDestructive == true)
+            #expect(ps[0].browsers?.first?.headless == true && ps[0].browsers?.first?.allowedDomains == [])
+
+            let stopped = try await hc.stopSession(sessionId: "s-1")
+            #expect(stopped.stopped && stopped.browsers == 1)
+
+            let updated = try await hc.updateLimits(sessionId: "s-1", patch: SessionLimitsPatch(allowApps: ["com.apple.Notes"], maxActionsPerMinute: 60, maxStepsPerBatch: 8, idleTimeoutSeconds: 300, allowDestructive: false))
+            #expect(updated.allowApps == ["com.apple.Notes"] && updated.backgroundOnly && updated.maxActionsPerMinute == 60)
+
+            let approvals = try await hc.listApprovals()
+            #expect(approvals.count == 2 && approvals[0].requestedDomains == [] && !approvals[0].requestedVisible)
+            #expect(approvals[1].kind == .persistentProfile && approvals[1].profileName == "corp" && approvals[1].requestedVisible)
+
+            let decision = try await hc.decideApproval(approvalRequestId: "ap_1", approved: true, approvedBy: "george")
+            #expect(decision.approved && decision.foregroundGrantId == "fg_1")
+
+            let taken = try await hc.takeover(sessionId: "s-1", reason: "user_interference")
+            #expect(taken.paused && taken.revokedViews == 3 && taken.clearedPendingApprovals == 2)
+
+            let revealed = try await hc.reveal(sessionId: "s-1", targetId: "cdp_1", approvedBy: "george")
+            #expect(revealed.revealed && revealed.urls == [] && revealed.browser?.headless == false)
+        }
+    }
+
+    @Test func livePopoverIs400PtWithTwoLineCardsInlineButtonsHiddenSchedulesAndCleanStatusNote() async throws {
+        #expect(StatusItemController.popoverWidth == 400 && StatusItemController.approvalPollInterval == 0.5)
+        struct BrokenScheduleFeed: ScheduleFeed { func list() async throws -> [ScheduledSession] { throw DaemonError.noAnswer } }
+        let brokenSchedules = ScheduleController(feed: BrokenScheduleFeed())
+        await brokenSchedules.refresh()
+        #expect(brokenSchedules.shouldDisplay, "real transport errors must stay visible in Schedules")
+        let browser = BrowserTargetSummary(targetId: "cdp_1", sessionId: "s-1", profileMode: "isolated", startedAtMs: 10, headless: true)
+        let activeWithBrowser = SessionSummary(sessionLabel: "browser-job", sessionId: "s-1", mode: "background", state: "active", backgroundOnly: true, createdAtMs: 10, lastActivityMs: 20, allowApps: ["com.apple.TextEdit"], maxActionsPerMinute: 120, maxStepsPerBatch: 16, idleTimeoutSeconds: 1800, allowDestructive: false, browsers: [browser])
+        let activeNoBrowser = SessionSummary(sessionLabel: "native-job", sessionId: "s-2", mode: "background", state: "active", backgroundOnly: true, createdAtMs: 10, lastActivityMs: 19, allowApps: ["com.apple.TextEdit", "com.apple.Notes"], browsers: [])
+        let fakeHC = FakeHumanControl(sessions: [activeWithBrowser, activeNoBrowser])
+
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path, answer: answerLikeTheDaemon)
+            defer { daemon.stop() }
+            let status = StatusItemController(client: client(path), panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer }, humanControl: fakeHC)
+            await status.monitor.refresh()
+            await status.schedules.refresh()
+
+            #expect(!status.schedules.shouldDisplay)
+            #expect(status.statusNote.isEmpty)
+
+            let root = status.makePopoverContentView()
+            let views = collect(root)
+            #expect(root.frame.width == 400)
+            let labels = views.compactMap { ($0 as? NSTextField)?.stringValue }
+            #expect(!labels.contains("Schedules"))
+            #expect(!labels.contains(StatusItemController.restartForBrowserApprovalsNote))
+            #expect(labels.contains { $0.contains("1 browser (headless)") && $0.contains("1 app") })
+
+            let buttons = views.compactMap { $0 as? NSButton }
+            let show1 = try #require(buttons.first { $0.identifier?.rawValue == "sessionShowButton-s-1" })
+            let show2 = try #require(buttons.first { $0.identifier?.rawValue == "sessionShowButton-s-2" })
+            let stop1 = try #require(buttons.first { $0.identifier?.rawValue == "sessionStopButton-s-1" })
+            #expect(show1.isEnabled && !show2.isEnabled && stop1.isEnabled)
+            #expect(buttons.contains { $0.title == "Take over" && $0.isEnabled })
+
+            await status.revealSession(activeWithBrowser)
+            #expect(await fakeHC.revealCalls.count == 1 && status.actionFeedback?.contains("foreground") == true)
+            await status.takeOverSession(activeWithBrowser)
+            #expect(await fakeHC.takeoverCalls.count == 1 && status.actionFeedback?.contains("paused") == true)
+            await status.stopSession(activeWithBrowser)
+            #expect(await fakeHC.stopCalls == ["s-1"])
+            #expect(status.monitor.sessions.first(where: { $0.sessionId == "s-1" })?.state == "ended")
+        }
+    }
+
+    @Test func pushApprovalsSyncWithRemainingTtlPruneDisappearedTicketsAndEnforceClickOrigin() async throws {
+        let mono = FakeClock()
+        final class Wall: @unchecked Sendable {
+            private let lock = NSLock()
+            private var v: UInt64 = 100_000
+            var now: UInt64 { lock.withLock { v } }
+        }
+        let wall = Wall()
+        let tickets = [
+            PendingApproval(approvalRequestId: "ap_fg", sessionId: "s-1", sessionLabel: "work", kind: .foreground, summary: "Focus Notes", scope: "com.apple.Notes", createdAtMs: 90_000, expiresAtMs: 105_000),
+            PendingApproval(approvalRequestId: "ap_dest", sessionId: "s-1", sessionLabel: "work", kind: .destructive, summary: "Delete draft", scope: "delete", createdAtMs: 90_000, expiresAtMs: 120_000),
+            PendingApproval(approvalRequestId: "ap_prof", sessionId: "s-1", sessionLabel: "work", kind: .persistentProfile, summary: "Chrome profile", profileName: "corp", requestedDomains: ["example.com"], requestedVisible: true, createdAtMs: 90_000, expiresAtMs: 125_000),
+        ]
+        let fakeHC = FakeHumanControl(approvals: tickets)
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path, answer: answerLikeTheDaemon)
+            defer { daemon.stop() }
+            let box: @MainActor @Sendable () -> (any HumanControlChannel)? = { fakeHC }
+            let approvals = ApprovalController(channel: HumanControlApprovalChannel(approvedBy: "george", provider: box), clock: { mono.now }, wallClock: { wall.now })
+            let status = StatusItemController(client: client(path), panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer }, approvals: approvals, humanControl: fakeHC)
+            await status.monitor.refresh()
+            await status.refreshPendingApprovals()
+
+            #expect(approvals.pending.count == 3)
+            #expect(approvals.secondsLeft("ap_fg") == 5, "aged ticket must keep remaining 5 s TTL instead of fresh 30 s")
+            let profLines = ApprovalController.lines(for: try #require(approvals.pending.first { $0.request.id == "ap_prof" }).request)
+            #expect(profLines.joined(separator: " ").contains("corp") && profLines.joined(separator: " ").contains("visible window"))
+
+            // Synthetic, off-button, and stale clicks are rejected.
+            for bad in [
+                ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 77, ageSeconds: 0.1, inApprovalPanel: true),
+                ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 0.1, inApprovalPanel: true, inApprovalButton: false),
+                ClickOrigin(isMouseOrKeyboard: true, sourceProcess: 0, ageSeconds: 2.0, inApprovalPanel: true),
+            ] {
+                await approvals.decide("ap_fg", .approveOnce, origin: bad)
+            }
+            #expect(await fakeHC.decideApprovalCalls.isEmpty)
+
+            // Genuine human click approves ap_fg via human_decide_approval.
+            await approvals.decide("ap_fg", .approveOnce, origin: humanClick)
+            #expect(await fakeHC.decideApprovalCalls.count == 1)
+            #expect(approvals.tickets.first(where: { $0.request.id == "ap_fg" })?.state == .approved)
+
+            // Disappeared ticket ap_dest is pruned/expired on next sync.
+            await fakeHC.setApprovals([tickets[2]])
+            await status.refreshPendingApprovals()
+            #expect(approvals.tickets.first(where: { $0.request.id == "ap_dest" })?.state == .expired)
+            #expect(approvals.pending.map(\.request.id) == ["ap_prof"])
+
+            // Advancing clock past 25 s expires ap_prof.
+            mono.advance(25_001)
+            approvals.tick()
+            #expect(approvals.pending.isEmpty)
+
+            // Channel fails closed when humanControl is nil.
+            let noChannel = ApprovalController(channel: HumanControlApprovalChannel(provider: { nil }), clock: { mono.now })
+            noChannel.receive(ApprovalRequest(id: "ap_x", sessionLabel: "w", caller: "s", app: "a", window: "w", scope: .foregroundAction("focus")))
+            await noChannel.decide("ap_x", .approveOnce, origin: humanClick)
+            #expect(noChannel.tickets[0].state == .failed(ChannelUnavailable("approvals from the app").description))
+        }
+    }
+
+    @Test func overlayTakeoverAndEditableAllowlistLimitsWorkEndToEnd() async throws {
+        let initial = SessionSummary(sessionLabel: "work", sessionId: "s-1", mode: "background", state: "active", backgroundOnly: true, createdAtMs: 10, lastActivityMs: 20, allowApps: ["com.apple.TextEdit"], maxActionsPerMinute: 120, maxStepsPerBatch: 16, idleTimeoutSeconds: 1800, allowDestructive: false)
+        let fakeHC = FakeHumanControl(sessions: [initial])
+
+        try await withSocketPath { path in
+            let daemon = try FakeDaemon(path: path, answer: answerLikeTheDaemon)
+            defer { daemon.stop() }
+            let status = StatusItemController(client: client(path), panic: GlobalPanicController(registrar: FakeRegistrar()) { throw DaemonError.noAnswer }, humanControl: fakeHC)
+            await status.monitor.refresh()
+
+            // OverlayController wired by default to HumanControlHandoffChannel calls human_takeover and refuses handBack honestly.
+            status.overlay.leaseChanged(to: CursorOwner(sessionLabel: "work", sessionId: "s-1"))
+            await status.overlay.takeOver()
+            #expect(status.overlay.state == .humanDriving)
+            #expect(await fakeHC.takeoverCalls.count == 1)
+            await status.overlay.handBack()
+            #expect(status.overlay.state == .humanDriving && status.overlay.problem?.contains("resuming after takeover") == true)
+
+            // AllowlistController displays real human_ps limits and validates/saves edits without touching background_only.
+            let realLines = AllowlistController.lines(for: initial, missingApps: [])
+            #expect(realLines.contains("Allowed apps: com.apple.TextEdit") && realLines.contains("Max actions/min: 120") && realLines.contains("Allow destructive: no"))
+
+            let badEdit = await status.allowlist.updateLimits(for: initial, allowAppsText: "com.apple.Notes", maxActionsPerMinute: "0", maxStepsPerBatch: "8", idleTimeoutSeconds: "600", allowDestructive: false, using: fakeHC)
+            #expect(badEdit == nil && status.allowlist.lastError?.contains("positive integer") == true)
+            #expect(await fakeHC.updateLimitsCalls.isEmpty)
+
+            let saved = await status.allowlist.updateLimits(for: initial, allowAppsText: "com.apple.TextEdit, com.apple.Notes", maxActionsPerMinute: "60", maxStepsPerBatch: "8", idleTimeoutSeconds: "900", allowDestructive: true, using: fakeHC)
+            #expect(saved?.allowApps == ["com.apple.TextEdit", "com.apple.Notes"] && saved?.backgroundOnly == true && saved?.allowDestructive == true)
+            #expect(status.monitor.sessions.first?.maxActionsPerMinute == 60)
+
+            let editView = status.allowlist.makeLimitsContentView(for: initial, missingApps: nil, using: { fakeHC })
+            let editButtons = collect(editView).compactMap { $0 as? NSButton }
+            #expect(editButtons.contains { $0.title == "Save limits" })
+        }
     }
 }

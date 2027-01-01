@@ -2,16 +2,61 @@ import Foundation
 
 // The wire shapes from `contract/schema.json`. Enum values stay as plain text, so a new one is shown as it is.
 
+/// Redacted caller-facing summary of a live browser target returned inside `human_ps` and `human_reveal`.
+public struct BrowserTargetSummary: Codable, Equatable, Sendable {
+    public let targetId, sessionId, profileMode: String
+    public let startedAtMs: UInt64
+    public let allowedDomains: [String]
+    public let headless: Bool
+
+    public init(targetId: String, sessionId: String, profileMode: String, startedAtMs: UInt64, allowedDomains: [String] = [], headless: Bool = true) {
+        self.targetId = targetId; self.sessionId = sessionId; self.profileMode = profileMode
+        self.startedAtMs = startedAtMs; self.allowedDomains = allowedDomains; self.headless = headless
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        targetId = try c.decode(String.self, forKey: .targetId); sessionId = try c.decode(String.self, forKey: .sessionId)
+        profileMode = try c.decode(String.self, forKey: .profileMode); startedAtMs = try c.decode(UInt64.self, forKey: .startedAtMs)
+        allowedDomains = try c.decodeIfPresent([String].self, forKey: .allowedDomains) ?? []
+        headless = try c.decodeIfPresent(Bool.self, forKey: .headless) ?? true
+    }
+}
+
 public struct SessionSummary: Codable, Equatable, Sendable {
-    public let sessionLabel: String
-    public let sessionId: String
-    public let mode: String
-    public let state: String
+    public let sessionLabel, sessionId, mode, state: String
     public let backgroundOnly: Bool
-    public let createdAtMs: UInt64
-    public let lastActivityMs: UInt64
+    public let createdAtMs, lastActivityMs: UInt64
+    public let allowApps: [String]?
+    public let maxActionsPerMinute, maxStepsPerBatch, idleTimeoutSeconds: UInt64?
+    public let allowDestructive: Bool?
+    public let browsers: [BrowserTargetSummary]?
+
+    public init(
+        sessionLabel: String, sessionId: String, mode: String, state: String, backgroundOnly: Bool,
+        createdAtMs: UInt64, lastActivityMs: UInt64, allowApps: [String]? = nil,
+        maxActionsPerMinute: UInt64? = nil, maxStepsPerBatch: UInt64? = nil,
+        idleTimeoutSeconds: UInt64? = nil, allowDestructive: Bool? = nil, browsers: [BrowserTargetSummary]? = nil
+    ) {
+        self.sessionLabel = sessionLabel; self.sessionId = sessionId; self.mode = mode; self.state = state
+        self.backgroundOnly = backgroundOnly; self.createdAtMs = createdAtMs; self.lastActivityMs = lastActivityMs
+        self.allowApps = allowApps; self.maxActionsPerMinute = maxActionsPerMinute; self.maxStepsPerBatch = maxStepsPerBatch
+        self.idleTimeoutSeconds = idleTimeoutSeconds; self.allowDestructive = allowDestructive; self.browsers = browsers
+    }
 
     public var isActive: Bool { state == "active" }
+}
+
+/// Editable session limits sent to `human_update_limits`. Never carries `background_only` or `deny_apps`.
+public struct SessionLimitsPatch: Encodable, Equatable, Sendable {
+    public let allowApps: [String]?
+    public let maxActionsPerMinute, maxStepsPerBatch, idleTimeoutSeconds: UInt64?
+    public let allowDestructive: Bool?
+
+    public init(allowApps: [String]? = nil, maxActionsPerMinute: UInt64? = nil, maxStepsPerBatch: UInt64? = nil, idleTimeoutSeconds: UInt64? = nil, allowDestructive: Bool? = nil) {
+        self.allowApps = allowApps; self.maxActionsPerMinute = maxActionsPerMinute
+        self.maxStepsPerBatch = maxStepsPerBatch; self.idleTimeoutSeconds = idleTimeoutSeconds; self.allowDestructive = allowDestructive
+    }
 }
 
 /// The limits a new session asks for. Defaults to background-only mode.
@@ -41,10 +86,10 @@ public struct StartedSession: Decodable, Equatable, Sendable, CustomStringConver
 
 public struct StopResult: Decodable, Equatable, Sendable {
     public let stopped: Bool
-    public let sessions: UInt64?
-    public let tokens: UInt64?
-    public let leases: UInt64?
-    public let browsers: UInt64?
+    public let sessions, tokens, leases, browsers: UInt64?
+    public init(stopped: Bool, sessions: UInt64? = nil, tokens: UInt64? = nil, leases: UInt64? = nil, browsers: UInt64? = nil) {
+        self.stopped = stopped; self.sessions = sessions; self.tokens = tokens; self.leases = leases; self.browsers = browsers
+    }
 }
 
 public struct PanicReport: Equatable, Sendable {
@@ -188,6 +233,105 @@ public struct ProfileGrantReceipt: Codable, Equatable, Sendable {
         self.allowedDomains = allowedDomains
         self.allowVisible = allowVisible
         self.expiresAtMs = expiresAtMs
+    }
+}
+
+/// Pending human approval kind queued by the daemon for push presentation.
+public enum PendingApprovalKind: String, Codable, Equatable, Sendable {
+    case foreground, destructive
+    case persistentProfile = "persistent_profile"
+}
+
+/// Pending human approval ticket returned by `human_list_approvals`.
+public struct PendingApproval: Codable, Equatable, Sendable {
+    public let approvalRequestId, sessionId, sessionLabel: String
+    public let kind: PendingApprovalKind
+    public let summary: String
+    public let scope, profileName: String?
+    public let requestedDomains: [String]
+    public let requestedVisible: Bool
+    public let createdAtMs, expiresAtMs: UInt64
+
+    public init(
+        approvalRequestId: String, sessionId: String, sessionLabel: String, kind: PendingApprovalKind,
+        summary: String, scope: String? = nil, profileName: String? = nil,
+        requestedDomains: [String] = [], requestedVisible: Bool = false, createdAtMs: UInt64, expiresAtMs: UInt64
+    ) {
+        self.approvalRequestId = approvalRequestId; self.sessionId = sessionId; self.sessionLabel = sessionLabel
+        self.kind = kind; self.summary = summary; self.scope = scope; self.profileName = profileName
+        self.requestedDomains = requestedDomains; self.requestedVisible = requestedVisible
+        self.createdAtMs = createdAtMs; self.expiresAtMs = expiresAtMs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        approvalRequestId = try c.decode(String.self, forKey: .approvalRequestId); sessionId = try c.decode(String.self, forKey: .sessionId)
+        sessionLabel = try c.decode(String.self, forKey: .sessionLabel); kind = try c.decode(PendingApprovalKind.self, forKey: .kind)
+        summary = try c.decode(String.self, forKey: .summary); scope = try c.decodeIfPresent(String.self, forKey: .scope)
+        profileName = try c.decodeIfPresent(String.self, forKey: .profileName)
+        requestedDomains = try c.decodeIfPresent([String].self, forKey: .requestedDomains) ?? []
+        requestedVisible = try c.decodeIfPresent(Bool.self, forKey: .requestedVisible) ?? false
+        createdAtMs = try c.decode(UInt64.self, forKey: .createdAtMs); expiresAtMs = try c.decode(UInt64.self, forKey: .expiresAtMs)
+    }
+}
+
+/// Decision returned by `human_decide_approval`.
+public struct HumanApprovalDecision: Decodable, Equatable, Sendable {
+    public let approvalRequestId, sessionId: String
+    public let kind: PendingApprovalKind
+    public let approved: Bool
+    public let foregroundGrantId, confirmToken: String?
+    public let profileGrant: ProfileGrantReceipt?
+    public let expiresAtMs: UInt64?
+
+    public init(
+        approvalRequestId: String, sessionId: String, kind: PendingApprovalKind, approved: Bool,
+        foregroundGrantId: String? = nil, confirmToken: String? = nil, profileGrant: ProfileGrantReceipt? = nil, expiresAtMs: UInt64? = nil
+    ) {
+        self.approvalRequestId = approvalRequestId; self.sessionId = sessionId; self.kind = kind; self.approved = approved
+        self.foregroundGrantId = foregroundGrantId; self.confirmToken = confirmToken
+        self.profileGrant = profileGrant; self.expiresAtMs = expiresAtMs
+    }
+}
+
+/// Result returned by `human_takeover`.
+public struct HumanTakeoverResult: Decodable, Equatable, Sendable {
+    public let sessionId, sessionLabel: String
+    public let paused: Bool
+    public let revokedViews, revokedCaptures, revokedForegroundGrants, revokedLeases, clearedPendingApprovals: UInt64
+
+    public init(
+        sessionId: String, sessionLabel: String, paused: Bool, revokedViews: UInt64 = 0,
+        revokedCaptures: UInt64 = 0, revokedForegroundGrants: UInt64 = 0, revokedLeases: UInt64 = 0, clearedPendingApprovals: UInt64 = 0
+    ) {
+        self.sessionId = sessionId; self.sessionLabel = sessionLabel; self.paused = paused
+        self.revokedViews = revokedViews; self.revokedCaptures = revokedCaptures
+        self.revokedForegroundGrants = revokedForegroundGrants; self.revokedLeases = revokedLeases
+        self.clearedPendingApprovals = clearedPendingApprovals
+    }
+}
+
+/// Result returned by `human_reveal`.
+public struct HumanRevealResult: Decodable, Equatable, Sendable {
+    public let kind, sessionId: String
+    public let revealed: Bool
+    public let windowId: UInt64?
+    public let browser: BrowserTargetSummary?
+    public let urls: [String]
+
+    public init(kind: String, sessionId: String, revealed: Bool, windowId: UInt64? = nil, browser: BrowserTargetSummary? = nil, urls: [String] = []) {
+        self.kind = kind; self.sessionId = sessionId; self.revealed = revealed
+        self.windowId = windowId; self.browser = browser; self.urls = urls
+    }
+
+    private enum CodingKeys: String, CodingKey { case kind, sessionId, revealed, windowId, browser, urls }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind); sessionId = try c.decode(String.self, forKey: .sessionId)
+        revealed = try c.decode(Bool.self, forKey: .revealed); windowId = try c.decodeIfPresent(UInt64.self, forKey: .windowId)
+        browser = try c.decodeIfPresent(BrowserTargetSummary.self, forKey: .browser)
+        urls = try c.decodeIfPresent([String].self, forKey: .urls) ?? []
     }
 }
 
