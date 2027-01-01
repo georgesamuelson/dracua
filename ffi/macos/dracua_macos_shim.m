@@ -845,16 +845,39 @@ static bool role_needs_actions(NSString *role) {
     return true;
 }
 
-// Virtualized containers whose children should prefer kAXVisibleChildrenAttribute before kAXChildrenAttribute.
+// Scroll, browser, and split containers whose direct children (typically AXTable, AXOutline, or
+// AXList) should query kAXVisibleChildrenAttribute in their batched read. Table, outline, and list
+// rows do not expose kAXVisibleChildrenAttribute and would otherwise pay a fallback
+// kAXChildrenAttribute call per row.
 static bool parent_role_hints_visible_children(NSString *role) {
     return [role isEqualToString:@"AXScrollArea"] || [role isEqualToString:@"AXBrowser"] ||
-           [role isEqualToString:@"AXSplitGroup"] || [role isEqualToString:@"AXTable"] ||
-           [role isEqualToString:@"AXOutline"] || [role isEqualToString:@"AXList"];
+           [role isEqualToString:@"AXSplitGroup"];
 }
 
 static bool role_prefers_visible_children(NSString *role) {
     return [role isEqualToString:@"AXTable"] || [role isEqualToString:@"AXOutline"] ||
            [role isEqualToString:@"AXList"] || [role isEqualToString:@"AXBrowser"];
+}
+
+static bool as_ax_error(id value, AXError *out) {
+    if (!is_type(value, AXValueGetTypeID())) return false;
+    AXValueRef ref = (__bridge AXValueRef)value;
+    if (AXValueGetType(ref) != kAXValueAXErrorType) return false;
+    AXError err = kAXErrorSuccess;
+    if (!AXValueGetValue(ref, kAXValueAXErrorType, &err)) return false;
+    if (out) *out = err;
+    return true;
+}
+
+static bool ax_child_error_is_benign(AXError err) {
+    return err == kAXErrorSuccess || err == kAXErrorNoValue || err == kAXErrorAttributeUnsupported;
+}
+
+static void record_child_fetch_error(AXError err, uint32_t *skipped, uint32_t *reason, bool *unresponsive) {
+    if (ax_child_error_is_benign(err)) return;
+    if (skipped) *skipped = clamp_u32((uint64_t)*skipped + 1u);
+    if (reason && *reason == DRACUA_MACOS_TRUNCATED_NONE) *reason = DRACUA_MACOS_TRUNCATED_UNRESPONSIVE;
+    if (unresponsive && err == kAXErrorCannotComplete) *unresponsive = true;
 }
 
 // Chooses visible_attr only when it is a non-empty NSArray; an empty kAXVisibleChildrenAttribute
@@ -872,7 +895,7 @@ static NSArray *select_children_array(id visible_attr, AXError visible_err, id a
 // Accounts for off-screen children omitted when kAXVisibleChildrenAttribute was chosen.
 // Returns the number of omitted children added to *skipped (at least 1 on fail-closed count error).
 static uint32_t visible_children_omitted(NSUInteger visible_count, CFIndex full_count, AXError full_err,
-                                         uint32_t *skipped, uint32_t *reason) {
+                                         uint32_t *skipped, uint32_t *reason, bool *unresponsive) {
     uint32_t omitted = 0;
     if (full_err == kAXErrorSuccess) {
         if (full_count > 0 && (uint64_t)full_count > (uint64_t)visible_count) {
@@ -880,11 +903,10 @@ static uint32_t visible_children_omitted(NSUInteger visible_count, CFIndex full_
             if (skipped) *skipped = clamp_u32((uint64_t)*skipped + (uint64_t)omitted);
             if (reason && *reason == DRACUA_MACOS_TRUNCATED_NONE) *reason = DRACUA_MACOS_TRUNCATED_NODES;
         }
-    } else if (full_err != kAXErrorNoValue && full_err != kAXErrorAttributeUnsupported) {
+    } else if (!ax_child_error_is_benign(full_err)) {
         // Fail closed when the full child count cannot be verified.
         omitted = 1;
-        if (skipped) *skipped = clamp_u32((uint64_t)*skipped + 1u);
-        if (reason && *reason == DRACUA_MACOS_TRUNCATED_NONE) *reason = DRACUA_MACOS_TRUNCATED_UNRESPONSIVE;
+        record_child_fetch_error(full_err, skipped, reason, unresponsive);
     }
     return omitted;
 }
@@ -993,11 +1015,174 @@ static bool should_collapse_layout_group(uint32_t depth, NSString *role, NSStrin
     return children != nil && children.count > 0;
 }
 
+// Injectable internal AX operations for walk_from_root so Tier 1 tests can drive the real
+// breadth-first walker without touching the live desktop. All fields are plain C pointers so clang
+// emits no ARC struct helpers or external symbols.
+typedef struct {
+    uint64_t (*clock_ms)(void *ctx);
+    bool (*is_element)(id value, void *ctx);
+    AXError (*read_attrs)(AXUIElementRef element, NSArray *names, uint64_t deadline,
+                          NSArray *__autoreleasing *values, void *ctx);
+    AXError (*copy_actions)(AXUIElementRef element, uint64_t deadline, NSArray *__autoreleasing *actions, void *ctx);
+    AXError (*copy_attr)(AXUIElementRef element, CFStringRef attr, uint64_t deadline, id __autoreleasing *value,
+                         void *ctx);
+    AXError (*get_attr_count)(AXUIElementRef element, CFStringRef attr, uint64_t deadline, CFIndex *count, void *ctx);
+    NSString *(*read_value)(AXUIElementRef element, int64_t characters, uint64_t deadline, bool *cut, void *ctx);
+    void *ctx;
+} ax_walk_ops_t;
+
+static uint64_t live_walk_clock_ms(void *ctx) {
+    (void)ctx;
+    return now_ms();
+}
+
+static bool live_walk_is_element(id value, void *ctx) {
+    (void)ctx;
+    return is_type(value, AXUIElementGetTypeID());
+}
+
+static AXError live_walk_read_attrs(AXUIElementRef element, NSArray *names, uint64_t deadline,
+                                    NSArray *__autoreleasing *values, void *ctx) {
+    (void)ctx;
+    set_timeout(element, deadline);
+    return read_attributes(element, names, values);
+}
+
+static AXError live_walk_copy_actions(AXUIElementRef element, uint64_t deadline, NSArray *__autoreleasing *actions,
+                                      void *ctx) {
+    (void)ctx;
+    CFArrayRef raw = NULL;
+    set_timeout(element, deadline);
+    AXError err = AXUIElementCopyActionNames(element, &raw);
+    if (actions) *actions = raw ? CFBridgingRelease(raw) : nil;
+    else if (raw) CFRelease(raw);
+    return err;
+}
+
+static AXError live_walk_copy_attr(AXUIElementRef element, CFStringRef attr, uint64_t deadline,
+                                   id __autoreleasing *value, void *ctx) {
+    (void)ctx;
+    CFTypeRef raw = NULL;
+    set_timeout(element, deadline);
+    AXError err = AXUIElementCopyAttributeValue(element, attr, &raw);
+    if (value) *value = raw ? CFBridgingRelease(raw) : nil;
+    else if (raw) CFRelease(raw);
+    return err;
+}
+
+static AXError live_walk_get_attr_count(AXUIElementRef element, CFStringRef attr, uint64_t deadline, CFIndex *count,
+                                        void *ctx) {
+    (void)ctx;
+    set_timeout(element, deadline);
+    return AXUIElementGetAttributeValueCount(element, attr, count);
+}
+
+static NSString *live_walk_read_value(AXUIElementRef element, int64_t characters, uint64_t deadline, bool *cut,
+                                      void *ctx) {
+    (void)ctx;
+    if (characters != 0) set_timeout(element, deadline);
+    return read_value(element, characters, cut);
+}
+
+static ax_walk_ops_t live_ax_walk_ops(void) {
+    ax_walk_ops_t ops = {
+        .clock_ms = live_walk_clock_ms,
+        .is_element = live_walk_is_element,
+        .read_attrs = live_walk_read_attrs,
+        .copy_actions = live_walk_copy_actions,
+        .copy_attr = live_walk_copy_attr,
+        .get_attr_count = live_walk_get_attr_count,
+        .read_value = live_walk_read_value,
+        .ctx = NULL,
+    };
+    return ops;
+}
+
+// Fetches one node's children through a single checked path across all four walk modes (lazy
+// menu items, parent-hinted visible children, role-preferred visible children, and default batched
+// children). Every non-benign AXError is recorded via record_child_fetch_error so a partial tree
+// never reports truncated == 0.
+static NSArray *fetch_node_children(AXUIElementRef element, NSString *role, bool lazy, bool selected,
+                                    bool prefer_visible, id batched_children, uint64_t deadline,
+                                    const ax_walk_ops_t *ops, uint32_t *skipped, uint32_t *reason,
+                                    bool *unresponsive) {
+    if (lazy) {
+        if (!selected) return nil;
+        id all_attr = nil;
+        AXError all_err = ops->copy_attr(element, kAXChildrenAttribute, deadline, &all_attr, ops->ctx);
+        if (all_err != kAXErrorSuccess) {
+            record_child_fetch_error(all_err, skipped, reason, unresponsive);
+            return nil;
+        }
+        return is_type(all_attr, CFArrayGetTypeID()) ? (NSArray *)all_attr : nil;
+    }
+    if (prefer_visible) {
+        if (is_type(batched_children, CFArrayGetTypeID()) && [(NSArray *)batched_children count] > 0) {
+            NSArray *visible = (NSArray *)batched_children;
+            CFIndex full_count = 0;
+            AXError count_err = ops->get_attr_count(element, kAXChildrenAttribute, deadline, &full_count, ops->ctx);
+            visible_children_omitted(visible.count, full_count, count_err, skipped, reason, unresponsive);
+            return visible;
+        }
+        id all_attr = nil;
+        AXError all_err = ops->copy_attr(element, kAXChildrenAttribute, deadline, &all_attr, ops->ctx);
+        if (all_err == kAXErrorSuccess) {
+            return is_type(all_attr, CFArrayGetTypeID()) ? (NSArray *)all_attr : nil;
+        }
+        if (!ax_child_error_is_benign(all_err)) {
+            record_child_fetch_error(all_err, skipped, reason, unresponsive);
+            return nil;
+        }
+        AXError vis_err = kAXErrorSuccess;
+        if (as_ax_error(batched_children, &vis_err) && !ax_child_error_is_benign(vis_err)) {
+            record_child_fetch_error(vis_err, skipped, reason, unresponsive);
+        }
+        return nil;
+    }
+    if (role_prefers_visible_children(role)) {
+        id vis_attr = nil;
+        AXError vis_err = ops->copy_attr(element, kAXVisibleChildrenAttribute, deadline, &vis_attr, ops->ctx);
+        bool used_visible = false;
+        NSArray *chosen = select_children_array(vis_attr, vis_err, batched_children, &used_visible);
+        if (used_visible) {
+            if (is_type(batched_children, CFArrayGetTypeID())) {
+                CFIndex full_count = (CFIndex)[(NSArray *)batched_children count];
+                visible_children_omitted(chosen.count, full_count, kAXErrorSuccess, skipped, reason, unresponsive);
+            } else {
+                AXError batched_err = kAXErrorSuccess;
+                if (as_ax_error(batched_children, &batched_err)) {
+                    visible_children_omitted(chosen.count, 0, batched_err, skipped, reason, unresponsive);
+                } else {
+                    CFIndex full_count = 0;
+                    AXError count_err =
+                        ops->get_attr_count(element, kAXChildrenAttribute, deadline, &full_count, ops->ctx);
+                    visible_children_omitted(chosen.count, full_count, count_err, skipped, reason, unresponsive);
+                }
+            }
+            return chosen;
+        }
+        if (chosen != nil) return chosen;
+        AXError batched_err = kAXErrorSuccess;
+        if (as_ax_error(batched_children, &batched_err) && !ax_child_error_is_benign(batched_err)) {
+            record_child_fetch_error(batched_err, skipped, reason, unresponsive);
+        } else if (!ax_child_error_is_benign(vis_err)) {
+            record_child_fetch_error(vis_err, skipped, reason, unresponsive);
+        }
+        return nil;
+    }
+    if (is_type(batched_children, CFArrayGetTypeID())) return (NSArray *)batched_children;
+    AXError batched_err = kAXErrorSuccess;
+    if (as_ax_error(batched_children, &batched_err)) {
+        record_child_fetch_error(batched_err, skipped, reason, unresponsive);
+    }
+    return nil;
+}
+
 static void enqueue_collapsed_children(NSMutableArray<NSArray *> *queue, NSMutableSet *seen, NSArray *children,
                                        int parent, uint32_t depth, bool lazy_children, bool prefer_visible,
-                                       bool require_ax_type) {
+                                       const ax_walk_ops_t *ops) {
     for (id child in children) {
-        if (require_ax_type && !is_type(child, AXUIElementGetTypeID())) continue;
+        if (ops && ops->is_element && !ops->is_element(child, ops->ctx)) continue;
         if (!child || [seen containsObject:child]) continue;
         [seen addObject:child];
         [queue addObject:@[ child, @(parent), @(depth), @(lazy_children), @(prefer_visible) ]];
@@ -1006,23 +1191,11 @@ static void enqueue_collapsed_children(NSMutableArray<NSArray *> *queue, NSMutab
 
 // One waiting element, stored as [element, parent index, depth, lazy, prefer_visible]. A lazy
 // element is a menu item: asking a closed one for children makes the app build the menu, and can hang.
-static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *stats, NSMutableData *out,
-                    uint64_t started) {
+static int32_t walk_from_root(id root, const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *stats,
+                              NSMutableData *out, uint64_t started, const ax_walk_ops_t *ops) {
     uint64_t deadline = started + req->time_budget_ms;
     struct snapshot_slot *slot = find_slot(req->pid, req->window_id);
     if (slot) slot->ready = false;
-    int32_t status = ax_preflight(req->pid);
-    if (status != DRACUA_MACOS_OK) return status;
-
-    id app = CFBridgingRelease(AXUIElementCreateApplication(req->pid));
-    if (!app) return DRACUA_MACOS_ERR_INTERNAL;
-    enable_manual_accessibility_if_needed((__bridge AXUIElementRef)app, req->pid, deadline);
-    id root = app;
-    if (req->window_id != 0) {
-        root = nil;
-        status = find_ax_window((__bridge AXUIElementRef)app, req->pid, req->window_id, deadline, &root);
-        if (status != DRACUA_MACOS_OK) return status;
-    }
 
     NSArray *eager_names = @[
         (__bridge NSString *)kAXRoleAttribute, (__bridge NSString *)kAXSubroleAttribute,
@@ -1060,7 +1233,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             reason = DRACUA_MACOS_TRUNCATED_NODES;
             break;
         }
-        if (now_ms() >= deadline) {
+        if (ops->clock_ms(ops->ctx) >= deadline) {
             reason = DRACUA_MACOS_TRUNCATED_TIME;
             break;
         }
@@ -1078,9 +1251,8 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             bool prefer_visible = [entry[4] boolValue];
 
             NSArray *v = nil;
-            set_timeout(element, deadline);
             NSArray *query_names = lazy ? lazy_names : (prefer_visible ? visible_eager_names : eager_names);
-            AXError error = read_attributes(element, query_names, &v);
+            AXError error = ops->read_attrs(element, query_names, deadline, &v, ops->ctx);
             if (error != kAXErrorSuccess) {
                 stats->nodes_visited++;
                 if (depth == 0) return ax_status(error);
@@ -1091,7 +1263,6 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
                 }
                 continue;
             }
-            silent = 0;
 
             NSString *role = as_text(v[ATTR_ROLE]) ?: @"AXUnknown";
             NSString *subrole = as_text(v[ATTR_SUBROLE]);
@@ -1110,10 +1281,8 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
             NSMutableArray<NSString *> *action_names = nil;
             AXError actions_error = kAXErrorSuccess;
             if (role_needs_actions(role)) {
-                CFArrayRef raw_actions = NULL;
-                set_timeout(element, deadline);
-                actions_error = AXUIElementCopyActionNames(element, &raw_actions);
-                NSArray *actions = raw_actions ? CFBridgingRelease(raw_actions) : nil;
+                NSArray *actions = nil;
+                actions_error = ops->copy_actions(element, deadline, &actions, ops->ctx);
                 for (id action in actions) {
                     NSString *name = as_text(action);
                     if (!name.length) continue;
@@ -1122,60 +1291,19 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
                 }
             }
 
-            NSArray *child_array = nil;
-            bool used_visible = false;
-            if (lazy) {
-                if (selected) {
-                    CFTypeRef raw_children = NULL;
-                    set_timeout(element, deadline);
-                    AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &raw_children);
-                    id children = raw_children ? CFBridgingRelease(raw_children) : nil;
-                    child_array = is_type(children, CFArrayGetTypeID()) ? (NSArray *)children : nil;
-                }
-            } else if (prefer_visible) {
-                id vis_attr = v[ATTR_CHILDREN];
-                if (is_type(vis_attr, CFArrayGetTypeID()) && [(NSArray *)vis_attr count] > 0) {
-                    child_array = (NSArray *)vis_attr;
-                    used_visible = true;
-                    CFIndex full_count = 0;
-                    set_timeout(element, deadline);
-                    AXError count_err = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute, &full_count);
-                    visible_children_omitted(child_array.count, full_count, count_err, &skipped, &reason);
-                } else {
-                    CFTypeRef raw_children = NULL;
-                    set_timeout(element, deadline);
-                    AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &raw_children);
-                    id all_attr = raw_children ? CFBridgingRelease(raw_children) : nil;
-                    child_array = is_type(all_attr, CFArrayGetTypeID()) ? (NSArray *)all_attr : nil;
-                }
-            } else if (role_prefers_visible_children(role)) {
-                CFTypeRef raw_vis = NULL;
-                set_timeout(element, deadline);
-                AXError vis_err = AXUIElementCopyAttributeValue(element, kAXVisibleChildrenAttribute, &raw_vis);
-                id vis_attr = raw_vis ? CFBridgingRelease(raw_vis) : nil;
-                child_array = select_children_array(vis_attr, vis_err, v[ATTR_CHILDREN], &used_visible);
-                if (used_visible) {
-                    if (is_type(v[ATTR_CHILDREN], CFArrayGetTypeID())) {
-                        CFIndex full_count = (CFIndex)[(NSArray *)v[ATTR_CHILDREN] count];
-                        visible_children_omitted(child_array.count, full_count, kAXErrorSuccess, &skipped, &reason);
-                    } else {
-                        CFIndex full_count = 0;
-                        set_timeout(element, deadline);
-                        AXError count_err =
-                            AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute, &full_count);
-                        visible_children_omitted(child_array.count, full_count, count_err, &skipped, &reason);
-                    }
-                }
-            } else {
-                id children = v[ATTR_CHILDREN];
-                child_array = is_type(children, CFArrayGetTypeID()) ? (NSArray *)children : nil;
-            }
+            bool child_unresponsive = false;
+            id batched_children = (!lazy && v.count > ATTR_CHILDREN) ? v[ATTR_CHILDREN] : nil;
+            NSArray *child_array =
+                fetch_node_children(element, role, lazy, selected, prefer_visible, batched_children, deadline, ops,
+                                    &skipped, &reason, &child_unresponsive);
+            if (child_unresponsive) silent++;
+            else silent = 0;
 
             if (collapsed_visits < max_collapsed &&
                 should_collapse_layout_group(depth, role, subrole, title, description, help, placeholder, identifier,
                                              nil, action_names, actions_error, focused, selected, false, child_array)) {
                 collapsed_visits++;
-                enqueue_collapsed_children(queue, seen, child_array, parent, depth, lazy, prefer_visible, true);
+                enqueue_collapsed_children(queue, seen, child_array, parent, depth, lazy, prefer_visible, ops);
                 continue;
             }
 
@@ -1226,8 +1354,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
                     bool has_chars = is_type(count, CFNumberGetTypeID());
                     int64_t chars = has_chars ? [count longLongValue] : -1;
                     bool cut = false;
-                    if (chars != 0) set_timeout(element, deadline);
-                    NSString *value = read_value(element, chars, &cut);
+                    NSString *value = ops->read_value(element, chars, deadline, &cut, ops->ctx);
                     if (value && put_text(out, "value", value)) cut = true;
                     if (cut) put(out, ",\"value_truncated\":true");
                     if (has_chars && chars >= 0) {
@@ -1254,7 +1381,7 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
                                  [role isEqualToString:(__bridge NSString *)kAXMenuRole];
             bool child_prefer_visible = !lazy_children && parent_role_hints_visible_children(role);
             for (id child in child_array) {
-                if (!is_type(child, AXUIElementGetTypeID()) || [seen containsObject:child]) continue;
+                if ((ops->is_element && !ops->is_element(child, ops->ctx)) || [seen containsObject:child]) continue;
                 [seen addObject:child];
                 if (depth >= req->depth_budget) {
                     skipped++;
@@ -1273,6 +1400,27 @@ static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *s
     stats->truncated = reason != DRACUA_MACOS_TRUNCATED_NONE;
     name_elements(open_slot(req->pid, req->window_id), elements, rows, out);
     return DRACUA_MACOS_OK;
+}
+
+static int32_t walk(const dracua_macos_ax_req_t *req, dracua_macos_ax_stats_t *stats, NSMutableData *out,
+                    uint64_t started) {
+    uint64_t deadline = started + req->time_budget_ms;
+    struct snapshot_slot *slot = find_slot(req->pid, req->window_id);
+    if (slot) slot->ready = false;
+    int32_t status = ax_preflight(req->pid);
+    if (status != DRACUA_MACOS_OK) return status;
+
+    id app = CFBridgingRelease(AXUIElementCreateApplication(req->pid));
+    if (!app) return DRACUA_MACOS_ERR_INTERNAL;
+    enable_manual_accessibility_if_needed((__bridge AXUIElementRef)app, req->pid, deadline);
+    id root = app;
+    if (req->window_id != 0) {
+        root = nil;
+        status = find_ax_window((__bridge AXUIElementRef)app, req->pid, req->window_id, deadline, &root);
+        if (status != DRACUA_MACOS_OK) return status;
+    }
+    ax_walk_ops_t ops = live_ax_walk_ops();
+    return walk_from_root(root, req, stats, out, started, &ops);
 }
 
 // Jobs live on the waiting caller's stack, and the caller owns their objects. A struct with

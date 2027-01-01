@@ -556,7 +556,7 @@ static void empty_layout_axgroup_collapse_and_cycles(void) {
                                          node[@"help"], node[@"placeholder"], node[@"identifier"], node[@"value"],
                                          node[@"actions"], kAXErrorSuccess, [node[@"focused"] boolValue],
                                          [node[@"selected"] boolValue], [node[@"checked"] boolValue], children)) {
-            enqueue_collapsed_children(queue, seen, children, parent, depth, lazy, false, false);
+            enqueue_collapsed_children(queue, seen, children, parent, depth, lazy, false, NULL);
             continue;
         }
         nodes_visited++;
@@ -761,9 +761,9 @@ static void v013_ax_speed_and_abi6(void) {
     CHECK(parent_role_hints_visible_children(@"AXScrollArea"));
     CHECK(parent_role_hints_visible_children(@"AXBrowser"));
     CHECK(parent_role_hints_visible_children(@"AXSplitGroup"));
-    CHECK(parent_role_hints_visible_children(@"AXTable"));
-    CHECK(parent_role_hints_visible_children(@"AXOutline"));
-    CHECK(parent_role_hints_visible_children(@"AXList"));
+    CHECK(!parent_role_hints_visible_children(@"AXTable"));
+    CHECK(!parent_role_hints_visible_children(@"AXOutline"));
+    CHECK(!parent_role_hints_visible_children(@"AXList"));
     CHECK(!parent_role_hints_visible_children(@"AXWindow"));
     CHECK(!parent_role_hints_visible_children(@"AXButton"));
     CHECK(role_prefers_visible_children(@"AXTable"));
@@ -800,36 +800,50 @@ static void v013_ax_speed_and_abi6(void) {
     // Partial visible children must mark truncation and count omitted off-screen children (#285).
     uint32_t omitted_skipped = 0;
     uint32_t omitted_reason = DRACUA_MACOS_TRUNCATED_NONE;
-    CHECK(visible_children_omitted(7, 52, kAXErrorSuccess, &omitted_skipped, &omitted_reason) == 45);
+    bool omitted_unresponsive = false;
+    CHECK(visible_children_omitted(7, 52, kAXErrorSuccess, &omitted_skipped, &omitted_reason, &omitted_unresponsive) ==
+          45);
     CHECK(omitted_skipped == 45);
     CHECK(omitted_reason == DRACUA_MACOS_TRUNCATED_NODES);
+    CHECK(!omitted_unresponsive);
 
     // Equal visible and full child counts record no truncation.
     omitted_skipped = 0;
     omitted_reason = DRACUA_MACOS_TRUNCATED_NONE;
-    CHECK(visible_children_omitted(7, 7, kAXErrorSuccess, &omitted_skipped, &omitted_reason) == 0);
+    omitted_unresponsive = false;
+    CHECK(visible_children_omitted(7, 7, kAXErrorSuccess, &omitted_skipped, &omitted_reason, &omitted_unresponsive) ==
+          0);
     CHECK(omitted_skipped == 0);
     CHECK(omitted_reason == DRACUA_MACOS_TRUNCATED_NONE);
+    CHECK(!omitted_unresponsive);
 
     // Shrunk full count or unsupported/no-value full count does not mark truncation or underflow.
-    CHECK(visible_children_omitted(7, 5, kAXErrorSuccess, &omitted_skipped, &omitted_reason) == 0);
-    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE);
-    CHECK(visible_children_omitted(7, 0, kAXErrorNoValue, &omitted_skipped, &omitted_reason) == 0);
-    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE);
-    CHECK(visible_children_omitted(7, 0, kAXErrorAttributeUnsupported, &omitted_skipped, &omitted_reason) == 0);
-    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE);
+    CHECK(visible_children_omitted(7, 5, kAXErrorSuccess, &omitted_skipped, &omitted_reason, &omitted_unresponsive) ==
+          0);
+    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE && !omitted_unresponsive);
+    CHECK(visible_children_omitted(7, 0, kAXErrorNoValue, &omitted_skipped, &omitted_reason, &omitted_unresponsive) ==
+          0);
+    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE && !omitted_unresponsive);
+    CHECK(visible_children_omitted(7, 0, kAXErrorAttributeUnsupported, &omitted_skipped, &omitted_reason,
+                                   &omitted_unresponsive) == 0);
+    CHECK(omitted_skipped == 0 && omitted_reason == DRACUA_MACOS_TRUNCATED_NONE && !omitted_unresponsive);
 
     // Unknown/transient count errors fail closed as unresponsive truncation.
-    CHECK(visible_children_omitted(7, 0, kAXErrorCannotComplete, &omitted_skipped, &omitted_reason) == 1);
+    CHECK(visible_children_omitted(7, 0, kAXErrorCannotComplete, &omitted_skipped, &omitted_reason,
+                                   &omitted_unresponsive) == 1);
     CHECK(omitted_skipped == 1);
     CHECK(omitted_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+    CHECK(omitted_unresponsive);
 
     // Existing non-NONE reason is preserved while omitted counts still accumulate.
     omitted_skipped = 2;
     omitted_reason = DRACUA_MACOS_TRUNCATED_DEPTH;
-    CHECK(visible_children_omitted(7, 52, kAXErrorSuccess, &omitted_skipped, &omitted_reason) == 45);
+    omitted_unresponsive = false;
+    CHECK(visible_children_omitted(7, 52, kAXErrorSuccess, &omitted_skipped, &omitted_reason, &omitted_unresponsive) ==
+          45);
     CHECK(omitted_skipped == 47);
     CHECK(omitted_reason == DRACUA_MACOS_TRUNCATED_DEPTH);
+    CHECK(!omitted_unresponsive);
 
     // Passive non-collapsible roles skip AXUIElementCopyActionNames; interactive roles, clickable
     // image/heading/unknown roles, and AXGroup keep it (#262, #285).
@@ -895,7 +909,7 @@ static void v013_ax_speed_and_abi6(void) {
             should_collapse_layout_group(depth, n[@"role"], nil, n[@"title"], nil, nil, nil, nil, nil, nil,
                                          kAXErrorSuccess, false, false, false, children)) {
             collapsed++;
-            enqueue_collapsed_children(q, seen, children, parent, depth, lazy, pref_vis, false);
+            enqueue_collapsed_children(q, seen, children, parent, depth, lazy, pref_vis, NULL);
             continue;
         }
         visited++;
@@ -984,6 +998,422 @@ static void v013_capture_filter_cache(void) {
     forget_filter_cache();
 }
 
+typedef struct {
+    uint64_t now;
+    uint32_t read_attrs_calls;
+    uint32_t copy_attr_children_calls;
+    uint32_t copy_attr_visible_calls;
+    uint32_t get_attr_count_calls;
+} fake_walk_ctx_t;
+
+static uint64_t fake_walk_clock_ms(void *ctx) {
+    return ((fake_walk_ctx_t *)ctx)->now;
+}
+
+static bool fake_walk_is_element(id value, void *ctx) {
+    (void)ctx;
+    return [value isKindOfClass:[NSDictionary class]] && ((NSDictionary *)value)[@"fake_id"] != nil;
+}
+
+static AXError fake_walk_read_attrs(AXUIElementRef element, NSArray *names, uint64_t deadline,
+                                    NSArray *__autoreleasing *values, void *ctx) {
+    (void)deadline;
+    fake_walk_ctx_t *fctx = (fake_walk_ctx_t *)ctx;
+    fctx->read_attrs_calls++;
+    NSDictionary *node = (__bridge NSDictionary *)element;
+    NSNumber *err = node[@"read_attrs_err"];
+    if (err && err.intValue != kAXErrorSuccess) {
+        *values = nil;
+        return (AXError)err.intValue;
+    }
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:names.count];
+    for (NSString *name in names) {
+        if ([name isEqualToString:(__bridge NSString *)kAXRoleAttribute]) {
+            [out addObject:node[@"role"] ?: [NSNull null]];
+        } else if ([name isEqualToString:(__bridge NSString *)kAXTitleAttribute]) {
+            [out addObject:node[@"title"] ?: [NSNull null]];
+        } else if ([name isEqualToString:(__bridge NSString *)kAXSelectedAttribute]) {
+            [out addObject:node[@"selected"] ?: [NSNull null]];
+        } else if ([name isEqualToString:(__bridge NSString *)kAXChildrenAttribute]) {
+            [out addObject:node[@"batched_children"] ?: [NSNull null]];
+        } else if ([name isEqualToString:(__bridge NSString *)kAXVisibleChildrenAttribute]) {
+            [out addObject:node[@"batched_visible_children"] ?: [NSNull null]];
+        } else {
+            [out addObject:[NSNull null]];
+        }
+    }
+    *values = out;
+    return kAXErrorSuccess;
+}
+
+static AXError fake_walk_copy_actions(AXUIElementRef element, uint64_t deadline, NSArray *__autoreleasing *actions,
+                                      void *ctx) {
+    (void)deadline;
+    (void)ctx;
+    NSDictionary *node = (__bridge NSDictionary *)element;
+    *actions = node[@"actions"] ?: @[];
+    return kAXErrorSuccess;
+}
+
+static AXError fake_walk_copy_attr(AXUIElementRef element, CFStringRef attr, uint64_t deadline,
+                                   id __autoreleasing *value, void *ctx) {
+    (void)deadline;
+    fake_walk_ctx_t *fctx = (fake_walk_ctx_t *)ctx;
+    NSDictionary *node = (__bridge NSDictionary *)element;
+    if (CFEqual(attr, kAXChildrenAttribute)) {
+        fctx->copy_attr_children_calls++;
+        NSNumber *err_num = node[@"copy_children_err"];
+        AXError err = err_num ? (AXError)err_num.intValue
+                              : (node[@"copy_children"] ? kAXErrorSuccess : kAXErrorNoValue);
+        *value = (err == kAXErrorSuccess) ? node[@"copy_children"] : nil;
+        return err;
+    }
+    if (CFEqual(attr, kAXVisibleChildrenAttribute)) {
+        fctx->copy_attr_visible_calls++;
+        NSNumber *err_num = node[@"copy_visible_children_err"];
+        AXError err = err_num ? (AXError)err_num.intValue
+                              : (node[@"copy_visible_children"] ? kAXErrorSuccess : kAXErrorNoValue);
+        *value = (err == kAXErrorSuccess) ? node[@"copy_visible_children"] : nil;
+        return err;
+    }
+    *value = nil;
+    return kAXErrorAttributeUnsupported;
+}
+
+static AXError fake_walk_get_attr_count(AXUIElementRef element, CFStringRef attr, uint64_t deadline, CFIndex *count,
+                                        void *ctx) {
+    (void)deadline;
+    fake_walk_ctx_t *fctx = (fake_walk_ctx_t *)ctx;
+    fctx->get_attr_count_calls++;
+    NSDictionary *node = (__bridge NSDictionary *)element;
+    if (CFEqual(attr, kAXChildrenAttribute)) {
+        NSNumber *err_num = node[@"children_count_err"];
+        AXError err = err_num ? (AXError)err_num.intValue
+                              : (node[@"children_count"] ? kAXErrorSuccess : kAXErrorNoValue);
+        *count = (err == kAXErrorSuccess) ? [node[@"children_count"] integerValue] : 0;
+        return err;
+    }
+    *count = 0;
+    return kAXErrorAttributeUnsupported;
+}
+
+static NSString *fake_walk_read_value(AXUIElementRef element, int64_t characters, uint64_t deadline, bool *cut,
+                                      void *ctx) {
+    (void)element;
+    (void)characters;
+    (void)deadline;
+    (void)ctx;
+    if (cut) *cut = false;
+    return nil;
+}
+
+static ax_walk_ops_t make_fake_walk_ops(fake_walk_ctx_t *ctx) {
+    ax_walk_ops_t ops = {
+        .clock_ms = fake_walk_clock_ms,
+        .is_element = fake_walk_is_element,
+        .read_attrs = fake_walk_read_attrs,
+        .copy_actions = fake_walk_copy_actions,
+        .copy_attr = fake_walk_copy_attr,
+        .get_attr_count = fake_walk_get_attr_count,
+        .read_value = fake_walk_read_value,
+        .ctx = ctx,
+    };
+    return ops;
+}
+
+static NSMutableDictionary *make_fake_node(uint64_t *next_id, NSString *role, NSString *title) {
+    NSMutableDictionary *node = [NSMutableDictionary dictionary];
+    node[@"fake_id"] = @((*next_id)++);
+    node[@"role"] = role;
+    if (title) node[@"title"] = title;
+    return node;
+}
+
+static id make_fake_ax_error(AXError err) {
+    AXValueRef ref = AXValueCreate(kAXValueAXErrorType, &err);
+    return ref ? CFBridgingRelease(ref) : [NSNull null];
+}
+
+static int32_t run_fake_walk(id root, uint32_t node_budget, uint32_t depth_budget, dracua_macos_ax_stats_t *stats,
+                             fake_walk_ctx_t *ctx) {
+    memset(stats, 0, sizeof *stats);
+    memset(ctx, 0, sizeof *ctx);
+    ctx->now = 1000;
+    dracua_macos_ax_req_t req = {
+        .pid = 4242,
+        .node_budget = node_budget,
+        .depth_budget = depth_budget,
+        .time_budget_ms = 500,
+        .window_id = 777,
+    };
+    ax_walk_ops_t ops = make_fake_walk_ops(ctx);
+    NSMutableData *out = [NSMutableData data];
+    return walk_from_root(root, &req, stats, out, ctx->now, &ops);
+}
+
+static void v013_walk_from_root_child_honesty(void) {
+    forget_everything();
+    uint64_t next_id = 1;
+    dracua_macos_ax_stats_t stats;
+    fake_walk_ctx_t ctx;
+
+    // Case 1: Opus R2 exact repro: AXWindow -> AXScrollArea -> child, empty AXVisibleChildren,
+    // fallback AXChildren returns kAXErrorCannotComplete.
+    {
+        NSMutableDictionary *child = make_fake_node(&next_id, @"AXTable", @"Messages");
+        child[@"batched_visible_children"] = @[];
+        child[@"copy_children_err"] = @(kAXErrorCannotComplete);
+        NSMutableDictionary *scroll = make_fake_node(&next_id, @"AXScrollArea", nil);
+        scroll[@"batched_children"] = @[ child ];
+        NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Main");
+        win[@"batched_children"] = @[ scroll ];
+
+        CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 3);
+        CHECK(stats.nodes_pending == 1);
+        CHECK(stats.truncated == 1);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+    }
+
+    // Case 2: Same tree with fallback AXChildren returning kAXErrorFailure and kAXErrorInvalidUIElement.
+    {
+        const AXError errs[2] = {kAXErrorFailure, kAXErrorInvalidUIElement};
+        for (size_t i = 0; i < 2; i++) {
+            NSMutableDictionary *child = make_fake_node(&next_id, @"AXTable", @"List");
+            child[@"batched_visible_children"] = @[];
+            child[@"copy_children_err"] = @(errs[i]);
+            NSMutableDictionary *scroll = make_fake_node(&next_id, @"AXScrollArea", nil);
+            scroll[@"batched_children"] = @[ child ];
+            NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Main");
+            win[@"batched_children"] = @[ scroll ];
+
+            CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+            CHECK(stats.nodes_visited == 3);
+            CHECK(stats.nodes_pending == 1);
+            CHECK(stats.truncated == 1);
+            CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+        }
+    }
+
+    // Case 3: Same tree with fallback AXChildren returning kAXErrorNoValue and kAXErrorAttributeUnsupported.
+    {
+        const AXError errs[2] = {kAXErrorNoValue, kAXErrorAttributeUnsupported};
+        for (size_t i = 0; i < 2; i++) {
+            NSMutableDictionary *child = make_fake_node(&next_id, @"AXTable", @"Empty");
+            child[@"batched_visible_children"] = @[];
+            child[@"copy_children_err"] = @(errs[i]);
+            NSMutableDictionary *scroll = make_fake_node(&next_id, @"AXScrollArea", nil);
+            scroll[@"batched_children"] = @[ child ];
+            NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Main");
+            win[@"batched_children"] = @[ scroll ];
+
+            CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+            CHECK(stats.nodes_visited == 3);
+            CHECK(stats.nodes_pending == 0);
+            CHECK(stats.truncated == 0);
+            CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_NONE);
+        }
+    }
+
+    // Case 4: Opus R1 repro: AXWindow -> AXScrollArea -> AXTable, empty AXVisibleChildren,
+    // fallback AXChildren returns 52 AXRows; rows must not issue redundant fallback AXChildren calls.
+    {
+        NSMutableArray *rows = [NSMutableArray arrayWithCapacity:52];
+        for (int i = 0; i < 52; i++) {
+            NSMutableDictionary *row = make_fake_node(&next_id, @"AXRow", @"Row");
+            row[@"batched_children"] = @[];
+            row[@"batched_visible_children"] = make_fake_ax_error(kAXErrorAttributeUnsupported);
+            row[@"copy_children"] = @[];
+            [rows addObject:row];
+        }
+        NSMutableDictionary *table = make_fake_node(&next_id, @"AXTable", @"Inbox");
+        table[@"batched_visible_children"] = @[];
+        table[@"copy_children"] = rows;
+        NSMutableDictionary *scroll = make_fake_node(&next_id, @"AXScrollArea", nil);
+        scroll[@"batched_children"] = @[ table ];
+        NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Mail");
+        win[@"batched_children"] = @[ scroll ];
+
+        CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 55);
+        CHECK(stats.nodes_pending == 0);
+        CHECK(stats.truncated == 0);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_NONE);
+        CHECK(ctx.copy_attr_children_calls == 1);
+    }
+
+    // Case 5: Partial AXVisibleChildren (7 visible of 52 total rows).
+    {
+        NSMutableArray *vis_rows = [NSMutableArray arrayWithCapacity:7];
+        for (int i = 0; i < 7; i++) {
+            NSMutableDictionary *row = make_fake_node(&next_id, @"AXRow", @"Row");
+            row[@"batched_children"] = @[];
+            [vis_rows addObject:row];
+        }
+        NSMutableDictionary *table = make_fake_node(&next_id, @"AXTable", @"Inbox");
+        table[@"batched_visible_children"] = vis_rows;
+        table[@"children_count"] = @52;
+        NSMutableDictionary *scroll = make_fake_node(&next_id, @"AXScrollArea", nil);
+        scroll[@"batched_children"] = @[ table ];
+        NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Mail");
+        win[@"batched_children"] = @[ scroll ];
+
+        CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 10);
+        CHECK(stats.nodes_pending == 45);
+        CHECK(stats.truncated == 1);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_NODES);
+    }
+
+    // Case 6: Every child visible (7 of 7).
+    {
+        NSMutableArray *vis_rows = [NSMutableArray arrayWithCapacity:7];
+        for (int i = 0; i < 7; i++) {
+            NSMutableDictionary *row = make_fake_node(&next_id, @"AXRow", @"Row");
+            row[@"batched_children"] = @[];
+            [vis_rows addObject:row];
+        }
+        NSMutableDictionary *table = make_fake_node(&next_id, @"AXTable", @"Small");
+        table[@"batched_visible_children"] = vis_rows;
+        table[@"children_count"] = @7;
+        NSMutableDictionary *scroll = make_fake_node(&next_id, @"AXScrollArea", nil);
+        scroll[@"batched_children"] = @[ table ];
+        NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Mail");
+        win[@"batched_children"] = @[ scroll ];
+
+        CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 10);
+        CHECK(stats.nodes_pending == 0);
+        CHECK(stats.truncated == 0);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_NONE);
+    }
+
+    // Case 7: get_attr_count returning kAXErrorCannotComplete on a visible list fails closed.
+    {
+        NSMutableArray *vis_rows = [NSMutableArray arrayWithCapacity:2];
+        for (int i = 0; i < 2; i++) {
+            NSMutableDictionary *row = make_fake_node(&next_id, @"AXRow", @"Row");
+            row[@"batched_children"] = @[];
+            [vis_rows addObject:row];
+        }
+        NSMutableDictionary *table = make_fake_node(&next_id, @"AXTable", @"Stalled");
+        table[@"batched_visible_children"] = vis_rows;
+        table[@"children_count_err"] = @(kAXErrorCannotComplete);
+        NSMutableDictionary *scroll = make_fake_node(&next_id, @"AXScrollArea", nil);
+        scroll[@"batched_children"] = @[ table ];
+        NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Mail");
+        win[@"batched_children"] = @[ scroll ];
+
+        CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 5);
+        CHECK(stats.nodes_pending == 1);
+        CHECK(stats.truncated == 1);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+    }
+
+    // Case 8: Batched AXValue(kAXValueAXErrorType, kAXErrorCannotComplete) in v[ATTR_CHILDREN]
+    // on both a normal node and a role_prefers_visible_children node.
+    {
+        // Normal node (Mode 4).
+        NSMutableDictionary *pane = make_fake_node(&next_id, @"AXGroup", @"Pane");
+        pane[@"batched_children"] = make_fake_ax_error(kAXErrorCannotComplete);
+        NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Main");
+        win[@"batched_children"] = @[ pane ];
+
+        CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 2);
+        CHECK(stats.nodes_pending == 1);
+        CHECK(stats.truncated == 1);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+
+        // role_prefers_visible_children node directly under AXWindow (Mode 3, no visible children).
+        NSMutableDictionary *table = make_fake_node(&next_id, @"AXTable", @"DirectTable");
+        table[@"copy_visible_children_err"] = @(kAXErrorNoValue);
+        table[@"batched_children"] = make_fake_ax_error(kAXErrorCannotComplete);
+        NSMutableDictionary *win2 = make_fake_node(&next_id, @"AXWindow", @"Main2");
+        win2[@"batched_children"] = @[ table ];
+
+        CHECK(run_fake_walk(win2, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 2);
+        CHECK(stats.nodes_pending == 1);
+        CHECK(stats.truncated == 1);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+
+        // role_prefers_visible_children node with visible children and batched AXError on full children (Mode 3).
+        NSMutableDictionary *row = make_fake_node(&next_id, @"AXRow", @"Row");
+        row[@"batched_children"] = @[];
+        NSMutableDictionary *table2 = make_fake_node(&next_id, @"AXTable", @"DirectTableVis");
+        table2[@"copy_visible_children"] = @[ row ];
+        table2[@"batched_children"] = make_fake_ax_error(kAXErrorCannotComplete);
+        NSMutableDictionary *win3 = make_fake_node(&next_id, @"AXWindow", @"Main3");
+        win3[@"batched_children"] = @[ table2 ];
+
+        CHECK(run_fake_walk(win3, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 3);
+        CHECK(stats.nodes_pending == 1);
+        CHECK(stats.truncated == 1);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+    }
+
+    // Case 9: Lazy menu item: closed (selected == false) does not fetch children; open (selected == true)
+    // with kAXErrorCannotComplete marks unresponsive truncation.
+    {
+        NSMutableDictionary *closed_item = make_fake_node(&next_id, @"AXMenuItem", @"File");
+        closed_item[@"selected"] = @NO;
+        closed_item[@"copy_children_err"] = @(kAXErrorCannotComplete);
+        NSMutableDictionary *bar = make_fake_node(&next_id, @"AXMenuBar", nil);
+        bar[@"batched_children"] = @[ closed_item ];
+        NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"App");
+        win[@"batched_children"] = @[ bar ];
+
+        CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 3);
+        CHECK(stats.nodes_pending == 0);
+        CHECK(stats.truncated == 0);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_NONE);
+        CHECK(ctx.copy_attr_children_calls == 0);
+
+        NSMutableDictionary *open_item = make_fake_node(&next_id, @"AXMenuItem", @"File");
+        open_item[@"selected"] = @YES;
+        open_item[@"copy_children_err"] = @(kAXErrorCannotComplete);
+        NSMutableDictionary *bar2 = make_fake_node(&next_id, @"AXMenuBar", nil);
+        bar2[@"batched_children"] = @[ open_item ];
+        NSMutableDictionary *win2 = make_fake_node(&next_id, @"AXWindow", @"App");
+        win2[@"batched_children"] = @[ bar2 ];
+
+        CHECK(run_fake_walk(win2, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 3);
+        CHECK(stats.nodes_pending == 1);
+        CHECK(stats.truncated == 1);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+        CHECK(ctx.copy_attr_children_calls == 1);
+    }
+
+    // Case 10: 3 consecutive fetch_node_children timeouts trigger UNRESPONSIVE_LIMIT early exit
+    // with remaining queued nodes left in nodes_pending.
+    {
+        NSMutableArray *tables = [NSMutableArray arrayWithCapacity:5];
+        for (int i = 0; i < 5; i++) {
+            NSMutableDictionary *t = make_fake_node(&next_id, @"AXTable", [NSString stringWithFormat:@"T%d", i]);
+            t[@"batched_visible_children"] = @[];
+            t[@"copy_children_err"] = @(kAXErrorCannotComplete);
+            [tables addObject:t];
+        }
+        NSMutableDictionary *scroll = make_fake_node(&next_id, @"AXScrollArea", nil);
+        scroll[@"batched_children"] = tables;
+        NSMutableDictionary *win = make_fake_node(&next_id, @"AXWindow", @"Hung");
+        win[@"batched_children"] = @[ scroll ];
+
+        CHECK(run_fake_walk(win, 400, 32, &stats, &ctx) == DRACUA_MACOS_OK);
+        CHECK(stats.nodes_visited == 5); // win + scroll + first 3 tables; tables 3 and 4 remain queued.
+        CHECK(stats.nodes_pending == 5); // 3 skipped child fetches + 2 unvisited queued tables.
+        CHECK(stats.truncated == 1);
+        CHECK(stats.truncation_reason == DRACUA_MACOS_TRUNCATED_UNRESPONSIVE);
+    }
+
+    forget_everything();
+}
+
 int main(void) {
     @autoreleasepool {
         labels_follow_what_names_an_element();
@@ -1009,6 +1439,7 @@ int main(void) {
         abi5_edge_tolerance_and_symbol_keys();
         v013_ax_speed_and_abi6();
         v013_capture_filter_cache();
+        v013_walk_from_root_child_honesty();
     }
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
