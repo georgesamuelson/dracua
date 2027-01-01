@@ -4008,6 +4008,7 @@ priv struct B3VerbState {
     frame_owner_err: bool = false
     frame_describe_err: bool = false
     over_400_nodes: bool = false
+    focus_iframe_in_ax: bool = false
     key_events_sent: u64 = 0
     delete_label: str = "Delete Item"
     iframe_delete_label: str = "FrameBtn"
@@ -4060,8 +4061,12 @@ priv layer B3VerbLauncher: BrowserLauncher needs { B3VerbBus, std.sys.Fs } {
             let del_lbl = s.delete_label.clone()
             let iframe_lbl = s.iframe_delete_label.clone()
             let over400 = s.over_400_nodes
+            let focus_iframe = s.focus_iframe_in_ax
             B3VerbBus.store(s)
             if over400 { return .Ok(build_b3_over_400_ax(del_lbl, rv)) }
+            if focus_iframe {
+                return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"iframe\"},\"name\":{\"type\":\"string\",\"value\":\"Embedded Frame\"},\"properties\":[{\"name\":\"focused\",\"value\":{\"type\":\"boolean\",\"value\":true}}],\"backendDOMNodeId\":105},{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Submit\"},\"backendDOMNodeId\":101}]}")
+            }
             if params_json.contains("\"frameId\":\"iframe-1\"") {
                 return .Ok("{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"$iframe_lbl-$rv\"},\"backendDOMNodeId\":501},{\"nodeId\":\"3\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":${std.json.encode(del_lbl)}},\"backendDOMNodeId\":103}]}")
             }
@@ -5095,5 +5100,697 @@ test "PR-B3 R1 pooled parity enforces B1a, B1b, B1c, B2a, B2b, and B4 on handle_
         std.sys.Net.close_quiet(move listener)
         std.sync.Shared.release_mutex(move shared)
         assert b1a_ok && b1b_ok && b1c_ok && b2a_ok && b2b_ok && b4_ok
+    }
+}
+
+// ---------------------------------------------------------------- Round 2 Structural Re-Plan Tests (PR-B3 R2 Replan)
+
+@derive(Eq, Show)
+priv struct R2PooledSrvState {
+    port: u64 = 0
+    rev: u64 = 1
+    ws_accepted: u64 = 0
+    ax_calls: u64 = 0
+    dialog_on_ax_call: u64 = 0
+    dialog_on_query_selector: bool = false
+    dialog_open_server: bool = false
+    cmds_while_dialog_open: u64 = 0
+    push_dialog_closed: bool = false
+    dialog_closed_sent: bool = false
+    focus_iframe_in_ax: bool = false
+    fail_enable_method: str = ""
+    key_events_sent: u64 = 0
+    done: bool = false
+}
+
+priv fn r2_handle_pooled_cmd(
+    shared: std.sync.Shared<std.sync.Mutex<R2PooledSrvState>>,
+    cmd: dracua.core.CdpCommand
+) -> Vec<str> {
+    std.sync.Shared.with_mutex(shared) { mut s =>
+        if !s.fail_enable_method.is_empty() && cmd.method == s.fail_enable_method {
+            return ["{\"id\":${cmd.id},\"error\":{\"code\":-32000,\"message\":\"domain enable refused\"}}"]
+        }
+        if cmd.method == "Page.handleJavaScriptDialog" {
+            s.dialog_open_server = false
+            return [
+                "{\"method\":\"Page.javascriptDialogClosed\",\"params\":{\"result\":true}}"
+                "{\"id\":${cmd.id},\"result\":{}}"
+            ]
+        }
+        if s.dialog_open_server {
+            s.cmds_while_dialog_open += 1
+            return ["{\"id\":${cmd.id},\"result\":{}}"]
+        }
+        if cmd.method == "Accessibility.getFullAXTree" {
+            s.ax_calls += 1
+            if s.dialog_on_ax_call > 0 && s.ax_calls == s.dialog_on_ax_call {
+                s.dialog_open_server = true
+                return ["{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"Confirm sample-private-phrase\"}}"]
+            }
+            if s.focus_iframe_in_ax {
+                return ["{\"id\":${cmd.id},\"result\":{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"iframe\"},\"name\":{\"type\":\"string\",\"value\":\"Embedded Frame\"},\"properties\":[{\"name\":\"focused\",\"value\":{\"type\":\"boolean\",\"value\":true}}],\"backendDOMNodeId\":105},{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Continue-${s.rev}\"},\"backendDOMNodeId\":101}]}}"]
+            }
+            return ["{\"id\":${cmd.id},\"result\":{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"button\"},\"name\":{\"type\":\"string\",\"value\":\"Continue-${s.rev}\"},\"backendDOMNodeId\":101},{\"nodeId\":\"2\",\"role\":{\"type\":\"role\",\"value\":\"textbox\"},\"name\":{\"type\":\"string\",\"value\":\"Name\"},\"value\":{\"type\":\"string\",\"value\":\"v-${s.rev}\"},\"backendDOMNodeId\":102}]}}"]
+        }
+        if cmd.method == "DOM.getDocument" {
+            return ["{\"id\":${cmd.id},\"result\":{\"root\":{\"nodeId\":1,\"backendNodeId\":100}}}"]
+        }
+        if cmd.method == "DOM.querySelector" {
+            if s.dialog_on_query_selector {
+                s.dialog_open_server = true
+                return ["{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"Selector dialog\"}}"]
+            }
+            if cmd.params.contains("\"#target\"") {
+                return ["{\"id\":${cmd.id},\"result\":{\"nodeId\":21}}"]
+            }
+            return ["{\"id\":${cmd.id},\"result\":{\"nodeId\":0}}"]
+        }
+        if cmd.method == "DOM.describeNode" {
+            return ["{\"id\":${cmd.id},\"result\":{\"node\":{\"backendNodeId\":101}}}"]
+        }
+        if cmd.method == "DOM.resolveNode" {
+            return ["{\"id\":${cmd.id},\"result\":{\"object\":{\"type\":\"object\",\"objectId\":\"el-oid-101\"}}}"]
+        }
+        if cmd.method == "DOM.getBoxModel" {
+            return ["{\"id\":${cmd.id},\"result\":{\"model\":{\"content\":[10,10,90,10,90,40,10,40]}}}"]
+        }
+        if cmd.method == "Input.dispatchMouseEvent" {
+            s.rev += 1
+            return ["{\"id\":${cmd.id},\"result\":{}}"]
+        }
+        if cmd.method == "Input.dispatchKeyEvent" {
+            s.key_events_sent += 1
+            s.rev += 1
+            return ["{\"id\":${cmd.id},\"result\":{}}"]
+        }
+        ["{\"id\":${cmd.id},\"result\":{}}"]
+    }
+}
+
+priv fn r2_serve_pooled_cdp(
+    listener: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<R2PooledSrvState>>,
+    dl: u64
+) needs { std.sys.Net, std.sys.Clock } {
+    let clients = Vec.new_linear<R1ClientConn>()
+    while mono_ms() < dl {
+        let is_done = std.sync.Shared.with_mutex(shared) { mut s => s.done }
+        if is_done { break }
+        let progressed = false
+        while true {
+            match try std.sys.Net.accept(listener) {
+                .Ok(cfd) => {
+                    progressed = true
+                    if (try std.sys.Net.set_nonblocking(cfd, true)).is_ok() {
+                        clients.push_linear(R1ClientConn { fd: move cfd, rx: std.bytes.Bytes.new(), upgraded: false })
+                    } else {
+                        std.sys.Net.close_quiet(move cfd)
+                    }
+                }
+                .Err(_) => { break }
+            }
+        }
+        let want_push_closed = std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.push_dialog_closed {
+                s.push_dialog_closed = false
+                s.dialog_open_server = false
+                true
+            } else { false }
+        }
+        if want_push_closed {
+            let sent_any = false
+            for ci in 0..clients.len_linear() {
+                if clients[ci].upgraded {
+                    if b3_send_ws_text(clients[ci].fd, "{\"method\":\"Page.javascriptDialogClosed\",\"params\":{\"result\":true}}", dl) {
+                        sent_any = true
+                    }
+                }
+            }
+            if sent_any {
+                std.sync.Shared.with_mutex(shared) { mut s => s.dialog_closed_sent = true }
+                progressed = true
+            }
+        }
+        let idx = clients.len_linear()
+        while idx > 0 {
+            idx -= 1
+            let drop_conn = false
+            let ch = std.bytes.Bytes.new()
+            match try std.sys.Net.recv(clients[idx].fd, mut ch) {
+                .Ok(n) => {
+                    if n == 0 { drop_conn = true } else { clients[idx].rx.push_bytes(ch.view_of()); progressed = true }
+                }
+                .Err(e) => { if e.kind != .WouldBlock { drop_conn = true } }
+            }
+            if !drop_conn && !clients[idx].upgraded {
+                if find_header_end(clients[idx].rx.view_of()) is .Some(he) {
+                    progressed = true
+                    let hb = std.bytes.Bytes.with_capacity(he)
+                    hb.push_bytes(clients[idx].rx.view_of()[0..he])
+                    let .Ok(req) = try hb.to_str() else { drop_conn = true; continue }
+                    if req.starts_with("GET /json/list ") {
+                        let body = std.sync.Shared.with_mutex(shared) { mut s =>
+                            "[{\"id\":\"tab-1\",\"type\":\"page\",\"title\":\"Home\",\"url\":\"https://example.com/a\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${s.port}/devtools/page/tab-1\"}]"
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                        let _ = net_send_with_deadline(clients[idx].fd, std.bytes.of_str(resp).view_of(), dl)
+                        drop_conn = true
+                    } else {
+                        let key: Option<str> = for ln in req.split("\r\n") {
+                            if std.text.ascii_lower_str(ln).starts_with("sec-websocket-key:") {
+                                break .Some(ln[18..ln.len()].trim())
+                            }
+                        } else { .None }
+                        match key {
+                            .Some(k) => {
+                                let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_compute_accept_key(k)}\r\n\r\n"
+                                if net_send_with_deadline(clients[idx].fd, std.bytes.of_str(hs).view_of(), dl).is_err() {
+                                    drop_conn = true
+                                } else {
+                                    let rest = std.bytes.Bytes.with_capacity(clients[idx].rx.len() - he)
+                                    rest.push_bytes(clients[idx].rx.view_of()[he..clients[idx].rx.len()])
+                                    clients[idx].rx = rest
+                                    clients[idx].upgraded = true
+                                    std.sync.Shared.with_mutex(shared) { mut s => s.ws_accepted += 1 }
+                                }
+                            }
+                            .None => { drop_conn = true }
+                        }
+                    }
+                }
+            }
+            if !drop_conn && clients[idx].upgraded {
+                while mono_ms() < dl {
+                    match decode_ws_frame(clients[idx].rx.view_of()) {
+                        .Ok(dec) => {
+                            progressed = true
+                            let tail = std.bytes.Bytes.with_capacity(clients[idx].rx.len() - dec.consumed)
+                            tail.push_bytes(clients[idx].rx.view_of()[dec.consumed..clients[idx].rx.len()])
+                            clients[idx].rx = tail
+                            if dec.frame.opcode == .Close { drop_conn = true; break }
+                            if dec.frame.opcode != .Text { continue }
+                            let .Ok(txt) = try std.text.from_utf8(dec.frame.payload) else { drop_conn = true; break }
+                            let .Ok(cmd) = try std.json.decode<dracua.core.CdpCommand>(txt) else { drop_conn = true; break }
+                            let replies = r2_handle_pooled_cmd(shared, cmd)
+                            for reply_text in replies {
+                                if !b3_send_ws_text(clients[idx].fd, reply_text, dl) { drop_conn = true; break }
+                            }
+                            if drop_conn { break }
+                        }
+                        .Err(.Incomplete) => { break }
+                        .Err(_) => { drop_conn = true; break }
+                    }
+                }
+            }
+            if drop_conn {
+                if (try clients.swap_remove(idx)) is .Ok(c) {
+                    let R1ClientConn { fd, .. } = move c
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        }
+        if !progressed { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    std.Vec.drain_with(move clients) { move c =>
+        let R1ClientConn { fd, .. } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv layer R2PooledLauncher(
+    shared: std.sync.Shared<std.sync.Mutex<R2PooledSrvState>>
+): BrowserLauncher needs { std.sys.Fs } {
+    fn launch(_b: str, _a: Vec<str>, dir: str, _h: str, _t: u64) -> Result<SpawnedBrowser, dracua.core.RefusalCode> {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Err(.BrowserCdpUnavailable) }
+        let port = std.sync.Shared.with_mutex(shared) { mut s => s.port }
+        .Ok(SpawnedBrowser { pid: 79_001, ws_url: "ws://127.0.0.1:$port/devtools/browser/r2" })
+    }
+    fn terminate(_pid: u64, _g: u64) -> bool { true }
+    fn cdp_list_targets(_u: str, _t: u64) -> Result<Vec<CdpPageTarget>, dracua.core.RefusalCode> {
+        let port = std.sync.Shared.with_mutex(shared) { mut s => s.port }
+        .Ok([
+            CdpPageTarget { id: "tab-1", kind: "page", title: "Home", url: "https://example.com/a", ws_url: .Some("ws://127.0.0.1:$port/devtools/page/tab-1") }
+        ])
+    }
+    fn cdp_send(_u: str, _tid: Option<str>, _m: str, _p: str, _t: u64) -> Result<str, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+    fn cdp_resolve_selector(_u: str, _tid: Option<str>, _sel: str, _t: u64) -> Result<u64, dracua.core.RefusalCode> {
+        .Err(.BrowserCdpUnavailable)
+    }
+    fn cdp_fetch_boxes(_u: str, _tid: Option<str>, _ids: Vec<u64>, _t: u64) -> Result<Vec<CdpElementBox>, dracua.core.RefusalCode> {
+        .Ok([])
+    }
+}
+
+test "PR-B3 R2 Replan 1 pooled wait text gone returns Unverifiable when Page.javascriptDialogOpening arrives on poll 2" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R2PooledSrvState { port: port.to_u64(), dialog_on_ax_call: 2 })
+        let dl = mono_ms().saturating_add(6_000)
+        let wait_unverif = false
+        let dlg_flag = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r2_serve_pooled_cdp(listener, shared, dl) }
+            provide { R2PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r2-t1", "tok-r2t1", "/tmp/r2-t1", false) is .Some((sid, tid)) {
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r2t1", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "wait", text: .Some("Continue-1"), gone: true, timeout_ms: .Some(80)
+                    }) is .Ok(rw) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rw)) is .Ok(aw) {
+                            wait_unverif = aw.outcome == .Unverifiable
+                        }
+                    }
+                    dlg_flag = match cdp_pool_events(pool, tid, .Some("tab-1")) {
+                        .Some(r) => r.dialog_open,
+                        .None => false,
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        let ws_acc = std.sync.Shared.with_mutex(shared) { mut s => s.ws_accepted }
+        std.sync.Shared.release_mutex(move shared)
+        assert wait_unverif && dlg_flag && ws_acc == 1
+    }
+}
+
+test "PR-B3 R2 Replan 2 pooled wait selector gone top frame returns Unverifiable when Page.javascriptDialogOpening arrives before querySelector" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R2PooledSrvState { port: port.to_u64(), dialog_on_query_selector: true })
+        let dl = mono_ms().saturating_add(6_000)
+        let wait_unverif = false
+        let dlg_flag = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r2_serve_pooled_cdp(listener, shared, dl) }
+            provide { R2PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r2-t2", "tok-r2t2", "/tmp/r2-t2", false) is .Some((sid, tid)) {
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r2t2", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "wait", selector: .Some("#target"), gone: true, timeout_ms: .Some(80)
+                    }) is .Ok(rw) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rw)) is .Ok(aw) {
+                            wait_unverif = aw.outcome == .Unverifiable
+                        }
+                    }
+                    dlg_flag = match cdp_pool_events(pool, tid, .Some("tab-1")) {
+                        .Some(r) => r.dialog_open,
+                        .None => false,
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        let ws_acc = std.sync.Shared.with_mutex(shared) { mut s => s.ws_accepted }
+        std.sync.Shared.release_mutex(move shared)
+        assert wait_unverif && dlg_flag && ws_acc == 1
+    }
+}
+
+test "PR-B3 R2 Replan 3 handle_browser_snapshot_pooled fails closed with BrowserCdpUnavailable on Page.javascriptDialogOpening" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R2PooledSrvState { port: port.to_u64(), dialog_on_ax_call: 1 })
+        let dl = mono_ms().saturating_add(6_000)
+        let snap_refused = false
+        let dlg_flag = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r2_serve_pooled_cdp(listener, shared, dl) }
+            provide { R2PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r2-t3", "tok-r2t3", "/tmp/r2-t3", false) is .Some((sid, tid)) {
+                    if handle_browser_snapshot_pooled(mut st, mut pool, sid, "tok-r2t3", BrowserSnapshotParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1")
+                    }) is .Err(env) {
+                        snap_refused = env.code == .BrowserCdpUnavailable
+                    }
+                    dlg_flag = match cdp_pool_events(pool, tid, .Some("tab-1")) {
+                        .Some(r) => r.dialog_open,
+                        .None => false,
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        let ws_acc = std.sync.Shared.with_mutex(shared) { mut s => s.ws_accepted }
+        std.sync.Shared.release_mutex(move shared)
+        assert snap_refused && dlg_flag && ws_acc == 1
+    }
+}
+
+test "PR-B3 R2 Replan 4 pooled click, key, and scroll post-action dialog returns Unverifiable, keeps conn alive, and resumes after handleJavaScriptDialog" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R2PooledSrvState { port: port.to_u64(), dialog_on_ax_call: 2 })
+        let dl = mono_ms().saturating_add(8_000)
+        let click_ok = false
+        let key_ok = false
+        let scroll_ok = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r2_serve_pooled_cdp(listener, shared, dl) }
+            provide { R2PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r2-t4", "tok-r2t4", "/tmp/r2-t4", false) is .Some((sid, tid)) {
+                    let ws_url = "ws://127.0.0.1:${port.to_u64()}/devtools/browser/r2"
+
+                    // 1. Click: before-action AX (#1) ok, dispatch ok, post-action AX (#2) opens JS dialog.
+                    let c_unverif = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r2t4", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "click", element_ref: .Some("e101")
+                    }) is .Ok(rc) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rc)) is .Ok(ac) {
+                            let h = match ac.escalation { .Some(e) => std.text.ascii_lower_str(e.reason), .None => "" }
+                            c_unverif = ac.outcome == .Unverifiable && h.contains("dialog")
+                        }
+                    }
+                    let c_open = match cdp_pool_events(pool, tid, .Some("tab-1")) { .Some(r) => r.dialog_open, .None => false }
+                    let c_handled = cdp_pool_send_to_page_with_secrets(
+                        mut pool, tid, ws_url, .Some("tab-1"), [], "Page.handleJavaScriptDialog", "{\"accept\":true}", 2_000
+                    ).is_ok()
+                    let c_cleared = match cdp_pool_events(pool, tid, .Some("tab-1")) { .Some(r) => !r.dialog_open, .None => false }
+                    let c_resumed = match handle_browser_snapshot_pooled(mut st, mut pool, sid, "tok-r2t4", BrowserSnapshotParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1")
+                    }) {
+                        .Ok(s) => (s.tree_text ?? "").contains("Continue-"),
+                        .Err(_) => false,
+                    }
+                    click_ok = c_unverif && c_open && c_handled && c_cleared && c_resumed
+
+                    // 2. Key: before-action AX ok, dispatch ok, post-action AX opens JS dialog.
+                    let next_ax_k = std.sync.Shared.with_mutex(shared) { mut s => s.ax_calls + 2 }
+                    std.sync.Shared.with_mutex(shared) { mut s => s.dialog_on_ax_call = next_ax_k }
+                    let k_unverif = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r2t4", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "key", element_ref: .Some("e102"), key: .Some("a")
+                    }) is .Ok(rk) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rk)) is .Ok(ak) {
+                            let h = match ak.escalation { .Some(e) => std.text.ascii_lower_str(e.reason), .None => "" }
+                            k_unverif = ak.outcome == .Unverifiable && h.contains("dialog")
+                        }
+                    }
+                    let k_handled = cdp_pool_send_to_page_with_secrets(
+                        mut pool, tid, ws_url, .Some("tab-1"), [], "Page.handleJavaScriptDialog", "{\"accept\":true}", 2_000
+                    ).is_ok()
+                    let k_cleared = match cdp_pool_events(pool, tid, .Some("tab-1")) { .Some(r) => !r.dialog_open, .None => false }
+                    let k_resumed = match handle_browser_snapshot_pooled(mut st, mut pool, sid, "tok-r2t4", BrowserSnapshotParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1")
+                    }) {
+                        .Ok(s) => (s.tree_text ?? "").contains("Continue-"),
+                        .Err(_) => false,
+                    }
+                    key_ok = k_unverif && k_handled && k_cleared && k_resumed
+
+                    // 3. Scroll: before-action AX ok, dispatch ok, post-action AX opens JS dialog.
+                    let next_ax_s = std.sync.Shared.with_mutex(shared) { mut s => s.ax_calls + 2 }
+                    std.sync.Shared.with_mutex(shared) { mut s => s.dialog_on_ax_call = next_ax_s }
+                    let s_unverif = false
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r2t4", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "scroll", delta_y: .Some(240.0)
+                    }) is .Ok(rs) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rs)) is .Ok(a_scr) {
+                            let h = match a_scr.escalation { .Some(e) => std.text.ascii_lower_str(e.reason), .None => "" }
+                            s_unverif = a_scr.outcome == .Unverifiable && h.contains("dialog")
+                        }
+                    }
+                    let s_handled = cdp_pool_send_to_page_with_secrets(
+                        mut pool, tid, ws_url, .Some("tab-1"), [], "Page.handleJavaScriptDialog", "{\"accept\":true}", 2_000
+                    ).is_ok()
+                    let s_cleared = match cdp_pool_events(pool, tid, .Some("tab-1")) { .Some(r) => !r.dialog_open, .None => false }
+                    let s_resumed = match handle_browser_snapshot_pooled(mut st, mut pool, sid, "tok-r2t4", BrowserSnapshotParams {
+                        target_id: .Some(tid), tab_id: .Some("tab-1")
+                    }) {
+                        .Ok(s) => (s.tree_text ?? "").contains("Continue-"),
+                        .Err(_) => false,
+                    }
+                    scroll_ok = s_unverif && s_handled && s_cleared && s_resumed
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        let ws_acc = std.sync.Shared.with_mutex(shared) { mut s => s.ws_accepted }
+        std.sync.Shared.release_mutex(move shared)
+        assert click_ok && key_ok && scroll_ok && ws_acc == 1
+    }
+}
+
+test "PR-B3 R2 Replan 5 pre-existing open dialog fails closed immediately without hanging or dead conn and resumes on javascriptDialogClosed" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R2PooledSrvState { port: port.to_u64(), dialog_on_ax_call: 1 })
+        let dl = mono_ms().saturating_add(6_000)
+        let first_err = false
+        let second_fast_err = false
+        let wait_unverif = false
+        let no_cmds_while_open = false
+        let resumed_ok = false
+        let cleared_after_close = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r2_serve_pooled_cdp(listener, shared, dl) }
+            provide { R2PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r2-t5", "tok-r2t5", "/tmp/r2-t5", false) is .Some((sid, tid)) {
+                    // Open dialog on first snapshot so conn.events.dialog_open == true.
+                    if handle_browser_snapshot_pooled(mut st, mut pool, sid, "tok-r2t5", BrowserSnapshotParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1")
+                    }) is .Err(e1) {
+                        first_err = e1.code == .BrowserCdpUnavailable
+                    }
+                    std.sync.Shared.with_mutex(shared) { mut s => s.dialog_on_ax_call = 0; s.cmds_while_dialog_open = 0 }
+
+                    // Calling snapshot and wait while dialog_open == true must fail closed immediately without sending wire commands.
+                    let t0 = mono_ms()
+                    if handle_browser_snapshot_pooled(mut st, mut pool, sid, "tok-r2t5", BrowserSnapshotParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1")
+                    }) is .Err(e2) {
+                        second_fast_err = e2.code == .BrowserCdpUnavailable && mono_ms().saturating_sub(t0) < 500
+                    }
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r2t5", BrowserActParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1"), action: "wait", text: .Some("Continue-1"), gone: true, timeout_ms: .Some(40)
+                    }) is .Ok(rw) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(rw)) is .Ok(aw) {
+                            wait_unverif = aw.outcome == .Unverifiable
+                        }
+                    }
+                    no_cmds_while_open = std.sync.Shared.with_mutex(shared) { mut s => s.cmds_while_dialog_open == 0 }
+
+                    // Push unsolicited Page.javascriptDialogClosed on the same live WebSocket, wait via Poll, and verify reads resume.
+                    cdp_pool_sync_poller(mut poller, mut pool, [tid.clone()])
+                    std.sync.Shared.with_mutex(shared) { mut s => s.push_dialog_closed = true }
+                    let evs: Vec<std.sys.PollEvent> = []
+                    if (try std.sys.Poll.wait(mut poller, mut evs, .Some(500_000_000))).is_ok() {
+                        for ev in evs {
+                            if ev.token.raw >= CDP_POLL_TOKEN_BASE {
+                                let _ = cdp_pool_drain_by_token(mut pool, ev.token.raw)
+                            }
+                        }
+                    }
+                    if handle_browser_snapshot_pooled(mut st, mut pool, sid, "tok-r2t5", BrowserSnapshotParams {
+                        target_id: .Some(tid.clone()), tab_id: .Some("tab-1")
+                    }) is .Ok(snap) {
+                        resumed_ok = (snap.tree_text ?? "").contains("Continue-")
+                    }
+                    cleared_after_close = match cdp_pool_events(pool, tid, .Some("tab-1")) {
+                        .Some(r) => !r.dialog_open,
+                        .None => false,
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        let ws_acc = std.sync.Shared.with_mutex(shared) { mut s => s.ws_accepted }
+        std.sync.Shared.release_mutex(move shared)
+        assert first_err && second_fast_err && wait_unverif && no_cmds_while_open && resumed_ok && cleared_after_close && ws_acc == 1
+    }
+}
+
+test "PR-B3 R2 Replan 6 Follow-up #3 untargeted Enter with focused iframe role in AX tree refuses with AxTreeUnavailable on both paths" {
+    // 1. Non-pooled path.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, B3VerbBus.Memory(B3VerbState { focus_iframe_in_ax: true }), B3VerbLauncher } {
+        let st = live_browser_store()
+        let .Some((sid, tid)) = r1_open_b3_session(mut st, "r2-t6-np", "tok-r2t6n", "/tmp/r2-t6-np", true) else { fail std.NotFound {} }
+        let .Ok(r) = handle_browser_act(mut st, sid, "tok-r2t6n", BrowserActParams {
+            target_id: .Some(tid), action: "key", key: .Some("Enter")
+        }) else { fail std.NotFound {} }
+        let ans: dracua.core.ActionResponse = std.json.decode(r)?
+        assert ans.outcome == .Refused && ans.refusal_code == .Some(.AxTreeUnavailable)
+        assert B3VerbBus.load().key_events_sent == 0
+    }
+
+    // 2. Pooled path.
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R2PooledSrvState { port: port.to_u64(), focus_iframe_in_ax: true })
+        let dl = mono_ms().saturating_add(6_000)
+        let pooled_refused = false
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r2_serve_pooled_cdp(listener, shared, dl) }
+            provide { R2PooledLauncher(shared) } {
+                let st = live_browser_store()
+                if r1_open_b3_session(mut st, "r2-t6-p", "tok-r2t6p", "/tmp/r2-t6-p", true) is .Some((sid, tid)) {
+                    if handle_browser_act_pooled(mut st, mut pool, sid, "tok-r2t6p", BrowserActParams {
+                        target_id: .Some(tid), tab_id: .Some("tab-1"), action: "key", key: .Some("Enter")
+                    }) is .Ok(r) {
+                        if (try std.json.decode<dracua.core.ActionResponse>(r)) is .Ok(ans) {
+                            pooled_refused = ans.outcome == .Refused && ans.refusal_code == .Some(.AxTreeUnavailable)
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        let keys_sent = std.sync.Shared.with_mutex(shared) { mut s => s.key_events_sent }
+        std.sync.Shared.release_mutex(move shared)
+        assert pooled_refused && keys_sent == 0
+    }
+}
+
+test "PR-B3 R2 Replan 7 Follow-up #6 cdp_enable_pool_domains fails closed on Runtime, Network, or Log enable error" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let listener = match try std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {}
+        ) {
+            .Ok(l) => move l,
+            .Err(e) => { let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Net.close_quiet(move listener); let _ = close_poller_quiet(mut poller); fail e }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let shared = std.sync.Shared.new_mutex(R2PooledSrvState { port: port.to_u64(), fail_enable_method: "Runtime.enable" })
+        let dl = mono_ms().saturating_add(6_000)
+        let rt_err = false
+        let net_err = false
+        let log_err = false
+        let page_url = "ws://127.0.0.1:${port.to_u64()}/devtools/page/tab-1"
+        scope {
+            let pool = CdpConnPool.new()
+            let srv = fork { r2_serve_pooled_cdp(listener, shared, dl) }
+            rt_err = cdp_pool_send_to_page_with_secrets(
+                mut pool, "b-rt", page_url, .Some("tab-1"), [], "Page.getFrameTree", "{}", 2_000
+            ) == .Err(.BrowserCdpUnavailable)
+            std.sync.Shared.with_mutex(shared) { mut s => s.fail_enable_method = "Network.enable" }
+            net_err = cdp_pool_send_to_page_with_secrets(
+                mut pool, "b-net", page_url, .Some("tab-1"), [], "Page.getFrameTree", "{}", 2_000
+            ) == .Err(.BrowserCdpUnavailable)
+            std.sync.Shared.with_mutex(shared) { mut s => s.fail_enable_method = "Log.enable" }
+            log_err = cdp_pool_send_to_page_with_secrets(
+                mut pool, "b-log", page_url, .Some("tab-1"), [], "Page.getFrameTree", "{}", 2_000
+            ) == .Err(.BrowserCdpUnavailable)
+            std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+            cdp_pool_close_all_with_poller(mut poller, move pool)
+            std.tasks.Task.join_ok(move srv)
+        }
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move shared)
+        assert rt_err && net_err && log_err
     }
 }

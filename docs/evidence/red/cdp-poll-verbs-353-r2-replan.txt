@@ -1,0 +1,30 @@
+query-v2 test scope=workspace
+dracua.daemon.PR-B3 R2 Replan 1 pooled wait text gone returns Unverifiable when Page.javascriptDialogOpening arrives on poll 2 (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R2 Replan 1 pooled wait text gone returns Unverifiable when Page.javascriptDialogOpening arrives on poll 2 (packages/daemon/browser_live_tests.blood:5393)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R2 Replan 1 pooled wait text gone returns Unverifiable when Page.javascriptDialogOpening arrives on poll 2' --engine native
+dracua.daemon.PR-B3 R2 Replan 2 pooled wait selector gone top frame returns Unverifiable when Page.javascriptDialogOpening arrives before querySelector (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R2 Replan 2 pooled wait selector gone top frame returns Unverifiable when Page.javascriptDialogOpening arrives before querySelector (packages/daemon/browser_live_tests.blood:5443)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R2 Replan 2 pooled wait selector gone top frame returns Unverifiable when Page.javascriptDialogOpening arrives before querySelector' --engine native
+dracua.daemon.PR-B3 R2 Replan 3 handle_browser_snapshot_pooled fails closed with BrowserCdpUnavailable on Page.javascriptDialogOpening (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R2 Replan 3 handle_browser_snapshot_pooled fails closed with BrowserCdpUnavailable on Page.javascriptDialogOpening (packages/daemon/browser_live_tests.blood:5491)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R2 Replan 3 handle_browser_snapshot_pooled fails closed with BrowserCdpUnavailable on Page.javascriptDialogOpening' --engine native
+dracua.daemon.PR-B3 R2 Replan 4 pooled click, key, and scroll post-action dialog returns Unverifiable, keeps conn alive, and resumes after handleJavaScriptDialog (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R2 Replan 4 pooled click, key, and scroll post-action dialog returns Unverifiable, keeps conn alive, and resumes after handleJavaScriptDialog (packages/daemon/browser_live_tests.blood:5603)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R2 Replan 4 pooled click, key, and scroll post-action dialog returns Unverifiable, keeps conn alive, and resumes after handleJavaScriptDialog' --engine native
+dracua.daemon.PR-B3 R2 Replan 5 pre-existing open dialog fails closed immediately without hanging or dead conn and resumes on javascriptDialogClosed (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R2 Replan 5 pre-existing open dialog fails closed immediately without hanging or dead conn and resumes on javascriptDialogClosed (packages/daemon/browser_live_tests.blood:5688)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R2 Replan 5 pre-existing open dialog fails closed immediately without hanging or dead conn and resumes on javascriptDialogClosed' --engine native
+dracua.daemon.PR-B3 R2 Replan 6 Follow-up #3 untargeted Enter with focused iframe role in AX tree refuses with AxTreeUnavailable on both paths (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R2 Replan 6 Follow-up #3 untargeted Enter with focused iframe role in AX tree refuses with AxTreeUnavailable on both paths (packages/daemon/browser_live_tests.blood:5701)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R2 Replan 6 Follow-up #3 untargeted Enter with focused iframe role in AX tree refuses with AxTreeUnavailable on both paths' --engine native
+dracua.daemon.PR-B3 R2 Replan 7 Follow-up #6 cdp_enable_pool_domains fails closed on Runtime, Network, or Log enable error (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.daemon:dracua.daemon.PR-B3 R2 Replan 7 Follow-up #6 cdp_enable_pool_domains fails closed on Runtime, Network, or Log enable error (packages/daemon/browser_live_tests.blood:5792)
+
+  rerun: blood test 'dracua.daemon.PR-B3 R2 Replan 7 Follow-up #6 cdp_enable_pool_domains fails closed on Runtime, Network, or Log enable error' --engine native
+listed=0 picked=7 executed=7 passed=0 failed=7 skipped=0 refused=0
