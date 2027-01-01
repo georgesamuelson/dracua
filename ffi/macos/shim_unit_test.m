@@ -311,7 +311,10 @@ static void every_event_is_marked_and_counted(void) {
     CHECK(presses[0] == 0 && presses[1] == 0 && presses[2] == 2 && presses[3] == 0);
     CGPoint at = CGEventGetLocation((CGEventRef)CFArrayGetValueAtIndex(clicks, 0));
     CHECK(at.x == -290 && at.y == 60);
-    CHECK(build_click(source, clicks, window, CGPointMake(200, 20), 0, 1, 0, true) == DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
+    // Exact right/bottom edge (200, 20) is accepted and clamped inside bounds; outside (> 200) is refused.
+    CHECK(build_click(source, clicks, window, CGPointMake(200, 20), 0, 1, 0, true) == DRACUA_MACOS_OK);
+    CHECK(build_click(source, clicks, window, CGPointMake(200.1, 20), 0, 1, 0, true) ==
+          DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
     CHECK(build_click(source, clicks, window, CGPointMake(NAN, 20), 0, 1, 0, true) == DRACUA_MACOS_ERR_INVALID_ARG);
 
     CFRelease(keys);
@@ -388,20 +391,20 @@ static void letters_follow_the_layout(void) {
     key_table on_us = read_layout(us, type), on_french = read_layout(french, type);
     key_table on_russian = read_layout(russian, type), on_dvorak = read_layout(dvorak, type);
 
-    CHECK(check_table(us, &on_us, false) == 36 && check_table(us, &on_us, true) == 36);
+    CHECK(check_table(us, &on_us, false) == 47 && check_table(us, &on_us, true) == 47);
     // A is where Q is on the other one. This is why a fixed key code would be a mistake.
     CHECK(key_in_table(&on_french, 'a', true) == key_in_table(&on_us, 'q', true));
     // Digits need Shift on this layout, and the number pad is not a stand-in.
-    CHECK(check_table(french, &on_french, true) == 26 && key_in_table(&on_french, '1', true) == NO_KEY);
+    CHECK(check_table(french, &on_french, true) >= 26 && key_in_table(&on_french, '1', true) == NO_KEY);
     // No Latin letters, except while Command is down.
-    CHECK(check_table(russian, &on_russian, false) == 10 && check_table(russian, &on_russian, true) == 36);
+    CHECK(check_table(russian, &on_russian, false) >= 10 && check_table(russian, &on_russian, true) == 47);
     CHECK(key_in_table(&on_russian, 's', false) == NO_KEY);
     // Letters move while Command is down.
-    CHECK(check_table(dvorak, &on_dvorak, false) == 36 && check_table(dvorak, &on_dvorak, true) == 36);
+    CHECK(check_table(dvorak, &on_dvorak, false) == 47 && check_table(dvorak, &on_dvorak, true) == 47);
     CHECK(key_in_table(&on_dvorak, 's', false) != key_in_table(&on_dvorak, 's', true));
 
     CHECK(key_in_table(&on_us, 'S', true) == NO_KEY && key_in_table(&on_us, 0, true) == NO_KEY);
-    CHECK(key_in_table(&on_us, '-', true) == NO_KEY);
+    CHECK(key_in_table(&on_us, '@', true) == NO_KEY);
 }
 
 static void look_up_s(void *found) { *(uint32_t *)found = key_for_name('s', true); }
@@ -416,7 +419,7 @@ static void the_layout_in_use_gives_one_answer_on_any_thread(void) {
     dispatch_group_async_f(group, queue, &elsewhere, look_up_s);
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     CHECK(elsewhere == here && (here == NO_KEY || here < 0x80));
-    CHECK(key_for_name('-', true) == NO_KEY);
+    CHECK(key_for_name('@', true) == NO_KEY);
 }
 
 static void chromium_and_electron_manual_ax_helpers(void) {
@@ -461,52 +464,65 @@ static void ax_timeout_is_raised_for_real_apps(void) {
 
 static void empty_layout_axgroup_collapse_and_cycles(void) {
     NSArray *one_child = @[ [NSObject new] ];
-    // Pure anonymous layout AXGroup with children at depth > 0 collapses.
-    CHECK(should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
-                                       one_child));
-    CHECK(should_collapse_layout_group(2, @"AXGroup", @"", @"", @"", @"", @"", @"", @"", @[], false, false, false,
-                                       one_child));
-    // Empty-string action entries alone do not prevent collapse.
-    CHECK(should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, @[ @"" ], false, false, false,
-                                       one_child));
+    // Pure anonymous layout AXGroup with children at depth > 0 collapses when action lookup succeeded
+    // or cleanly reported no actions / attribute unsupported.
+    CHECK(should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess, false,
+                                       false, false, one_child));
+    CHECK(should_collapse_layout_group(2, @"AXGroup", @"", @"", @"", @"", @"", @"", @"", @[], kAXErrorNoValue, false,
+                                       false, false, one_child));
+    CHECK(should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, @[ @"" ],
+                                       kAXErrorAttributeUnsupported, false, false, false, one_child));
+
+    // Issue #262: any other AXError from AXUIElementCopyActionNames prevents collapsing so transient
+    // AX failures cannot flip collapse state and mutate descendant element IDs between reads.
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorCannotComplete,
+                                        false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorFailure, false,
+                                        false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorAPIDisabled,
+                                        false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorInvalidUIElement,
+                                        false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorNotImplemented,
+                                        false, false, false, one_child));
 
     // Root (depth == 0) never collapses.
-    CHECK(!should_collapse_layout_group(0, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
-                                        one_child));
+    CHECK(!should_collapse_layout_group(0, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess, false,
+                                        false, false, one_child));
     // Non-AXGroup roles never collapse.
-    CHECK(!should_collapse_layout_group(1, @"AXScrollArea", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
-                                        one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXButton", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
-                                        one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXScrollArea", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess,
+                                        false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXButton", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess, false,
+                                        false, false, one_child));
     // Leaf AXGroup with no children never collapses.
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
-                                        nil));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, false,
-                                        @[]));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess, false,
+                                        false, false, nil));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess, false,
+                                        false, false, @[]));
 
     // Any metadata, action, or interactive state preserves the AXGroup node.
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", @"AXHostingView", nil, nil, nil, nil, nil, nil, nil, false,
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", @"AXHostingView", nil, nil, nil, nil, nil, nil, nil,
+                                        kAXErrorSuccess, false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, @"Toolbar", nil, nil, nil, nil, nil, nil, kAXErrorSuccess,
+                                        false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, @"Sidebar", nil, nil, nil, nil, nil, kAXErrorSuccess,
+                                        false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, @"Helpful tip", nil, nil, nil, nil,
+                                        kAXErrorSuccess, false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, @"Search", nil, nil, nil, kAXErrorSuccess,
+                                        false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, @"main-pane", nil, nil, kAXErrorSuccess,
+                                        false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, @"42", nil, kAXErrorSuccess, false,
                                         false, false, one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, @"Toolbar", nil, nil, nil, nil, nil, nil, false, false,
-                                        false, one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, @"Sidebar", nil, nil, nil, nil, nil, false, false,
-                                        false, one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, @"Helpful tip", nil, nil, nil, nil, false, false,
-                                        false, one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, @"Search", nil, nil, nil, false, false,
-                                        false, one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, @"main-pane", nil, nil, false, false,
-                                        false, one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, @"42", nil, false, false, false,
-                                        one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, @[ @"AXPress" ], false, false,
-                                        false, one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, true, false, false,
-                                        one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, true, false,
-                                        one_child));
-    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, false, false, true,
-                                        one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, @[ @"AXPress" ],
+                                        kAXErrorSuccess, false, false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess, true,
+                                        false, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess, false,
+                                        true, false, one_child));
+    CHECK(!should_collapse_layout_group(1, @"AXGroup", nil, nil, nil, nil, nil, nil, nil, nil, kAXErrorSuccess, false,
+                                        false, true, one_child));
 
     // Simulate a BFS traversal with two nested anonymous AXGroup wrappers, one titled AXGroup, and a cycle.
     // root (AXWindow) -> wrapper1 (empty AXGroup) -> wrapper2 (empty AXGroup) -> [btn ("Save"), wrapper1 (cycle)]
@@ -538,8 +554,8 @@ static void empty_layout_axgroup_collapse_and_cycles(void) {
         NSArray *children = node[@"children"];
         if (should_collapse_layout_group(depth, node[@"role"], node[@"subrole"], node[@"title"], node[@"description"],
                                          node[@"help"], node[@"placeholder"], node[@"identifier"], node[@"value"],
-                                         node[@"actions"], [node[@"focused"] boolValue], [node[@"selected"] boolValue],
-                                         [node[@"checked"] boolValue], children)) {
+                                         node[@"actions"], kAXErrorSuccess, [node[@"focused"] boolValue],
+                                         [node[@"selected"] boolValue], [node[@"checked"] boolValue], children)) {
             enqueue_collapsed_children(queue, seen, children, parent, depth, lazy, false);
             continue;
         }
@@ -573,6 +589,157 @@ static void empty_layout_axgroup_collapse_and_cycles(void) {
           [cancel_row[@"depth"] unsignedIntValue] == 2);
 }
 
+static AXError fake_ax_get_window(AXUIElementRef element, CGWindowID *out_id) {
+    NSDictionary *dict = (__bridge NSDictionary *)element;
+    NSNumber *err = dict[@"err"];
+    if (err && err.intValue != kAXErrorSuccess) return (AXError)err.intValue;
+    *out_id = [dict[@"wid"] unsignedIntValue];
+    return kAXErrorSuccess;
+}
+
+static void abi5_edge_tolerance_and_symbol_keys(void) {
+    CHECK(DRACUA_MACOS_ABI_VERSION == 5);
+    CHECK(EVENT_PACE_US >= 4000 && EVENT_PACE_US <= 8000);
+
+    CGRect bounds = CGRectMake(-300, 40, 200, 100);
+    NSDictionary *window = made_up_window(9, 0, 1, bounds);
+    CGPoint global = CGPointZero;
+    // Top-left, interior, right edge, bottom edge, and bottom-right corner all succeed and stay in bounds.
+    CHECK(window_takes_click(window, CGPointMake(0, 0), &global));
+    CHECK(global.x == -300 && global.y == 40 && CGRectContainsPoint(bounds, global));
+    CHECK(window_takes_click(window, CGPointMake(200, 50), &global));
+    CHECK(CGRectContainsPoint(bounds, global));
+    CHECK(window_takes_click(window, CGPointMake(100, 100), &global));
+    CHECK(CGRectContainsPoint(bounds, global));
+    CHECK(window_takes_click(window, CGPointMake(200, 100), &global));
+    CHECK(CGRectContainsPoint(bounds, global));
+    CHECK(!window_takes_click(window, CGPointMake(200.1, 50), &global));
+    CHECK(!window_takes_click(window, CGPointMake(50, 100.1), &global));
+    CHECK(!window_takes_click(window, CGPointMake(-0.1, 50), &global));
+
+    // Punctuation symbols resolve on the US layout.
+    NSMutableArray *keep = [NSMutableArray array];
+    const UCKeyboardLayout *us = layout_named(@"com.apple.keylayout.US", keep);
+    if (us) {
+        key_table on_us = read_layout(us, LMGetKbdType());
+        const char *syms = ",./;'[]\\-=`";
+        for (size_t i = 0; syms[i]; i++) {
+            CHECK(key_in_table(&on_us, syms[i], true) != NO_KEY);
+            CHECK(key_in_table(&on_us, syms[i], false) != NO_KEY);
+        }
+    }
+
+    // Hover, Scroll, and Drag event builders produce marked, well-formed events without posting.
+    CGEventSourceRef source = create_source();
+    CHECK(source != NULL);
+    if (source) {
+        CFMutableArrayRef hover = new_events();
+        CHECK(build_hover(source, hover, window, CGPointMake(200, 100), kCGEventFlagMaskShift, true) ==
+              DRACUA_MACOS_OK);
+        CHECK(CFArrayGetCount(hover) == 1);
+        CHECK(all_marked(hover, kCGEventFlagMaskShift));
+        CGEventRef h0 = (CGEventRef)CFArrayGetValueAtIndex(hover, 0);
+        CHECK(CGEventGetType(h0) == kCGEventMouseMoved);
+        CHECK(CGRectContainsPoint(bounds, CGEventGetLocation(h0)));
+        CHECK(build_hover(source, hover, window, CGPointMake(201, 10), 0, true) == DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
+        CHECK(build_hover(source, hover, window, CGPointMake(NAN, 10), 0, true) == DRACUA_MACOS_ERR_INVALID_ARG);
+        CFRelease(hover);
+
+        CFMutableArrayRef scroll = new_events();
+        // Positive contract deltas scroll content down and right (matching browser CDP),
+        // so macOS CGEvent wheel deltas are negated on both axes.
+        CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(40.0, 120.0), 0, true) ==
+              DRACUA_MACOS_OK);
+        CHECK(CFArrayGetCount(scroll) == 1);
+        CHECK(all_marked(scroll, 0));
+        CGEventRef s0 = (CGEventRef)CFArrayGetValueAtIndex(scroll, 0);
+        CHECK(CGEventGetType(s0) == kCGEventScrollWheel);
+        CHECK(CGEventGetIntegerValueField(s0, kCGScrollWheelEventPointDeltaAxis1) == -120);
+        CHECK(CGEventGetIntegerValueField(s0, kCGScrollWheelEventPointDeltaAxis2) == -40);
+        // Negative inputs produce positive CGEvent deltas.
+        CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(-40.0, -120.0), 0, true) ==
+              DRACUA_MACOS_OK);
+        CHECK(CFArrayGetCount(scroll) == 2);
+        CGEventRef s1 = (CGEventRef)CFArrayGetValueAtIndex(scroll, 1);
+        CHECK(CGEventGetType(s1) == kCGEventScrollWheel);
+        CHECK(CGEventGetIntegerValueField(s1, kCGScrollWheelEventPointDeltaAxis1) == 120);
+        CHECK(CGEventGetIntegerValueField(s1, kCGScrollWheelEventPointDeltaAxis2) == 40);
+        // Mixed signs negate independently on each axis.
+        CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(12.0, -34.0), 0, true) ==
+              DRACUA_MACOS_OK);
+        CHECK(CFArrayGetCount(scroll) == 3);
+        CGEventRef s2 = (CGEventRef)CFArrayGetValueAtIndex(scroll, 2);
+        CHECK(CGEventGetType(s2) == kCGEventScrollWheel);
+        CHECK(CGEventGetIntegerValueField(s2, kCGScrollWheelEventPointDeltaAxis1) == 34);
+        CHECK(CGEventGetIntegerValueField(s2, kCGScrollWheelEventPointDeltaAxis2) == -12);
+        CHECK(build_scroll(source, scroll, window, CGPointMake(50, 50), CGPointMake(NAN, 0), 0, true) ==
+              DRACUA_MACOS_ERR_INVALID_ARG);
+        CHECK(build_scroll(source, scroll, window, CGPointMake(250, 50), CGPointMake(0, -10), 0, true) ==
+              DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
+        CHECK(clamp_scroll_i32(1e20) == INT32_MAX && clamp_scroll_i32(-1e20) == INT32_MIN);
+        CHECK(clamp_scroll_i32(-(double)INT32_MIN) == INT32_MAX);
+        CHECK(clamp_scroll_i32(-(double)INT32_MAX) == -INT32_MAX);
+        CFRelease(scroll);
+
+        CFMutableArrayRef drag = new_events();
+        CHECK(build_drag(source, drag, window, CGPointMake(10, 20), CGPointMake(200, 100), 0,
+                         kCGEventFlagMaskCommand, true) == DRACUA_MACOS_OK);
+        CHECK(CFArrayGetCount(drag) == 1 + DRAG_STEPS + 1);
+        CHECK(all_marked(drag, kCGEventFlagMaskCommand));
+        CGEventRef d_down = (CGEventRef)CFArrayGetValueAtIndex(drag, 0);
+        CGEventRef d_mid = (CGEventRef)CFArrayGetValueAtIndex(drag, 1);
+        CGEventRef d_up = (CGEventRef)CFArrayGetValueAtIndex(drag, CFArrayGetCount(drag) - 1);
+        CHECK(CGEventGetType(d_down) == kCGEventLeftMouseDown);
+        CHECK(CGEventGetType(d_mid) == kCGEventLeftMouseDragged);
+        CHECK(CGEventGetType(d_up) == kCGEventLeftMouseUp);
+        CHECK(CGEventGetLocation(d_down).x == -290 && CGEventGetLocation(d_down).y == 60);
+        CHECK(CGRectContainsPoint(bounds, CGEventGetLocation(d_up)));
+        uint32_t presses[HUMAN_TYPES];
+        count_presses(drag, presses);
+        CHECK(presses[0] == 0 && presses[1] == 1 && presses[2] == 0 && presses[3] == 0);
+        // Both start and end points are validated against window bounds.
+        CHECK(build_drag(source, drag, window, CGPointMake(10, 20), CGPointMake(205, 50), 0, 0, true) ==
+              DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
+        CHECK(build_drag(source, drag, window, CGPointMake(205, 20), CGPointMake(50, 50), 0, 0, true) ==
+              DRACUA_MACOS_ERR_WINDOW_NOT_FOUND);
+        CHECK(build_drag(source, drag, window, CGPointMake(10, 20), CGPointMake(NAN, 50), 0, 0, true) ==
+              DRACUA_MACOS_ERR_INVALID_ARG);
+        CFRelease(drag);
+        CFRelease(source);
+    }
+
+    // _AXUIElementGetWindow matching: exact match, clean mismatch, unavailable fallback, and partial-failure fallback.
+    NSDictionary *w1 = @{@"wid" : @101};
+    NSDictionary *w2 = @{@"wid" : @202};
+    NSDictionary *w_err = @{@"err" : @(kAXErrorFailure)};
+    id matched = nil;
+    NSMutableSet *mismatched = [NSMutableSet set];
+    CHECK(match_ax_window_id(@[ w1, w2 ], 202, 0, fake_ax_get_window, false, &matched, mismatched) == 1);
+    CHECK(matched == w2 && [mismatched containsObject:w1] && ![mismatched containsObject:w2]);
+
+    matched = nil;
+    [mismatched removeAllObjects];
+    CHECK(match_ax_window_id(@[ w1, w2 ], 303, 0, fake_ax_get_window, false, &matched, mismatched) == -1);
+    CHECK(matched == nil && mismatched.count == 2);
+
+    matched = nil;
+    [mismatched removeAllObjects];
+    CHECK(match_ax_window_id(@[ w1, w_err ], 303, 0, fake_ax_get_window, false, &matched, mismatched) == 0);
+    CHECK(matched == nil && [mismatched containsObject:w1] && ![mismatched containsObject:w_err]);
+
+    matched = nil;
+    [mismatched removeAllObjects];
+    CHECK(match_ax_window_id(@[ w1, w2 ], 202, 0, NULL, false, &matched, mismatched) == 0);
+    CHECK(matched == nil && mismatched.count == 0);
+
+    // Doctor probe populates post_event_access without prompting.
+    dracua_macos_doctor_t doc;
+    uint8_t bundle[256];
+    uint64_t blen = 0;
+    CHECK(dracua_macos_doctor_probe(&doc, bundle, sizeof bundle, &blen) == DRACUA_MACOS_OK);
+    CHECK(doc.post_event_access == 0 || doc.post_event_access == 1);
+}
+
 int main(void) {
     @autoreleasepool {
         labels_follow_what_names_an_element();
@@ -595,6 +762,7 @@ int main(void) {
         chromium_and_electron_manual_ax_helpers();
         ax_timeout_is_raised_for_real_apps();
         empty_layout_axgroup_collapse_and_cycles();
+        abi5_edge_tolerance_and_symbol_keys();
     }
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

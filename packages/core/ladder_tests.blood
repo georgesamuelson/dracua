@@ -68,7 +68,7 @@ test "a native element with an action uses accessibility" {
     assert select_rung(on(.Click, 5), .Some(canvas.clone()), known, fake_manifest("qa")) == .Ok(.BackgroundPixel)
 }
 
-test "web content uses the browser channel when there is one, and never background events" {
+test "web content prefers the browser channel, falls through to Rung 2 when closed, and refuses if bg events are unavailable" {
     let button = fake_element(1, "AXButton", "Save", ["AXPress"])
     let plain = fake_element(5, "AXGroup", "Canvas", [])
     for kind in [SurfaceKind.Chromium, SurfaceKind.Electron] {
@@ -76,7 +76,9 @@ test "web content uses the browser channel when there is one, and never backgrou
         assert select_rung(on(.Click, 1), .Some(button.clone()), open, fake_manifest("qa")) == .Ok(.BrowserCdp)
         let closed = SurfaceTraits { browser_channel: false, ..open }
         assert select_rung(on(.Click, 1), .Some(button.clone()), closed, fake_manifest("qa")) == .Ok(.Accessibility)
-        assert select_rung(on(.Click, 5), .Some(plain.clone()), closed, fake_manifest("qa"))
+        assert select_rung(on(.Click, 5), .Some(plain.clone()), closed, fake_manifest("qa")) == .Ok(.BackgroundPixel)
+        let closed_no_bg = SurfaceTraits { accepts_background_events: false, ..closed }
+        assert select_rung(on(.Click, 5), .Some(plain.clone()), closed_no_bg, fake_manifest("qa"))
             == .Err(RungRefusal { code: .BrowserCdpUnavailable, rung: .BrowserCdp })
     }
 }
@@ -1320,16 +1322,35 @@ test "targeted action succeeds across unrelated sibling tick or truncation while
         assert FakeDesktop.load().sent == ["ax 912:3 AXPress"]
     }
 
-    // 3. Non-element-targeted step bound to a view still refuses with StaleRevision when revision changes.
+    // 3. Non-element-targeted keyboard step refuses with StaleRevision when focus actually drifts,
+    // or when strict_revision is pinned, while unrelated sibling churn does not block it.
     let w_rev = world_with([check_wrap()])
     w_rev.timeline = [
-        FakeTiming { read: 2, effect: .AddElement { element: fake_element(99, "AXStaticText", "Unread 4", []) } }
+        FakeTiming { read: 2, effect: .AddFocused { element: fake_element(99, "AXTextField", "Search", []) } }
     ]
     provide { FakeDesktop.Memory(w_rev), FakePlatform } {
         let r = registry()
         let ctx = context()
         let view = look(mut r, ctx)
         let a = execute_step(mut r, mut ctx, view, ActionStep { op: .Key, key: .Some("a") })
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    let w_strict_raw = world_with([check_wrap()])
+    w_strict_raw.timeline = [
+        FakeTiming { read: 2, effect: .AddElement { element: fake_element(99, "AXStaticText", "Unread 4", []) } }
+    ]
+    provide { FakeDesktop.Memory(w_strict_raw), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_batch(
+            mut r, mut ctx,
+            ActionCall { steps: [ActionStep { op: .Key, key: .Some("a") }], view_id: view, strict_revision: true }
+        )
         assert_honest(a)
         assert a.outcome == .Refused
         assert a.refusal_code == .Some(.StaleRevision)
@@ -2303,6 +2324,250 @@ test "element_token click, double_click, right_click, and hover resolve exact el
         assert_honest(resized)
         assert resized.outcome == .Refused
         assert resized.refusal_code == .Some(.BoundsMismatch)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "#240 Chromium and Electron fall through to Rung 2 when browser_channel is false and bg events are accepted" {
+    let button = fake_element(1, "AXButton", "Save", ["AXPress"])
+    let plain = fake_element(5, "AXGroup", "Canvas", [])
+    for kind in [SurfaceKind.Chromium, SurfaceKind.Electron] {
+        // Rung 3 stays preferred whenever browser_channel is true and ceiling >= 3.
+        let open = SurfaceTraits { surface_kind: kind, browser_channel: true, accepts_background_events: true }
+        assert select_rung(on(.Click, 1), .Some(button.clone()), open, fake_manifest("qa")) == .Ok(.BrowserCdp)
+        assert select_rung(on(.Click, 5), .Some(plain.clone()), open, fake_manifest("qa")) == .Ok(.BrowserCdp)
+
+        // When browser_channel is false, Rung 1 still wins for semantic AX actions, and sendable ops
+        // fall through to Rung 2 when accepts_background_events && !pointer_reading && ceiling >= 2.
+        let closed = SurfaceTraits { browser_channel: false, ..open }
+        assert select_rung(on(.Click, 1), .Some(button.clone()), closed, fake_manifest("qa")) == .Ok(.Accessibility)
+        assert select_rung(on(.Click, 5), .Some(plain.clone()), closed, fake_manifest("qa")) == .Ok(.BackgroundPixel)
+        assert select_rung(ActionStep { op: .Type, text: .Some("hi") }, .None, closed, fake_manifest("qa"))
+            == .Ok(.BackgroundPixel)
+
+        // Without background event support (or ceiling < 2), keep BrowserCdpUnavailable.
+        let no_bg = SurfaceTraits { accepts_background_events: false, ..closed }
+        assert select_rung(on(.Click, 5), .Some(plain.clone()), no_bg, fake_manifest("qa"))
+            == .Err(RungRefusal { code: .BrowserCdpUnavailable, rung: .BrowserCdp })
+
+        let low_ceiling = CapabilityManifest { rung_ceiling: .Accessibility, ..fake_manifest("qa") }
+        assert select_rung(on(.Click, 5), .Some(plain.clone()), closed, low_ceiling)
+            == .Err(RungRefusal { code: .BrowserCdpUnavailable, rung: .BrowserCdp })
+
+        // Pointer-reading toolkits keep PointerReadingToolkit honesty.
+        let ptr = SurfaceTraits { pointer_reading: true, ..closed }
+        assert select_rung(on(.Click, 5), .Some(plain.clone()), ptr, fake_manifest("qa"))
+            == .Err(RungRefusal { code: .PointerReadingToolkit, rung: .BackgroundPixel })
+    }
+}
+
+test "#240 unrelated ticking AXStaticText clock or badge does not trigger stale refusal on Type, Key, KeyCombo, or Click" {
+    let clock = UIElement {
+        bounds: .Some(NormalizedRect {
+            x: -500.0, y: 60.0, width: 60.0, height: 18.0, coord_space: .LogicalScreen, display_id: "left"
+        })
+        ..fake_element(99, "AXStaticText", "12:01", [])
+    }
+
+    // 1. Named-element Type succeeds across unrelated clock tick when focus stays unchanged.
+    let w_type = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }])
+    w_type.tree.focus_element_id = .Some(2)
+    w_type.timeline = [FakeTiming { read: 2, effect: .AddElement { element: clock.clone() } }]
+    provide { FakeDesktop.Memory(w_type), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { text: .Some("hello"), ..on(.Type, 2) })
+        assert_honest(a)
+        assert a.outcome == .Confirmed
+    }
+
+    // 2. Raw Key and KeyCombo succeed across unrelated badge tick when focus stays unchanged.
+    for step in [
+        ActionStep { op: .Key, key: .Some("a") }
+        ActionStep { op: .KeyCombo, key: .Some("s"), modifiers: [.Cmd] }
+    ] {
+        let w_key = world_with([check_wrap()])
+        w_key.tree.focus_element_id = .Some(2)
+        w_key.timeline = [FakeTiming { read: 2, effect: .AddElement { element: clock.clone() } }]
+        provide { FakeDesktop.Memory(w_key), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, step)
+            assert_honest(a)
+            assert a.outcome == .Confirmed
+        }
+    }
+
+    // 3. Explicit-coordinate Click (both named element and raw) succeeds across unrelated clock tick
+    // when neither target bounds nor covering elements at the click point changed.
+    let click_named = ActionStep {
+        x: .Some(-950.0), y: .Some(260.0), coord_space: .Some(.LogicalScreen), ..on(.Click, 5)
+    }
+    let click_raw = ActionStep {
+        op: .Click, x: .Some(-950.0), y: .Some(260.0), coord_space: .Some(.LogicalScreen)
+    }
+    for click_step in [click_named, click_raw] {
+        let w_click = world_with([check_wrap()])
+        w_click.timeline = [FakeTiming { read: 2, effect: .AddElement { element: clock.clone() } }]
+        provide { FakeDesktop.Memory(w_click), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, click_step)
+            assert_honest(a)
+            assert a.outcome == .Confirmed
+        }
+    }
+
+    // 4. Focused-element title drift still refuses keyboard steps cleanly.
+    let w_focus_title = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }])
+    w_focus_title.tree.focus_element_id = .Some(2)
+    w_focus_title.timeline = [FakeTiming { read: 2, effect: .SetTitle { element_id: 2, title: "Password" } }]
+    provide { FakeDesktop.Memory(w_focus_title), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { op: .Type, text: .Some("hello") })
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 5. Named element bounds drift on explicit-coordinate Click refuses with StaleElementToken.
+    let shifted_canvas = UIElement {
+        bounds: .Some(NormalizedRect {
+            x: -990.0, y: 250.0, width: 100.0, height: 20.0, coord_space: .LogicalScreen, display_id: "left"
+        })
+        ..fake_element(5, "AXGroup", "Canvas", [])
+    }
+    let w_bounds = world_with([check_wrap()])
+    w_bounds.timeline = [
+        FakeTiming { read: 2, effect: .RemoveElement { element_id: 5 } }
+        FakeTiming { read: 2, effect: .AddElement { element: shifted_canvas.clone() } }
+    ]
+    provide { FakeDesktop.Memory(w_bounds), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let step = ActionStep {
+            x: .Some(-950.0), y: .Some(260.0), coord_space: .Some(.LogicalScreen), ..on(.Click, 5)
+        }
+        let a = execute_step(mut r, mut ctx, view, step)
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleElementToken)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 6. Raw explicit-coordinate Click and Drag refuse with StaleRevision when a covering element
+    // appears, disappears, or moves at (x, y) or (to_x, to_y).
+    let w_raw_cover = world_with([check_wrap()])
+    w_raw_cover.timeline = [FakeTiming { read: 2, effect: .RemoveElement { element_id: 5 } }]
+    provide { FakeDesktop.Memory(w_raw_cover), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(
+            mut r, mut ctx, view,
+            ActionStep { op: .Click, x: .Some(-950.0), y: .Some(260.0), coord_space: .Some(.LogicalScreen) }
+        )
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    let overlay_at_end = UIElement {
+        bounds: .Some(NormalizedRect {
+            x: -820.0, y: 240.0, width: 60.0, height: 40.0, coord_space: .LogicalScreen, display_id: "left"
+        })
+        ..fake_element(94, "AXButton", "Confirm", ["AXPress"])
+    }
+    let w_drag_end = world_with([check_wrap()])
+    w_drag_end.timeline = [FakeTiming { read: 2, effect: .AddElement { element: overlay_at_end } }]
+    provide { FakeDesktop.Memory(w_drag_end), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let drag = ActionStep {
+            op: .Drag
+            x: .Some(-950.0), y: .Some(260.0)
+            to_x: .Some(-800.0), to_y: .Some(260.0)
+            coord_space: .Some(.LogicalScreen)
+        }
+        let a = execute_step(mut r, mut ctx, view, drag)
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+}
+
+test "#240 unknown focus fails closed on keyboard steps when tree revision changes" {
+    let delete_all = fake_element(95, "AXButton", "Delete all", ["AXPress"])
+
+    // 1. Raw Key Return with focus_element_id == .None refuses with StaleRevision when revision changes.
+    let w_key = world_with([check_wrap()])
+    w_key.tree.focus_element_id = .None
+    w_key.timeline = [FakeTiming { read: 2, effect: .AddElement { element: delete_all.clone() } }]
+    provide { FakeDesktop.Memory(w_key), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let a = execute_step(mut r, mut ctx, view, ActionStep { op: .Key, key: .Some("Return") })
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
+        assert FakeDesktop.load().sent.is_empty()
+    }
+
+    // 2. Targeted Type and targeted Key with focus_element_id == .None refuse with StaleElementToken.
+    for targeted in [
+        ActionStep { text: .Some("hello"), ..on(.Type, 2) }
+        ActionStep { key: .Some("Return"), ..on(.Key, 2) }
+    ] {
+        let w_targeted = world_with([FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }])
+        w_targeted.tree.focus_element_id = .None
+        w_targeted.timeline = [FakeTiming { read: 2, effect: .AddElement { element: delete_all.clone() } }]
+        provide { FakeDesktop.Memory(w_targeted), FakePlatform } {
+            let r = registry()
+            let ctx = context()
+            let view = look(mut r, ctx)
+            let a = execute_step(mut r, mut ctx, view, targeted)
+            assert_honest(a)
+            assert a.outcome == .Refused
+            assert a.refusal_code == .Some(.StaleElementToken)
+            assert FakeDesktop.load().sent.is_empty()
+        }
+    }
+}
+
+test "#240 raw click refuses with StaleRevision when covered AXStaticText value changes" {
+    let mail_row = UIElement {
+        value: .Some("Mail from Ann")
+        bounds_known: true
+        bounds: .Some(NormalizedRect {
+            x: -1000.0, y: 320.0, width: 160.0, height: 24.0, coord_space: .LogicalScreen, display_id: "left"
+        })
+        ..fake_element(96, "AXStaticText", "Inbox row", [])
+    }
+    let w = world_with([check_wrap()])
+    w.tree.elements.push(mail_row)
+    w.timeline = [FakeTiming { read: 2, effect: .SetValue { element_id: 96, value: "Mail from Bob" } }]
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry()
+        let ctx = context()
+        let view = look(mut r, ctx)
+        let click_row = ActionStep {
+            op: .Click, x: .Some(-920.0), y: .Some(332.0), coord_space: .Some(.LogicalScreen)
+        }
+        let a = execute_step(mut r, mut ctx, view, click_row)
+        assert_honest(a)
+        assert a.outcome == .Refused
+        assert a.refusal_code == .Some(.StaleRevision)
         assert FakeDesktop.load().sent.is_empty()
     }
 }

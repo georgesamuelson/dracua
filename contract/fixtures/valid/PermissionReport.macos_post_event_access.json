@@ -1,0 +1,8 @@
+{
+  "accessibility_scope": "all_apps",
+  "screen_recording": "granted",
+  "direct_capture": "not_determined",
+  "post_event_access": "granted",
+  "codesign_requirement_kind": "certificate_leaf",
+  "responsible_bundle_id": "com.dracua.app"
+}

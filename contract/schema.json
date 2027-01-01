@@ -597,6 +597,15 @@
             "not_applicable"
           ]
         },
+        "post_event_access": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "denied",
+            "not_determined",
+            "not_applicable"
+          ]
+        },
         "remote_desktop": {
           "type": "string",
           "enum": [
@@ -1406,10 +1415,12 @@
           "type": "number"
         },
         "delta_x": {
-          "type": "number"
+          "type": "number",
+          "description": "Horizontal scroll delta in pixels: positive scrolls right (matching browser DevTools mouseWheel; macOS negates both axes when constructing CGEventCreateScrollWheelEvent2)."
         },
         "delta_y": {
-          "type": "number"
+          "type": "number",
+          "description": "Vertical scroll delta in pixels: positive scrolls down (matching browser DevTools mouseWheel; macOS negates both axes when constructing CGEventCreateScrollWheelEvent2)."
         },
         "coord_space": {
           "$ref": "#/$defs/CoordSpace"

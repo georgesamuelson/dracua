@@ -1,0 +1,62 @@
+=== RED-FIRST EVIDENCE: All-Apps PR 3 (#240, #262, U56) ===
+
+--- command: blood test ---
+query-v2 test scope=workspace
+dracua.core.#240 Chromium and Electron fall through to Rung 2 when browser_channel is false and bg events are accepted (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#240 Chromium and Electron fall through to Rung 2 when browser_channel is false and bg events are accepted (packages/core/ladder_tests.blood:2323)
+
+  rerun: blood test 'dracua.core.#240 Chromium and Electron fall through to Rung 2 when browser_channel is false and bg events are accepted' --engine native
+dracua.core.#240 unrelated ticking AXStaticText clock or badge does not trigger stale refusal on Type, Key, KeyCombo, or Click (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#240 unrelated ticking AXStaticText clock or badge does not trigger stale refusal on Type, Key, KeyCombo, or Click (packages/core/ladder_tests.blood:2361)
+
+  rerun: blood test 'dracua.core.#240 unrelated ticking AXStaticText clock or badge does not trigger stale refusal on Type, Key, KeyCombo, or Click' --engine native
+dracua.core.a clamped point is always inside the window (depth 0, Direct) vm
+  pass cases=8
+dracua.core.a value read back from an echoing app is never confirmed (depth 0, Direct) vm
+  pass cases=8
+dracua.core.coordinates survive a round trip on any display and scale (depth 0, Direct) vm
+  pass cases=8
+dracua.core.no background-only session ever reaches the foreground (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: Option 3 substrate invariants hold across randomized combinations (depth 0, Direct) vm
+  pass cases=8
+dracua.core.property: no registered secret substring ever survives in serialized trajectory bytes (depth 0, Direct) vm
+  pass cases=8
+dracua.core.single-use view and capture handles never confirm twice across sessions (depth 0, Direct) vm
+  pass cases=8
+dracua.core.whatever the desktop does, a batch stays honest and in the background (depth 0, Direct) vm
+  pass cases=8
+dracua.core.wherever a registered value sits, it is gone, and a second pass changes nothing (depth 0, Direct) vm
+  pass cases=8
+dracua.daemon.however the workers interleave, one of them holds the cursor (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: AT-SPI2 password and sensitive descendants never leak raw values (depth 0, Direct) vm
+  pass cases=8
+dracua.linux.property: Wayland portal grant enforcement always fails closed without active grant (depth 0, Direct) vm
+  pass cases=8
+dracua.macos.#240 macOS shim upgrades to ABI v5 with Hover, Scroll, Drag, punctuation symbols, and F-keys (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.macos:dracua.macos.#240 macOS shim upgrades to ABI v5 with Hover, Scroll, Drag, punctuation symbols, and F-keys (ffi/macos/platform_tests.blood:1100)
+4 != 5
+
+  rerun: blood test 'dracua.macos.#240 macOS shim upgrades to ABI v5 with Hover, Scroll, Drag, punctuation symbols, and F-keys' --engine native
+dracua.windows.#49 property: random mixed-DPI multi-monitor layouts stay disjoint and round-trip (depth 0, Direct) vm
+  pass cases=8
+listed=0 picked=549 executed=549 passed=546 failed=3 skipped=0 refused=0
+
+--- command: bash scripts/gate/ffi-macos.sh ---
+FAIL shim_unit_test.m:577 abi5_edge_tolerance_and_symbol_keys: DRACUA_MACOS_ABI_VERSION == 5
+FAIL shim_unit_test.m:581 abi5_edge_tolerance_and_symbol_keys: window_takes_click(window, CGPointMake(200, 100), &global)
+FAIL shim_unit_test.m:582 abi5_edge_tolerance_and_symbol_keys: CGRectContainsPoint(CGRectMake(-300, 40, 200, 100), global)
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+FAIL shim_unit_test.m:592 abi5_edge_tolerance_and_symbol_keys: key_in_table(&on_us, syms[i], true) != NO_KEY
+646 shim checks, 14 failed
+shim unit tests failed

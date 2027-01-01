@@ -69,13 +69,16 @@ int32_t dracua_macos_ax_perform(int32_t pid, uint64_t window_id, const uint8_t *
 }
 
 int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x,
-                              double local_y, uint32_t button, uint32_t click_count,
-                              uint32_t modifiers, const uint8_t *text_utf8, size_t text_len) {
+                              double local_y, double extra_x, double extra_y, uint32_t button,
+                              uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
+                              size_t text_len) {
     (void)pid;
     (void)window_id;
     (void)kind;
     (void)local_x;
     (void)local_y;
+    (void)extra_x;
+    (void)extra_y;
     (void)button;
     (void)click_count;
     (void)modifiers;
@@ -85,13 +88,16 @@ int32_t dracua_macos_bg_event(int32_t pid, uint64_t window_id, uint32_t kind, do
 }
 
 int32_t dracua_macos_fg_event(int32_t pid, uint64_t window_id, uint32_t kind, double local_x,
-                              double local_y, uint32_t button, uint32_t click_count,
-                              uint32_t modifiers, const uint8_t *text_utf8, size_t text_len) {
+                              double local_y, double extra_x, double extra_y, uint32_t button,
+                              uint32_t click_count, uint32_t modifiers, const uint8_t *text_utf8,
+                              size_t text_len) {
     (void)pid;
     (void)window_id;
     (void)kind;
     (void)local_x;
     (void)local_y;
+    (void)extra_x;
+    (void)extra_y;
     (void)button;
     (void)click_count;
     (void)modifiers;

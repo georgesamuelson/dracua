@@ -65,12 +65,145 @@ priv fn is_pointer(op: ActionOp) -> bool {
 
 priv fn is_keyboard(op: ActionOp) -> bool { op is .Type | .Key | .KeyCombo }
 
-/// Whether a step must pin the exact tree revision even when it names an element.
-/// Keyboard steps route to whichever control holds focus, and explicit coordinates land on
-/// whatever now sits under that point, so neither is safe across live-tree drift.
-priv fn step_requires_strict_revision(step: ActionStep, strict: bool) -> bool {
-    strict || is_keyboard(step.op) || step.x.is_some() || step.y.is_some()
-        || step.to_x.is_some() || step.to_y.is_some()
+priv fn has_explicit_coords(step: ActionStep) -> bool {
+    step.x.is_some() || step.y.is_some() || step.to_x.is_some() || step.to_y.is_some()
+}
+
+/// Whether a live element matches a bound element's identity including human-facing labels
+/// (`title` and `description`), used for targeted focus and coordinate-covering drift checks.
+priv fn same_labeled_element(known: ElementIdentity, live: UIElement) -> bool {
+    same_element(known, live)
+        && known.title == live.title
+        && known.description == live.description
+}
+
+/// Whether two optional element rectangles are both known, in the same coordinate space, and
+/// equal within `EDGE_TOLERANCE_POINTS`.
+priv fn element_bounds_match(a: Option<NormalizedRect>, b: Option<NormalizedRect>) -> bool {
+    let .Some(ra) = a else { return false }
+    let .Some(rb) = b else { return false }
+    ra.coord_space == rb.coord_space && same_bounds(ra, rb)
+}
+
+/// Verifies keyboard focus safety across unrelated tree-revision churn: `before.focus_element_id`
+/// must match `bound.focus_element_id`, and any focused element must uniquely resolve in
+/// `before.elements` without identity or label drift. When focus is unknown (`.None`), fails closed
+/// unless `before.revision == bound.tree_revision`.
+priv fn keyboard_focus_safe(bound: ViewBinding, before: TreeRead) -> bool {
+    if before.focus_element_id != bound.focus_element_id { return false }
+    let .Some(fid) = bound.focus_element_id else { return before.revision == bound.tree_revision }
+    let known_opt: Option<ElementIdentity> = bound.focus_element.clone()
+    if known_opt.is_none() {
+        for k in bound.elements {
+            if k.element_id == fid {
+                known_opt = .Some(k.clone())
+                break
+            }
+        }
+    }
+    let .Some(known) = known_opt else { return false }
+    let matched: Option<UIElement> = .None
+    for e in before.elements {
+        if e.element_id == fid {
+            if matched.is_some() { return false }
+            matched = .Some(e.clone())
+        }
+    }
+    let .Some(live) = matched else { return false }
+    same_labeled_element(known, live)
+}
+
+/// Verifies that for every explicit coordinate point in `points`, no element covering the point
+/// appeared, disappeared, moved, or changed its identity, label, or value hash between snapshot
+/// and action.
+priv fn coordinate_cover_safe(bound: ViewBinding, live: Vec<UIElement>, points: Vec<(f64, f64)>) -> bool {
+    for pt in points {
+        let bound_cov: Vec<ElementIdentity> = []
+        for k in bound.elements {
+            if k.bounds is .Some(b) {
+                if rect_contains(b, pt.0, pt.1, 0.0) { bound_cov.push(k.clone()) }
+            }
+        }
+        let live_cov: Vec<UIElement> = []
+        for e in live {
+            if e.bounds_known {
+                if e.bounds is .Some(b) {
+                    if rect_contains(b, pt.0, pt.1, 0.0) { live_cov.push(e.clone()) }
+                }
+            }
+        }
+        if bound_cov.len() != live_cov.len() { return false }
+        for k in bound_cov {
+            let found_count: u64 = 0
+            for e in live_cov {
+                if same_labeled_element(k, e) && element_bounds_match(k.bounds, e.bounds)
+                    && k.value_hash == element_value_hash(e) {
+                    found_count += 1
+                }
+            }
+            if found_count != 1 { return false }
+        }
+    }
+    true
+}
+
+/// Checks targeted drift safety when `before.revision != bound.tree_revision`.
+/// Under `strict == true`, any revision change is refused; otherwise keyboard steps check focus
+/// identity, explicit-coordinate steps check target bounds and covering elements at each point,
+/// and unrelated sibling churn (such as a ticking clock or badge) is allowed.
+priv fn check_targeted_drift(
+    bound: ViewBinding,
+    before: TreeRead,
+    step: ActionStep,
+    named_ident: Option<ElementIdentity>,
+    resolved_elem: Option<UIElement>,
+    window: WindowMeta,
+    capture: Option<CaptureBinding>,
+    displays: Vec<DisplayInfo>,
+    revision_bound: bool,
+    strict: bool
+) -> Result<(), RefusalCode> {
+    if !revision_bound || before.revision == bound.tree_revision { return .Ok(()) }
+    let stale_code: RefusalCode = if named_ident.is_some() { .StaleElementToken } else { .StaleRevision }
+    if strict { return .Err(stale_code) }
+
+    let kbd = is_keyboard(step.op)
+    let coords = has_explicit_coords(step)
+    if !kbd && !coords {
+        return if named_ident.is_some() { .Ok(()) } else { .Err(.StaleRevision) }
+    }
+    if kbd {
+        if !keyboard_focus_safe(bound, before) { return .Err(stale_code) }
+    }
+    if coords {
+        if named_ident is .Some(ident) {
+            let .Some(live_e) = resolved_elem else { return .Err(.StaleElementToken) }
+            if !live_e.bounds_known || !element_bounds_match(ident.bounds, live_e.bounds) {
+                return .Err(.StaleElementToken)
+            }
+        }
+        let points: Vec<(f64, f64)> = []
+        if step.x.is_some() || step.y.is_some() {
+            match resolve_point(step.x, step.y, step.coord_space, window, capture, displays) {
+                .Ok(pt) => { points.push(pt) }
+                .Err(_) => {
+                    if !is_pointer(step.op) { return .Err(stale_code) }
+                }
+            }
+        }
+        if step.to_x.is_some() || step.to_y.is_some() {
+            match resolve_point(step.to_x, step.to_y, step.coord_space, window, capture, displays) {
+                .Ok(pt) => { points.push(pt) }
+                .Err(_) => {
+                    if step.op != .Drag { return .Err(stale_code) }
+                }
+            }
+        }
+        if !points.is_empty() && !coordinate_cover_safe(bound, before.elements, points) {
+            return .Err(stale_code)
+        }
+    }
+    .Ok(())
 }
 
 priv fn select_rung_with_guest_hid(
@@ -108,8 +241,15 @@ priv fn select_rung_with_guest_hid(
         if page_op && known.browser_channel && ceiling >= 3 { return .Ok(.BrowserCdp) }
         if semantic { return .Ok(.Accessibility) }
         if !page_op { return .Err(RungRefusal { code: .UnsupportedAction, rung: .Accessibility }) }
-        // Background events are not reliable in web content, so Rung 2 is skipped.
+        // When no browser DevTools channel is attached, fall through to Rung 2 background events
+        // if the surface and host accept them.
+        if !known.browser_channel && sendable && !known.pointer_reading && known.accepts_background_events && ceiling >= 2 {
+            return .Ok(.BackgroundPixel)
+        }
         if sendable && can_try_rung4 { return .Ok(.ForegroundHid) }
+        if !known.browser_channel && sendable && known.pointer_reading {
+            return .Err(RungRefusal { code: .PointerReadingToolkit, rung: .BackgroundPixel })
+        }
         return .Err(RungRefusal { code: .BrowserCdpUnavailable, rung: .BrowserCdp })
     }
     if semantic { return .Ok(.Accessibility) }
@@ -835,6 +975,7 @@ priv fn run_step_inner(
     let cdp_route = will_use_browser_cdp(step, known, ctx.manifest)
     let element: Option<UIElement> = .None
     let bound_ax_ident: Option<ElementIdentity> = .None
+    let displays = Displays.list()
 
     if cdp_route {
         // For Rung 3 BrowserCdp, DOM backendNodeId lives in the CDP tree (page_before), separate from
@@ -855,18 +996,13 @@ priv fn run_step_inner(
             .Ok(.Some(ident)) => {
                 bound_ax_ident = .Some(ident.clone())
                 match resolve_element_checked(
-                    bound, ident.element_token, before.revision, before.elements,
-                    step_requires_strict_revision(step, scope.strict_revision)
+                    bound, ident.element_token, before.revision, before.elements, scope.strict_revision
                 ) {
                     .Ok(e) => { element = .Some(e.clone()) }
                     .Err(code) => { return refuse(code, .Token, .BrowserCdp, surface, label) }
                 }
             }
-            .Ok(.None) => {
-                if scope.revision_bound && before.revision != bound.tree_revision {
-                    return refuse(.StaleRevision, .WindowWatch, .BrowserCdp, surface, label)
-                }
-            }
+            .Ok(.None) => {}
             .Err(code) => {
                 // An explicit element_token that is missing from the bound view is always refused;
                 // a raw element_id absent from macOS AX may be a distinct CDP backendDOMNodeId,
@@ -874,28 +1010,35 @@ priv fn run_step_inner(
                 if step.element_token.is_some() {
                     return refuse(code, .Token, .BrowserCdp, surface, label)
                 }
-                if scope.revision_bound && before.revision != bound.tree_revision {
-                    return refuse(.StaleRevision, .WindowWatch, .BrowserCdp, surface, label)
-                }
             }
+        }
+        if check_targeted_drift(
+            bound, before, step, bound_ax_ident, element, window, scope.capture, displays,
+            scope.revision_bound, scope.strict_revision
+        ) is .Err(code) {
+            let stage: FailureStage = if code == .StaleElementToken { .Token } else { .WindowWatch }
+            return refuse(code, stage, .BrowserCdp, surface, label)
         }
     } else {
         match resolve_bound_target(bound, step.element_token, step.element_id) {
             .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
             .Ok(.Some(ident)) => {
+                bound_ax_ident = .Some(ident.clone())
                 match resolve_element_checked(
-                    bound, ident.element_token, before.revision, before.elements,
-                    step_requires_strict_revision(step, scope.strict_revision)
+                    bound, ident.element_token, before.revision, before.elements, scope.strict_revision
                 ) {
                     .Ok(e) => { element = .Some(e.clone()) }
                     .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
                 }
             }
-            .Ok(.None) => {
-                if scope.revision_bound && before.revision != bound.tree_revision {
-                    return refuse(.StaleRevision, .WindowWatch, .Accessibility, surface, label)
-                }
-            }
+            .Ok(.None) => {}
+        }
+        if check_targeted_drift(
+            bound, before, step, bound_ax_ident, element, window, scope.capture, displays,
+            scope.revision_bound, scope.strict_revision
+        ) is .Err(code) {
+            let stage: FailureStage = if code == .StaleElementToken { .Token } else { .WindowWatch }
+            return refuse(code, stage, .Accessibility, surface, label)
         }
     }
 
@@ -910,7 +1053,7 @@ priv fn run_step_inner(
         return refuse(.UnsupportedAction, .Policy, rung, surface, label)
     }
     if rung != .Accessibility || sets_value(step.op) {
-        match build_input(step, element, window, scope.capture, Displays.list(), rung) {
+        match build_input(step, element, window, scope.capture, displays, rung) {
             .Ok(built) => { input = built.clone() }
             .Err(code) => { return refuse(code, .WindowWatch, rung, surface, label) }
         }
@@ -1617,7 +1760,20 @@ priv fn execute_batch_inner(
         proven = .Some(run.evidence.clone())
         // The change was ours and it was read back, so the view moves forward with it. Elements keep their
         // tokens, and `resolve_element` still demands the very same element.
-        if run.after is .Some(t) { scope.bound.tree_revision = t.revision }
+        if run.after is .Some(t) {
+            scope.bound.tree_revision = t.revision
+            scope.bound.focus_element_id = t.focus_element_id
+            let next_focus: Option<ElementIdentity> = .None
+            if t.focus_element_id is .Some(fid) {
+                for e in t.elements {
+                    if e.element_id == fid {
+                        next_focus = .Some(identify(scope.bound.view_id, e))
+                        break
+                    }
+                }
+            }
+            scope.bound.focus_element = next_focus
+        }
         if step.op == .SetWindowFrame {
             if Windows.find(scope.bound.window.window_id) is .Some(w) { scope.bound.window = w.clone() }
             scope.capture = .None
