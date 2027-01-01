@@ -92,6 +92,14 @@ pub fn FakeWorld.apply(mut w: FakeWorld, effect: FakeEffect) {
             w.tree.revision += 1
         }
         .SetFocus { element_id } => {
+            let prev_focus = w.tree.focus_element_id
+            for e in mut w.tree.elements {
+                if element_id == .Some(e.element_id) {
+                    e.focused = .Some(true)
+                } else if e.focused == .Some(true) || prev_focus == .Some(e.element_id) {
+                    e.focused = .Some(false)
+                }
+            }
             w.tree.focus_element_id = element_id
             w.tree.revision += 1
         }
@@ -112,7 +120,13 @@ pub fn FakeWorld.apply(mut w: FakeWorld, effect: FakeEffect) {
             w.tree.revision += 1
         }
         .AddFocused { element } => {
-            w.tree.elements.push(element.clone())
+            let prev_focus = w.tree.focus_element_id
+            for e in mut w.tree.elements {
+                if e.focused == .Some(true) || prev_focus == .Some(e.element_id) {
+                    e.focused = .Some(false)
+                }
+            }
+            w.tree.elements.push(UIElement { focused: .Some(true), ..element.clone() })
             w.tree.focus_element_id = .Some(element.element_id)
             w.tree.revision += 1
         }
