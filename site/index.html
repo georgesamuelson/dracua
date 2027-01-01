@@ -39,7 +39,7 @@
           </g>
         </svg>
         <span class="brand-word">DRACUA</span>
-        <span class="brand-ver">v0.1.0</span>
+        <span class="brand-ver">v0.1.2</span>
       </a>
       <div class="mode-switch" id="mode-tabs" role="tablist" aria-label="Reading mode">
         <button class="mode-btn is-active" type="button" role="tab" data-mode-switch="plain" aria-selected="true">Get To The Point</button>
@@ -82,11 +82,11 @@
             </p>
           </div>
           <div class="hero-actions" data-mode-only="plain">
-            <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.0" rel="noopener noreferrer">Download v0.1.0 (macOS)</a>
+            <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.2" rel="noopener noreferrer">Download v0.1.2 (macOS)</a>
             <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
           </div>
           <div class="hero-actions" data-mode-only="pro" hidden>
-            <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.0" rel="noopener noreferrer">Download v0.1.0 (macOS)</a>
+            <a class="btn btn-primary" href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.2" rel="noopener noreferrer">Download v0.1.2 (macOS)</a>
             <a class="btn btn-ghost" href="https://github.com/georgesamuelson/dracua" rel="noopener noreferrer">View on GitHub</a>
             <a class="btn btn-ghost" href="#quickstart">Quickstart</a>
           </div>
@@ -99,15 +99,15 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Deterministic Suite</span>
-            <span class="telemetry-value">468 Tier 1 Tests</span>
+            <span class="telemetry-value">570 Tier 1 Tests</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">ASan / UBSan</span>
-            <span class="telemetry-value">547 macOS Shim Checks</span>
+            <span class="telemetry-value">851 macOS Shim Checks</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Native FFI</span>
-            <span class="telemetry-value">macOS ABI v4</span>
+            <span class="telemetry-value">macOS ABI v5</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Host Embedding</span>
@@ -121,7 +121,7 @@
 
         <p class="telemetry-status-note" data-mode-only="pro" hidden>
           <span class="status-tag">Verification status</span>
-          Tier 1 deterministic tests pass (468 Blood tests, 42 Swift tests, and 547 macOS C shim checks across 17 gate rows), and 2026-12-30 live macOS 27.2.1 Tier 2 runs are logged below and in <code>docs/action-support.md</code>; Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code>.
+          Tier 1 deterministic tests pass (570 Blood tests, 58 Swift tests, and 851 macOS ABI v5 C shim checks across 17/17 gate rows at <code>FAILS: 0</code>), and 2026-12-31 live macOS 27.2.1 (<code>dracua 0.1.2</code>, <code>macos_abi=5</code>) Tier 2 runs are logged below and in <code>docs/action-support.md</code>; Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code>.
         </p>
 
         <section class="comparison-card" aria-labelledby="comparison-heading" data-mode-only="plain">
@@ -143,7 +143,7 @@
               <tr role="row">
                 <th scope="row" role="rowheader">Context Bloat</th>
                 <td role="cell" data-column="Typical AI Agents">Dump 60+ bloated tools (~222 KB) into context.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us"><strong>3</strong> compact MCP tools (<strong>16.3 KB</strong>, <strong>9.0 ms</strong> MCP server boot).</td>
+                <td role="cell" data-column="Dracua" class="comparison-us"><strong>3</strong> compact MCP tools (<strong>16.3 KB</strong>, <strong>8.5 ms</strong> MCP server boot).</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Did the Click Work?</th>
@@ -158,12 +158,12 @@
               <tr role="row">
                 <th scope="row" role="rowheader">Human Control</th>
                 <td role="cell" data-column="Typical AI Agents">Fight you for the cursor.</td>
-                <td role="cell" data-column="Dracua" class="comparison-us">Native macOS menu-bar app (Dracua.app) with Panic Stop (1-click browser approvals already on <code>main</code>, next release).</td>
+                <td role="cell" data-column="Dracua" class="comparison-us">Developer ID signed and Apple-notarized macOS menu-bar app (<code>Dracua.app</code>) with Panic Stop, <strong>Start session…</strong>, and 1-click browser approvals.</td>
               </tr>
             </tbody>
           </table>
           <p class="comparison-footnote">
-            Live timings were measured on Apple Silicon macOS 27.2.1 (2026-12-30), alongside 468 deterministic tests and 42 Swift tests. Live desktop human takeover, Rung 2 background events, Rung 4 foreground actions, and Windows remain untested, and live Linux remains unimplemented. Switch to Pro Mode for full benchmarks and limits.
+            Live timings were measured on Apple Silicon macOS 27.2.1 (2026-12-31, <code>dracua 0.1.2</code>), alongside 570 deterministic Blood tests and 58 Swift tests. Live desktop human takeover, Rung 4 foreground actions, untested macOS apps and actions, and Windows remain untested, and live Linux remains unimplemented. Switch to Pro Mode for full benchmarks and limits.
           </p>
         </section>
 
@@ -172,11 +172,11 @@
           <ol class="setup-steps" role="list">
             <li class="setup-step">
               <span class="setup-num" aria-hidden="true">1</span>
-              <h3>Download <code>v0.1.0</code> for macOS</h3>
+              <h3>Download <code>v0.1.2</code> for macOS</h3>
               <p>
-                Get <code>Dracua-v0.1.0-macos-arm64.zip</code> (menu-bar app + bundled CLI) or <code>dracua-v0.1.0-macos-arm64.tar.gz</code> from the <a href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.0" rel="noopener noreferrer">v0.1.0 GitHub Release</a>. Unzip, move <code>Dracua.app</code> to Applications, and launch it. Grant Accessibility and Screen Recording in System Settings when prompted.
+                Get <code>Dracua-v0.1.2-macos-arm64.zip</code> (menu-bar app + bundled CLI) or <code>dracua-v0.1.2-macos-arm64.tar.gz</code> (checksums in <a href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.2" rel="noopener noreferrer"><code>SHA256SUMS.txt</code></a>) from the <a href="https://github.com/georgesamuelson/dracua/releases/tag/v0.1.2" rel="noopener noreferrer">v0.1.2 GitHub Release</a>. Unzip, move <code>Dracua.app</code> to Applications, and launch it. Grant Accessibility and Screen Recording in System Settings when prompted.
               </p>
-              <p class="setup-note">For Apple Silicon Macs. Apple has not notarized this build yet, so if macOS blocks the first launch, follow the fix in the release notes.</p>
+              <p class="setup-note">Developer ID signed and Apple-notarized for Apple Silicon macOS 15+: zero Gatekeeper warnings, and persistent Accessibility and Screen Recording grants.</p>
             </li>
             <li class="setup-step">
               <span class="setup-num" aria-hidden="true">2</span>
@@ -192,13 +192,13 @@
 }</code></pre>
               <button class="copy-btn" type="button" data-copy-target="setup-mcp-code">Copy</button>
               <div class="sr-live" aria-live="polite" data-copy-status="setup-mcp-code"></div>
-              <p class="setup-note">With the <code>v0.1.0</code> <code>.zip</code> (<code>Dracua.app</code>), run <code>/Applications/Dracua.app/Contents/Helpers/dracua setup</code>, then <code>/Applications/Dracua.app/Contents/Helpers/dracua start --label demo --allow com.apple.TextEdit</code> to allowlist an app (a <strong>Start session…</strong> menu-bar button for app-hosted daemons is already on <code>main</code>, next release). Installed the <code>.tar.gz</code> (or added the helper folder to your PATH)? Use bare <code>dracua</code> in the MCP command and run <code>dracua setup</code> and <code>dracua start --label demo --allow com.apple.TextEdit</code>, or see the <a href="https://github.com/georgesamuelson/dracua#readme" rel="noopener noreferrer">README quickstart</a>.</p>
+              <p class="setup-note">With the <code>v0.1.2</code> <code>.zip</code> (<code>Dracua.app</code>), click <strong>Start session…</strong> in the menu bar, or run <code>/Applications/Dracua.app/Contents/Helpers/dracua setup</code> and zero-friction <code>/Applications/Dracua.app/Contents/Helpers/dracua start --label demo --allow com.apple.TextEdit</code> to allowlist an app. Installed the <code>.tar.gz</code> (or added the helper folder to your PATH)? Use bare <code>dracua</code> in the MCP command and run <code>dracua setup</code> and <code>dracua start --label demo --allow com.apple.TextEdit</code>, or see the <a href="https://github.com/georgesamuelson/dracua#readme" rel="noopener noreferrer">README quickstart</a>.</p>
             </li>
             <li class="setup-step">
               <span class="setup-num" aria-hidden="true">3</span>
               <h3>Watch it work behind your window</h3>
               <p>
-                Your agent drives allowlisted macOS apps and isolated Chrome tabs while you keep your active window and cursor. Panic Stop stays in your menu bar (1-click browser approvals already on <code>main</code>, next release).
+                Your agent drives allowlisted macOS apps and isolated Chrome tabs while you keep your active window and cursor. Panic Stop, <strong>Start session…</strong>, and 1-click browser approvals stay right in your menu bar.
               </p>
             </li>
           </ol>
@@ -259,7 +259,7 @@
                 <button class="chip-btn is-selected" type="button" data-rung2-mode="rung2_confirmed">Native App (AppKit)</button>
                 <button class="chip-btn" type="button" data-rung2-mode="unverifiable">Electron (Echo-Risk)</button>
                 <button class="chip-btn" type="button" data-rung2-mode="suspected_noop">Chromium Web (No-Op)</button>
-                <span class="modifier-note modifier-note-strong">Simulated from contract fixtures — live macOS Rung 2 and Rung 4 runs remain Untested in docs/action-support.md</span>
+                <span class="modifier-note modifier-note-strong">Simulated from contract fixtures — live macOS Rung 2 <code>Return</code> is verified in Messages, while Rung 2 <code>Hover</code>, <code>Scroll</code>, <code>Drag</code>, other apps, and all Rung 4 runs remain Untested in docs/action-support.md</span>
               </div>
 
               <div class="modifier-group modifier-group-wall" role="group" aria-label="Rung 4 hard-wall controls">
@@ -338,38 +338,38 @@
     <section id="benchmarks" class="section" aria-labelledby="benchmarks-heading" data-mode-only="pro" hidden>
       <div class="container">
         <div class="section-head">
-          <p class="section-kicker">Measured on macOS 27.2.1 (26B131, arm64) · Dracua.app · background_only: true</p>
-          <h2 id="benchmarks-heading">Live macOS 27.2.1 Stopwatch Benchmarks (2026-12-30)</h2>
+          <p class="section-kicker">Measured on macOS 27.2.1 (26B131, arm64) · Dracua.app (v0.1.2, ABI v5) · background_only: true</p>
+          <h2 id="benchmarks-heading">Live macOS 27.2.1 Stopwatch Benchmarks (2026-12-31)</h2>
           <p class="section-desc">
-            Real Tier 2 timings recorded through <code>Dracua.app</code>'s bundled <code>Contents/Helpers/dracua</code> with zero focus steals. Rows without a paired baseline measurement stay honestly marked <code>Pending paired run</code>.
+            Real Tier 2 timings recorded on <code>dracua 0.1.2</code> (<code>macos_abi=5</code>) with zero focus steals across every single run. Rows without a paired baseline measurement stay honestly marked <code>Pending paired run</code>.
           </p>
         </div>
 
         <div class="bench-stats" role="list" aria-label="Headline live stopwatch metrics">
           <div class="bench-stat bench-stat-crimson" role="listitem">
             <span class="bench-stat-label">MCP Cold Boot (5 Runs)</span>
-            <span class="bench-stat-val">9.0 ms</span>
-            <span class="bench-stat-sub">median across 5 runs · 3 tools · 15.6–17.1 KB (~4.3k tokens) · ~13× smaller tool-schema context tax vs. ~222 KB / 60+ tools (baseline latency pending)</span>
+            <span class="bench-stat-val">8.5 ms</span>
+            <span class="bench-stat-sub">8.1 ms min · 3 tools · 16,318-byte schema (16,352 B full <code>tools/list</code>) · ~13× smaller context tax vs. ~222 KB / 60+ tools (baseline latency pending)</span>
           </div>
           <div class="bench-stat" role="listitem">
             <span class="bench-stat-label">100-Call Mixed Soak</span>
-            <span class="bench-stat-val">69.4 ms p50</span>
-            <span class="bench-stat-sub">50/50 (100%) confirmed · p95 128.0 ms · p99 152.7 ms · 0 focus steals · +2.28 MB RSS</span>
+            <span class="bench-stat-val">108.9 ms p50</span>
+            <span class="bench-stat-sub">50/50 (100%) confirmed · p95 150.9 ms · p99 189.0 ms · 0 focus steals · RSS 35.97 -> 35.84 MB (zero leak)</span>
+          </div>
+          <div class="bench-stat" role="listitem">
+            <span class="bench-stat-label">Window Discovery</span>
+            <span class="bench-stat-val">2.8 ms</span>
+            <span class="bench-stat-sub"><code>apps.windows</code> MCP · 10.2 ms CLI · <code>apps.list</code> 14.8 ms · <code>computer.verify</code> 60 ms (<code>satisfied</code>)</span>
           </div>
           <div class="bench-stat" role="listitem">
             <span class="bench-stat-label">JPEG Capture (5 Runs)</span>
-            <span class="bench-stat-val">103.1 ms</span>
-            <span class="bench-stat-sub">80.0 ms min · 32.9 KB JPEG (1280 px max edge) · 0 focus steals</span>
+            <span class="bench-stat-val">120.6 ms</span>
+            <span class="bench-stat-sub">116.0 ms min · 23.9 KB JPEG (1280 px max edge) · 0 focus steals</span>
           </div>
           <div class="bench-stat" role="listitem">
-            <span class="bench-stat-label">Secret Redaction</span>
-            <span class="bench-stat-val">112.2 ms</span>
-            <span class="bench-stat-sub"><code>--secret-stdin</code> confirmed · 0 leaked bytes in JSON output</span>
-          </div>
-          <div class="bench-stat" role="listitem">
-            <span class="bench-stat-label">Idle Footprint</span>
+            <span class="bench-stat-label">Idle Footprint (2026-12-30)</span>
             <span class="bench-stat-val">40.2 MB</span>
-            <span class="bench-stat-sub">32.4 MB AppKit UI + 7.8 MB Blood daemon at 0.0% CPU</span>
+            <span class="bench-stat-sub">32.4 MB AppKit UI + 7.8 MB Blood daemon at 0.0% CPU (logged 2026-12-30)</span>
           </div>
         </div>
 
@@ -378,64 +378,84 @@
             <thead>
               <tr>
                 <th scope="col">Benchmark Scenario</th>
-                <th scope="col"><code>dracua</code> (Live 2026-12-30)</th>
+                <th scope="col"><code>dracua 0.1.2</code> (Live 2026-12-31)</th>
                 <th scope="col">Legacy Screenshot-First Baseline</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td>MCP cold boot (<code>initialize</code> + <code>tools/list</code>, 5 runs)</td>
-                <td><strong>9.0 ms</strong> median (5 runs); an earlier benchmark that also included <code>resources/list</code> recorded a 10.0 ms median (8.8 ms min); 3 tools (15,571-byte measured schema; 15.6–17.1 KB response, ~4.3k tokens; current <code>tools/list</code> schema 16,316 bytes under the 18 KB budget)</td>
+                <td><strong>8.5 ms</strong> median (8.1 ms min); 3 tools (16,318-byte schema; 16,352-byte full <code>tools/list</code> response under the 18 KB ceiling)</td>
                 <td>~222 KB / 60+ tools (~13× smaller tool-schema context tax; paired baseline cold-boot latency pending a logged run)</td>
               </tr>
               <tr>
-                <td>Cold-to-first-confirmed E2E (<code>start</code> + <code>inspect</code> + <code>ax_set_value</code>)</td>
-                <td><strong>235.4 ms</strong>, <code>outcome: confirmed</code>, 0 focus steals</td>
+                <td>Window discovery and verification (<code>apps.windows</code>, <code>apps.list</code>, and <code>computer.verify</code>)</td>
+                <td><code>apps.windows</code> <strong>2.8 ms</strong> MCP / <strong>10.2 ms</strong> CLI; <code>apps.list</code> 14.8 ms; <code>computer.verify</code> 60 ms (<code>satisfied</code>); 0 focus steals</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
-                <td>Finder <code>Downloads</code> compact <code>inspect</code> (5 runs, no screenshot)</td>
-                <td><strong>135.9 ms</strong> median (5.5–9.1 KB compact vs. 32.3 KB verbose; earlier single verbose/uncompacted run 177.4 ms, 15 elements), <code>native_appkit</code>, <code>echo_risk: false</code>, 0 focus steals</td>
+                <td>Cold-to-first-confirmed E2E (<code>TextEdit</code>)</td>
+                <td><strong>419.8 ms</strong>, <code>outcome: confirmed</code>, 0 focus steals</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
-                <td>Screenshot capture (<code>dracua capture</code>, 5 runs, 1280 px max edge)</td>
-                <td><strong>103.1 ms</strong> median (80.0 ms min), 32.9 KB JPEG, 0 focus steals (earlier cold single capture 374.6 ms, 32.5 KB JPEG)</td>
+                <td>Messages (<code>com.apple.MobileSMS</code>, Mac Catalyst)</td>
+                <td>Rung 1 <code>ax_set_value</code> (Search and message box), Rung 1 <code>ax_press</code> (focus), and <strong>Rung 2 <code>Return</code> (<code>macos_pid_event</code>)</strong> all <strong>confirmed</strong>, 0 focus steals</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
-                <td>4-App background ping-pong (12 interleaved ops: <code>TextEdit</code>, <code>Calculator</code> <code>AXPress</code>, <code>Finder</code>, and <code>Outlook</code>)</td>
-                <td><strong>2.46 s</strong> total, 12/12 OK, 0 focus steals</td>
+                <td>Microsoft Outlook (<code>com.microsoft.Outlook</code>)</td>
+                <td><code>New Mail</code> spawned compose window (0 steals); Subject <code>ax_set_value</code> <strong>confirmed in 221 ms</strong> (235.9 ms CLI total, <code>surface_kind: unknown</code>, attribute-backed two-read verification); destructive <code>"Discard"</code> auto-refused in 36 ms</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Calculator (<code>com.apple.calculator</code>, <code>7 × 6 = 42</code>)</td>
+                <td><strong>5/5 confirmed</strong> (164–409 ms/step, live <code>AXStaticText</code> readback <code>42</code>, 0 focus steals; untitled helper strip required <code>--window-id</code>)</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
                 <td>5-Step background <code>TextEdit</code> edit</td>
-                <td><strong>940.1 ms</strong> total (163.3 ms median/step), 0 focus steals (earlier pre-rebuild 5-step run 679.6 ms total / 126.3 ms median/step)</td>
+                <td><strong>1,053.0 ms</strong> total (171.6 ms median/step, 5/5 confirmed), 0 focus steals</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
                 <td>100-Call mixed soak (<code>50 inspect</code> + <code>50 act</code> on <code>TextEdit</code>)</td>
-                <td><strong>50/50 (100%) confirmed</strong>, p50 69.4 ms, p95 128.0 ms, p99 152.7 ms, 0 focus steals, Blood daemon RSS 12.02 MB -> 14.30 MB (+2.28 MB) (earlier 50-step soak 49/50 confirmed, 11.07 s, 192.9 ms p50, 382.9 ms p95)</td>
+                <td><strong>50/50 (100%) confirmed</strong>, p50 108.9 ms, p95 150.9 ms, p99 189.0 ms, 0 focus steals, daemon RSS 35.97 -> 35.84 MB (zero leak)</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
-                <td>In-memory <code>--secret-stdin</code> redaction</td>
-                <td><strong>confirmed in 112.2 ms</strong>, 0 leaked bytes in JSON output</td>
+                <td>In-memory <code>--secret-stdin</code> redaction (<code>TextEdit</code>)</td>
+                <td><strong>confirmed in 458.1 ms</strong>, 0 leaked bytes in JSON output</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
-                <td>10-Cycle isolated Chrome CDP churn (<code>open</code> + <code>dom_snapshot</code> + <code>type</code> + <code>submit</code> + <code>eval_readonly</code> + <code>close</code> × 10)</td>
-                <td><strong>10/10 (100%) OK</strong>, 1,546.5 ms median (1,215.4 ms min), 2.9 KB DOM payload, 0 leaked temp dirs, 0 leaked Chrome processes; destructive <code>"Submit Order"</code> refused (54.4 ms, <code>destructive_confirmation_required</code>); form timings: <code>type</code> #1 151.2 ms, <code>type</code> #2 95.5 ms, <code>click 'Apply Note'</code> 128.6 ms, <code>eval_readonly</code> 19.5 ms</td>
+                <td>Screenshot capture (<code>TextEdit</code>, 5 runs, 1280 px max edge)</td>
+                <td><strong>120.6 ms</strong> median (116.0 ms min), 23.9 KB JPEG, 0 focus steals</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
-                <td>Idle footprint (<code>Dracua.app</code> + embedded Blood daemon)</td>
-                <td><strong>40.2 MB</strong> combined RSS (32.4 MB AppKit UI + 7.8 MB Blood daemon at 0.0% CPU)</td>
+                <td>Read-only <code>inspect</code> (<code>Finder</code>, <code>Safari</code>, and <code>Notes</code>)</td>
+                <td><code>Safari</code> 173.2 ms (172 elements); <code>Notes</code> <code>native_appkit</code>; <code>Finder</code> compact vs. verbose 9.6× smaller; 0 focus steals (mutating actions remain <code>Untested</code>)</td>
                 <td>Pending paired run</td>
               </tr>
               <tr>
-                <td>Policy and token guardrails (5 verified live refusals)</td>
-                <td><code>stale_view_id</code> 16.2 ms, <code>app_not_allowlisted</code> 11.5 ms, <code>background_unavailable</code> 33.2 ms, <code>screen_recording_missing</code> 17.0 ms, <code>destructive_confirmation_required</code> 54.4 ms</td>
+                <td>4-App background ping-pong (<code>TextEdit</code>, <code>Calculator</code>, <code>Finder</code>, and <code>Outlook</code>)</td>
+                <td><strong>4.47 s</strong> total, 12/12 OK, 0 focus steals</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Isolated Chrome CDP (Rung 3: live site and 10-cycle form churn)</td>
+                <td>Live site <code>dom_snapshot</code> 79.5 ms + <code>eval_readonly</code> 19.3 ms; 10-cycle form churn <strong>10/10 (100%) OK</strong>, <strong>1,056.8 ms</strong> median (994.8 ms min), <code>type</code> 90–94 ms, <code>click 'Apply Note'</code> 134 ms, auto-refusal on <code>'Submit Order'</code> 51.2 ms, 0 leaks</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Policy and token guardrails (live refusals)</td>
+                <td>Password manager (<code>com.apple.Passwords</code>) hard-denied on <code>start</code> 10.8 ms, disallowed app 14.8 ms, stale <code>view_id</code> 22.3 ms, Outlook destructive <code>"Discard"</code> 36 ms, Chrome CDP <code>'Submit Order'</code> 51.2 ms</td>
+                <td>Pending paired run</td>
+              </tr>
+              <tr>
+                <td>Idle footprint (<code>Dracua.app</code> + embedded Blood daemon, measured 2026-12-30)</td>
+                <td><strong>40.2 MB</strong> combined RSS (32.4 MB AppKit UI + 7.8 MB Blood daemon at 0.0% CPU; logged 2026-12-30)</td>
                 <td>Pending paired run</td>
               </tr>
             </tbody>
@@ -444,7 +464,7 @@
 
         <p class="bench-footnote">
           <span class="status-tag">Honest limits</span>
-          Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code> (<code>Notes</code>, <code>Mail</code>, <code>Safari</code>, <code>System Settings</code>, Electron, Catalyst, Rung 2, Rung 4, mid-flight window move <code>window_changed</code>, and human takeover <code>user_interference</code>). Full evidence lives in <code>docs/action-support.md</code>.
+          Linux rows remain <code>Not implemented</code> (fail closed) and Windows plus untested macOS rows remain <code>Untested</code> (<code>Mail</code>, <code>System Settings</code>, Electron, mutating actions on <code>Finder</code>, <code>Safari</code>, and <code>Notes</code>, Rung 2 <code>Hover</code>, <code>Scroll</code>, and <code>Drag</code>, Rung 4 foreground actions, mid-flight window move <code>window_changed</code>, and human takeover <code>user_interference</code>). Full evidence lives in <code>docs/action-support.md</code>.
         </p>
       </div>
     </section>
@@ -503,7 +523,7 @@
               <h3 class="pkg-name">dracua.mcp</h3>
               <span class="pkg-cap">3 tools · 16.3 KB</span>
             </div>
-            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 16,316 bytes (under the 18 KB ceiling).</p>
+            <p>Stdio JSON-RPC 2.0 server exposing <code>apps</code>, <code>browser</code>, and <code>computer</code> flattened from <code>contract/schema.json</code> at 16,318 bytes (16,352-byte full <code>tools/list</code> response under the 18 KB ceiling).</p>
           </article>
 
           <article class="pkg-card" role="listitem">
@@ -511,7 +531,7 @@
               <h3 class="pkg-name">dracua.cli</h3>
               <span class="pkg-cap">exit 0/2/3/4/5</span>
             </div>
-            <p>Zero-policy command line for <code>daemon</code>, <code>mcp</code>, <code>start</code>, <code>stop</code>, <code>doctor</code>, <code>setup</code>, <code>ps</code>, <code>inspect</code>, <code>capture</code>, and <code>act</code> with <code>DRACUA_TOKEN</code> guidance.</p>
+            <p>Zero-policy command line for <code>daemon</code>, <code>mcp</code>, <code>start</code>, <code>stop</code>, <code>doctor</code>, <code>setup</code>, <code>ps</code>, <code>apps</code>, <code>windows</code>, <code>inspect</code>, <code>capture</code>, and <code>act</code> with <code>DRACUA_TOKEN</code> guidance.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
@@ -525,9 +545,9 @@
           <article class="pkg-card" role="listitem">
             <div class="pkg-head">
               <h3 class="pkg-name">dracua.macos</h3>
-              <span class="pkg-cap">12 symbols · ABI v4</span>
+              <span class="pkg-cap">12 symbols · ABI v5</span>
             </div>
-            <p>Isolated <code>ffi/macos</code> shim wrapping Accessibility, per-process SkyLight events, ScreenCaptureKit, and one-shot foreground input, backed by 547 ASan/UBSan checks.</p>
+            <p>Isolated <code>ffi/macos</code> shim wrapping Accessibility, per-process SkyLight events, ScreenCaptureKit, and one-shot foreground input, backed by 851 ASan/UBSan checks.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
@@ -535,7 +555,7 @@
               <h3 class="pkg-name">dracua.windows</h3>
               <span class="pkg-cap">12 symbols · ABI v1</span>
             </div>
-            <p>Isolated <code>ffi/windows</code> pure-C11 core and C++17 UIA worker pool (329 C11 checks + 123 worker checks under ASan/UBSan); live Win32/WGC runtime remains untested pending Windows CI.</p>
+            <p>Isolated <code>ffi/windows</code> pure-C11/C++20 core and C++17 UIA worker pool (418 C11+C++20 checks + 123 C++17 worker checks under ASan/UBSan); live Win32/WGC runtime remains untested pending Windows CI.</p>
           </article>
 
           <article class="pkg-card" role="listitem">
@@ -543,7 +563,7 @@
               <h3 class="pkg-name">dracua.linux</h3>
               <span class="pkg-cap">14 symbols · ABI v1</span>
             </div>
-            <p>Isolated <code>ffi/linux</code> pure-C11 core and <code>dlopen</code>-only POSIX guards (142 C11 checks + 171 POSIX mock checks under ASan/UBSan); live AT-SPI2, PipeWire, and Wayland EIS paths fail closed pending Linux CI.</p>
+            <p>Isolated <code>ffi/linux</code> pure-C11 core and <code>dlopen</code>-only POSIX guards (158 C11 checks + 180 POSIX mock checks under ASan/UBSan); live AT-SPI2, PipeWire, and Wayland EIS paths fail closed pending Linux CI.</p>
           </article>
         </div>
       </div>
