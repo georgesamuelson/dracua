@@ -33,6 +33,41 @@ pub const MAX_PREDICATE_TIMEOUT_MS: u64 = 10_000
 /// Maximum allowlisted windows inspected per poll in multi-window element waits.
 pub const MAX_WAIT_WINDOWS: u64 = 8
 
+/// Bounded per-sample settle interval (in milliseconds) once a `wait_for_window` predicate is
+/// already satisfied and additional stability samples remain.
+pub const WINDOW_STABLE_SAMPLE_MS: u64 = 50
+
+/// Computes the next `Accessibility.wait_settled` timeout slice for `wait_for_window`.
+/// While waiting for the predicate to first become satisfied, waits up to `SETTLE_TIMEOUT_MS`.
+/// Once satisfied, bounds extra stability sample waits to `WINDOW_STABLE_SAMPLE_MS` (or the
+/// remaining `stable_ms` / timeout budget) so stable multi-sample checks do not wait 600 ms per
+/// extra sample on an unchanged window list.
+priv fn window_wait_slice_ms(
+    remaining: u64,
+    verdict: PredicateVerdict,
+    stable_count: u64,
+    required_samples: u64,
+    elapsed_stable_ms: u64,
+    required_stable_ms: u64
+) -> u64 {
+    if remaining == 0 { return 0 }
+    let cap = std.num.min(remaining, SETTLE_TIMEOUT_MS)
+    if verdict != .Satisfied { return cap }
+    let samples_left = required_samples.saturating_sub(stable_count)
+    let stable_left = required_stable_ms.saturating_sub(elapsed_stable_ms)
+    if samples_left == 0 {
+        if stable_left > 0 { return std.num.min(cap, stable_left) }
+        return std.num.min(cap, WINDOW_STABLE_SAMPLE_MS)
+    }
+    let budget_slice = std.num.max(1, remaining / (samples_left + 1))
+    let target_slice: u64 = if stable_left > 0 {
+        std.num.max(1, (stable_left + samples_left - 1) / samples_left)
+    } else {
+        std.num.min(WINDOW_STABLE_SAMPLE_MS, budget_slice)
+    }
+    std.num.min(cap, target_slice)
+}
+
 /// Whether an `ActionOp` is a state-driven wait step.
 pub fn is_wait_op(op: ActionOp) -> bool {
     op == .WaitForElement || op == .WaitForSettle || op == .WaitForWindow
@@ -151,6 +186,34 @@ priv fn check_disallowed_target_window(
     .Ok(())
 }
 
+/// Resolves all allowlisted, non-denied PIDs matching `target` via `Windows.list_windows_checked()`.
+/// Fails closed with the window-list `RefusalCode` on error so callers never skip paused browser
+/// handoff barriers when a target omits `pid` and window enumeration transiently fails.
+pub fn pids_matching_target_checked(
+    manifest: CapabilityManifest,
+    target: TargetSelector
+) -> Result<Vec<u64>, RefusalCode> needs { Windows } {
+    let windows = Windows.list_windows_checked()?
+    let pids: Vec<u64> = []
+    if target.pid is .Some(p) { pids.push(p) }
+    for w in windows {
+        if !manifest.allows_app(w.app_bundle_id) || is_hard_denied_app(w.app_bundle_id) {
+            continue
+        }
+        let app_ok = match target.app_bundle_id {
+            .None => true,
+            .Some(want) => std.text.eq_ignore_ascii_case(w.app_bundle_id.trim(), want.trim()),
+        }
+        let pid_ok = target.pid.is_none() || target.pid == .Some(w.pid)
+        let wid_ok = target.window_id.is_none() || target.window_id == .Some(w.window_id)
+        let did_ok = target.display_id.is_none() || target.display_id == .Some(w.display_id.clone())
+        if app_ok && pid_ok && wid_ok && did_ok && !pids.contains(w.pid) {
+            pids.push(w.pid)
+        }
+    }
+    .Ok(pids)
+}
+
 priv fn collect_paused_browser_pids(
     m: CapabilityManifest,
     windows: [WindowMeta]
@@ -247,6 +310,17 @@ priv fn window_matches_predicate(w: WindowMeta, p: VerifyPredicate) -> bool {
     true
 }
 
+/// True when `w` is an untitled non-standard helper window (such as a 1x1 backing window, tooltip,
+/// status item, or thin chrome strip smaller than the 160x60 minimum dialog size) that should not
+/// poison title-based `gone: true` checks when Screen Recording is granted.
+priv fn is_untitled_helper_window(w: WindowMeta) -> bool {
+    if !w.window_title.trim().is_empty() { return false }
+    let bw = w.window_bounds.width
+    let bh = w.window_bounds.height
+    if !bw.is_finite() || !bh.is_finite() { return false }
+    bw < 160.0 || bh < 60.0
+}
+
 /// Trustworthiness context for evaluating window-level predicates.
 @derive(Copy, Eq, Show)
 pub struct WindowPredicateContext {
@@ -261,8 +335,8 @@ pub struct WindowPredicateContext {
 /// Multi-predicate positive waits require one single window satisfying all positive predicates.
 /// Absence predicates (`gone: true` or `exists: false`) return `.Unknown` whenever the window list
 /// query failed, a candidate window was excluded due to a paused browser handoff, or a title-based
-/// absence check runs without granted Screen Recording or while any allowlisted window exposes a
-/// blank title.
+/// absence check runs without granted Screen Recording or while any standard-sized (non-helper)
+/// allowlisted window exposes a blank title.
 pub fn evaluate_window_predicates(
     preds: [VerifyPredicate],
     windows: [WindowMeta],
@@ -282,11 +356,6 @@ pub fn evaluate_window_predicates(
     if has_positive {
         if find_first_matching_window(preds, windows).is_none() { return .Unsatisfied }
     }
-    let any_blank_title = for w in windows {
-        if w.window_title.trim().is_empty() { break true }
-    } else {
-        false
-    }
     let any_unknown = false
     for pred in preds {
         let want_absent = pred.gone == .Some(true) || pred.exists == .Some(false)
@@ -302,8 +371,22 @@ pub fn evaluate_window_predicates(
             continue
         }
         if pred.label_contains.is_some() || pred.text_contains.is_some() {
-            if eval_ctx.screen_recording != .Granted || any_blank_title {
+            if eval_ctx.screen_recording != .Granted {
                 any_unknown = true
+            } else {
+                let any_untrusted_blank = for w in windows {
+                    if w.window_title.trim().is_empty() {
+                        let matches_pred_bounds = if pred.window_bounds is .Some(want) {
+                            rect_is_sane(want) && same_bounds(w.window_bounds, want)
+                        } else {
+                            false
+                        }
+                        if !is_untitled_helper_window(w) || matches_pred_bounds { break true }
+                    }
+                } else {
+                    false
+                }
+                if any_untrusted_blank { any_unknown = true }
             }
         }
     }
@@ -588,7 +671,11 @@ priv fn run_wait_for_window_step(
         if now.mono_ms >= deadline { break }
         let remaining = deadline.saturating_sub(now.mono_ms)
         let before_wait = now.mono_ms
-        Accessibility.wait_settled(0, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+        let wait_ms = window_wait_slice_ms(
+            remaining, verdict, stable_count, required_samples,
+            now.mono_ms.saturating_sub(stable_since), required_stable_ms
+        )
+        Accessibility.wait_settled(0, wait_ms)
         if scope.deadline_mono_ms is .Some(cap) {
             if Ticker.now().mono_ms >= cap {
                 return refuse(.ScriptLimitExceeded, .Budget, .Accessibility, surface, label)
@@ -1226,7 +1313,11 @@ priv fn execute_wait_for_window_inner(
         if now.mono_ms >= deadline { break }
         let remaining = deadline.saturating_sub(now.mono_ms)
         let before_wait = now.mono_ms
-        Accessibility.wait_settled(0, std.num.min(remaining, SETTLE_TIMEOUT_MS))
+        let wait_ms = window_wait_slice_ms(
+            remaining, verdict, stable_count, required_samples,
+            now.mono_ms.saturating_sub(stable_since), required_stable_ms
+        )
+        Accessibility.wait_settled(0, wait_ms)
         if Ticker.now().mono_ms <= before_wait && remaining > 0 {
             stalled_waits += 1
             if stalled_waits >= 2 { break }
@@ -2088,4 +2179,126 @@ test "#291 R2 uninspected windows beyond MAX_WAIT_WINDOWS fail closed for absenc
         }
     }
 }
+
+priv layer WaitFullTimeoutAx: Accessibility needs { FakeDesktop } {
+    fn permissions() -> PermissionReport { PermissionReport { accessibility_scope: .AllApps, screen_recording: .Granted, direct_capture: .NotDetermined } }
+    fn read_tree(window_id: u64, budget: SnapshotBudget) -> Result<TreeRead, RefusalCode> {
+        let w = FakeDesktop.load()
+        let .Some(live) = w.window else { return .Err(.WindowChanged) }
+        if live.window_id != window_id { return .Err(.WindowChanged) }
+        .Ok(TreeRead { budget: budget, ..w.tree.clone() })
+    }
+    fn wait_settled(_window_id: u64, timeout_ms: u64) {
+        let w = FakeDesktop.load()
+        if timeout_ms > 0 { w.now = Now { wall_ms: w.now.wall_ms + timeout_ms, mono_ms: w.now.mono_ms + timeout_ms } }
+        FakeDesktop.store(w)
+    }
+    fn perform(_window_id: u64, _element_id: u64, _action: str) -> Dispatch { Dispatch { route: .AxAction, delivered: .NotDelivered } }
+    fn perform_foreground(_window_id: u64, _element_id: u64, _action: str) -> Dispatch { Dispatch { route: .AxAction, delivered: .NotDelivered } }
+    fn set_value(_window_id: u64, _element_id: u64, _value: str) -> Dispatch { Dispatch { route: .AxValue, delivered: .NotDelivered } }
+}
+
+test "#279 wait_for_window uses bounded stability slices instead of full SETTLE_TIMEOUT_MS per sample" {
+    let target = TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+    let pred: Vec<VerifyPredicate> = [VerifyPredicate { label_contains: .Some("Untitled.txt") }]
+
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        provide { WaitFullTimeoutAx } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let a = execute_wait_for_window(
+                mut r, mut ctx, target,
+                ActionStep { op: .WaitForWindow, expect: pred.clone(), stable_samples: .Some(4), timeout_ms: .Some(1_000) }
+            )
+            assert a.outcome == .Confirmed && a.evidence.stable_samples == .Some(4) && a.duration_ms < 500
+        }
+    }
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        provide { WaitFullTimeoutAx } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let b = execute_wait_for_window(
+                mut r, mut ctx, target,
+                ActionStep { op: .WaitForWindow, expect: pred.clone(), stable_samples: .Some(10), timeout_ms: .Some(5_000) }
+            )
+            assert b.outcome == .Confirmed && b.evidence.stable_samples == .Some(10) && b.duration_ms <= 500
+        }
+    }
+    provide { FakeDesktop.Memory(fake_textedit()), FakePlatform } {
+        provide { WaitFullTimeoutAx } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let .Ok(snap) = take_snapshot(mut r, ctx, target, SnapshotOptions {}) else { fail std.NotFound {} }
+            let c = execute_step(
+                mut r, mut ctx, .Some(snap.view_id),
+                ActionStep { op: .WaitForWindow, expect: pred, stable_samples: .Some(3), stable_ms: .Some(200), timeout_ms: .Some(1_000) }
+            )
+            assert c.outcome == .Confirmed && c.duration_ms >= 200 && c.duration_ms <= 400
+        }
+    }
+}
+
+test "#280 pids_matching_target_checked uses list_windows_checked and fails closed on error" {
+    let base = fake_textedit()
+    let .Some(te) = base.window.clone() else { fail std.NotFound {} }
+    let notes = WindowMeta { pid: 6001, window_id: 601, app_bundle_id: "com.apple.Notes", window_title: "Notes", ..te.clone() }
+    let vault = WindowMeta { pid: 6002, window_id: 602, app_bundle_id: "com.1password.1password", window_title: "Vault", ..te.clone() }
+    let m = fake_manifest("qa")
+
+    let err_world = FakeWorld { window_list_error: .Some(.SubstrateUnavailable), ..base.clone() }
+    provide { FakeDesktop.Memory(err_world), FakePlatform } {
+        assert pids_matching_target_checked(m, TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") })
+            == .Err(.SubstrateUnavailable)
+    }
+    provide { FakeDesktop.Memory(base), FakePlatform } {
+        provide { WaitMultiWindows([te, notes, vault], 0) } {
+            assert pids_matching_target_checked(m, TargetSelector { kind: .Window }) == .Ok([FAKE_PID])
+            assert pids_matching_target_checked(m, TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.Notes") }) == .Ok([])
+        }
+    }
+}
+
+test "#281 untitled helper windows do not poison title-based wait_for_window gone checks when Screen Recording is granted" {
+    let base = fake_textedit()
+    let .Some(te) = base.window.clone() else { fail std.NotFound {} }
+    let helper_strip = WindowMeta {
+        window_id: 951, window_title: ""
+        window_bounds: NormalizedRect { x: -1280.0, y: 40.0, width: 1200.0, height: 24.0, coord_space: .LogicalScreen, display_id: "left" }
+        ..te.clone()
+    }
+    let tiny_helper = WindowMeta {
+        window_id: 952, window_title: ""
+        window_bounds: NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0, coord_space: .LogicalScreen, display_id: "left" }
+        ..te.clone()
+    }
+    let standard_untitled = WindowMeta {
+        window_id: 953, window_title: ""
+        window_bounds: NormalizedRect { x: -1100.0, y: 120.0, width: 400.0, height: 240.0, coord_space: .LogicalScreen, display_id: "left" }
+        ..te.clone()
+    }
+    let gone_export: Vec<VerifyPredicate> = [VerifyPredicate { label_contains: .Some("Export Dialog"), gone: .Some(true) }]
+
+    assert evaluate_window_predicates(gone_export, [te.clone(), helper_strip.clone(), tiny_helper.clone()], WindowPredicateContext {}) == .Satisfied
+    assert evaluate_window_predicates(gone_export, [tiny_helper.clone()], WindowPredicateContext {}) == .Satisfied
+    assert evaluate_window_predicates(gone_export, [te.clone(), standard_untitled], WindowPredicateContext {}) == .Unknown
+    assert evaluate_window_predicates(gone_export, [te.clone(), helper_strip.clone()], WindowPredicateContext { screen_recording: .Denied, list_reliable: true }) == .Unknown
+
+    let gone_bounded: Vec<VerifyPredicate> = [
+        VerifyPredicate { label_contains: .Some("Export Dialog"), window_bounds: .Some(helper_strip.window_bounds.clone()), gone: .Some(true) }
+    ]
+    assert evaluate_window_predicates(gone_bounded, [te.clone(), helper_strip.clone()], WindowPredicateContext {}) == .Unknown
+
+    provide { FakeDesktop.Memory(base), FakePlatform } {
+        provide { WaitMultiWindows([te, helper_strip, tiny_helper], 0) } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let ans = execute_wait_for_window(
+                mut r, mut ctx, TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") },
+                ActionStep { op: .WaitForWindow, expect: gone_export, timeout_ms: .Some(20) }
+            )
+            assert ans.outcome == .Confirmed && ans.evidence.trustworthy
+        }
+    }
+}
+
 

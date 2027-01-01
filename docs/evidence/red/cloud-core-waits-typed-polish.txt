@@ -1,0 +1,67 @@
+=== RED EVIDENCE: cloud-core-waits-typed-polish (#278, #279, #280, #281, #255, #258, #259, #260, #264, #270, #272) ===
+
+Environment note: Blood 0.0.26 is not preinstalled in this Cloud worker VM.
+Each pre-fix failure below was verified against origin/main (fb90354) and paired with
+deterministic Tier 1 Blood tests in packages/core/ for pinned Blood 0.0.26 verification.
+
+1. #278 (packages/core/script.blood):
+   Pre-fix core lacked `trim_action_response_to_budget` and `ScriptCall.result_max_bytes`;
+   daemon trimming kept every `StepResult` on `.Partial` when over budget and emitted no
+   trim warning signal, while minimal valid responses (~278 B) can exceed the 256 B minimum.
+   Test: `#278 trim_action_response_to_budget signals trimming and keeps only failing step on Partial`.
+
+2. #279 (packages/core/waits.blood):
+   Pre-fix `run_wait_for_window_step` and `execute_wait_for_window_inner` waited up to full
+   `SETTLE_TIMEOUT_MS` (600 ms) per extra stability sample on an unchanged window list:
+   `stable_samples: 4, timeout_ms: 1000` timed out `Unverifiable`; 10 samples took ~5,000 ms.
+   Test: `#279 wait_for_window uses bounded stability slices instead of full SETTLE_TIMEOUT_MS per sample`.
+
+3. #280 (packages/core/waits.blood):
+   Pre-fix core lacked a checked target-PID helper using `Windows.list_windows_checked()`.
+   Unchecked `Windows.list_windows()` returned `[]` on `FakeWorld.window_list_error` instead
+   of failing closed with the `RefusalCode`.
+   Test: `#280 pids_matching_target_checked uses list_windows_checked and fails closed on error`.
+
+4. #281 (packages/core/waits.blood):
+   Pre-fix `evaluate_window_predicates` treated any blank-titled window as untrusted, forcing
+   title-based `gone: true` checks to return `.Unknown` even when Screen Recording was granted
+   and only tiny untitled helper windows (1x1 backing windows or 1200x24 strips) were open.
+   Test: `#281 untitled helper windows do not poison title-based wait_for_window gone checks when Screen Recording is granted`.
+
+5. #255 (packages/core/ladder.blood):
+   Pre-fix `value_landed` and `typed_text_landed` checked `value_chars` only against Unicode
+   scalars (`count_chars`), rejecting macOS UTF-16 `AXNumberOfCharacters` counts on emoji/non-BMP
+   text (for example, 600 scalars = 610 UTF-16 code units stayed `Unverifiable`).
+   Test: `#255 truncated value_chars accepts both Unicode scalar and UTF-16 code-unit counts`.
+
+6. #258 (packages/core/ladder.blood, packages/core/fakes.blood):
+   Pre-fix `sibling_state_changed` trusted per-element `focused` flips on truncated trees when
+   focus moved to a non-shared tail node, falsely confirming `AxPress`, while
+   `FakeEffect.AddFocused` failed to sync per-element `focused` flags.
+   Test: `#258 truncated tree ignores per-element focused flips to non-shared tail and AddFocused syncs flags`.
+
+7. #259 (packages/core/ladder.blood):
+   Pre-fix `typed_text_landed` accepted `after_val == sent` and occurrence-count increases,
+   falsely confirming partial drops (`"a"` + Type `"aa"` -> `"aa"`, `"Draft a"` -> `"Draft aa"`,
+   `"Draft ab"` + Type `"bc"` -> `"Draft abc"`).
+   Test: `#259 typed_text_landed rejects accidental suffix and prefix completion while confirming full typing`.
+
+8. #260 (packages/core/ladder.blood):
+   Pre-fix `observe` allowed untargeted `.Type` (`target == .None`) to confirm when typed text
+   appeared in any unfocused element or with unknown focus.
+   Test: `#260 untargeted Type verifies landing only on the focused element`.
+
+9. #264 (packages/core/snapshot.blood):
+   Pre-fix `validate_snapshot_params` checked UTF-8 byte length `q.len() > 256`, rejecting
+   valid non-ASCII queries like 256 `"é"` characters (512 bytes) or 256 `"😀"` characters.
+   Test: `#264 validate_snapshot_params counts Unicode characters instead of UTF-8 bytes for query`.
+
+10. #270 (packages/core/ladder.blood, packages/core/script.blood):
+    Pre-fix `execute_batch_inner` refreshed focus between steps but kept initial
+    `bound.elements` bounds, refusing later coordinate steps after an earlier step shifted layout.
+    Test: `#270 execute_batch refreshes bound element bounds between confirmed steps`.
+
+11. #272 (packages/core/view_handles.blood, packages/core/ladder.blood):
+    Pre-fix `ElementIdentity` and `coordinate_cover_safe` checked only `value_hash`, so they
+    missed `value_chars` and `value_truncated` drift beyond the 512-char cutoff on covered elements.
+    Test: `#272 coordinate_cover_safe detects value_chars and value_truncated drift beyond truncation cutoff`.

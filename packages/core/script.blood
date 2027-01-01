@@ -40,7 +40,13 @@ pub struct ScriptCall {
     pub view_id: Option<str> = .None
     pub capture_id: Option<str> = .None
     pub caps: ScriptCaps = ScriptCaps {}
+    /// Optional best-effort JSON byte ceiling enforced after script execution.
+    pub result_max_bytes: Option<u64> = .None
 }
+
+/// Warning emitted in `ActionResponse.warnings` whenever `trim_action_response_to_budget` trims
+/// fields to fit a caller's `result_max_bytes` budget.
+pub const RESULT_TRIMMED_WARNING: str = "result_trimmed_to_budget"
 
 priv const SCRIPT_MAX_STEPS_CEILING: u64 = 64
 priv const SCRIPT_MAX_TIMEOUT_MS: u64 = 60_000
@@ -415,7 +421,7 @@ priv fn record_script_run(
     }
     state.completed += 1
     state.proven = .Some(run.evidence.clone())
-    if run.after is .Some(t) { state.scope.bound.tree_revision = t.revision }
+    if run.after is .Some(t) { refresh_bound_from_after(mut state.scope.bound, t) }
     if op == .SetWindowFrame {
         if Windows.find(state.scope.bound.window.window_id) is .Some(w) {
             state.scope.bound.window = w.clone()
@@ -726,5 +732,145 @@ priv fn execute_script_inner(
     response.new_tree_revision = if fresh is .Some(v) { .Some(v.tree_revision) } else { .None }
     response.warnings = state.warnings
     response.safe_to_retry = false
+    if call.result_max_bytes is .Some(max_bytes) {
+        return trim_action_response_to_budget(response, max_bytes)
+    }
     response
+}
+
+priv fn ensure_trim_warning(mut warnings: Vec<str>) {
+    if !warnings.contains(RESULT_TRIMMED_WARNING) {
+        warnings.push(RESULT_TRIMMED_WARNING.clone())
+    }
+}
+
+/// Progressively trims optional diagnostic fields of an `ActionResponse` toward `max_bytes` on a
+/// best-effort basis without ever turning a completed execution into a post-hoc refusal. Preserves
+/// `outcome`, `new_view_id`, `new_tree_revision`, `safe_to_retry`, `redacted`,
+/// `evidence.trustworthy`, `evidence.changed`, and every invariant enforced by `check_response`.
+///
+/// Because required contract fields on a valid response can exceed `SCRIPT_MIN_RESULT_BYTES` (256),
+/// trimming is documented best-effort at that floor. When trimming occurs, `RESULT_TRIMMED_WARNING`
+/// is recorded in `warnings`; on `.Partial` responses still over budget, `step_results` compacts
+/// down to only the failing step.
+pub fn trim_action_response_to_budget(
+    resp: ActionResponse,
+    max_bytes: u64
+) -> ActionResponse {
+    if std.json.encode(resp).len() <= max_bytes { return resp.clone() }
+    let out = resp.clone()
+    ensure_trim_warning(mut out.warnings)
+
+    // Stage 1: drop optional diff and telemetry payload.
+    out.evidence.diff = ""
+    out.telemetry = .None
+    if std.json.encode(out).len() <= max_bytes { return out }
+
+    // Stage 2: drop verbose warnings while retaining the trim signal.
+    out.evidence.warnings = []
+    out.warnings = [RESULT_TRIMMED_WARNING.clone()]
+    if std.json.encode(out).len() <= max_bytes { return out }
+
+    // Stage 3: clear step_results for non-Partial responses, or compact Partial responses down to
+    // only the failing step when still over budget.
+    if out.outcome != .Partial {
+        out.step_results = []
+    } else if !out.step_results.is_empty() {
+        let compact: Vec<StepResult> = []
+        for sr in out.step_results {
+            compact.push(StepResult { duration_ms: .None, escalation: .None, ..sr.clone() })
+        }
+        out.step_results = compact
+        if std.json.encode(out).len() > max_bytes && out.step_results.len() > 1 {
+            let keep: Option<StepResult> = .None
+            if out.failed_step_index is .Some(fidx) {
+                for sr in out.step_results {
+                    if sr.index == fidx {
+                        keep = .Some(sr.clone())
+                        break
+                    }
+                }
+            }
+            if keep is .Some(sr) {
+                out.step_results = [sr.clone()]
+            } else {
+                let last_idx = out.step_results.len() - 1
+                let last_step = out.step_results[last_idx].clone()
+                out.step_results = [last_step]
+            }
+        }
+    }
+    if std.json.encode(out).len() <= max_bytes { return out }
+
+    // Stage 4: trim optional escalation detail fields while keeping a non-empty reason.
+    if out.escalation is .Some(h) {
+        let short_reason = if h.reason.len() > 25 { "Result trimmed to budget." } else { h.reason.clone() }
+        out.escalation = .Some(EscalationHint {
+            recommended_action: h.recommended_action, reason: short_reason
+            requires_authorization: h.requires_authorization, retryable: h.retryable
+        })
+    }
+    if std.json.encode(out).len() <= max_bytes { return out }
+
+    // Stage 5: drop redundant optional evidence metadata while preserving trustworthy/changed.
+    out.evidence.fresh_view_id = .None
+    out.evidence.checked_at_ms = .None
+    out.evidence.surface_kind = .None
+    if out.outcome != .SuspectedNoop { out.evidence.stable_samples = .None }
+    if std.json.encode(out).len() <= max_bytes { return out }
+
+    // Stage 6: drop non-required step counts, route, and receipt without breaking contract rules.
+    if out.outcome != .Partial {
+        out.completed_steps = .None
+        out.total_steps = .None
+        out.failed_step_index = .None
+        out.failed_step_outcome = .None
+    }
+    out.route = .None
+    if out.outcome != .SuspectedNoop { out.delivery_receipt = .None }
+    out
+}
+
+test "#278 trim_action_response_to_budget signals trimming and keeps only failing step on Partial" {
+    let base = ResponseBase {
+        session_label: "qa", session_id: "s1", rung_used: .Accessibility
+        route: .Some(.AxAction), duration_ms: 42, surface_kind: .Some(.NativeAppkit)
+    }
+    let steps: Vec<StepResult> = []
+    for i in 0..5 {
+        steps.push(StepResult { index: i, op: .AxPress, ok: true, outcome: .Confirmed, duration_ms: .Some(5) })
+    }
+    steps.push(StepResult {
+        index: 5, op: .AxPress, ok: false, outcome: .Refused
+        refusal_code: .Some(.StaleElementToken), failure_stage: .Some(.Token), duration_ms: .Some(7)
+        escalation: .Some(refusal_hint(.StaleElementToken, "qa"))
+    })
+    let ev = Evidence {
+        kind: .AxDiff, trustworthy: true, changed: true
+        fresh_view_id: .Some("v1.s1.2.4821"), checked_at_ms: .Some(1_798_560_000_050)
+        surface_kind: .Some(.NativeAppkit)
+        warnings: ["extra diagnostic warning text that consumes response budget"]
+    }
+    let partial = make_partial(base, ev, 5, 5, 6, steps, refusal_hint(.StaleElementToken, "qa"))?
+    partial.warnings = ["verbose warning one", "verbose warning two"]
+    partial.telemetry = .Some(ActionTelemetry { tree_chars: .Some(1200) })
+
+    let untouched = trim_action_response_to_budget(partial, 65_536)
+    assert untouched.step_results.len() == 6 && !untouched.warnings.contains(RESULT_TRIMMED_WARNING)
+
+    let trimmed_partial = trim_action_response_to_budget(partial, 750)
+    assert trimmed_partial.outcome == .Partial && trimmed_partial.step_results.len() == 1
+    assert trimmed_partial.step_results[0].index == 5 && !trimmed_partial.step_results[0].ok
+    assert trimmed_partial.warnings.contains(RESULT_TRIMMED_WARNING)
+    assert std.json.encode(trimmed_partial).len() <= 750
+    check_response(trimmed_partial)?
+
+    let confirmed = make_confirmed(base, ev, .None, .Some("v1.s1.3.4821"))?
+    confirmed.step_results = [StepResult { index: 0, op: .AxPress, ok: true, outcome: .Confirmed }]
+    confirmed.new_tree_revision = .Some(9)
+    let trimmed_ok = trim_action_response_to_budget(confirmed, SCRIPT_MIN_RESULT_BYTES)
+    assert trimmed_ok.outcome == .Confirmed && trimmed_ok.evidence.trustworthy && trimmed_ok.evidence.changed
+    assert trimmed_ok.new_view_id == .Some("v1.s1.3.4821") && trimmed_ok.new_tree_revision == .Some(9)
+    assert trimmed_ok.step_results.is_empty() && trimmed_ok.warnings.contains(RESULT_TRIMMED_WARNING)
+    check_response(trimmed_ok)?
 }

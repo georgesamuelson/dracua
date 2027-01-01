@@ -19,6 +19,8 @@ pub struct ElementIdentity {
     pub description: Option<str> = .None
     pub bounds: Option<NormalizedRect> = .None
     pub value_hash: Option<u64> = .None
+    pub value_chars: Option<u64> = .None
+    pub value_truncated: Option<bool> = .None
     pub source: Option<ElementSource> = .None
 }
 
@@ -156,6 +158,8 @@ pub fn identify(view_id: str, e: UIElement) -> ElementIdentity {
         description: e.description.clone()
         bounds: if e.bounds_known { e.bounds.clone() } else { .None }
         value_hash: element_value_hash(e)
+        value_chars: e.value_chars
+        value_truncated: e.value_truncated
         source: e.source
     }
 }
