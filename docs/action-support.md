@@ -22,13 +22,14 @@ from facts.
 > 10-cycle form churn), and live policy/token guardrails (plus the `2026-12-30` `Dracua.app` `40.2 MB` idle
 > footprint), all with `0` focus steals. Windows and Linux land next in `v0.2`: no live Windows runs exist
 > on `v0.1.3`, and no live Linux desktop runs were executed on macOS (Cloud Ubuntu 24.04 `x86_64` verified
-> the live `:101+` Xvfb smoke harness and `dbus-run-session` AT-SPI2 wire checks on `2026-12-31`). Every
-> other macOS app (`Mail`, `System Settings`, Electron, and other Catalyst apps), mutating actions on
-> `Finder`, `Safari`, and `Notes`, Rung 2 `Hover`, `Scroll`, and `Drag`, Rung 4 foreground actions,
-> mid-flight window move, human takeover interruption, live Windows rows, live Linux GI GTK 3/4 bridge, and
-> live GNOME/KDE/wlroots Wayland compositors remain **`Untested`** (Wayland RemoteDesktop v2 EIS input is
-> mock-verified), while production Wayland PipeWire MemFd capture remains **`Not implemented`** (fails
-> closed).
+> the C harness in `scripts/test-linux-xvfb.sh` — live `:101+` Xvfb smoke and `dbus-run-session` AT-SPI2
+> wire checks, not the `dracua` binary — on `2026-12-31`). Every other macOS app (`Mail`, `System Settings`,
+> Electron, and other Catalyst apps), mutating actions on `Finder`, `Safari`, and `Notes`, Rung 2 `Hover`,
+> `Scroll`, and `Drag`, Rung 4 foreground actions, mid-flight window move, human takeover interruption, live
+> Windows rows, live Linux GI GTK 3/4 bridge, and live GNOME/KDE/wlroots Wayland compositors remain
+> **`Untested`**, while production Wayland RemoteDesktop v2 EIS input sending, production Wayland PipeWire
+> MemFd capture, and per-session `--substrate xvfb` daemon display routing remain **`Not implemented`**
+> (fail closed).
 > "Expected" means research points that way; never copy an expected value into code as if it were proven.
 
 ## Words used in the tables
@@ -234,13 +235,14 @@ grants, and zero-friction default `dracua start`). All app checks ran under `bac
   child-process TCC attribution under the app bundle's identity.
 - **Untested and unimplemented surfaces:** Windows and Linux land next in `v0.2` — no live Windows runs
   exist on `v0.1.3`, and no live Linux desktop runs were executed on macOS (Cloud Ubuntu 24.04 `x86_64`
-  verified the live `:101+` Xvfb smoke harness and `dbus-run-session` AT-SPI2 wire checks on `2026-12-31`).
-  `Mail` (`com.apple.mail`), `System Settings`, Electron, other Catalyst apps, mutating actions on `Finder`,
-  `Safari`, and `Notes`, Rung 2 `Hover`, `Scroll`, and `Drag`, Rung 4 foreground actions, mid-flight window
-  move (`window_changed` halt), human takeover interruption (`user_interference`), live Windows rows, live
-  Linux GI GTK 3/4 bridge, live host X11 apps, and live Wayland compositors (Wayland RemoteDesktop v2 EIS
-  input is mock-verified) remain `Untested`; production Wayland PipeWire MemFd capture remains
-  `Not implemented` (fails closed).
+  verified the C harness in `scripts/test-linux-xvfb.sh` — live `:101+` Xvfb smoke and `dbus-run-session`
+  AT-SPI2 wire checks, not the `dracua` binary — on `2026-12-31`). `Mail` (`com.apple.mail`),
+  `System Settings`, Electron, other Catalyst apps, mutating actions on `Finder`, `Safari`, and `Notes`,
+  Rung 2 `Hover`, `Scroll`, and `Drag`, Rung 4 foreground actions, mid-flight window move (`window_changed`
+  halt), human takeover interruption (`user_interference`), live Windows rows, live Linux GI GTK 3/4 bridge,
+  live host X11 apps, and live GNOME/KDE/wlroots Wayland compositors remain `Untested`; production Wayland
+  RemoteDesktop v2 EIS input sending, production Wayland PipeWire MemFd capture, and per-session
+  `--substrate xvfb` daemon display routing remain `Not implemented` (fail closed).
 
 ### Rung 3 browser CDP (Lifecycle, read, web-form input, and file upload verified; Electron and screen-point mapping Untested)
 
@@ -309,24 +311,25 @@ and live Windows desktop runs require Windows CI and remain Untested.
 
 | App or framework | Desktop | Rung 1 AT-SPI2 | Rung 2 background event | Rung 4 foreground | Surface kind | Notes | Verified |
 |---|---|---|---|---|---|---|---|
-| GTK 4 | X11 or Wayland | Wire mock-verified; GI bridge Untested | Live Xvfb smoke (Ubuntu 24.04) / Refused (Wayland) | Mock-verified (Portal EIS); live compositor Untested | `atspi_gtk4` | AT-SPI2 wire and Xvfb smoke verified on Cloud Ubuntu 24.04 `x86_64` (not on macOS); `at-spi-bus-launcher` and `gir1.2-gtk-4.0` were absent; production Wayland PipeWire MemFd capture remains Not implemented | Untested (wire/Xvfb on Ubuntu 24.04, 2026-12-31) |
-| GTK 3 | X11 | Wire mock-verified; GI bridge Untested | Live Xvfb smoke (Ubuntu 24.04) / Refused (host X11) | Live Xvfb smoke (Ubuntu 24.04); host X11 Untested | `atspi_gtk3` | Chunked BFS fallback (4 to 8 children per chunk) verified on live `dbus-run-session` wire on Cloud Ubuntu 24.04 `x86_64` (not on macOS); GI GTK 3 bridge and host X11 remain Untested | Untested (wire/Xvfb on Ubuntu 24.04, 2026-12-31) |
-| Qt | X11 or Wayland | Wire mock-verified; live Qt Untested | Untested (Xvfb) / Refused (Wayland) | Untested (X11) / Mock-verified (Portal EIS) | `atspi_qt` | `echo_risk: false` for native AT-SPI2 toolkits; live Qt app Untested; production Wayland PipeWire MemFd capture remains Not implemented | Untested |
-| Chromium and Electron | Any | Cache skipped by design | Refused | Untested (X11) / Mock-verified (Portal EIS) | `chromium` | Use Rung 3 CDP; `echo_risk: true` for web content; `Cache.GetItems` is skipped for Chromium/Electron in AT-SPI2 | Untested |
-| GNOME Mutter | Wayland | Wire mock-verified | Refused (`background_unavailable`) | Mock-verified (Portal EIS); live compositor Untested | `portal` | Handshake, atomic `0700`/`0600` restore-token vault, and `EI_EVENT_DEVICE_PAUSED` verified in POSIX mocks; live compositor Untested; production Wayland PipeWire MemFd capture remains Not implemented (fails closed) | Untested (mock-verified) |
-| KDE KWin | Wayland | Wire mock-verified | Refused (`background_unavailable`) | Mock-verified (Portal EIS); live compositor Untested | `portal` | Restore tokens stay redacted and never cross the C ABI; live compositor Untested; production Wayland PipeWire MemFd capture remains Not implemented (fails closed) | Untested (mock-verified) |
-| wlroots compositors | Wayland | Wire mock-verified | Refused | Refused (`ERR_UNSUPPORTED` / `background_unavailable`) | `portal` | ScreenCast-only fallback verified in POSIX mocks when both RemoteDesktop and ScreenCast are requested; live compositor Untested; production Wayland PipeWire MemFd capture remains Not implemented | Untested (mock-verified) |
-| Any app | Xvfb (non-`:0`) | Wire mock-verified | Confirmed (Ubuntu 24.04 smoke harness) | Confirmed (Ubuntu 24.04 smoke harness) | | Isolated `:101+` Xvfb with `0700` dir, `0600` MIT-MAGIC-COOKIE-1 auth, and SIGTERM zero-orphan reap verified in `scripts/test-linux-xvfb.sh` on Cloud Ubuntu 24.04 `x86_64` (Untested on macOS); host `:0` is never treated as isolated Xvfb | 2026-12-31, Ubuntu 24.04 x86_64 (smoke) |
+| GTK 4 | X11 or Wayland | Wire mock-verified; GI bridge Untested | C harness Xvfb smoke (Ubuntu 24.04) / Refused (Wayland) | Not implemented (Portal EIS); live compositor Untested | `atspi_gtk4` | AT-SPI2 wire and Xvfb smoke verified via the C harness (`scripts/test-linux-xvfb.sh`, not the `dracua` binary) on Cloud Ubuntu 24.04 `x86_64` (not on macOS); `at-spi-bus-launcher` and `gir1.2-gtk-4.0` were absent; production Wayland EIS input sending and PipeWire MemFd capture remain Not implemented | Untested (C harness on Ubuntu 24.04, 2026-12-31) |
+| GTK 3 | X11 | Wire mock-verified; GI bridge Untested | C harness Xvfb smoke (Ubuntu 24.04) / Refused (host X11) | C harness Xvfb smoke (Ubuntu 24.04); host X11 Untested | `atspi_gtk3` | Chunked BFS fallback (4 to 8 children per chunk) verified via the C harness (`scripts/test-linux-xvfb.sh`, not the `dracua` binary) on live `dbus-run-session` wire on Cloud Ubuntu 24.04 `x86_64` (not on macOS); GI GTK 3 bridge and host X11 remain Untested | Untested (C harness on Ubuntu 24.04, 2026-12-31) |
+| Qt | X11 or Wayland | Wire mock-verified; live Qt Untested | Untested (Xvfb) / Refused (Wayland) | Untested (X11) / Not implemented (Portal EIS) | `atspi_qt` | `echo_risk: false` for native AT-SPI2 toolkits; live Qt app Untested; production Wayland EIS input sending and PipeWire MemFd capture remain Not implemented | Untested |
+| Chromium and Electron | Any | Cache skipped by design | Refused | Untested (X11) / Not implemented (Portal EIS) | `chromium` | Use Rung 3 CDP; `echo_risk: true` for web content; `Cache.GetItems` is skipped for Chromium/Electron in AT-SPI2 | Untested |
+| GNOME Mutter | Wayland | Wire mock-verified | Refused (`background_unavailable`) | Not implemented (Portal EIS); live compositor Untested | `portal` | Only `dracua_linux_portal_open` D-Bus handshake, atomic `0700`/`0600` restore-token vault, and mock EIS event-state tests exist; production `libei` EIS input sending and PipeWire MemFd capture remain Not implemented (fail closed); live compositor Untested | Not implemented (EIS/capture); Untested (portal) |
+| KDE KWin | Wayland | Wire mock-verified | Refused (`background_unavailable`) | Not implemented (Portal EIS); live compositor Untested | `portal` | Restore tokens stay redacted and never cross the C ABI; production `libei` EIS input sending and PipeWire MemFd capture remain Not implemented (fail closed); live compositor Untested | Not implemented (EIS/capture); Untested (portal) |
+| wlroots compositors | Wayland | Wire mock-verified | Refused | Refused (`ERR_UNSUPPORTED` / `background_unavailable`) | `portal` | ScreenCast-only fallback verified in POSIX mocks when both RemoteDesktop and ScreenCast are requested; live compositor Untested; production Wayland PipeWire MemFd capture remains Not implemented | Untested (portal); Not implemented (capture) |
+| Any app | Xvfb (non-`:0`) | Wire mock-verified | C harness only (Ubuntu 24.04); daemon `--substrate xvfb` Not implemented | C harness only (Ubuntu 24.04); daemon `--substrate xvfb` Not implemented | | Isolated `:101+` Xvfb with `0700` dir, `0600` MIT-MAGIC-COOKIE-1 auth, and SIGTERM zero-orphan reap verified in the C harness (`scripts/test-linux-xvfb.sh`, not the `dracua` binary) on Cloud Ubuntu 24.04 `x86_64` (Untested on macOS); `--substrate xvfb` daemon sessions remain fail-closed (`SubstrateUnavailable`) until per-session `DISPLAY`/`XAUTHORITY` C ABI routing lands; host `:0` is never treated as isolated Xvfb | 2026-12-31, Ubuntu 24.04 x86_64 (C harness) |
 
 ### What Linux ABI 2 implements and verifies today (landing next in `v0.2`)
 
-2027-01-01, `dracua 0.1.3`, Linux ABI 2 (`ffi/linux`, `15` ABI symbols, `4,887` C11 shim checks, and `5,168`
-POSIX mock checks under ASan and UBSan on macOS `arm64`, plus Cloud Ubuntu 24.04 `x86_64` smoke verification
-on `2026-12-31`). **No live Linux desktop runs were executed on macOS.** On Ubuntu 24.04 (`x86_64`), the
-native shared library `libdracua_linux.so` compiles under `clang -std=c11 -Wall -Wextra -Werror`, links
-strictly `dl` and `pthread` (zero `-lm`, zero `$ORIGIN`, and zero `RPATH`/`RUNPATH`), and passes
-`G2-FFI-LINUX` under AddressSanitizer and UndefinedBehaviorSanitizer. Production Wayland PipeWire MemFd
-capture remains **`Not implemented`** and fails closed (`DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE`).
+2027-01-01, `dracua 0.1.3`, Linux ABI 2 (`ffi/linux`, `15` ABI symbols, `4,887` C11 shim checks, and `5,197`
+POSIX mock checks under ASan and UBSan on macOS `arm64`, plus Cloud Ubuntu 24.04 `x86_64` C harness smoke
+verification on `2026-12-31`). **No live Linux desktop runs were executed on macOS.** On Ubuntu 24.04
+(`x86_64`), the native shared library `libdracua_linux.so` compiles under `clang -std=c11 -Wall -Wextra -Werror`,
+links strictly `dl` and `pthread` (zero `-lm`, zero `$ORIGIN`, and zero `RPATH`/`RUNPATH`), and passes
+`G2-FFI-LINUX` under AddressSanitizer and UndefinedBehaviorSanitizer. Production Wayland RemoteDesktop v2
+EIS input sending, production Wayland PipeWire MemFd capture, and per-session `--substrate xvfb` daemon
+display routing remain **`Not implemented`** and fail closed.
 
 - **Implemented and verified in portable C11 (`dracua_linux_core.c`) and `dracua.linux` (`4,887` C11 checks):**
   the pure C11 header (`dracua_linux_abi.h`), session classifier (including rejecting `:0` and `:0.0` as
@@ -335,10 +338,10 @@ capture remains **`Not implemented`** and fails closed (`DRACUA_LINUX_ERR_CAPTUR
   portal grant state machine, opaque restore-token redaction, input route selector, C `int` frame bounds
   validation, pure-C11 baseline sRGB JPEG encoder (zero `libm`) and bilinear `max_edge` downscaler, and
   monotonic 4,096-entry LRU 53-bit element ID table.
-- **Mock-verified POSIX, AT-SPI2, XInput2, X11/Xvfb capture, and Wayland portal/EIS runtime (`5,168` POSIX
-  mock checks):** compiled and tested under AddressSanitizer and UndefinedBehaviorSanitizer against in-memory
-  fake `dlopen` and `dlsym` handles (`ffi/linux/posix_mock_test.c`, run inside `scripts/gate/ffi-linux.sh`;
-  links only `dl` and `pthread` with zero `$ORIGIN`):
+- **Mock-verified POSIX, AT-SPI2, XInput2, X11/Xvfb capture, and Wayland portal handshake runtime (`5,197`
+  POSIX mock checks):** compiled and tested under AddressSanitizer and UndefinedBehaviorSanitizer against
+  in-memory fake `dlopen` and `dlsym` handles (`ffi/linux/posix_mock_test.c`, run inside
+  `scripts/gate/ffi-linux.sh`; links only `dl` and `pthread` with zero `$ORIGIN`):
   - **D-Bus and AT-SPI2 (`dracua_linux_atspi.c`, `#194`):** non-activating `org.a11y.Bus` and
     `org.freedesktop.portal.Desktop` `NameHasOwner` probes, official GNOME `atspi-constants.h` roles and
     states, `Cache.GetItems` (`a(so)` and `ii`, skipped for Chromium/Electron), chunked BFS fallback, honest
@@ -355,22 +358,31 @@ capture remains **`Not implemented`** and fails closed (`DRACUA_LINUX_ERR_CAPTUR
     readback on X11/Xvfb (refusing Wayland with `DRACUA_LINUX_ERR_UNSUPPORTED`).
   - **X11/Xvfb capture (`dracua_linux_capture.c`, `#194`):** pure-C11 baseline sRGB JPEG encoder (zero
     `libm`) and bilinear `max_edge` downscaler with X11/Xvfb `XComposite` + `XShm` and `XGetImage` fallback
-    (mock-verified on macOS and verified in the Cloud Ubuntu 24.04 Xvfb smoke harness).
-  - **Wayland portal and EIS (`dracua_linux_portal.c`, `#195`):** operator-only `dracua_linux_portal_open`
-    (`dracua setup --grant-portal`) subscribing to `Request.Response` before portal calls, atomic
-    `0700`/`0600` restore-token vault (`O_CREAT|O_EXCL|O_NOFOLLOW`, raw bytes never crossing FFI), wlroots
-    ScreenCast-only fallback, and `libei.so.1` EIS `EI_EVENT_DEVICE_PAUSED` (`-16`, `user_interference`) and
-    `EI_EVENT_DISCONNECT` (`-40`, `portal_grant_required`) handling.
-- **Verified in Cloud Ubuntu 24.04 `x86_64` smoke harness (`scripts/test-linux-xvfb.sh`, `2026-12-31`):**
-  live Xvfb smoke harness with `DRACUA_XVFB=1`, XInput2 monitor, XTest dispatch, frame move and readback,
-  live Xvfb JPEG capture with SOF0 dimension check, live `dbus-run-session` AT-SPI2 wire checks
-  (`Cache.GetItems`, BFS fallback, password sentinel redaction, `DoAction`, `SetTextContents` readback, and
-  live stale `-13`), and live `:101+` Xvfb spawn with `0700` runtime directory, `0600` MIT-MAGIC-COOKIE-1
-  auth, monotonic readiness, `/proc/<pid>/stat` start-ticks check, and zero-orphan SIGTERM reap.
-- **Not implemented in production yet (fails closed):** production Wayland ScreenCast / PipeWire MemFd
-  capture (`dracua_linux_capture.c`: only portal grant enforcement, DMA-BUF-only refusal, and mock MemFd
-  decoder/encoder tests exist today; production Wayland capture fails closed with
-  `DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE`).
+    (mock-verified on macOS and verified in the Cloud Ubuntu 24.04 Xvfb C harness).
+  - **Wayland portal handshake and mock EIS state (`dracua_linux_portal.c`, `#195`):** operator-only
+    `dracua_linux_portal_open` (`dracua setup --grant-portal`) subscribing to `Request.Response` before
+    portal calls, passing `session_handle_token`, `Start` `parent_window`, and
+    `ConnectToEIS(session_handle, a{sv})` while keeping the portal D-Bus connection alive until close or
+    disconnect, atomic `0700`/`0600` restore-token vault (`O_CREAT|O_EXCL|O_NOFOLLOW`, raw bytes never
+    crossing FFI), wlroots ScreenCast-only fallback, and mock-only EIS event-state tests matching upstream
+    `libei.h` (`DRACUA_EI_EVENT_DEVICE_PAUSED = 7` -> `-16` `user_interference`,
+    `DRACUA_EI_EVENT_DEVICE_RESUMED = 8`, and `DRACUA_EI_EVENT_DISCONNECT = 2` -> `-40`
+    `portal_grant_required`); production `libei` EIS input sending is `Not implemented` (production
+    `dlopen("libei.so.1")` checks library presence only and fails closed).
+- **Verified in Cloud Ubuntu 24.04 `x86_64` C harness (`scripts/test-linux-xvfb.sh`, not the `dracua` binary,
+  `2026-12-31`):** live Xvfb C smoke harness with `DRACUA_XVFB=1`, XInput2 monitor, XTest dispatch, frame
+  move and readback, live Xvfb JPEG capture with SOF0 dimension check, live `dbus-run-session` AT-SPI2 wire
+  checks (`Cache.GetItems`, BFS fallback, password sentinel redaction, `DoAction`, `SetTextContents`
+  readback, and live stale `-13`), and live `:101+` Xvfb spawn with `0700` runtime directory, `0600`
+  MIT-MAGIC-COOKIE-1 auth, monotonic readiness, `/proc/<pid>/stat` start-ticks check, and zero-orphan
+  SIGTERM reap.
+- **Not implemented in production yet (fails closed):** production Wayland RemoteDesktop v2 EIS input sending
+  (`dracua_linux_portal.c`: `dlopen("libei.so.1")` checks library presence only and fails closed; EIS hooks
+  are mock-only), production Wayland ScreenCast / PipeWire MemFd capture (`dracua_linux_capture.c`: only
+  portal grant enforcement, DMA-BUF-only refusal, and mock MemFd decoder/encoder tests exist today;
+  production Wayland capture fails closed with `DRACUA_LINUX_ERR_CAPTURE_UNAVAILABLE`), and per-session
+  `DISPLAY`/`XAUTHORITY` C ABI routing for `--substrate xvfb` daemon sessions (production `--substrate xvfb`
+  daemon sessions fail closed with `SubstrateUnavailable` until per-session display routing lands).
 - **Untested:** live GI GTK 3/4 AT-SPI2 bridge (`at-spi-bus-launcher` and `gir1.2-gtk-*` were not installed
   in the Ubuntu 24.04 VM), live GNOME Mutter, KDE KWin, and wlroots Wayland compositors, live host X11
   desktop apps, and live `dracua` binary Xvfb panic-reap on Linux (`blood 0.0.26` was not installed in the

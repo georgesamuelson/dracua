@@ -623,6 +623,10 @@ priv fn profile_grant_text(r: dracua.daemon.ProfileGrantReceipt) -> str {
     "grant_id ${r.grant_id}\nsession_id ${r.session_id}\nprofile ${r.profile_name}\nallowed_domains $domains\nallow_visible $vis\nexpires_at_ms ${r.expires_at_ms}\n"
 }
 
+priv fn xvfb_wal_path_for(socket_path: str) -> str {
+    "${socket_path}.substrates.wal"
+}
+
 priv fn daemon_cmd(
     o: Options,
     mut store: dracua.daemon.SessionStore
@@ -710,6 +714,12 @@ priv fn daemon_cmd(
     if store.browsers.persistent_profiles_root().is_none() {
         store.browsers.set_persistent_profiles_root(dracua.daemon.persistent_profiles_root_from_env())
     }
+    if std.os.target() == .Linux {
+        let .Ok(sub_key) = try std.crypto.SipKey.random() else {
+            return command_error("daemon", "the system gave no random bytes")
+        }
+        store.enable_xvfb_substrate(sub_key, xvfb_wal_path_for(path), dracua.daemon.current_linux_pid())
+    }
     try {
         dracua.daemon.serve_unix_socket_with_xvfb(
             mut store, path, dracua.daemon.IpcServerConfig { require_human_start: o.require_human_start }, human_cfg
@@ -718,7 +728,6 @@ priv fn daemon_cmd(
         EXIT_OK
     } catch {
         std.sys.IoError { .. } => {
-            let _ = store.panic_stop_with_xvfb()
             command_error("daemon", "could not bind local Unix socket at $path")
         }
     }
@@ -1551,15 +1560,9 @@ pub fn main() -> u8 needs {
                         run_cli(std.os.args(), mut store, caller)?
                     }
                 },
-                .Linux => {
-                    let wal_path = "${dracua.daemon.default_socket_path()}.substrates.wal"
-                    store.enable_xvfb_substrate(
-                        std.crypto.SipKey.random()?, wal_path, dracua.daemon.current_linux_pid()
-                    )
-                    provide { dracua.linux.LinuxPlatform, dracua.daemon.LiveXvfbRunner } {
-                        provide { dracua.daemon.DaemonBrowser } {
-                            run_cli(std.os.args(), mut store, caller)?
-                        }
+                .Linux => provide { dracua.linux.LinuxPlatform, dracua.daemon.LiveXvfbRunner } {
+                    provide { dracua.daemon.DaemonBrowser } {
+                        run_cli(std.os.args(), mut store, caller)?
                     }
                 },
                 .Wasm => {

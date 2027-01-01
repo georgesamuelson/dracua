@@ -55,6 +55,7 @@ pub struct SessionStore {
     pub browsers: BrowserSessionManager
     priv substrates: SubstrateManager
     priv xvfb_enabled: bool = false
+    priv xvfb_display_routed: bool = false
 }
 
 /// The core's clock, read from the host's.
@@ -81,6 +82,7 @@ pub fn SessionStore.new(hash_key: std.crypto.SipKey) -> SessionStore {
         browsers: BrowserSessionManager.new()
         substrates: SubstrateManager.new(hash_key, SubstrateManagerConfig { wal_path: "" })
         xvfb_enabled: false
+        xvfb_display_routed: false
     }
 }
 
@@ -691,9 +693,9 @@ pub fn SessionStore.panic_stop_and_reap(
     PanicReport { browsers: std.num.max(report.browsers, reaped.targets_closed), ..report }
 }
 
-/// Explicitly enables the leased `.Xvfb` execution substrate on `st` backed by `wal_path`.
-/// When left uncalled, `SessionStore.create_session` and `create_session_with_xvfb` fail closed
-/// with `SubstrateUnavailable` for every non-`HostDesktop` substrate.
+/// Explicitly enables the leased `.Xvfb` WAL crash-reaping manager on `st` backed by `wal_path`.
+/// Leaves `xvfb_display_routed` false so `create_session_with_xvfb` continues to fail closed with
+/// `SubstrateUnavailable` until per-session guest-routed display layers are bound.
 pub fn SessionStore.enable_xvfb_substrate(
     mut st: SessionStore,
     hash_key: std.crypto.SipKey,
@@ -708,6 +710,13 @@ pub fn SessionStore.enable_xvfb_substrate(
         }
     )
     st.xvfb_enabled = true
+    st.xvfb_display_routed = false
+}
+
+/// Test-only helper enabling guest-routed `.Xvfb` session acquisition inside Tier 1 daemon tests.
+/// Production CLI and daemon code never calls this until per-session display routing lands.
+priv fn enable_xvfb_display_routing_for_test(mut st: SessionStore) {
+    st.xvfb_display_routed = true
 }
 
 /// Startup WAL crash-reaper: cleans orphaned or expired `.Xvfb` leases when the substrate manager
@@ -719,8 +728,9 @@ pub fn SessionStore.reap_orphaned_substrates(
     st.substrates.reap_orphaned_xvfb()
 }
 
-/// Opens a labeled session, acquiring a leased isolated `.Xvfb` server when explicitly enabled.
-/// Fails closed with `SubstrateUnavailable` for unbacked substrates or runner failures.
+/// Opens a labeled session, acquiring a leased isolated `.Xvfb` server only when both WAL reaping
+/// and guest-routed display layers are explicitly bound. Fails closed with `SubstrateUnavailable`
+/// for unbacked or unrouted substrates and runner failures.
 pub fn SessionStore.create_session_with_xvfb(
     mut st: SessionStore,
     manifest: dracua.core.CapabilityManifest,
@@ -737,7 +747,7 @@ pub fn SessionStore.create_session_with_xvfb(
     for s in st.sessions.values_view() {
         if s.state == .Active && s.context.session_label == manifest.label { return .Err(.LabelInUse) }
     }
-    if !st.xvfb_enabled {
+    if !st.xvfb_enabled || !st.xvfb_display_routed {
         return .Err(.SubstrateUnavailable { substrate: .Xvfb })
     }
     st.serial += 1

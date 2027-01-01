@@ -374,6 +374,7 @@ test "XvfbRunner backs zero-friction IPC start/stop, panic reap, and startup WAL
 
         let st = SessionStore.new(sub_mgr_key())
         st.enable_xvfb_substrate(sub_mgr_key(), wal, 300)
+        enable_xvfb_display_routing_for_test(mut st)
         let .Ok(orphans) = st.reap_orphaned_substrates() else { fail std.NotFound {} }
         assert orphans.reaped_total == 1
         assert orphans.reaped_linux_headless == 1
@@ -406,5 +407,125 @@ test "XvfbRunner backs zero-friction IPC start/stop, panic reap, and startup WAL
         assert panic_resp.ok
         assert FakeXvfbRunnerStore.load().stopped_pids.contains(spawned_pid)
         assert FakeXvfbRunnerStore.load().stopped_pids.contains(55_002)
+    }
+}
+
+test "#195 R1 B1 SessionStore with WAL reaping configured refuses unrouted Xvfb sessions" {
+    let xvfb_state = FakeXvfbRunnerState { live_owner_pids: [300] }
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, NoopBrowserLauncher
+        FakeXvfbRunnerStore.Memory(move xvfb_state), FakeXvfbRunner
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let st = SessionStore.new(sub_mgr_key())
+        st.enable_xvfb_substrate(sub_mgr_key(), "/run/dracua/unrouted.wal", 300)
+
+        let res = st.create_session_with_xvfb(
+            manifest_for("xvfb-unrouted", .Xvfb, false, false),
+            "caller-tok"
+        )
+        assert res == .Err(.SubstrateUnavailable { substrate: .Xvfb })
+        assert FakeXvfbRunnerStore.load().started.is_empty()
+        assert st.list_sessions().is_empty()
+
+        let ipc_resp = dispatch_ipc_with_policy_and_xvfb(
+            mut st,
+            std.json.encode(IpcRequest {
+                id: 1, method: "start"
+                params: std.json.encode(StartParams { manifest: manifest_for("xvfb-ipc", .Xvfb, false, false) })
+            }),
+            IpcAuthPolicy {}
+        )
+        assert !ipc_resp.ok
+        let .Some(env) = ipc_resp.error else { fail std.NotFound {} }
+        assert env.code == .SubstrateUnavailable
+        assert FakeXvfbRunnerStore.load().started.is_empty()
+    }
+}
+
+test "#195 R1 B2 foreign live owner Xvfb WAL lease is preserved on disk without adoption or reap_all stop" {
+    let xvfb_state = FakeXvfbRunnerState { live_owner_pids: [300, 999] }
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs
+        FakeXvfbRunnerStore.Memory(move xvfb_state), FakeXvfbRunner
+    } {
+        std.sys.Clock.TestControl.advance(std.time.millis(5_000))
+        let now = mono_ms()
+        let wal = "/run/dracua/foreign-owner.wal"
+        std.sys.Fs.make_dir_all("/run/dracua")?
+
+        let dead_rec = WalLeaseRecord {
+            lease_id: 1, session_id: "s_dead", session_label: "dead-x", substrate: .Xvfb
+            state: .Active, owner_pid: 100, created_ms: 1_000, expires_at_ms: now + 60_000
+            shares_host_hid: false, display_ids: ["xvfb-:101"]
+            socket_path: .Some("/tmp/.X11-unix/X101"), server_pid: .Some(55_001)
+            proc_start_ticks: .Some(777), runtime_dir: .Some("/tmp/dracua-xvfb-1-dead")
+        }
+        let foreign_live = WalLeaseRecord {
+            lease_id: 2, session_id: "s_foreign", session_label: "foreign-x", substrate: .Xvfb
+            state: .Active, owner_pid: 999, created_ms: 2_000, expires_at_ms: now + 60_000
+            shares_host_hid: false, display_ids: ["xvfb-:102"]
+            socket_path: .Some("/tmp/.X11-unix/X102"), server_pid: .Some(55_999)
+            proc_start_ticks: .Some(888), runtime_dir: .Some("/tmp/dracua-xvfb-2-foreign")
+        }
+        std.sys.Fs.write(wal, std.bytes.of_str("${std.json.encode(dead_rec)}\n${std.json.encode(foreign_live)}\n"))?
+
+        let mgr = SubstrateManager.new(sub_mgr_key(), SubstrateManagerConfig { wal_path: wal.clone(), owner_pid: 300 })
+        let .Ok(orphans) = mgr.reap_orphaned_xvfb() else { fail std.NotFound {} }
+        assert orphans.reaped_total == 1
+        assert orphans.preserved_live == 1
+        assert FakeXvfbRunnerStore.load().stopped_pids == [55_001]
+        // Foreign live owner's lease MUST NOT be adopted into m.leases.
+        assert mgr.active_leases().is_empty()
+
+        let wal_after_reap = std.sys.Fs.read_text(wal)?
+        let .Ok(rows_mid) = decode_wal_jsonl(wal_after_reap) else { fail std.NotFound {} }
+        assert rows_mid.len() == 1 && rows_mid[0].owner_pid == 999
+
+        // Subsequent reap_all_xvfb MUST NOT stop the foreign owner's Xvfb PID or erase its WAL entry.
+        let .Ok(panic_rep) = mgr.reap_all_xvfb() else { fail std.NotFound {} }
+        assert panic_rep.reaped_total == 0
+        assert !FakeXvfbRunnerStore.load().stopped_pids.contains(55_999)
+        let wal_after_panic = std.sys.Fs.read_text(wal)?
+        let .Ok(rows_end) = decode_wal_jsonl(wal_after_panic) else { fail std.NotFound {} }
+        assert rows_end.len() == 1 && rows_end[0].owner_pid == 999
+    }
+}
+
+test "#195 R1 B2 occupied Xvfb display skips to free display and cleanup_xvfb_files preserves foreign lock" {
+    let xvfb_state = FakeXvfbRunnerState { live_owner_pids: [300] }
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs
+        FakeXvfbRunnerStore.Memory(move xvfb_state), FakeXvfbRunner
+    } {
+        std.sys.Fs.make_dir_all("/tmp/.X11-unix")?
+        std.sys.Fs.write("/tmp/.X101-lock", std.bytes.of_str("   77777\n"))?
+        std.sys.Fs.write("/tmp/.X11-unix/X101", std.bytes.of_str("sock"))?
+        std.sys.Fs.make_dir_all("/tmp/dracua-xvfb-1-mine")?
+
+        let mgr = SubstrateManager.new(
+            sub_mgr_key(),
+            SubstrateManagerConfig { wal_path: "/run/dracua/skip.wal", owner_pid: 300 }
+        )
+        let .Ok(rec) = mgr.acquire_xvfb_lease(
+            manifest_for("skip-101", .Xvfb, false, false),
+            "sess_skip",
+            5_000
+        ) else { fail std.NotFound {} }
+        assert rec.display_ids == ["xvfb-:102"]
+        assert rec.socket_path == .Some("/tmp/.X11-unix/X102")
+
+        // Foreign PID (77777) owns /tmp/.X101-lock; cleanup with expected_pid=88888 MUST preserve lock and socket.
+        let _ = cleanup_xvfb_files(101, 88888, "/tmp/dracua-xvfb-1-mine")
+        assert std.sys.Fs.exists("/tmp/.X101-lock")?
+        assert std.sys.Fs.exists("/tmp/.X11-unix/X101")?
+        assert !(try std.sys.Fs.exists("/tmp/dracua-xvfb-1-mine")).unwrap_or(true)
+
+        // Matching PID (77777) DOES remove the owned lock and socket cleanly.
+        assert xvfb_lock_matches_pid(101, 77777)
+        assert !xvfb_lock_matches_pid(101, 88888)
+        let _ = cleanup_xvfb_files(101, 77777, "")
+        assert !(try std.sys.Fs.exists("/tmp/.X101-lock")).unwrap_or(true)
+        assert !(try std.sys.Fs.exists("/tmp/.X11-unix/X101")).unwrap_or(true)
     }
 }

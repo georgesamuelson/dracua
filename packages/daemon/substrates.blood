@@ -120,6 +120,7 @@ pub struct SubstrateReapReport {
 pub struct SubstrateManager {
     priv config: SubstrateManagerConfig
     priv leases: std.SecureMap<str, WalLeaseRecord>
+    priv foreign_live_records: Vec<WalLeaseRecord> = []
     priv serial: u64
     priv display_gen: u64
 }
@@ -131,6 +132,7 @@ pub fn SubstrateManager.new(
     SubstrateManager {
         config: config.clone()
         leases: std.SecureMap.with_key(hash_key)
+        foreign_live_records: []
         serial: 0
         display_gen: 1
     }
@@ -208,9 +210,13 @@ priv fn count_active_substrate(
     count
 }
 
-priv fn encode_wal_jsonl(leases: std.SecureMap<str, WalLeaseRecord>) -> str {
+priv fn encode_wal_jsonl(
+    leases: std.SecureMap<str, WalLeaseRecord>,
+    foreign_live: Vec<WalLeaseRecord>
+) -> str {
     let rows: Vec<WalLeaseRecord> = []
     for rec in leases.values_view() { rows.push(rec.clone()) }
+    for rec in foreign_live { rows.push(rec.clone()) }
     rows.sort_by { a, b => a.lease_id.cmp(b.lease_id) }
     let out = ""
     for row in rows {
@@ -259,7 +265,7 @@ priv fn persist_wal(m: SubstrateManager) -> Result<(), dracua.core.SubstrateErro
         return .Err(.InvalidSpec { field: "wal_path" })
     }
     ensure_wal_parent_dir(path)?
-    let payload = encode_wal_jsonl(m.leases)
+    let payload = encode_wal_jsonl(m.leases, m.foreign_live_records)
     let tmp = "$path.tmp"
     let os_tmp = std.path.OsPath.from_str(tmp)
     let fd = match try std.sys.Fs.open_mode_os(os_tmp, .ReadWriteCreateTrunc, SUBSTRATE_WAL_MODE) {
@@ -893,11 +899,56 @@ priv fn read_proc_start_ticks(pid: u64) -> Option<u64> needs { std.sys.Fs } {
     parse_proc_stat_start_ticks(raw)
 }
 
-priv fn cleanup_xvfb_files(display_num: u64, runtime_dir: str) -> bool needs { std.sys.Fs } {
+/// Returns `true` when `/tmp/.X<display_num>-lock` or `/tmp/.X11-unix/X<display_num>` already exists.
+pub fn xvfb_display_occupied(display_num: u64) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists("/tmp/.X$display_num-lock")).unwrap_or(false) {
+        return true
+    }
+    (try std.sys.Fs.exists("/tmp/.X11-unix/X$display_num")).unwrap_or(false)
+}
+
+/// Returns `true` only when `/tmp/.X<display_num>-lock` exists and its trimmed decimal PID equals `expected_pid`.
+pub fn xvfb_lock_matches_pid(display_num: u64, expected_pid: u64) -> bool needs { std.sys.Fs } {
+    if expected_pid == 0 { return false }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("/tmp/.X$display_num-lock")
+    let .Some(raw) = raw_opt else { return false }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    parsed == .Some(expected_pid)
+}
+
+priv fn display_claimed_in_manager(m: SubstrateManager, cand: u64) -> bool {
+    for rec in m.leases.values_view() {
+        if parse_xvfb_display_num(rec) == .Some(cand) { return true }
+    }
+    for rec in m.foreign_live_records {
+        if parse_xvfb_display_num(rec) == .Some(cand) { return true }
+    }
+    false
+}
+
+priv fn cleanup_xvfb_files(display_num: u64, expected_pid: u64, runtime_dir: str) -> bool needs { std.sys.Fs } {
     let ok = true
-    if display_num >= MIN_XVFB_DISPLAY_NUM {
-        if (try std.sys.Fs.remove("/tmp/.X11-unix/X$display_num")).is_err() { ok = false }
-        if (try std.sys.Fs.remove("/tmp/.X$display_num-lock")).is_err() { ok = false }
+    if display_num >= MIN_XVFB_DISPLAY_NUM && expected_pid > 0 {
+        let lock_path = "/tmp/.X$display_num-lock"
+        let sock_path = "/tmp/.X11-unix/X$display_num"
+        let lock_exists = (try std.sys.Fs.exists(lock_path)).unwrap_or(false)
+        let owns_display = if lock_exists {
+            xvfb_lock_matches_pid(display_num, expected_pid)
+        } else {
+            true
+        }
+        if owns_display {
+            if (try std.sys.Fs.exists(sock_path)).unwrap_or(false) {
+                if (try std.sys.Fs.remove(sock_path)).is_err() { ok = false }
+            }
+            if lock_exists {
+                if (try std.sys.Fs.remove(lock_path)).is_err() { ok = false }
+            }
+        }
     }
     if is_safe_xvfb_runtime_dir(runtime_dir) {
         if (try std.sys.Fs.remove_tree(runtime_dir)).is_err() { ok = false }
@@ -941,6 +992,9 @@ pub layer LiveXvfbRunner: XvfbRunner needs {
         }
         if spec.display_num < MIN_XVFB_DISPLAY_NUM {
             return .Err(.InvalidSpec { field: "display_num" })
+        }
+        if xvfb_display_occupied(spec.display_num) {
+            return .Err(.Unavailable { kind: .Xvfb, detail: "Xvfb display is already occupied" })
         }
         let xvfb_bin: Option<str> = .None
         for cand in ["/usr/bin/Xvfb", "/usr/local/bin/Xvfb"] {
@@ -1028,7 +1082,7 @@ pub layer LiveXvfbRunner: XvfbRunner needs {
         }
         if !ready {
             std.sys.IoChild.abort(move child)
-            cleanup_xvfb_files(spec.display_num, runtime_dir)
+            let _ = cleanup_xvfb_files(spec.display_num, 0, runtime_dir)
             return .Err(.Unavailable { kind: .Xvfb, detail: "Xvfb socket did not become ready before deadline" })
         }
         let pid = match std.sys.IoChild.detach(move child) {
@@ -1036,9 +1090,15 @@ pub layer LiveXvfbRunner: XvfbRunner needs {
             .Err(de) => {
                 let std.sys.IoDetachError { child: leftover, error: _ } = de
                 std.sys.IoChild.abort(move leftover)
-                cleanup_xvfb_files(spec.display_num, runtime_dir)
+                let _ = cleanup_xvfb_files(spec.display_num, 0, runtime_dir)
                 return .Err(.Unavailable { kind: .Xvfb, detail: "failed to detach Xvfb child process" })
             }
+        }
+        if !xvfb_lock_matches_pid(spec.display_num, pid) {
+            let killed = (try std.sys.Process.kill(pid, std.sys.SIGKILL)).is_ok()
+            let note = if killed { "terminated unowned child" } else { "child termination failed" }
+            let _ = cleanup_xvfb_files(spec.display_num, 0, runtime_dir)
+            return .Err(.Unavailable { kind: .Xvfb, detail: "Xvfb display lock owned by another process ($note)" })
         }
         let ticks = read_proc_start_ticks(pid) ?? 0
         .Ok(XvfbInstance {
@@ -1079,14 +1139,17 @@ pub layer LiveXvfbRunner: XvfbRunner needs {
                         std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 10).to_i64()))
                     }
                     if !exited && (try std.sys.Process.kill(server_pid, 0)).is_ok() {
-                        if (try std.sys.Process.kill(server_pid, std.sys.SIGKILL)).is_ok() {
-                            signaled = true
+                        if read_proc_start_ticks(server_pid) == .Some(expected_start_ticks) {
+                            if (try std.sys.Process.kill(server_pid, std.sys.SIGKILL)).is_ok() {
+                                signaled = true
+                            }
                         }
                     }
                 }
             }
         }
-        cleanup_xvfb_files(display_num, runtime_dir)
+        let owns_display = server_pid > 0 && (xvfb_lock_matches_pid(display_num, server_pid) || signaled)
+        let _ = cleanup_xvfb_files(display_num, if owns_display { server_pid } else { 0 }, runtime_dir)
         .Ok(signaled)
     }
 
@@ -1130,9 +1193,17 @@ pub fn SubstrateManager.acquire_xvfb_lease(
     }
     m.serial += 1
     let id = m.serial
-    let display_num = 100 + id
-    if display_num < MIN_XVFB_DISPLAY_NUM {
-        return .Err(.InvalidSpec { field: "display_num" })
+    let start_disp = std.num.max(MIN_XVFB_DISPLAY_NUM, 100 + id)
+    let chosen_disp: Option<u64> = .None
+    for offset in 0..256 {
+        let cand = start_disp + offset
+        if !display_claimed_in_manager(m, cand) && !xvfb_display_occupied(cand) {
+            chosen_disp = .Some(cand)
+            break
+        }
+    }
+    let .Some(display_num) = chosen_disp else {
+        return .Err(.Unavailable { kind: .Xvfb, detail: "no free Xvfb display available" })
     }
     let inst = XvfbRunner.start_xvfb(XvfbLaunchSpec {
         lease_id: id
@@ -1171,7 +1242,7 @@ pub fn SubstrateManager.acquire_xvfb_lease(
     .Ok(rec)
 }
 
-/// Releases and stops all `.Xvfb` leases owned by `session_id`.
+/// Releases and stops all `.Xvfb` leases owned by `session_id` and this daemon `owner_pid`.
 pub fn SubstrateManager.reap_session_xvfb(
     mut m: SubstrateManager,
     session_id: str
@@ -1179,7 +1250,9 @@ pub fn SubstrateManager.reap_session_xvfb(
     let report = SubstrateReapReport {}
     let doomed: Vec<WalLeaseRecord> = []
     for rec in m.leases.values_view() {
-        if rec.session_id == session_id && rec.substrate == .Xvfb { doomed.push(rec.clone()) }
+        if rec.session_id == session_id && rec.substrate == .Xvfb && rec.owner_pid == m.config.owner_pid {
+            doomed.push(rec.clone())
+        }
     }
     for rec in doomed {
         let _ = m.leases.remove(lease_key(rec.lease_id))
@@ -1187,19 +1260,22 @@ pub fn SubstrateManager.reap_session_xvfb(
         teardown_xvfb_record(rec)
         bump_reap_counter(mut report, rec.substrate)
     }
-    report.preserved_live = m.leases.len()
+    report.preserved_live = m.leases.len() + m.foreign_live_records.len()
     if report.reaped_total > 0 { persist_wal(m)? }
     .Ok(report)
 }
 
-/// Panic teardown: immediately stops every `.Xvfb` lease and rewrites the WAL.
+/// Panic teardown: immediately stops every `.Xvfb` lease owned by this daemon and rewrites the WAL,
+/// leaving any foreign live owner's WAL records untouched on disk.
 pub fn SubstrateManager.reap_all_xvfb(
     mut m: SubstrateManager
 ) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Fs, XvfbRunner } {
     let report = SubstrateReapReport {}
     let doomed: Vec<WalLeaseRecord> = []
     for rec in m.leases.values_view() {
-        if rec.substrate == .Xvfb { doomed.push(rec.clone()) }
+        if rec.substrate == .Xvfb && rec.owner_pid == m.config.owner_pid {
+            doomed.push(rec.clone())
+        }
     }
     for rec in doomed {
         let _ = m.leases.remove(lease_key(rec.lease_id))
@@ -1207,13 +1283,13 @@ pub fn SubstrateManager.reap_all_xvfb(
         teardown_xvfb_record(rec)
         bump_reap_counter(mut report, rec.substrate)
     }
-    report.preserved_live = m.leases.len()
+    report.preserved_live = m.leases.len() + m.foreign_live_records.len()
     if report.reaped_total > 0 { persist_wal(m)? }
     .Ok(report)
 }
 
 /// Startup WAL crash-reaper for `.Xvfb` leases: stops dead-owner or expired Xvfb records while
-/// preserving live `.Xvfb` and non-`.Xvfb` records untouched.
+/// preserving foreign live owners' records on disk without adopting them into `m.leases`.
 pub fn SubstrateManager.reap_orphaned_xvfb(
     mut m: SubstrateManager
 ) -> Result<SubstrateReapReport, dracua.core.SubstrateError> needs { std.sys.Clock, std.sys.Fs, XvfbRunner } {
@@ -1232,7 +1308,8 @@ pub fn SubstrateManager.reap_orphaned_xvfb(
     let persisted = decode_wal_jsonl(raw)?
     let now = mono_ms()
     let max_id = m.serial
-    let kept: Vec<WalLeaseRecord> = []
+    let kept_own: Vec<WalLeaseRecord> = []
+    let kept_foreign: Vec<WalLeaseRecord> = []
     for rec in persisted {
         max_id = std.num.max(max_id, rec.lease_id)
         if rec.substrate == .Xvfb {
@@ -1242,18 +1319,26 @@ pub fn SubstrateManager.reap_orphaned_xvfb(
                 teardown_xvfb_record(rec)
                 m.display_gen += 1
                 bump_reap_counter(mut report, rec.substrate)
+            } else if rec.owner_pid != m.config.owner_pid {
+                kept_foreign.push(rec.clone())
+                report.preserved_live += 1
             } else {
-                kept.push(rec.clone())
+                kept_own.push(rec.clone())
+                report.preserved_live += 1
             }
+        } else if rec.owner_pid != m.config.owner_pid {
+            kept_foreign.push(rec.clone())
+            report.preserved_live += 1
         } else {
-            kept.push(rec.clone())
+            kept_own.push(rec.clone())
+            report.preserved_live += 1
         }
     }
     m.serial = max_id
     m.leases.clear()
-    for rec in kept {
+    m.foreign_live_records = kept_foreign
+    for rec in kept_own {
         m.leases.insert(lease_key(rec.lease_id), rec.clone())
-        report.preserved_live += 1
     }
     persist_wal(m)?
     .Ok(report)

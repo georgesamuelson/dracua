@@ -1750,7 +1750,6 @@ pub fn serve_unix_socket_with_xvfb(
     dracua.core.Windows, dracua.core.Accessibility, dracua.core.Capture, dracua.core.Displays
     dracua.core.Input, dracua.core.Browser
 } fails { std.sys.IoError } {
-    let _ = st.reap_orphaned_substrates()
     let cfg = normalize_server_config(raw_cfg)
     let human_token_hash: Option<[u8; 32]> = .None
     let human_path_opt: Option<str> = .None
@@ -1819,6 +1818,7 @@ pub fn serve_unix_socket_with_xvfb(
         }
     }
 
+    let _ = st.reap_orphaned_substrates()
     let expected_uid = std.os.current_euid()
     let conns: Vec<ClientConn> = Vec.new_linear<ClientConn>()
     let next_conn_id: u64 = 2

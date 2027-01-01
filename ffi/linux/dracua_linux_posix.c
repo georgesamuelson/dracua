@@ -2405,6 +2405,9 @@ DRACUA_LINUX_EXPORT int32_t dracua_linux_portal_close(uint64_t session_handle) {
     int32_t rc = dracua_linux_portal_lifecycle_close(&g_portal_lc, session_handle);
     void (*ei_close_fn)(void) = (rc == DRACUA_LINUX_OK) ? g_pw.ei_close : NULL;
     pthread_mutex_unlock(&g_state_mu);
+    if (rc == DRACUA_LINUX_OK) {
+        dracua_portal_close_conn();
+    }
     if (ei_close_fn != NULL) {
         ei_close_fn();
     }

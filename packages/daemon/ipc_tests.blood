@@ -1547,3 +1547,45 @@ test "#287 target-based element wait enforces paused browser handoff barrier" {
         assert env.code == .UserInterference
     }
 }
+
+test "#195 R1 B2 second serve_unix_socket_with_xvfb on already-locked socket fails before reaping WAL" {
+    let xvfb_state = FakeXvfbRunnerState { live_owner_pids: [300] }
+    provide {
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs
+        std.sys.Clock.Live, std.sys.Random.Fixed, NoopBrowserLauncher
+        FakeXvfbRunnerStore.Memory(move xvfb_state), FakeXvfbRunner
+        dracua.core.FakeDesktop.Memory(dracua.core.fake_textedit()), dracua.core.FakePlatform
+    } {
+        let (pid, seq) = std.sys.Fs.temp_seed("dracua-xvfb-lock-order")
+        let base = "/tmp/dracua-xvfb-lock-order-$pid-$seq"
+        std.sys.Fs.make_dir_all(base)?
+        let sock_path = "$base/daemon.sock"
+        let wal_path = "$sock_path.substrates.wal"
+
+        // Seed WAL with a record that would be reaped if reap_orphaned_substrates ran before bind.
+        let rec = WalLeaseRecord {
+            lease_id: 1, session_id: "s_first", session_label: "first-x", substrate: .Xvfb
+            state: .Active, owner_pid: 100, created_ms: 1_000, expires_at_ms: mono_ms() + 60_000
+            shares_host_hid: false, display_ids: ["xvfb-:101"]
+            socket_path: .Some("/tmp/.X11-unix/X101"), server_pid: .Some(55_123)
+            proc_start_ticks: .Some(999), runtime_dir: .Some("/tmp/dracua-xvfb-1-first")
+        }
+        std.sys.Fs.write(wal_path, std.bytes.of_str("${std.json.encode(rec)}\n"))?
+
+        // Hold Daemon 1's exclusive lock and socket.
+        let bound = bind_locked_unix_socket(sock_path)?
+
+        let st2 = ipc_store()
+        st2.enable_xvfb_substrate(ipc_key(), wal_path, 300)
+        let bind_res = try serve_unix_socket_with_xvfb(mut st2, sock_path, IpcServerConfig {}, .None)
+        let stopped_pids = FakeXvfbRunnerStore.load().stopped_pids
+
+        close_bound_unix_socket(move bound)
+        let wal_still = std.sys.Fs.read_text(wal_path)?
+        std.sys.Fs.remove_tree(base)?
+
+        assert bind_res.is_err()
+        assert stopped_pids.is_empty()
+        assert wal_still.contains("\"server_pid\":55123")
+    }
+}
