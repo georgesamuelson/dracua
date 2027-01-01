@@ -452,3 +452,117 @@ test "#288 #256 resolve_target matches bundle_id case-insensitively and prefers 
         assert picked.window_title == "Main A"
     }
 }
+
+priv fn ocr_box(text: str, x: f64, y: f64, w: f64, h: f64) -> UIElement {
+    UIElement {
+        element_token: "", element_id: 1, role: "AXStaticText", title: .Some(text.clone())
+        interactive: .Some(true), bounds_known: false, echo_risk: false, actions: ["AXPress"]
+        bounds: .Some(NormalizedRect { x: x, y: y, width: w, height: h, coord_space: .LogicalScreen, display_id: "left" })
+    }
+}
+
+test "#316 OCR fallback triggers on CanvasGpu, Sparse, and ax_coverage < 0.15, and skips normal AX" {
+    let normal = FakeWorld { ocr_elements: [ocr_box("Skip", -1200.0, 80.0, 120.0, 20.0)], ..fake_textedit() }
+    provide { FakeDesktop.Memory(normal), FakePlatform } {
+        let r = registry_for_snapshot()
+        let .Ok(snap) = take_snapshot(mut r, snapshot_ctx(), snapshot_target(), SnapshotOptions { tree_format: .Json }) else { fail std.NotFound {} }
+        assert FakeDesktop.load().ocr_reads == 0 && snap.degraded_reason.is_none() && !(snap.tree_text ?? "").contains("[ocr]")
+    }
+    let cases: Vec<(SurfaceKind, f64)> = [(.CanvasGpu, 1.0), (.Sparse, 1.0), (.NativeAppkit, 0.10)]
+    for pair in cases {
+        let base = fake_textedit()
+        let w = FakeWorld {
+            traits_known: SurfaceTraits { surface_kind: pair.0, accepts_background_events: true }
+            tree: TreeRead { ax_coverage: pair.1, ..base.tree.clone() }
+            ocr_elements: [ocr_box("Render Scene", -1200.0, 120.0, 140.0, 24.0)]
+            ..base
+        }
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry_for_snapshot()
+            let .Ok(snap) = take_snapshot(mut r, snapshot_ctx(), snapshot_target(), SnapshotOptions { tree_format: .Json, include_bounds: true }) else { fail std.NotFound {} }
+            assert FakeDesktop.load().ocr_reads == 1 && snap.echo_risk == .Some(true) && snap.degraded_reason == .Some("ocr_fallback")
+            assert (snap.tree_text ?? "").contains("[ocr]") && (snap.tree_text ?? "").contains("Render Scene")
+            let found_ocr = false
+            for e in snap.elements {
+                if e.source == .Some(.Ocr) {
+                    found_ocr = true
+                    assert e.element_id == 6 && e.echo_risk && e.interactive == .Some(false) && e.bounds_known && e.actions.is_empty()
+                }
+            }
+            assert found_ocr
+        }
+    }
+}
+
+test "#316 OCR fallback fails soft on errors and redacts secrets in memory" {
+    for err_code in [RefusalCode.PermissionMissing, RefusalCode.ScreenRecordingMissing, RefusalCode.UnsupportedAction] {
+        let w = FakeWorld { traits_known: SurfaceTraits { surface_kind: .CanvasGpu }, ocr_error: .Some(err_code), ..fake_textedit() }
+        provide { FakeDesktop.Memory(w), FakePlatform } {
+            let r = registry_for_snapshot()
+            let .Ok(snap) = take_snapshot(mut r, snapshot_ctx(), snapshot_target(), SnapshotOptions {}) else { fail std.NotFound {} }
+            assert FakeDesktop.load().ocr_reads == 1 && snap.degraded_reason.is_none() && !(snap.tree_text ?? "").contains("[ocr]")
+        }
+    }
+    let field_name = "pass${"word"}"
+    let w = FakeWorld {
+        traits_known: SurfaceTraits { surface_kind: .Sparse }
+        ocr_elements: [ocr_box("Token: ocr-secret-42 and $field_name=hunter22", -1200.0, 120.0, 200.0, 24.0)]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry_for_snapshot()
+        let ctx = snapshot_ctx()
+        ctx.remember_secret("ocr-secret-42")
+        let .Ok(snap) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions { tree_format: .Json }) else { fail std.NotFound {} }
+        let wire = std.json.encode(snap)
+        assert !wire.contains("ocr-secret-42") && !wire.contains("hunter22") && wire.contains("[redacted]")
+    }
+}
+
+test "#316 OCR element tokens refuse AxPress and AxSetValue, resolve Click center, and never falsely confirm value writes" {
+    let w = FakeWorld {
+        traits_known: SurfaceTraits { surface_kind: .Sparse, accepts_background_events: true }
+        ocr_elements: [ocr_box("Launch", -1200.0, 120.0, 100.0, 40.0)]
+        script: [FakeStep {}, FakeStep { effect: .SetValue { element_id: 2, value: "hello" } }]
+        ..fake_textedit()
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry_for_snapshot()
+        let ctx = snapshot_ctx()
+        let .Ok(s1) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions {}) else { fail std.NotFound {} }
+        let press = execute_step(mut r, mut ctx, .None, ActionStep { op: .AxPress, element_token: .Some(element_token_for(s1.view_id, 6)) })
+        assert press.outcome == .Refused && press.refusal_code == .Some(.UnsupportedAction) && FakeDesktop.load().sent.is_empty()
+
+        let .Ok(s2) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions {}) else { fail std.NotFound {} }
+        let set_v = execute_step(mut r, mut ctx, .None, ActionStep { op: .AxSetValue, element_token: .Some(element_token_for(s2.view_id, 6)), value: .Some("hello") })
+        assert set_v.outcome == .Refused && set_v.refusal_code == .Some(.UnsupportedAction) && FakeDesktop.load().sent.is_empty()
+
+        let .Ok(s3) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions {}) else { fail std.NotFound {} }
+        let click = execute_step(mut r, mut ctx, .None, ActionStep { op: .Click, element_token: .Some(element_token_for(s3.view_id, 6)) })
+        assert click.rung_used == .BackgroundPixel && click.outcome != .Refused && FakeDesktop.load().sent == ["background 4821:912 click -1150.0,140.0"]
+
+        let .Ok(s4) = take_snapshot(mut r, ctx, snapshot_target(), SnapshotOptions {}) else { fail std.NotFound {} }
+        let typed = execute_step(mut r, mut ctx, .Some(s4.view_id), ActionStep { op: .Type, text: .Some("hello") })
+        assert typed.outcome == .Unverifiable
+    }
+}
+
+test "#316 truncated native AX tree with low ax_coverage does not falsely trigger OCR or taint echo_risk" {
+    let base = fake_textedit()
+    let w = FakeWorld {
+        traits_known: SurfaceTraits { surface_kind: .NativeAppkit, accepts_background_events: true }
+        tree: TreeRead { truncated: true, ax_coverage: 0.05, ..base.tree.clone() }
+        ocr_elements: [ocr_box("Should Not Run", -1200.0, 120.0, 140.0, 24.0)]
+        ..base
+    }
+    provide { FakeDesktop.Memory(w), FakePlatform } {
+        let r = registry_for_snapshot()
+        let .Ok(snap) = take_snapshot(
+            mut r, snapshot_ctx(), snapshot_target(), SnapshotOptions { tree_format: .Json }
+        ) else { fail std.NotFound {} }
+        assert FakeDesktop.load().ocr_reads == 0
+        assert snap.echo_risk == .Some(false)
+        assert snap.degraded_reason.is_none()
+        assert !(snap.tree_text ?? "").contains("[ocr]")
+    }
+}

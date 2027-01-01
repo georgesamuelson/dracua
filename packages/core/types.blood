@@ -202,6 +202,7 @@ pub struct UIElement {
     pub bounds_known: bool
     @std.Json(omit_empty) pub bounds: Option<NormalizedRect> = .None
     pub echo_risk: bool
+    @std.Json(omit_empty) pub source: Option<ElementSource> = .None
     @std.Json(omit_empty) pub ax_identifier: Option<str> = .None
     @std.Json(omit_empty) pub actions: Vec<str> = []
 }

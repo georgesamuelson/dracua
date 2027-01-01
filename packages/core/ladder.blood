@@ -39,6 +39,7 @@ pub fn ax_action_requires_foreground(action: str) -> bool {
 /// The accessibility action that does what a step asks, if the element offers one.
 pub fn semantic_action(step: ActionStep, element: Option<UIElement>) -> Option<str> {
     let .Some(e) = element else { return .None }
+    if e.source == .Some(.Ocr) { return .None }
     let plain = step.modifiers.is_empty() && (step.count ?? 1) == 1 && (step.button ?? .Left) == .Left
     let wanted: Vec<str> = match step.op {
         .AxPress => ["AXPress"],
@@ -58,6 +59,37 @@ pub fn semantic_action(step: ActionStep, element: Option<UIElement>) -> Option<s
 }
 
 priv fn sets_value(op: ActionOp) -> bool { op == .SetValue || op == .AxSetValue }
+
+priv fn is_ax_only_op(op: ActionOp) -> bool {
+    op is .AxPress | .AxAction | .AxSetValue | .SetValue | .Select
+}
+
+priv fn ocr_element_from_identity(ident: ElementIdentity) -> UIElement {
+    UIElement {
+        element_token: ident.element_token.clone(), element_id: ident.element_id, parent_id: ident.parent_id
+        role: ident.role.clone(), title: ident.title.clone(), description: ident.description.clone()
+        interactive: .Some(false), bounds_known: ident.bounds.is_some(), bounds: ident.bounds.clone()
+        echo_risk: true, source: .Some(.Ocr), ax_identifier: ident.ax_identifier.clone(), actions: []
+    }
+}
+
+priv fn resolve_bound_element(
+    bound: ViewBinding,
+    before: TreeRead,
+    ident: ElementIdentity,
+    op: ActionOp,
+    strict: bool
+) -> Result<UIElement, (RefusalCode, FailureStage)> {
+    if ident.source == .Some(.Ocr) {
+        if is_ax_only_op(op) { return .Err((.UnsupportedAction, .Policy)) }
+        if strict && before.revision != bound.tree_revision { return .Err((.StaleElementToken, .Token)) }
+        return .Ok(ocr_element_from_identity(ident))
+    }
+    match resolve_element_checked(bound, ident.element_token, before.revision, before.elements, strict) {
+        .Ok(e) => .Ok(e),
+        .Err(code) => .Err((code, .Token)),
+    }
+}
 
 priv fn is_pointer(op: ActionOp) -> bool {
     op is .Click | .DoubleClick | .RightClick | .Drag | .Hover | .Scroll
@@ -229,12 +261,16 @@ priv fn select_rung_with_guest_hid(
         return if can_try_rung4 { .Ok(.ForegroundHid) } else { .Err(needs_foreground) }
     }
 
+    let is_ocr = element is .Some(e) && e.source == .Some(.Ocr)
+    if is_ocr && is_ax_only_op(step.op) {
+        return .Err(RungRefusal { code: .UnsupportedAction, rung: .Accessibility })
+    }
     let sem_name = semantic_action(step, element)
     let sem_bg_safe = match sem_name {
         .Some(name) => !ax_action_requires_foreground(name),
         .None => false,
     }
-    let semantic = sem_bg_safe || (sets_value(step.op) && element.is_some())
+    let semantic = !is_ocr && (sem_bg_safe || (sets_value(step.op) && element.is_some()))
     let sendable = is_pointer(step.op) || is_keyboard(step.op)
     if is_web(known.surface_kind) {
         let page_op = sendable || sets_value(step.op) || step.op == .AxPress || step.op == .Select
@@ -996,11 +1032,9 @@ priv fn run_step_inner(
         match resolve_bound_target(bound, step.element_token, step.element_id) {
             .Ok(.Some(ident)) => {
                 bound_ax_ident = .Some(ident.clone())
-                match resolve_element_checked(
-                    bound, ident.element_token, before.revision, before.elements, scope.strict_revision
-                ) {
+                match resolve_bound_element(bound, before, ident, step.op, scope.strict_revision) {
                     .Ok(e) => { element = .Some(e.clone()) }
-                    .Err(code) => { return refuse(code, .Token, .BrowserCdp, surface, label) }
+                    .Err(why) => { return refuse(why.0, why.1, if why.1 == .Policy { .Accessibility } else { .BrowserCdp }, surface, label) }
                 }
             }
             .Ok(.None) => {}
@@ -1025,11 +1059,9 @@ priv fn run_step_inner(
             .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
             .Ok(.Some(ident)) => {
                 bound_ax_ident = .Some(ident.clone())
-                match resolve_element_checked(
-                    bound, ident.element_token, before.revision, before.elements, scope.strict_revision
-                ) {
+                match resolve_bound_element(bound, before, ident, step.op, scope.strict_revision) {
                     .Ok(e) => { element = .Some(e.clone()) }
-                    .Err(code) => { return refuse(code, .Token, .Accessibility, surface, label) }
+                    .Err(why) => { return refuse(why.0, why.1, .Accessibility, surface, label) }
                 }
             }
             .Ok(.None) => {}
@@ -1172,6 +1204,8 @@ priv fn run_step_inner(
         .Accessibility => {
             if step.op == .SetWindowFrame {
                 Windows.set_frame(window_id, step.window_frame ?? window.window_bounds)
+            } else if element is .Some(e) && e.source == .Some(.Ocr) {
+                Dispatch { route: .AxAction, delivered: .NotDelivered, refusal: .Some(.UnsupportedAction) }
             } else if semantic is .Some(name) {
                 Accessibility.perform(window_id, target ?? 0, name)
             } else {
@@ -1239,7 +1273,7 @@ priv fn run_step_inner(
     } else {
         .AxDiff
     }
-    let echo = rung != .BrowserCdp && (surface_may_echo(known) || (element is .Some(e) && e.echo_risk))
+    let echo = rung != .BrowserCdp && (surface_may_echo(known) || bound.echo_risk || (element is .Some(e) && e.echo_risk))
     let payload: Option<str> = if step.op == .Type || sets_value(step.op) {
         .Some(if rung == .BrowserCdp && step.secret { ctx.redact(input.text) } else { input.text.clone() })
     } else {

@@ -19,6 +19,7 @@ pub struct ElementIdentity {
     pub description: Option<str> = .None
     pub bounds: Option<NormalizedRect> = .None
     pub value_hash: Option<u64> = .None
+    pub source: Option<ElementSource> = .None
 }
 
 /// The live state a view was taken from.
@@ -35,6 +36,7 @@ pub struct ViewBinding {
     pub elements: Vec<ElementIdentity> = []
     pub focus_element_id: Option<u64> = .None
     pub focus_element: Option<ElementIdentity> = .None
+    pub echo_risk: bool = false
 }
 
 /// The image a capture id stands for.
@@ -154,6 +156,7 @@ pub fn identify(view_id: str, e: UIElement) -> ElementIdentity {
         description: e.description.clone()
         bounds: if e.bounds_known { e.bounds.clone() } else { .None }
         value_hash: element_value_hash(e)
+        source: e.source
     }
 }
 
@@ -177,7 +180,9 @@ pub fn TokenRegistry.issue_view(
     let view_id = "v1.$session_id.${next_serial(mut r)}.${window.pid}"
     let known: Vec<ElementIdentity> = []
     let focus_elem: Option<ElementIdentity> = .None
+    let has_ocr = false
     for e in tree.elements {
+        if e.source == .Some(.Ocr) { has_ocr = true }
         let ident = identify(view_id, e)
         if tree.focus_element_id == .Some(ident.element_id) && focus_elem.is_none() {
             focus_elem = .Some(ident.clone())
@@ -195,6 +200,7 @@ pub fn TokenRegistry.issue_view(
         elements: known
         focus_element_id: tree.focus_element_id
         focus_element: focus_elem
+        echo_risk: has_ocr
     }
     r.views.insert(view_id.clone(), binding.clone())
     binding

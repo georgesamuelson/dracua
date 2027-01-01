@@ -1072,6 +1072,14 @@
         "echo_risk": {
           "type": "boolean"
         },
+        "source": {
+          "type": "string",
+          "enum": [
+            "ax",
+            "ocr",
+            "dom"
+          ]
+        },
         "ax_identifier": {
           "type": "string"
         },

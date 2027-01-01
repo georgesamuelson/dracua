@@ -1,0 +1,47 @@
+=== Red-first evidence for #316 (U68) Round 1 Fixes ===
+Base commit: 05c04a24468a25819dda60b78b8cb83a6f2347e4 (branch: antigravity/v02-macos-vision-ocr)
+Note: Production code (ffi/macos/dracua_macos_shim.m and packages/core/snapshot.blood) was completely untouched when these failures were recorded.
+
+--- 1. B1: ARC use-after-free in ocr_recognize_image_json / run_ocr_job ---
+Command: bash scripts/gate/ffi-macos.sh
+Test: run_ocr_job success-path regression test in ffi/macos/shim_unit_test.m with a 16x16 offscreen CGImageRef and stubbed -[VNImageRequestHandler performRequests:error:] returning YES under ASan+UBSan.
+
+scripts/gate/ffi-macos.sh: line 63: 49353 Abort trap: 6           "$TMP/unit" > "$TMP/unit.log" 2>&1
+AddressSanitizer:DEADLYSIGNAL
+=================================================================
+==49353==ERROR: AddressSanitizer: SEGV on unknown address 0x000000003bc0 (pc 0x00019ed8b504 bp 0x00016b57cf50 sp 0x00016b57cf30 T0)
+==49353==The signal is caused by a READ memory access.
+==49353==Hint: address points to the zero page.
+    #0 0x00019ed8b504 in objc_retain+0x10 (libobjc.A.dylib:arm64e+0x7504)
+    #1 0x00010488dd4c in run_ocr_job dracua_macos_shim.m:2852
+    #2 0x0001048b58a4 in v02_vision_ocr_abi7 shim_unit_test.m:1530
+    #3 0x00010488e63c in main shim_unit_test.m:1569
+    #4 0x00019ee38d78 in start+0x19f8 (dyld:arm64e+0x31d78)
+
+==49353==Register values:
+ x[0] = 0x000060400007ae90   x[1] = 0x000060400007ae90   x[2] = 0x000000016b57c120   x[3] = 0x000060c000029670  
+ x[4] = 0x0000000000000080   x[5] = 0x0000000000000080   x[6] = 0x000000016ad84000   x[7] = 0x0000000000000001  
+ x[8] = 0x400000000000bad0   x[9] = 0x0000000000000000  x[10] = 0x000000016b57cc60  x[11] = 0x0000000000000013  
+x[12] = 0x0000000000000000  x[13] = 0xffffffffffffffff  x[14] = 0x0000000000000000  x[15] = 0x00007fffffffffff  
+x[16] = 0x0000000000003ba0  x[17] = 0x0000000000003ba0  x[18] = 0x0000000000000000  x[19] = 0x000060400007ae90  
+x[20] = 0x0000000000000000  x[21] = 0x000000016b57cfa0  x[22] = 0x000000016b57e370  x[23] = 0x000000020c1b6bf0  
+x[24] = 0x0000000000000001  x[25] = 0x0000000fffffc10c  x[26] = 0x000000016b57e428  x[27] = 0x000000020c1b6be0  
+x[28] = 0x0000000104a74000     fp = 0x000000016b57cf50     lr = 0x000000019ed90cdc     sp = 0x000000016b57cf30  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (libobjc.A.dylib:arm64e+0x7504) in objc_retain+0x10
+==49353==ABORTING
+shim unit tests failed
+EXIT_CODE: 1
+
+--- 2. Follow-up #3: Truncated native AX tree with low ax_coverage falsely triggers OCR ---
+Command: blood test -k "truncated native AX tree"
+Test: Tier 1 test in packages/core/snapshot_tests.blood with SurfaceKind.NativeAppkit, truncated: true, and ax_coverage: 0.05 asserting ocr_reads == 0 and snap.echo_risk == .Some(false).
+
+query-v2 test scope=workspace
+dracua.core.#316 truncated native AX tree with low ax_coverage does not falsely trigger OCR or taint echo_risk (depth 0, Direct) native
+  fail cases=1: blood failure: assert failed in dracua.core:dracua.core.#316 truncated native AX tree with low ax_coverage does not falsely trigger OCR or taint echo_risk (packages/core/snapshot_tests.blood:563)
+1 != 0
+
+  rerun: blood test 'dracua.core.#316 truncated native AX tree with low ax_coverage does not falsely trigger OCR or taint echo_risk' --engine native
+listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0
+EXIT_CODE: 1

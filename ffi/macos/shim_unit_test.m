@@ -598,7 +598,7 @@ static AXError fake_ax_get_window(AXUIElementRef element, CGWindowID *out_id) {
 }
 
 static void abi5_edge_tolerance_and_symbol_keys(void) {
-    CHECK(DRACUA_MACOS_ABI_VERSION == 6);
+    CHECK(DRACUA_MACOS_ABI_VERSION == 7);
     CHECK(EVENT_PACE_US >= 4000 && EVENT_PACE_US <= 8000);
 
     CGRect bounds = CGRectMake(-300, 40, 200, 100);
@@ -744,8 +744,8 @@ static void v013_ax_speed_and_abi6(void) {
     // Deliverable 1 (#285): ABI v6, O(1) find_window_json validation, visible-children selection,
     // passive action skip list, expanded role_has_value skip list, zero-char read_value short-circuit,
     // and collapsed AXGroup visit cap.
-    CHECK(DRACUA_MACOS_ABI_VERSION == 6);
-    CHECK(dracua_macos_abi_version() == 6);
+    CHECK(DRACUA_MACOS_ABI_VERSION == 7);
+    CHECK(dracua_macos_abi_version() == 7);
 
     uint64_t written = 99;
     uint8_t tiny[4] = {0};
@@ -1414,6 +1414,191 @@ static void v013_walk_from_root_child_honesty(void) {
     forget_everything();
 }
 
+static bool approx_eq(double a, double b) { return fabs(a - b) < 1e-6; }
+
+static CGImageRef make_test_cgimage_16x16(void) {
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, 16, 16, 8, 16 * 4, cs,
+                                             (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return img;
+}
+
+static BOOL test_ocr_perform_yes(VNImageRequestHandler *handler, VNRecognizeTextRequest *req, NSError **error) {
+    (void)handler;
+    (void)req;
+    if (error) *error = nil;
+    return YES;
+}
+
+static BOOL test_ocr_perform_no(VNImageRequestHandler *handler, VNRecognizeTextRequest *req, NSError **error) {
+    (void)handler;
+    (void)req;
+    if (error) *error = [NSError errorWithDomain:@"dracua.test" code:1 userInfo:nil];
+    return NO;
+}
+
+static void v02_vision_ocr_abi7(void) {
+    CHECK(DRACUA_MACOS_ABI_VERSION == 7);
+    CHECK(dracua_macos_abi_version() == 7);
+    CHECK(ocr_clamp_boxes(0) == OCR_DEFAULT_MAX_BOXES);
+    CHECK(ocr_clamp_boxes(50) == 50);
+    CHECK(ocr_clamp_boxes(99999) == OCR_MAX_BOXES_CAP);
+
+    // Coordinate Y-flip: Vision bottom-left normalized [0,1] -> top-left logical_screen points.
+    CGRect main_win = CGRectMake(100.0, 200.0, 800.0, 600.0);
+    CGRect out = CGRectZero;
+    // Top-left corner in Vision: (x=0, y=0.9, w=0.2, h=0.1) -> (100, 200, 160, 60).
+    CHECK(ocr_vision_box_to_logical(CGRectMake(0.0, 0.9, 0.2, 0.1), main_win, &out));
+    CHECK(approx_eq(out.origin.x, 100.0) && approx_eq(out.origin.y, 200.0));
+    CHECK(approx_eq(out.size.width, 160.0) && approx_eq(out.size.height, 60.0));
+    // Bottom-right corner in Vision: (x=0.8, y=0.0, w=0.2, h=0.1) -> (740, 740, 160, 60).
+    CHECK(ocr_vision_box_to_logical(CGRectMake(0.8, 0.0, 0.2, 0.1), main_win, &out));
+    CHECK(approx_eq(out.origin.x, 740.0) && approx_eq(out.origin.y, 740.0));
+    CHECK(approx_eq(out.size.width, 160.0) && approx_eq(out.size.height, 60.0));
+    // Center on negative-origin secondary display: (-1280, -400, 800, 600).
+    CGRect neg_win = CGRectMake(-1280.0, -400.0, 800.0, 600.0);
+    CHECK(ocr_vision_box_to_logical(CGRectMake(0.25, 0.25, 0.5, 0.5), neg_win, &out));
+    CHECK(approx_eq(out.origin.x, -1080.0) && approx_eq(out.origin.y, -250.0));
+    CHECK(approx_eq(out.size.width, 400.0) && approx_eq(out.size.height, 300.0));
+    // Reject invalid/non-finite/zero boxes and frames.
+    CHECK(!ocr_vision_box_to_logical(CGRectMake(0.0, 0.0, 0.0, 0.1), main_win, &out));
+    CHECK(!ocr_vision_box_to_logical(CGRectMake(NAN, 0.0, 0.2, 0.1), main_win, &out));
+    CHECK(!ocr_vision_box_to_logical(CGRectMake(0.0, 0.0, 0.2, 0.1), CGRectMake(0, 0, 0, 600), &out));
+    CHECK(!ocr_vision_box_to_logical(CGRectMake(0.0, 0.0, 0.2, 0.1), main_win, NULL));
+
+    // JSON escaping, >512-byte text truncation, max_bytes cap, and buffer-too-small semantics.
+    NSMutableData *json = [NSMutableData data];
+    put(json, "[");
+    bool first = true;
+    CHECK(ocr_append_box_json(json, &first, @"Save \"Now\"\n\\ok", CGRectMake(10, 20, 80, 24), 0.95, 4096));
+    NSMutableString *huge = [NSMutableString stringWithCapacity:700];
+    for (int i = 0; i < 600; i++) [huge appendString:@"A"];
+    CHECK(ocr_append_box_json(json, &first, huge, CGRectMake(10, 50, 200, 24), 1.5, 4096));
+    // Tight byte cap refuses the next box without corrupting JSON.
+    CHECK(!ocr_append_box_json(json, &first, @"Overflow", CGRectMake(0, 0, 10, 10), 0.5, json.length + 5));
+    put(json, "]");
+    NSArray<NSDictionary *> *parsed = [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL];
+    CHECK(parsed.count == 2);
+    CHECK([parsed[0][@"text"] isEqualToString:@"Save \"Now\"\n\\ok"]);
+    CHECK(approx_eq([parsed[0][@"x"] doubleValue], 10.0) && approx_eq([parsed[0][@"y"] doubleValue], 20.0));
+    CHECK(((NSString *)parsed[1][@"text"]).length == TEXT_CAP_BYTES);
+    CHECK(approx_eq([parsed[1][@"confidence"] doubleValue], 1.0));
+    // Buffer-too-small size query leaves tiny buffer untouched.
+    uint8_t tiny[4] = {9, 9, 9, 9};
+    CHECK(copy_out(json, NULL, 0) == DRACUA_MACOS_ERR_BUFFER_TOO_SMALL);
+    CHECK(copy_out(json, tiny, sizeof tiny) == DRACUA_MACOS_ERR_BUFFER_TOO_SMALL);
+    CHECK(tiny[0] == 9 && tiny[3] == 9);
+
+    // Invalid-arg checks reject before touching permissions or live windows.
+    uint64_t written = 77;
+    CHECK(dracua_macos_ocr_window(1, 1280, 200, 1000, tiny, sizeof tiny, NULL) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_ocr_window(1, 1280, 200, 1000, NULL, 8, &written) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(written == 0);
+    CHECK(dracua_macos_ocr_window(0, 1280, 200, 1000, tiny, sizeof tiny, &written) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_ocr_window((uint64_t)UINT32_MAX + 1, 1280, 200, 1000, tiny, sizeof tiny, &written) ==
+          DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_ocr_window(1, 1280, 200, 0, tiny, sizeof tiny, &written) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(dracua_macos_ocr_window(1, 1280, 200, 60001, tiny, sizeof tiny, &written) == DRACUA_MACOS_ERR_INVALID_ARG);
+
+    // Vision request configuration and ocr_recognize_image_json argument validation (ASan/UBSan safe,
+    // zero live desktop/permissions and zero ANE/CoreML runtime hang).
+    VNRecognizeTextRequest *req = ocr_make_request();
+    CHECK(req != nil);
+    CHECK(req.recognitionLevel == VNRequestTextRecognitionLevelFast);
+    CHECK(req.usesLanguageCorrection == NO);
+    NSMutableData *ocr_out = nil;
+    CHECK(ocr_recognize_image_json(NULL, req, main_win, 10, 0, &ocr_out) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(ocr_recognize_image_json(NULL, nil, main_win, 10, 0, &ocr_out) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(ocr_recognize_image_json(NULL, req, CGRectZero, 10, 0, &ocr_out) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(ocr_recognize_image_json(NULL, req, main_win, 10, 0, NULL) == DRACUA_MACOS_ERR_INVALID_ARG);
+    CHECK(ocr_out == nil);
+    [req cancel];
+
+    // B1 regression test: run_ocr_job success path under ASan+UBSan with __strong out-parameter.
+    {
+        g_ocr_perform_hook = test_ocr_perform_yes;
+        CGImageRef img = make_test_cgimage_16x16();
+        CHECK(img != NULL);
+        ocr_job *job = calloc(1, sizeof *job);
+        CHECK(job != NULL);
+        atomic_init(&job->refs, 2);
+        atomic_init(&job->settled, 0);
+        job->done = dispatch_semaphore_create(0);
+        job->req = ocr_make_request();
+        job->image = img;
+        job->win_frame = main_win;
+        job->max_boxes = 10;
+        job->deadline_ms = now_ms() + 5000;
+        run_ocr_job(job);
+        CHECK(job->status == DRACUA_MACOS_OK);
+        CHECK(job->json != NULL);
+        if (job->json) {
+            NSData *data = (__bridge NSData *)job->json;
+            NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            CHECK([s isEqualToString:@"[]"]);
+        }
+        release_ocr_job(job);
+        g_ocr_perform_hook = NULL;
+    }
+
+    // run_ocr_job error path: perform hook returning NO yields DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE.
+    {
+        g_ocr_perform_hook = test_ocr_perform_no;
+        CGImageRef img = make_test_cgimage_16x16();
+        CHECK(img != NULL);
+        ocr_job *job = calloc(1, sizeof *job);
+        CHECK(job != NULL);
+        atomic_init(&job->refs, 2);
+        atomic_init(&job->settled, 0);
+        job->done = dispatch_semaphore_create(0);
+        job->req = ocr_make_request();
+        job->image = img;
+        job->win_frame = main_win;
+        job->max_boxes = 10;
+        job->deadline_ms = now_ms() + 5000;
+        run_ocr_job(job);
+        CHECK(job->status == DRACUA_MACOS_ERR_CAPTURE_UNAVAILABLE);
+        CHECK(job->json == NULL);
+        release_ocr_job(job);
+        g_ocr_perform_hook = NULL;
+    }
+
+    // Single-flight guard: concurrent dracua_macos_ocr_window refuses immediately with CAPTURE_TIMEOUT
+    // without touching permissions or spawning threads, and run_ocr_job clears g_ocr_in_flight on exit.
+    {
+        atomic_store(&g_ocr_in_flight, 1);
+        uint64_t sf_written = 99;
+        CHECK(dracua_macos_ocr_window(1, 1280, 200, 1000, tiny, sizeof tiny, &sf_written) ==
+              DRACUA_MACOS_ERR_CAPTURE_TIMEOUT);
+        CHECK(sf_written == 0);
+        CHECK(atomic_load(&g_ocr_in_flight) == 1);
+
+        g_ocr_perform_hook = test_ocr_perform_yes;
+        CGImageRef img = make_test_cgimage_16x16();
+        CHECK(img != NULL);
+        ocr_job *job = calloc(1, sizeof *job);
+        CHECK(job != NULL);
+        atomic_init(&job->refs, 2);
+        atomic_init(&job->settled, 0);
+        job->done = dispatch_semaphore_create(0);
+        job->req = ocr_make_request();
+        job->image = img;
+        job->win_frame = main_win;
+        job->max_boxes = 10;
+        job->deadline_ms = now_ms() + 5000;
+        run_ocr_job(job);
+        CHECK(job->status == DRACUA_MACOS_OK);
+        CHECK(atomic_load(&g_ocr_in_flight) == 0);
+        release_ocr_job(job);
+        g_ocr_perform_hook = NULL;
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         labels_follow_what_names_an_element();
@@ -1440,6 +1625,7 @@ int main(void) {
         v013_ax_speed_and_abi6();
         v013_capture_filter_cache();
         v013_walk_from_root_child_honesty();
+        v02_vision_ocr_abi7();
     }
     printf("%d shim checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

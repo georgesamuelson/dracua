@@ -13,7 +13,7 @@ fail() { echo "$1"; exit 1; }
 
 for f in "$HDR" "$SHIM" "$UNIT" "$DIR/package.blood" "$DIR/native.blood"; do [ -f "$f" ] || fail "missing $f"; done
 
-if hits=$(grep -nE '(^|[^A-Za-z0-9_])((NS|CF|CG|AX|SC)[A-Z][A-Za-z0-9_]*|id[[:space:]]*<|@[a-z]+|#[[:space:]]*import)' "$HDR"); then
+if hits=$(grep -nE '(^|[^A-Za-z0-9_])((NS|CF|CG|AX|SC|VN)[A-Z][A-Za-z0-9_]*|id[[:space:]]*<|@[a-z]+|#[[:space:]]*import)' "$HDR"); then
   fail "$HDR leaks an Objective-C or Core Foundation name: $(echo "$hits" | head -1)"
 fi
 if hits=$(grep -nE '^[[:space:]]*#[[:space:]]*include' "$HDR" | grep -vE '<std(int|def|bool)\.h>'); then

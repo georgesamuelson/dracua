@@ -1,0 +1,19 @@
+{
+  "element_token": "v1.fqa001.1.4821:101",
+  "element_id": 101,
+  "role": "AXStaticText",
+  "title": "Render Frame",
+  "interactive": false,
+  "bounds_known": true,
+  "bounds": {
+    "x": 140,
+    "y": 96,
+    "width": 112,
+    "height": 22,
+    "coord_space": "logical_screen",
+    "display_id": "1"
+  },
+  "echo_risk": true,
+  "source": "ocr",
+  "actions": []
+}

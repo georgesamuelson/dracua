@@ -2,7 +2,7 @@ namespace dracua.macos
 
 /// ABI version this package was written against. Keep equal to
 /// `DRACUA_MACOS_ABI_VERSION` in `dracua_macos_abi.h`.
-pub const EXPECTED_ABI_VERSION: i32 = 6
+pub const EXPECTED_ABI_VERSION: i32 = 7
 
 /// Status codes from `dracua_macos_abi.h`.
 pub const OK: i32 = 0
@@ -124,6 +124,7 @@ pub extern service Native {
     fn set_window_frame(pid: i32, window_id: u64, x: f64, y: f64, width: f64, height: f64) -> i32 = "dracua_macos_set_window_frame"
     fn human_events(window_id: u64, mut out_count: u64) -> i32 = "dracua_macos_human_events"
     fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_ms: u32, mut meta: CaptureMeta, mut jpeg: [u8]) -> i32 = "dracua_macos_capture_window_jpeg"
+    fn ocr_window(window_id: u64, max_edge: u32, max_boxes: u32, timeout_ms: u32, mut json: [u8], mut bytes_written: u64) -> i32 = "dracua_macos_ocr_window"
 }
 
 /// `Native.doctor_probe`, plus the bundle or signing identifier it reported.
@@ -305,6 +306,22 @@ pub fn capture_window_jpeg(window_id: u64, max_edge: u32, quality: u32, timeout_
     }
 }
 
+/// Captures one window without bringing it forward and returns OCR text boxes as a JSON array.
+pub fn ocr_window_json(window_id: u64, max_edge: u32, max_boxes: u32, timeout_ms: u32) -> str needs { Native } fails { NativeError } {
+    let size = FIRST_TEXT_BYTES
+    loop {
+        let buffer = Vec.filled<u8>(size, 0)
+        let len: u64 = 0
+        let status = Native.ocr_window(window_id, max_edge, max_boxes, timeout_ms, mut buffer, mut len)
+        if status == ERR_BUFFER_TOO_SMALL && len > size && len <= MAX_BUFFER_BYTES / 2 {
+            size = len * 2
+            continue
+        }
+        require_ok(status)?
+        return text_of(buffer, len)?
+    }
+}
+
 // Tests here are read-only. They never capture, read another app, send input, or prompt.
 
 test "macos shim reports the expected ABI version" {
@@ -403,7 +420,19 @@ test "macos list_displays returns consistent geometry" {
     }
 }
 
-test "#285 #286 macOS shim expects ABI v6 and 128 KiB initial JPEG buffer" {
-    assert EXPECTED_ABI_VERSION == 6
+test "#285 #286 #316 macOS shim expects ABI v7 and 128 KiB initial JPEG buffer" {
+    assert EXPECTED_ABI_VERSION == 7
     assert FIRST_JPEG_BYTES == 131_072
+}
+
+test "#316 macOS ocr_window refuses bad arguments before checking permissions or windows" {
+    provide { Native } {
+        let buf = Vec.filled<u8>(16, 0)
+        let len: u64 = 9
+        assert Native.ocr_window(0, 1280, 200, 1000, mut buf, mut len) == ERR_INVALID_ARG
+        assert len == 0
+        assert Native.ocr_window(4294967296, 1280, 200, 1000, mut buf, mut len) == ERR_INVALID_ARG
+        assert Native.ocr_window(1, 1280, 200, 0, mut buf, mut len) == ERR_INVALID_ARG
+        assert Native.ocr_window(1, 1280, 200, 60001, mut buf, mut len) == ERR_INVALID_ARG
+    }
 }

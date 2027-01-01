@@ -724,6 +724,13 @@ pub layer LinuxAccessibility: dracua.core.Accessibility needs { Native, std.sys.
     ) -> Result<dracua.core.TreeRead, dracua.core.RefusalCode> {
         read_ax(window_id, budget)
     }
+    fn ocr_window(
+        _window_id: u64,
+        _max_edge: u64,
+        _budget: dracua.core.SnapshotBudget
+    ) -> Result<Vec<dracua.core.UIElement>, dracua.core.RefusalCode> {
+        .Err(.UnsupportedAction)
+    }
     fn wait_settled(window_id: u64, timeout_ms: u64) {
         let start_ns = std.sys.Clock.now()
         let deadline = start_ns.saturating_add(timeout_ms.saturating_mul(1_000_000))
