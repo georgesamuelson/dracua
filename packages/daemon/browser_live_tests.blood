@@ -471,16 +471,17 @@ test "handle_browser_snapshot caps box queries, prioritizes interactive elements
         }
         assert st.open_browser(sess.session_id, "tok-cap", BrowserOpenConfig { base_temp_dir: "/tmp/cap" }).is_ok()
 
-        // 1. Default include_boxes: false issues zero DOM.getBoxModel queries.
+        // 1. Default include_boxes: false issues zero DOM.getBoxModel queries and returns aria_yaml.
         let .Ok(no_boxes) = handle_browser_snapshot(
             mut st, sess.session_id, "tok-cap", BrowserSnapshotParams {}
         ) else { fail std.NotFound {} }
         assert LiveBrowserTestBus.load().box_queries == 0
-        for e in no_boxes.elements { assert !e.bounds_known }
+        assert no_boxes.snapshot_format == .Some("aria_yaml") && no_boxes.elements.is_empty()
+        assert !(no_boxes.tree_text ?? "").contains("[10,20,100,30]")
 
         // 2. include_boxes: true caps queries at MAX_SNAPSHOT_BOX_QUERIES and prioritizes interactive buttons first.
         let .Ok(with_boxes) = handle_browser_snapshot(
-            mut st, sess.session_id, "tok-cap", BrowserSnapshotParams { include_boxes: true }
+            mut st, sess.session_id, "tok-cap", BrowserSnapshotParams { include_boxes: true, snapshot_format: .Some("dom_refs") }
         ) else { fail std.NotFound {} }
         assert LiveBrowserTestBus.load().box_queries == MAX_SNAPSHOT_BOX_QUERIES
 
@@ -2924,7 +2925,10 @@ test "#351 browser actions resolve and confirm elements past node 400 by CSS sel
         let .Some(sid) = open_honesty_session(mut st, "deep-400", "tok-400", "/tmp/deep-400") else { fail std.NotFound {} }
 
         // Confirm snapshot truncates at 400 nodes before node 5001 so the test proves bypassing the 400-node wall.
-        let .Ok(snap) = handle_browser_snapshot(mut st, sid, "tok-400", BrowserSnapshotParams {}) else { fail std.NotFound {} }
+        let .Ok(yaml_snap) = handle_browser_snapshot(mut st, sid, "tok-400", BrowserSnapshotParams {}) else { fail std.NotFound {} }
+        assert yaml_snap.truncated && yaml_snap.snapshot_format == .Some("aria_yaml")
+        assert !(yaml_snap.tree_text ?? "").contains("e5001") && !(yaml_snap.tree_text ?? "").contains("e5002")
+        let .Ok(snap) = handle_browser_snapshot(mut st, sid, "tok-400", BrowserSnapshotParams { snapshot_format: .Some("dom_refs") }) else { fail std.NotFound {} }
         assert snap.truncated && snap.elements.len() == 400
         for e in snap.elements { assert e.element_id != 5_001 && e.element_id != 5_002 }
 
@@ -3242,4 +3246,39 @@ test "#351 R2 PROBE_ELEMENT_JS reports actionable ancestors and separates select
     assert PROBE_ELEMENT_JS.contains("extractLabel")
     assert PROBE_ELEMENT_JS.contains("selected_text:st")
     assert !PROBE_ELEMENT_JS.contains("t==='SELECT'?st:")
+}
+
+test "#352 handle_browser_snapshot defaults to aria_yaml, wires dom_refs/scoping/find, and emits include_snapshot diffs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, SequenceRandom, LiveBrowserTestBus.Memory(LiveBrowserTestState {}), LiveTestBrowserLauncher } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/chromium", "bin")?
+        let st = live_browser_store()
+        let .Ok(sess) = st.create_session(live_browser_manifest("b2-qa"), "tok-b2") else { fail std.NotFound {} }
+        assert st.open_browser(sess.session_id, "tok-b2", BrowserOpenConfig { base_temp_dir: "/tmp/b2" }).is_ok()
+        let .Ok(yaml_snap) = handle_browser_snapshot(mut st, sess.session_id, "tok-b2", BrowserSnapshotParams { include_boxes: true }) else { fail std.NotFound {} }
+        assert yaml_snap.snapshot_format == .Some("aria_yaml") && yaml_snap.elements.is_empty() && (yaml_snap.tree_text ?? "").contains("button \"Continue\" [ref=e702] [15,70,120,36]")
+        let .Ok(raw_snap) = handle_browser_snapshot(mut st, sess.session_id, "tok-b2", BrowserSnapshotParams { snapshot_format: .Some("dom_refs") }) else { fail std.NotFound {} }
+        assert raw_snap.snapshot_format == .Some("dom_refs") && raw_snap.elements.len() == 9 && std.json.encode(yaml_snap).len() < std.json.encode(raw_snap).len()
+        let .Ok(scoped) = handle_browser_snapshot(mut st, sess.session_id, "tok-b2", BrowserSnapshotParams { root_ref: .Some("e702") }) else { fail std.NotFound {} }
+        assert (scoped.tree_text ?? "").contains("ref=e702") && !(scoped.tree_text ?? "").contains("ref=e701")
+        let .Ok(find_json) = handle_browser_act(mut st, sess.session_id, "tok-b2", BrowserActParams { action: "find", role: .Some("button"), query: .Some("continue") }) else { fail std.NotFound {} }
+        let found: BrowserFindResult = std.json.decode(find_json)?
+        assert found.total_matches == 1 && found.matches[0].element_ref == .Some("e702")
+        let .Ok(click_json) = handle_browser_act(mut st, sess.session_id, "tok-b2", BrowserActParams { action: "click", element_ref: .Some("e702"), include_snapshot: true }) else { fail std.NotFound {} }
+        let click_ans: dracua.core.ActionResponse = std.json.decode(click_json)?
+        assert click_ans.outcome == .Confirmed && click_ans.new_tree_revision.is_some() && click_ans.evidence.diff.contains("Done")
+        let .Ok(type_json) = handle_browser_act(mut st, sess.session_id, "tok-b2", BrowserActParams { action: "type", element_ref: .Some("e701"), text: .Some("Ada"), include_snapshot: false }) else { fail std.NotFound {} }
+        let type_ans: dracua.core.ActionResponse = std.json.decode(type_json)?
+        assert type_ans.outcome == .Confirmed && type_ans.evidence.diff.is_empty()
+        let .Ok(sel_json) = handle_browser_act(mut st, sess.session_id, "tok-b2", BrowserActParams { action: "select", element_ref: .Some("e703"), value: .Some("opt-b"), include_snapshot: true }) else { fail std.NotFound {} }
+        let sel_ans: dracua.core.ActionResponse = std.json.decode(sel_json)?
+        assert sel_ans.outcome == .Confirmed && sel_ans.evidence.diff.contains("Option B")
+    }
+    // Truncated trees (400-node wall) MUST NOT claim a diff on direct-probe confirmed actions.
+    provide { std.sys.MemFs, std.sys.Clock.Test, SequenceRandom, LiveBrowserTestBus.Memory(LiveBrowserTestState { over_400_nodes: true }), LiveTestBrowserLauncher } {
+        let st = live_browser_store()
+        let .Some(sid) = open_honesty_session(mut st, "b2-trunc", "tok-b2t", "/tmp/b2-trunc") else { fail std.NotFound {} }
+        let .Some(deep_click) = act_ok_resp(mut st, sid, "tok-b2t", BrowserActParams { action: "click", selector: .Some("#deep-btn"), include_snapshot: true }) else { fail std.NotFound {} }
+        assert deep_click.outcome == .Confirmed && deep_click.evidence.diff.is_empty()
+    }
 }

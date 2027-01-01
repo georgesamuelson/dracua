@@ -686,13 +686,27 @@ test "MCP browser tool wires open, tabs, navigate, dom_snapshot, click, type, ev
         assert r_nav.contains("\"isError\":false")
         assert r_nav.contains("https://example.com/form")
 
-        // 6. dom_snapshot returns parsed CDP DOM elements tagged cdp_dom:<id>.
+        // 6. dom_snapshot defaults to compact aria_yaml with ref=e501, and dom_refs opts into raw elements.
         let snap_req = "{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"dom_snapshot\"}}}"
         let .Some(r_snap) = handle_line(cfg, mut st, snap_req) else { fail std.NotFound {} }
         assert r_snap.contains("\"isError\":false")
-        let snap: dracua.daemon.BrowserSnapshotResult = std.json.decode(extract_tool_text(r_snap)?)?
+        let yaml_snap: dracua.daemon.BrowserSnapshotResult = std.json.decode(extract_tool_text(r_snap)?)?
+        assert yaml_snap.snapshot_format == .Some("aria_yaml") && yaml_snap.elements.is_empty()
+        assert (yaml_snap.tree_text ?? "").contains("ref=e501")
+
+        let raw_snap_req = "{\"jsonrpc\":\"2.0\",\"id\":651,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"dom_snapshot\",\"snapshot_format\":\"dom_refs\"}}}"
+        let .Some(r_raw_snap) = handle_line(cfg, mut st, raw_snap_req) else { fail std.NotFound {} }
+        assert r_raw_snap.contains("\"isError\":false")
+        let snap: dracua.daemon.BrowserSnapshotResult = std.json.decode(extract_tool_text(r_raw_snap)?)?
         assert snap.elements.len() == 4
         assert snap.elements[1].ax_identifier == .Some("cdp_dom:501")
+
+        // 6b. browser find locates actionable refs via MCP with ToolResultMode.Plain.
+        let find_req = "{\"jsonrpc\":\"2.0\",\"id\":652,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"find\",\"role\":\"button\",\"query\":\"next\"}}}"
+        let .Some(r_find) = handle_line(cfg, mut st, find_req) else { fail std.NotFound {} }
+        assert r_find.contains("\"isError\":false")
+        let found: dracua.daemon.BrowserFindResult = std.json.decode(extract_tool_text(r_find)?)?
+        assert found.total_matches == 1 && found.matches[0].element_ref == .Some("e501")
 
         // 7. click on harmless DOM node 501 confirms via DomDiff; destructive node 503 is refused.
         let click_req = "{\"jsonrpc\":\"2.0\",\"id\":66,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"qa\",\"action\":\"click\",\"element_ref\":\"cdp_dom:501\"}}}"
@@ -1009,7 +1023,16 @@ test "MCP dom_snapshot with include_boxes populates viewport bounds and skips hi
         let .Some(r_open) = handle_line(cfg, mut st, open_req) else { fail std.NotFound {} }
         assert r_open.contains("\"isError\":false")
 
-        let snap_req = "{\"jsonrpc\":\"2.0\",\"id\":121,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"boxes-qa\",\"action\":\"dom_snapshot\",\"include_boxes\":true}}}"
+        let yaml_box_req = "{\"jsonrpc\":\"2.0\",\"id\":1210,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"boxes-qa\",\"action\":\"dom_snapshot\",\"include_boxes\":true}}}"
+        let .Some(r_yaml_box) = handle_line(cfg, mut st, yaml_box_req) else { fail std.NotFound {} }
+        assert r_yaml_box.contains("\"isError\":false")
+        let yaml_box: dracua.daemon.BrowserSnapshotResult = std.json.decode(extract_tool_text(r_yaml_box)?)?
+        assert yaml_box.snapshot_format == .Some("aria_yaml") && yaml_box.elements.is_empty()
+        assert (yaml_box.tree_text ?? "").contains("[20,30,200,32]")
+        assert (yaml_box.tree_text ?? "").contains("[20,210,120,36]")
+        assert (yaml_box.tree_text ?? "").contains("[20,160,140,36]")
+
+        let snap_req = "{\"jsonrpc\":\"2.0\",\"id\":121,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"session_label\":\"boxes-qa\",\"action\":\"dom_snapshot\",\"include_boxes\":true,\"snapshot_format\":\"dom_refs\"}}}"
         let .Some(r_snap) = handle_line(cfg, mut st, snap_req) else { fail std.NotFound {} }
         assert r_snap.contains("\"isError\":false")
         let snap: dracua.daemon.BrowserSnapshotResult = std.json.decode(extract_tool_text(r_snap)?)?

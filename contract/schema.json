@@ -1060,6 +1060,31 @@
         "expanded": {
           "type": "boolean"
         },
+        "readonly": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "invalid": {
+          "type": "string"
+        },
+        "modal": {
+          "type": "boolean"
+        },
+        "level": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "haspopup": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "valuetext": {
+          "type": "string"
+        },
         "interactive": {
           "type": "boolean"
         },
@@ -2064,6 +2089,7 @@
             "tabs",
             "navigate",
             "dom_snapshot",
+            "find",
             "click",
             "type",
             "select",
@@ -2088,6 +2114,16 @@
         "element_ref": {
           "type": "string",
           "minLength": 1
+        },
+        "root_ref": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "role": {
+          "type": "string"
         },
         "url": {
           "type": "string",
@@ -2155,7 +2191,8 @@
           "enum": [
             "aria_yaml",
             "semantic_v2",
-            "dom_refs"
+            "dom_refs",
+            "json"
           ],
           "default": "aria_yaml"
         },

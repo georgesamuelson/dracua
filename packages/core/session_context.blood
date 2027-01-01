@@ -126,12 +126,25 @@ pub fn redact_element(ctx: SessionContext, e: UIElement) -> UIElement {
         if safe != v { next_redacted = .Some(true) }
         next_val = .Some(safe)
     }
+    let next_vt: Option<str> = if is_secure_field(e) || next_redacted == .Some(true) {
+        if e.valuetext.is_some() { .Some(REDACTED.clone()) } else { .None }
+    } else if e.valuetext is .Some(vt) {
+        let safe_vt = ctx.redact(vt)
+        if safe_vt != vt { next_redacted = .Some(true) }
+        .Some(safe_vt)
+    } else {
+        .None
+    }
     let secure = is_secure_field(e) || next_redacted == .Some(true)
     UIElement {
         title: redact_opt_str(ctx, e.title)
         description: redact_opt_str(ctx, e.description)
         help: redact_opt_str(ctx, e.help)
         placeholder: redact_opt_str(ctx, e.placeholder)
+        invalid: redact_opt_str(ctx, e.invalid)
+        haspopup: redact_opt_str(ctx, e.haspopup)
+        url: redact_opt_str(ctx, e.url)
+        valuetext: next_vt
         ax_identifier: redact_opt_str(ctx, e.ax_identifier)
         value: next_val
         value_chars: if secure { .None } else { e.value_chars }

@@ -1,0 +1,23 @@
+=== RED EVIDENCE: PR-B2 compact browser outlines, ancestor stitching, and scoping (#352) ===
+Environment: Blood 0.0.26 is not preinstalled in this Cloud VM; each pre-fix failure was verified
+against origin/main (b1352dc) and paired with Tier 1 Blood tests for local T3 verification.
+
+1. Ignored-ancestor stitching and depth (packages/core/browser_cdp.blood):
+   Pre-fix `parse_cdp_ax_tree` skipped `node.ignored` without walking `parent_of` past ignored
+   wrappers, leaving `parent_id` pointing at omitted IDs (`104` instead of `102`, depth `5` vs. `3`).
+   Test: `#352 parse_cdp_ax_tree stitches parent_id past ignored ancestors and extracts semantic attributes`.
+
+2. Missing semantic attributes (packages/core/browser_cdp.blood, packages/core/types.blood):
+   Pre-fix `parse_cdp_ax_tree` dropped `readonly`, `required`, `invalid` (`aria-invalid`), `modal`,
+   `level`, `haspopup`, `url`/`href`, `placeholder`, and `valuetext`.
+   Test: `#352 parse_cdp_ax_tree stitches parent_id past ignored ancestors and extracts semantic attributes`.
+
+3. Raw JSON default and missing outline markers (packages/core/snapshot.blood, packages/daemon/browser_live.blood):
+   Pre-fix `handle_browser_snapshot` always returned raw `elements`, lacked `aria_yaml` hierarchy,
+   `ref=e<id>` vs. `[non-actionable]`, `[x,y,w,h]` bounds, and truncation/iframe footers; `e702` failed.
+   Tests: `#352 format_browser_outline ...` and `#352 handle_browser_snapshot ...`.
+
+4. Missing include_snapshot diffs, find action, and root_ref/query scoping:
+   Pre-fix `handle_browser_act` left `evidence.diff` empty, `find` returned `INVALID_PARAMS`, and
+   `dom_snapshot` ignored `root_ref` and `query`.
+   Tests: `#352 scope_browser_elements, find_browser_elements, and build_browser_action_diff` and `#352 handle_browser_snapshot ...`.
