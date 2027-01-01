@@ -134,7 +134,7 @@ Phase 3 workspace foundation for `dracua`, written in Blood `0.0.26` under the M
 
 - **8 Blood packages:** `dracua.core` (`caps: []`), `dracua.daemon`, `dracua.mcp`, `dracua.cli`,
   `dracua.cabi`, `dracua.macos`, `dracua.windows`, and `dracua.linux`.
-- **Contract & MCP:** `contract/schema.json` `0.2.0-draft` (protocol `1`, `50` `$defs`, `21` valid and `24`
+- **Contract & MCP:** `contract/schema.json` `0.2.0` (protocol `1`, `50` `$defs`, `21` valid and `24`
   invalid fixtures), plus `3` compact stdio MCP tools (`apps`, `browser`, and `computer`) currently at
   `16,316` bytes under the `18 KB` `tools/list` budget (`15,571` bytes during the measured `2026-12-30`
   cold-boot run).

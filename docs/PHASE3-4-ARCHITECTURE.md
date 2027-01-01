@@ -4,7 +4,7 @@
 Launch Promo (`#22`).
 **Date:** 2026-12-30.
 **Toolchain and contract baseline:** Blood `0.0.26` (`workspace.blood`), `contract/schema.json`
-(`0.2.0-draft`, protocol 1; contract-first evolution required before any wire or manifest change), and
+(`0.2.0`, protocol 1; contract-first evolution required before any wire or manifest change), and
 `AGENTS.md` clean-room rules.
 
 ## Direction and Locked Decisions

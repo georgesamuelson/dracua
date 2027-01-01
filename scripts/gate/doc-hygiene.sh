@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lightweight standalone doc-vs-gate consistency check (Refs #284; not yet wired into scripts/check.sh).
-# Verifies published counts, ABI versions, and v0.1.3 release asset link strings in README.md,
+# Verifies published counts, ABI versions, and v0.2.0 release asset link strings in README.md,
 # site/index.html, and docs/action-support.md against live gate outputs and headers.
 # Requires test-output/blood-tally.log (populated by ./scripts/check.sh); fails closed if missing or garbled.
 # Standalone usage after ./scripts/check.sh: bash scripts/gate/doc-hygiene.sh
@@ -36,12 +36,12 @@ function headerMacro(file, macro) {
   return m ? Number(m[1]) : null;
 }
 
-// 1. v0.1.3 release link strings: required set present, and zero non-v0.1.3 or drifted release/tag URLs.
+// 1. v0.2.0 release link strings: required set present, and zero non-v0.2.0 or drifted release/tag URLs.
 const allowedReleaseUrls = new Set([
-  'https://github.com/georgesamuelson/dracua/releases/tag/v0.1.3',
-  'https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/Dracua-v0.1.3-macos-arm64.zip',
-  'https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/dracua-v0.1.3-macos-arm64.tar.gz',
-  'https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/SHA256SUMS.txt',
+  'https://github.com/georgesamuelson/dracua/releases/tag/v0.2.0',
+  'https://github.com/georgesamuelson/dracua/releases/download/v0.2.0/Dracua-v0.2.0-macos-arm64.zip',
+  'https://github.com/georgesamuelson/dracua/releases/download/v0.2.0/dracua-v0.2.0-macos-arm64.tar.gz',
+  'https://github.com/georgesamuelson/dracua/releases/download/v0.2.0/SHA256SUMS.txt',
 ]);
 const allowedReleasePaths = new Set(
   [...allowedReleaseUrls].map((u) => u.replace('https://github.com/georgesamuelson/dracua/', '')),
@@ -64,13 +64,13 @@ for (const [name, text] of [
   for (const m of text.matchAll(/https?:\/\/[^\s"'<>)\]`]*\/releases\/(?:tag|download)\/[^\s"'<>)\]`]+/g)) {
     const found = m[0].replace(/[.,;:]+$/, '');
     if (!allowedReleaseUrls.has(found)) {
-      problems.push(`${name}: unexpected non-v0.1.3 or drifted release URL (${found})`);
+      problems.push(`${name}: unexpected non-v0.2.0 or drifted release URL (${found})`);
     }
   }
   for (const m of text.matchAll(/\breleases\/(?:tag|download)\/[^\s"'<>)\]`]+/g)) {
     const found = m[0].replace(/[.,;:]+$/, '');
     if (!allowedReleasePaths.has(found)) {
-      problems.push(`${name}: unexpected non-v0.1.3 or drifted release path (${found})`);
+      problems.push(`${name}: unexpected non-v0.2.0 or drifted release path (${found})`);
     }
   }
 }
@@ -251,6 +251,6 @@ if (problems.length) {
 }
 
 console.log(
-  `doc-hygiene ok (${rowCount} gate rows; Blood ${ranBlood} across ${allBloodCounts.length} doc occurrences / Swift ${readmeSwift}; ABIs macOS v${macAbi}, Windows v${winAbi}, Linux v${linAbi}, C v${cAbi}; v0.1.3 link strings matched)`,
+  `doc-hygiene ok (${rowCount} gate rows; Blood ${ranBlood} across ${allBloodCounts.length} doc occurrences / Swift ${readmeSwift}; ABIs macOS v${macAbi}, Windows v${winAbi}, Linux v${linAbi}, C v${cAbi}; v0.2.0 link strings matched)`,
 );
 NODE

@@ -11,7 +11,7 @@ How dracua is meant to work, and the order it gets built. `SPEC.md` tracks what 
   contains no automation of its own.
 
 There is no model inside. Dracua takes requests and returns results. Every request, response, outcome,
-refusal code, and manifest conforms to `contract/schema.json` (`0.2.0-draft`, protocol 1), which defines
+refusal code, and manifest conforms to `contract/schema.json` (`0.2.0`, protocol 1), which defines
 the three MCP tools (`apps`, `browser`, and `computer`), daemon RPC, C ABI, and SDK bindings.
 
 ## 2. Where the time goes
