@@ -100,7 +100,7 @@
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">Deterministic Suite</span>
-            <span class="telemetry-value">635 Tier 1 Tests</span>
+            <span class="telemetry-value">637 Tier 1 Tests</span>
           </div>
           <div class="telemetry-cell" role="listitem">
             <span class="telemetry-label">ASan / UBSan</span>
@@ -122,7 +122,7 @@
 
         <p class="telemetry-status-note" data-mode-only="pro" hidden>
           <span class="status-tag">Verification status</span>
-          Tier 1 deterministic tests pass on <code>main</code> (635 Blood tests on <code>main</code> vs. 579 at tag <code>v0.1.3</code>, 62 Swift tests, and 1,105 macOS ABI v8 C shim checks across all 17 gate rows at <code>FAILS: 0</code>), and 2027-01-01 live macOS 27.2.1 (<code>dracua 0.1.3</code>, <code>macos_abi=6</code>) plus 2026-12-31 <code>v0.1.2</code> Tier 2 runs are logged below and in <code>docs/action-support.md</code>. Windows and Linux land next in <code>v0.2</code>: live Windows, live Linux, live <code>Dracua.app</code> <code>#327</code> GUI interaction, <code>apps.focus</code> / <code>human_reveal</code>, macOS Vision OCR, and untested macOS rows remain <code>Untested</code>, and production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code> (fail closed).
+          Tier 1 deterministic tests pass on <code>main</code> (637 Blood tests on <code>main</code> vs. 579 at tag <code>v0.1.3</code>, 62 Swift tests, and 1,105 macOS ABI v8 C shim checks across all 17 gate rows at <code>FAILS: 0</code>), and 2027-01-01 live macOS 27.2.1 (<code>dracua 0.1.3</code>, <code>macos_abi=6</code>) plus 2026-12-31 <code>v0.1.2</code> Tier 2 runs are logged below and in <code>docs/action-support.md</code>. Windows and Linux land next in <code>v0.2</code>: live Windows, live Linux, live <code>Dracua.app</code> <code>#327</code> GUI interaction, <code>apps.focus</code> / <code>human_reveal</code>, macOS Vision OCR, and untested macOS rows remain <code>Untested</code>, and production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code> (fail closed).
         </p>
 
         <section class="comparison-card" aria-labelledby="comparison-heading" data-mode-only="plain">
@@ -164,7 +164,7 @@
             </tbody>
           </table>
           <p class="comparison-footnote">
-            Live timings were measured on Apple Silicon macOS 27.2.1 (2027-01-01 <code>dracua 0.1.3</code> sweep, plus 2026-12-31 <code>v0.1.2</code> runs and 2026-12-30 idle footprint), alongside 635 deterministic Blood tests on <code>main</code> (579 at tag <code>v0.1.3</code>) and 62 Swift tests. No live Windows or live Linux desktop runs exist on <code>v0.1.3</code> (both land next in <code>v0.2</code>), production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code>, and live desktop human takeover, Rung 4 foreground actions, live <code>Dracua.app</code> <code>#327</code> GUI interaction, and untested macOS apps and actions, including changes in Finder, remain <code>Untested</code>. Switch to Pro Mode for full benchmarks and limits.
+            Live timings were measured on Apple Silicon macOS 27.2.1 (2027-01-01 <code>dracua 0.1.3</code> sweep, plus 2026-12-31 <code>v0.1.2</code> runs and 2026-12-30 idle footprint), alongside 637 deterministic Blood tests on <code>main</code> (579 at tag <code>v0.1.3</code>) and 62 Swift tests. No live Windows or live Linux desktop runs exist on <code>v0.1.3</code> (both land next in <code>v0.2</code>), production Wayland PipeWire MemFd capture, Wayland EIS input, daemon-side <code>--substrate xvfb</code> routing, and Windows local daemon IPC transport remain <code>Not implemented</code>, and live desktop human takeover, Rung 4 foreground actions, live <code>Dracua.app</code> <code>#327</code> GUI interaction, and untested macOS apps and actions, including changes in Finder, remain <code>Untested</code>. Switch to Pro Mode for full benchmarks and limits.
           </p>
         </section>
 
@@ -175,7 +175,7 @@
               <span class="setup-num" aria-hidden="true">A</span>
               <h3>Background by default vs. Foreground</h3>
               <p>
-                Every session starts with <code>background_only: true</code>: the daemon blocks focus steals and never raises windows behind your back. When an app truly needs real foreground input (Rung 4), opt in with <code>background_only: false</code> and click <strong>Approve once</strong> in <code>Dracua.app</code> — the grant expires after one action, human input always wins (<code>user_interference</code>), and <strong>Panic stop</strong> halts everything at once. On <code>main</code> (upcoming <code>v0.2.0</code>), <code>Dracua.app</code> also adds 1-click <strong>Show</strong> (in foreground) and live push approval sheets (agent-side redemption of foreground and destructive approval grants is tracked in <code>#340</code>, and live GUI interaction for <code>#327</code> remains <code>Untested</code>).
+                Every session starts with <code>background_only: true</code>: the daemon blocks focus steals and never raises windows behind your back, human input always wins (<code>user_interference</code>), and <strong>Panic stop</strong> halts everything at once. Foreground approval (Rung 4) is not usable end-to-end in <code>v0.1.3</code> or on <code>main</code> yet. Sessions stay in the background by default; <code>#340</code> tracks agent-side grant redemption, and <code>#359</code> tracks foreground session grant terms. On <code>main</code> (upcoming <code>v0.2.0</code>), <code>Dracua.app</code> also adds 1-click <strong>Show</strong> (raises an active session's browser window in the foreground, not generic desktop windows yet) and live push approval sheets (live GUI interaction for <code>#327</code> remains <code>Untested</code>).
               </p>
             </li>
             <li class="setup-step">
@@ -188,7 +188,7 @@
             <li class="setup-step">
               <span class="setup-num" aria-hidden="true">C</span>
               <h3>Three-Step Quickstart</h3>
-              <p>Run three read-only-first commands to check your Mac, configure MCP, and open a labeled session:</p>
+              <p>Run three commands to check your Mac, configure MCP, and open a labeled session:</p>
               <pre id="howto-qs-code" class="code-block"><code>dracua doctor
 dracua setup
 dracua start --label demo --allow com.apple.finder,com.apple.TextEdit</code></pre>

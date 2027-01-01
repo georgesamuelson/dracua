@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Lightweight doc-vs-gate consistency check (#284).
-# Verifies published counts, ABI versions, and v0.1.3 release asset links in README.md,
+# Lightweight standalone doc-vs-gate consistency check (Refs #284; not yet wired into scripts/check.sh).
+# Verifies published counts, ABI versions, and v0.1.3 release asset link strings in README.md,
 # site/index.html, and docs/action-support.md against live gate outputs and headers.
+# Requires test-output/blood-tally.log (populated by ./scripts/check.sh); fails closed if missing or garbled.
+# Standalone usage after ./scripts/check.sh: bash scripts/gate/doc-hygiene.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -17,6 +19,7 @@ const fmt = (n) => Number(n).toLocaleString('en-US');
 const readme = read('README.md');
 const site = read('site/index.html');
 const support = read('docs/action-support.md');
+const skill = read('.agents/skills/dracua/SKILL.md');
 const readmeNorm = norm(readme);
 const siteNorm = norm(site);
 const supportNorm = norm(support);
@@ -33,18 +36,42 @@ function headerMacro(file, macro) {
   return m ? Number(m[1]) : null;
 }
 
-// 1. Live v0.1.3 release asset links and zero invented v0.2 download URLs.
-const releaseAssets = [
+// 1. v0.1.3 release link strings: required set present, and zero non-v0.1.3 or drifted release/tag URLs.
+const allowedReleaseUrls = new Set([
   'https://github.com/georgesamuelson/dracua/releases/tag/v0.1.3',
   'https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/Dracua-v0.1.3-macos-arm64.zip',
   'https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/dracua-v0.1.3-macos-arm64.tar.gz',
   'https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/SHA256SUMS.txt',
+]);
+const allowedReleasePaths = new Set(
+  [...allowedReleaseUrls].map((u) => u.replace('https://github.com/georgesamuelson/dracua/', '')),
+);
+const requiredUrls = [
+  ...allowedReleaseUrls,
   'https://github.com/georgesamuelson/dracua/issues/new',
 ];
+
 for (const [name, text] of [['README.md', readme], ['site/index.html', site]]) {
-  for (const url of releaseAssets) mustContain(name, text, url, 'release or issue URL');
-  if (/releases\/download\/v0\.2\b/.test(text)) {
-    problems.push(`${name}: contains unshipped v0.2 download URL`);
+  for (const url of requiredUrls) mustContain(name, text, url, 'release or issue URL');
+}
+
+for (const [name, text] of [
+  ['README.md', readme],
+  ['site/index.html', site],
+  ['docs/action-support.md', support],
+  ['.agents/skills/dracua/SKILL.md', skill],
+]) {
+  for (const m of text.matchAll(/https?:\/\/[^\s"'<>)\]`]*\/releases\/(?:tag|download)\/[^\s"'<>)\]`]+/g)) {
+    const found = m[0].replace(/[.,;:]+$/, '');
+    if (!allowedReleaseUrls.has(found)) {
+      problems.push(`${name}: unexpected non-v0.1.3 or drifted release URL (${found})`);
+    }
+  }
+  for (const m of text.matchAll(/\breleases\/(?:tag|download)\/[^\s"'<>)\]`]+/g)) {
+    const found = m[0].replace(/[.,;:]+$/, '');
+    if (!allowedReleasePaths.has(found)) {
+      problems.push(`${name}: unexpected non-v0.1.3 or drifted release path (${found})`);
+    }
   }
 }
 
@@ -130,18 +157,60 @@ if (!lm) {
   mustContain('docs/action-support.md', supportNorm, `\`${linMock}\` POSIX mock checks`, 'Linux POSIX mock count');
 }
 
-// 5. Cross-doc parity for Blood tests, Swift tests, and gate rows (verified against test-output logs when present).
-const readmeBlood = readmeNorm.replace(/> /g, '').match(/\*\*`(\d+)` Tier 1 Blood tests on `main`\*\*/)?.[1];
-const siteBlood = siteNorm.match(/(\d+) Tier 1 Tests/)?.[1];
-if (!readmeBlood || !siteBlood || readmeBlood !== siteBlood) {
-  problems.push(`Blood test count mismatch between README.md (${readmeBlood ?? 'missing'}) and site/index.html (${siteBlood ?? 'missing'})`);
-}
-if (existsSync('test-output/blood-tally.log')) {
-  const bm = read('test-output/blood-tally.log').match(/(?:passed=(\d+)|(\d+)\s+passed)/);
-  const ran = bm?.[1] ?? bm?.[2];
-  if (ran && readmeBlood && ran !== readmeBlood) {
-    problems.push(`Blood test count drift: gate ran ${ran}, docs publish ${readmeBlood}`);
+// 5. Fail-closed Blood test tally + EVERY Blood test count occurrence across README.md, site/index.html, and docs/action-support.md.
+const tallyPath = 'test-output/blood-tally.log';
+let ranBlood = null;
+if (!existsSync(tallyPath)) {
+  problems.push(
+    `${tallyPath}: missing (run ./scripts/check.sh first so test-output/blood-tally.log exists before running scripts/gate/doc-hygiene.sh standalone)`,
+  );
+} else {
+  const tallyText = read(tallyPath).trim();
+  const bm = tallyText.match(/^passed=(\d+)\s+failed=(\d+)\s+skipped=(\d+)\s+refused=(\d+)$/);
+  if (!bm) {
+    problems.push(`${tallyPath}: garbled or unrecognized tally (${JSON.stringify(tallyText)})`);
+  } else {
+    const passed = Number(bm[1]);
+    const failed = Number(bm[2]);
+    const refused = Number(bm[4]);
+    if (passed <= 0 || failed !== 0 || refused !== 0) {
+      problems.push(`${tallyPath}: non-passing tally (${tallyText})`);
+    } else {
+      ranBlood = bm[1];
+    }
   }
+}
+
+function findBloodCounts(text) {
+  const stripped = norm(text.replace(/^>\s?/gm, '').replace(/<\/?code>/g, '').replace(/[`*]/g, ''));
+  const found = [];
+  for (const m of stripped.matchAll(/\b(\d+)\s+(?:(?:Tier\s+1|deterministic)\s+)*(?:Blood\s+tests|Tier\s+1\s+Tests)\b(?!\s+at\s+(?:release|tag)\b)/g)) {
+    found.push({ count: m[1], snippet: m[0] });
+  }
+  return found;
+}
+
+const bloodAuditTargets = [
+  ['README.md', readme, 1],
+  ['site/index.html', site, 3],
+  ['docs/action-support.md', support, 2],
+];
+const allBloodCounts = [];
+for (const [file, text, minCount] of bloodAuditTargets) {
+  const matches = findBloodCounts(text);
+  if (matches.length < minCount) {
+    problems.push(`${file}: expected at least ${minCount} main Blood test count occurrence(s), found ${matches.length}`);
+  }
+  for (const item of matches) {
+    allBloodCounts.push({ file, ...item });
+    if (ranBlood && item.count !== ranBlood) {
+      problems.push(`${file}: Blood test count drift ("${item.snippet}" publishes ${item.count}, gate ran ${ranBlood})`);
+    }
+  }
+}
+const uniquePublishedBlood = new Set(allBloodCounts.map((x) => x.count));
+if (uniquePublishedBlood.size > 1) {
+  problems.push(`Blood test count mismatch across docs: ${allBloodCounts.map((x) => `${x.file}:${x.count}`).join(', ')}`);
 }
 
 const readmeSwift = readmeNorm.match(/\*\*`(\d+)` Swift tests\*\*/)?.[1];
@@ -182,6 +251,6 @@ if (problems.length) {
 }
 
 console.log(
-  `doc-hygiene ok (${rowCount} gate rows; Blood ${readmeBlood} / Swift ${readmeSwift}; ABIs macOS v${macAbi}, Windows v${winAbi}, Linux v${linAbi}, C v${cAbi}; v0.1.3 links verified)`,
+  `doc-hygiene ok (${rowCount} gate rows; Blood ${ranBlood} across ${allBloodCounts.length} doc occurrences / Swift ${readmeSwift}; ABIs macOS v${macAbi}, Windows v${winAbi}, Linux v${linAbi}, C v${cAbi}; v0.1.3 link strings matched)`,
 );
 NODE

@@ -21,7 +21,7 @@ model inside it.
 > and [`SHA256SUMS.txt`](https://github.com/georgesamuelson/dracua/releases/download/v0.1.3/SHA256SUMS.txt)
 > on the [v0.1.3 release page](https://github.com/georgesamuelson/dracua/releases/tag/v0.1.3)) · Blood
 > `0.0.26` · MIT License · Protocol `1` (`contract/schema.json` `0.2.0-draft`) · macOS ABI `v8` (`main` after
-> `v0.1.3`) · Windows ABI `v1` · Linux ABI `v3` (`main` after `v0.1.3`) · C embedding ABI `v1` · **`635`
+> `v0.1.3`) · Windows ABI `v1` · Linux ABI `v3` (`main` after `v0.1.3`) · C embedding ABI `v1` · **`637`
 > Tier 1 Blood tests on `main`** · **`62` Swift tests** · **`17` blocking gate rows (`FAILS: 0`)**.
 >
 > All deterministic Tier 1 tests, sanitizer checks, schema checks, C11 smoke tests, and `Dracua.app` bundle
@@ -53,7 +53,8 @@ model inside it.
   rungs in the order a surface supports and skips rungs known not to work there.
 - **Hard `background_only` wall + Option 3 `guest_hid`:** `background_only` defaults to `true`, the daemon
   enforces it, and no request field loosens it. Host Rung 4 requires an explicit opted-in session plus a
-  human-approved one-shot grant that expires after a single action. Under George's Option 3 ruling,
+  human-approved one-shot grant that expires after a single action (not usable end-to-end in `v0.1.3` or on
+  `main` yet; tracked in `#340` and `#359`). Under George's Option 3 ruling,
   creation-time `guest_hid: true` is allowed only on an isolated `headless_vm` lease, still tries Rungs 1
   through 3 first, enforces destructive confirmations, and pauses immediately on `user_interference`.
 - **Honest, falsifiable outcomes:** an action returns `confirmed` (exit `0`) only after a fresh,
@@ -96,15 +97,15 @@ Windows and Linux releases land next in `v0.2`.
 
 - **Background by default (`background_only: true`):** Every session starts locked to the background. The
   daemon enforces that wall and never raises a window, moves your pointer, or steals focus behind your back.
-- **On-demand Foreground (Rung 4) and `Dracua.app` live controls:** If an app genuinely needs real
-  frontmost input, open an opt-in session (`background_only: false`) and approve a one-shot foreground grant
-  in `Dracua.app` (`Approve once` / `Deny`). The grant expires after one action, there is no silent
-  foreground retry, human input always wins (`user_interference`), and **Panic stop** (`dracua stop --panic`
-  or the menu bar) halts everything at once. On `main` (upcoming `v0.2.0`), `Dracua.app` also adds 1-click
-  **Show** (raises an active window or browser in the foreground) and live push approval sheets (`#327`).
-  Signed-in Chrome profile push approvals work zero-copy-paste on `main` today, while agent-side redemption
-  of foreground and destructive approval grants is tracked in `#340`, and live GUI interaction for `#327`
-  remains `Untested`.
+  Human input always wins (`user_interference`), and **Panic stop** (`dracua stop --panic` or the menu bar)
+  halts everything at once.
+- **On-demand Foreground (Rung 4) and `Dracua.app` live controls:** Foreground approval (Rung 4) is not
+  usable end-to-end in `v0.1.3` or on `main` yet. Sessions stay in the background by default; `#340` tracks
+  agent-side grant redemption, and `#359` tracks foreground session grant terms. There is no silent
+  foreground retry. On `main` (upcoming `v0.2.0`), `Dracua.app` also adds 1-click **Show** (raises an active
+  session's browser window in the foreground, not generic desktop windows yet) and live push approval sheets
+  (`#327`). Signed-in Chrome profile push approvals work zero-copy-paste on `main` today, while live GUI
+  interaction for `#327` remains `Untested`.
 
 ### 3. Blank throwaway Chrome vs. Signed-In persistent Chrome
 
@@ -144,8 +145,9 @@ blood build dracua.cli.main -o ./dracua
 ```
 
 `./scripts/check.sh` is the single blocking gate across all `17` rows and exits `0` only at `FAILS: 0`.
-Run `bash scripts/gate/selftest.sh` after any gate change, and `./scripts/gate/doc-hygiene.sh` for fast
-doc-vs-gate count and release-link verification.
+Run `bash scripts/gate/selftest.sh` after any gate change, and run `bash scripts/gate/doc-hygiene.sh`
+standalone after `./scripts/check.sh` populates `test-output/blood-tally.log` to verify doc-vs-gate counts
+and release-link strings.
 
 ## Shipped commands
 
@@ -244,10 +246,12 @@ badge states, and zero automation logic of its own:
 - **Live peek-in and secret masks:** human-only `SCStream` window viewer with in-memory redaction masks.
 - **Screen-share-private human approvals and live popover (`main` / upcoming `v0.2.0`):** one-shot
   `Approve once` / `Deny` dialog (`sharingType = .none`) over a dedicated trusted approval channel, plus on
-  `main` (`#327`) a 400 pt live popover with 1-click **Show** (in foreground), inline Stop, editable session
-  limits, and live push approval sheets. Signed-in Chrome profile push approvals (30-minute grant) work
-  zero-copy-paste on `main` today (`#307` and `#326`), agent-side redemption of foreground and destructive
-  approval grants is tracked in `#340`, and live GUI interaction for `#327` remains `Untested`.
+  `main` (`#327`) a 400 pt live popover with 1-click **Show** (raises an active session's browser window in
+  the foreground, not generic desktop windows yet), inline Stop, editable session limits, and live push
+  approval sheets. Signed-in Chrome profile push approvals (30-minute grant) work zero-copy-paste on `main`
+  today (`#307` and `#326`); foreground approval (Rung 4) is not usable end-to-end in `v0.1.3` or on `main`
+  yet (`#340` tracks agent-side grant redemption, and `#359` tracks foreground session grant terms), and
+  live GUI interaction for `#327` remains `Untested`.
 - **Takeover overlay, schedules, read-only replay, and global panic hotkey:** instant stop across sessions,
   tokens, leases, browsers, and substrates even while a long action runs.
 

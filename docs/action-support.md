@@ -58,7 +58,7 @@ from facts.
 | Finder (`com.apple.finder`) | Read-only `inspect` verified; mutating actions Untested | Untested | N/A | Untested | `native_appkit` | 1 | `v0.1.3` (`2027-01-01`, `macos_abi=6`, `#285`): `150.6 ms` MCP warm median (`148.5 ms` min) / `151.6 ms` CLI median (`147.7 ms` min) across `270` elements (`truncated: false`) — `3.8×` faster than `v0.1.2` (`572.3 ms`), `0` focus steals; `v0.1.2` (`2026-12-31`): compact vs. verbose `inspect` 9.6× smaller (`surface_kind: native_appkit`) and 4-app ping-pong participant (12/12 OK in 4.47 s); all mutating actions stay Untested; macOS 27.2.1 (`26B131`), `arm64` | 2027-01-01, 0.1.3 |
 | Microsoft Outlook (`com.microsoft.Outlook`) | Confirmed (`inspect`, `ax_press`, and Subject `ax_set_value`) | Untested | N/A | Untested | `unknown` | 1 | Live background `New Mail` spawned compose window (0 focus steals); Subject `ax_set_value` confirmed in 221 ms (235.9 ms CLI total, `surface_kind: unknown`, attribute-backed two-read verification); destructive `"Discard"` auto-refused in 36 ms; 4-app ping-pong participant (12/12 OK in 4.47 s, 0 focus steals); macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
 | Messages (`com.apple.MobileSMS`, Mac Catalyst) | Confirmed (`ax_set_value` and `ax_press`) | Confirmed (`Return` via `macos_pid_event`; other Rung 2 actions Untested) | N/A | Untested | `catalyst` | 1, then 2 | Live background Rung 1 `ax_set_value` (Search and message box), Rung 1 `ax_press` (focus), and Rung 2 `Return` (`macos_pid_event`) all confirmed with 0 focus steals; macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
-| Rex (`com.superlogical.rex`) | Untested | Unverifiable (`type` delivered via `rung2_background_pixel` / `macos_pid_event`) | N/A | Untested | `canvas_gpu` | 2 (honest unverifiable) | `v0.1.3` (`2027-01-01`, `macos_abi=6`): background `type` via `rung2_background_pixel` (`macos_pid_event`) delivered in `252 ms` with `activation_detected: false` and `pointer_moved: false`, returning honest `unverifiable` on the Metal/Ghostty GPU canvas; macOS 27.2.1 (`26B131`), `arm64` | 2027-01-01, 0.1.3 |
+| Rex (`com.superlogical.rex`) | Untested | Unverifiable (`type` delivered via `rung2_background_pixel` / `macos_pid_event`) | N/A | Untested | `canvas_gpu` (inferred) | 2 (honest unverifiable) | `v0.1.3` (`2027-01-01`, `macos_abi=6`): background `type` via `rung2_background_pixel` (`macos_pid_event`) delivered in `252 ms` with `activation_detected: false` and `pointer_moved: false`, returning honest `unverifiable` on the Metal/Ghostty GPU canvas (`canvas_gpu` inferred; `#335` did not log a raw `surface_kind` reading); macOS 27.2.1 (`26B131`), `arm64` | 2027-01-01, 0.1.3 |
 | Notes (`com.apple.Notes`) | Read-only `inspect` verified; mutating actions Untested | Untested | N/A | Untested | `native_appkit` | 1 | Read-only `inspect` verified (`native_appkit`, 0 focus steals); attribute-backed two-read verification applies (`#238`), and all mutating actions remain Untested; macOS 27.2.1 (`26B131`), `arm64`, `macos_abi=5` | 2026-12-31, 0.1.2 |
 | Mail (`com.apple.mail`) | Untested | Untested | N/A | Untested | `native_appkit` | 1 | Embeds WebKit web content like Safari; attribute-backed two-read verification applies (`#238`), and live behavior remains Untested | Untested |
 | System Settings | Expected: Confirmed | Untested | N/A | Untested | `native_appkit` | 1 | Check that set values stick | Untested |
@@ -156,10 +156,11 @@ table above and the Tier 2 sections below.
   `dracua_macos_focus_window`, which calls `bring_forward` on the target window, confirms both app
   frontmost status and front normal-layer window identity, and aborts with `user_interference` if a person
   touches input. Live macOS `apps.focus` / `focus_window`, `human_reveal`, and `Dracua.app` `#327` live GUI
-  interaction (1-click **Show**, live push approval sheets, and zero-copy-paste persistent Chrome profile
-  approvals, with foreground and destructive approval grant redemption tracked in `#340`) remain
-  **Untested**; Windows and Linux window-level `focus_window` remain **Not implemented** (fail closed with
-  `unsupported_action`).
+  interaction (1-click **Show** for an active session's browser window, live push approval sheets, and
+  zero-copy-paste persistent Chrome profile approvals; foreground approval (Rung 4) is not usable end-to-end
+  yet, with agent-side grant redemption tracked in `#340` and foreground session grant terms tracked in
+  `#359`) remain **Untested**; Windows and Linux window-level `focus_window` remain **Not implemented** (fail
+  closed with `unsupported_action`).
 - **Foreground-requiring accessibility actions:** `AXShowMenu` (alongside `AXRaise`) now requires foreground
   authorization rather than background Rung 1; both pure policy and the macOS platform layer enforce this
   gate (live foreground runs remain Untested).
@@ -201,7 +202,8 @@ focus steals:
   `trustworthy: true`); `.env` path refused in `0.2 ms`; `0` leaked Chrome processes.
 - **Rex (`com.superlogical.rex`, Metal/Ghostty GPU canvas):** background `type` via
   `rung2_background_pixel` (`macos_pid_event`) delivered in `252 ms` with `activation_detected: false` and
-  `pointer_moved: false`, returning honest `unverifiable`.
+  `pointer_moved: false`, returning honest `unverifiable` (`canvas_gpu` inferred; `#335` did not log a raw
+  `surface_kind` reading).
 - **`dracua mcp` cold boot and daemon footprint:** `13.8 ms` median (`10.4 ms` min) cold boot, `3` tools /
   `16,588` live wire bytes (`16,553`-byte schema under the `18 KB` ceiling), and `8.7 MB` daemon RSS.
 
@@ -311,8 +313,8 @@ profile cleanup.
 
 ## Windows (Phase 3 — `main` after `v0.1.3`, landing next in `v0.2`)
 
-2027-01-01, `main` after tag `v0.1.3` (`d0b9157`, `579` Blood tests at release; `635` Blood tests on `main`
-through Windows PR `#330`, Linux PR `#333`, `#316`, `#326`, and `#327`), Windows ABI v1 (`ffi/windows`, `12`
+2027-01-01, `main` after tag `v0.1.3` (`d0b9157`, `579` Blood tests at release; `637` Blood tests on `main`
+through Windows PR `#330`, Linux PR `#333`, `#316`, `#326`, `#327`, and `#358`), Windows ABI v1 (`ffi/windows`, `12`
 symbols, `419` C11+C++20 shim checks and `123` C++17 UIA worker checks). **All live Windows 11 desktop
 behavior remains Untested — Windows lands next in `v0.2`.** The pure-C11 ABI header, portable C11/C++20 core (`#49`
 non-overlapping Per-Monitor V2 transforms, UIPI RID matrix, secure-desktop and WTS session gate, low-level
@@ -349,8 +351,8 @@ and live Windows 11 desktop runs (`scripts/verify/windows-tier2.ps1`) require Wi
 
 ### What Linux ABI 3 implements and verifies today (`main` after `v0.1.3`, landing next in `v0.2`)
 
-2027-01-01, `main` after tag `v0.1.3` (`d0b9157`, `579` Blood tests at release; `635` Blood tests on `main`
-after Linux PRs `#299`, `#308`, `#320`, and `#333`, Windows PR `#330`, `#316`, `#326`, and `#327`), Linux
+2027-01-01, `main` after tag `v0.1.3` (`d0b9157`, `579` Blood tests at release; `637` Blood tests on `main`
+after Linux PRs `#299`, `#308`, `#320`, and `#333`, Windows PR `#330`, `#316`, `#326`, `#327`, and `#358`), Linux
 ABI 3 (`ffi/linux`, `16` ABI symbols, `4,900` macOS / `4,878` Linux C11 shim checks, and `5,265` POSIX mock
 checks under ASan and UBSan, plus Cloud Ubuntu 24.04 `x86_64` C harness smoke verification on `2027-01-01`). **No live Linux
 desktop runs were executed on macOS.** On Ubuntu 24.04 (`x86_64`), the native shared library
