@@ -42,17 +42,17 @@ pub const SELF_APP_BUNDLE_ID: str = "com.dracua.app"
 /// App IDs that are unconditionally denied as automation targets across every session manifest,
 /// even if listed in `allow_apps`. Covers Dracua itself, OS authentication and keyring prompt
 /// agents, and password managers across macOS, Windows, and Linux.
-pub const HARD_DENY_APPS: [str; 58] = [
+pub const HARD_DENY_APPS: [str; 59] = [
     // Dracua self-protection across macOS, Windows, and Linux.
     "com.dracua.app", "com.dracua.daemon", "dracua.exe", "dracua-daemon.exe", "dracua", "dracua-daemon"
     // macOS authentication agents, keychain, and password managers.
-    "com.apple.SecurityAgent", "com.apple.authorizationhost", "com.apple.LocalAuthenticationUIAgent"
+    "com.apple.SecurityAgent", "com.apple.authorizationhost", "com.apple.LocalAuthentication.UIAgent"
     "com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password"
     "com.agilebits.onepassword7", "com.bitwarden.desktop", "org.keepassxc.keepassxc"
     "com.dashlane.Dashlane", "com.dashlane.dashlanephonefinal", "com.lastpass.LastPass"
-    "in.sinew.Enpass-Desktop", "com.nordpass.macos.NordPass", "me.proton.pass.electron"
-    "com.siber.RoboForm", "com.keepersecurity.passwordmanager", "com.strongboxsafe.strongbox"
-    "com.strongboxsafe.strongbox.mac"
+    "com.lastpass.lastpassmacdesktop", "in.sinew.Enpass-Desktop", "com.nordpass.macos.NordPass"
+    "me.proton.pass.electron", "com.siber.RoboForm", "com.keepersecurity.passwordmanager"
+    "com.markmcguill.strongbox", "com.markmcguill.strongbox.pro"
     // Windows authentication prompts and password managers.
     "consent.exe", "credentialuibroker.exe", "1password.exe", "bitwarden.exe", "keepassxc.exe"
     "keepass.exe", "dashlane.exe", "lastpass.exe", "enpass.exe", "nordpass.exe"
@@ -249,11 +249,22 @@ pub fn label_is_destructive(label: str) -> bool {
 }
 
 test "#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password managers and auth agents" {
+    let empty_ids: Vec<str> = []
+    let missing_verified: Vec<str> = []
+    for app_id in [
+        "com.markmcguill.strongbox", "com.markmcguill.strongbox.pro"
+        "com.apple.LocalAuthentication.UIAgent", "com.lastpass.lastpassmacdesktop"
+    ] {
+        if !is_hard_denied_app(app_id) { missing_verified.push(app_id.clone()) }
+    }
+    assert missing_verified == empty_ids
+
     let blocked: Vec<str> = [
-        "com.dashlane.Dashlane", "COM.LASTPASS.LASTPASS", "in.sinew.Enpass-Desktop"
-        "com.nordpass.macos.NordPass", "me.proton.pass.electron", "com.siber.RoboForm"
-        "com.keepersecurity.passwordmanager", "com.strongboxsafe.strongbox.mac"
-        "com.apple.LocalAuthenticationUIAgent", "1password.exe", "dracua.exe"
+        "com.dashlane.Dashlane", "COM.LASTPASS.LASTPASS", "com.lastpass.lastpassmacdesktop"
+        "in.sinew.Enpass-Desktop", "com.nordpass.macos.NordPass", "me.proton.pass.electron"
+        "com.siber.RoboForm", "com.keepersecurity.passwordmanager", "com.markmcguill.strongbox"
+        "com.markmcguill.strongbox.pro", "com.apple.LocalAuthentication.UIAgent"
+        "1password.exe", "dracua.exe"
         "C:\\Program Files\\Bitwarden\\Bitwarden.exe", "C:\\Program Files\\KeePassXC\\KeePassXC.exe"
         "C:\\Windows\\System32\\consent.exe", "C:\\Windows\\System32\\CredentialUIBroker.exe"
         "C:\\Users\\alice\\AppData\\Local\\Dashlane\\Dashlane.exe", "C:\\Program Files\\LastPass\\LastPass.exe"
@@ -269,7 +280,10 @@ test "#257 HARD_DENY_APPS blocks additional macOS, Windows, and Linux password m
         assert check_app(m, app_id) == .Err(.AppDenylisted)
         assert manifest_problem(m) == .Some("allow_apps")
     }
-    for ok_id in ["com.apple.TextEdit", "C:\\Windows\\System32\\notepad.exe", "org.gnome.TextEditor", "org.gnome.TextEditor.desktop", ""] {
+    for ok_id in [
+        "com.apple.TextEdit", "com.apple.Safari", "com.apple.finder", "com.apple.Notes"
+        "C:\\Windows\\System32\\notepad.exe", "org.gnome.TextEditor", "org.gnome.TextEditor.desktop", ""
+    ] {
         assert !is_hard_denied_app(ok_id)
     }
 }

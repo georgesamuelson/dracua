@@ -1320,7 +1320,18 @@ priv fn execute_wait_for_target_element_inner(
     }
 
     let predicates: Vec<VerifyPredicate> = step.expect.clone()
-    let checks_absence = predicates_check_absence(predicates)
+    let positive_preds: Vec<VerifyPredicate> = []
+    let absence_preds: Vec<VerifyPredicate> = []
+    for p in predicates {
+        if p.gone == .Some(true) || p.exists == .Some(false) {
+            absence_preds.push(p.clone())
+        } else {
+            positive_preds.push(p.clone())
+        }
+    }
+    let has_positive = !positive_preds.is_empty()
+    let has_absence = !absence_preds.is_empty()
+    let checks_absence = has_absence
     let target_id = step.element_id
     let target_only = target_id.is_some()
     let timeout_ms = effective_wait_timeout(step, ctx.manifest)
@@ -1381,17 +1392,19 @@ priv fn execute_wait_for_target_element_inner(
         polls += 1
 
         if !ranked.is_empty() {
-            let max_inspect = std.num.min(ranked.len(), 8)
+            let max_inspect = if target_id.is_some() { 1 } else { std.num.min(ranked.len(), 8) }
             let matched_win: Option<WindowMeta> = .None
             let matched_tree: Option<TreeRead> = .None
             let matched_rung: Rung = .Accessibility
             let matched_kind: EvidenceKind = .AxDiff
             let matched_cdp: bool = false
             let fallback_win = ranked[0].clone()
-            let poll_verdict: PredicateVerdict = if checks_absence {
+            let pos_matched: bool = false
+            let pos_saw_unknown: bool = false
+            let abs_verdict: PredicateVerdict = if has_absence {
                 if handoff_excluded { .Unknown } else { .Satisfied }
             } else {
-                .Unsatisfied
+                .Satisfied
             }
 
             for idx in 0..max_inspect {
@@ -1428,7 +1441,8 @@ priv fn execute_wait_for_target_element_inner(
                             let stage: FailureStage = if use_cdp { .Dispatch } else { .WindowWatch }
                             return make_refused(b, code, stage, refusal_hint(code, label))
                         }
-                        if checks_absence { poll_verdict = .Unknown }
+                        if has_absence && abs_verdict != .Unsatisfied { abs_verdict = .Unknown }
+                        if has_positive { pos_saw_unknown = true }
                         continue
                     }
                 }
@@ -1443,37 +1457,54 @@ priv fn execute_wait_for_target_element_inner(
                     return make_refused(b, .UserInterference, .WindowWatch, refusal_hint(.UserInterference, label))
                 }
 
-                let verdict = evaluate_predicates_scoped(predicates, tree, win, target_id, target_only, ctx)
-                let resolved = verdict == .Satisfied || verdict == .Unsatisfied
-                let blind = is_blind_read(win.surface_kind, tree, target_id, resolved)
-                let eff_verdict: PredicateVerdict = if blind { .Unknown } else { verdict }
-                if checks_absence {
-                    if eff_verdict == .Unsatisfied {
-                        poll_verdict = .Unsatisfied
+                if has_absence {
+                    let av = evaluate_predicates_scoped(absence_preds, tree, win, target_id, target_only, ctx)
+                    let a_resolved = av == .Satisfied || av == .Unsatisfied
+                    let a_blind = is_blind_read(win.surface_kind, tree, target_id, a_resolved)
+                    let eff_abs: PredicateVerdict = if a_blind { .Unknown } else { av }
+                    if eff_abs == .Unsatisfied {
+                        abs_verdict = .Unsatisfied
                         break
                     }
-                    if eff_verdict == .Unknown {
-                        poll_verdict = .Unknown
+                    if eff_abs == .Unknown {
+                        abs_verdict = .Unknown
                     }
-                    if idx == 0 {
+                    if !has_positive && idx == 0 {
                         matched_win = .Some(win.clone())
                         matched_tree = .Some(tree.clone())
                         matched_rung = rung
                         matched_kind = kind
                         matched_cdp = use_cdp
                     }
-                } else {
-                    if eff_verdict == .Satisfied {
-                        poll_verdict = .Satisfied
-                        matched_win = .Some(win.clone())
-                        matched_tree = .Some(tree.clone())
-                        matched_rung = rung
-                        matched_kind = kind
-                        matched_cdp = use_cdp
-                        break
-                    }
-                    if idx == 0 { poll_verdict = eff_verdict }
                 }
+
+                if has_positive && !pos_matched {
+                    let pv = evaluate_predicates_scoped(positive_preds, tree, win, target_id, target_only, ctx)
+                    let p_resolved = pv == .Satisfied || pv == .Unsatisfied
+                    let p_blind = is_blind_read(win.surface_kind, tree, target_id, p_resolved)
+                    let eff_pos: PredicateVerdict = if p_blind { .Unknown } else { pv }
+                    if eff_pos == .Satisfied {
+                        pos_matched = true
+                        matched_win = .Some(win.clone())
+                        matched_tree = .Some(tree.clone())
+                        matched_rung = rung
+                        matched_kind = kind
+                        matched_cdp = use_cdp
+                        if !has_absence { break }
+                    } else if eff_pos == .Unknown {
+                        pos_saw_unknown = true
+                    }
+                }
+            }
+
+            let poll_verdict: PredicateVerdict = if has_absence && abs_verdict == .Unsatisfied {
+                .Unsatisfied
+            } else if has_positive && !pos_matched {
+                if pos_saw_unknown { .Unknown } else { .Unsatisfied }
+            } else if has_absence {
+                abs_verdict
+            } else {
+                .Satisfied
             }
 
             let active_win = if matched_win is .Some(mw) { mw.clone() } else { fallback_win }
@@ -1742,6 +1773,120 @@ test "#291 element waits rank front dialogs ahead of larger background windows" 
                 ActionStep { op: .WaitForElement, expect: [VerifyPredicate { role: .Some("AXButton"), label_contains: .Some("Main Only") }], timeout_ms: .Some(20) }
             )
             assert b_wait.outcome == .Confirmed && b_wait.new_tree_revision == .Some(12)
+        }
+    }
+}
+
+test "#291 R1 element_id wait stays scoped to preferred window and does not falsely confirm from window 2" {
+    let base = fake_textedit()
+    let .Some(te) = base.window else { fail std.NotFound {} }
+    let main_win = WindowMeta {
+        window_id: 912, window_title: "Untitled.txt"
+        window_bounds: NormalizedRect { x: 100.0, y: 80.0, width: 1200.0, height: 800.0, coord_space: .LogicalScreen, display_id: "left" }
+        ..te.clone()
+    }
+    let dialog_win = WindowMeta {
+        window_id: 950, window_title: "Export Dialog"
+        window_bounds: NormalizedRect { x: 400.0, y: 200.0, width: 420.0, height: 240.0, coord_space: .LogicalScreen, display_id: "left" }
+        ..te.clone()
+    }
+    let budget = SnapshotOptions {}.budget()
+    let old_field = UIElement {
+        element_token: "", element_id: 5, role: "AXTextField", title: .Some("Status")
+        value: .Some("old"), bounds_known: true, echo_risk: false
+    }
+    let new_field = UIElement {
+        element_token: "", element_id: 5, role: "AXTextField", title: .Some("Status")
+        value: .Some("new"), bounds_known: true, echo_risk: false
+    }
+    let dialog_tree = TreeRead { revision: 50, elements: [old_field], budget: budget }
+    let main_tree = TreeRead { revision: 12, elements: [new_field], budget: budget }
+    provide { FakeDesktop.Memory(base), FakePlatform } {
+        provide { WaitMultiWindows([dialog_win, main_win], 0), WaitDualAx(950, dialog_tree, 912, main_tree) } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let target = TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+            let resp = execute_wait_for_target_element(
+                mut r, mut ctx, target,
+                ActionStep {
+                    op: .WaitForElement
+                    element_id: .Some(5)
+                    expect: [VerifyPredicate { value_equals: .Some("new") }]
+                    timeout_ms: .Some(20)
+                }
+            )
+            assert resp.outcome == .Unverifiable
+        }
+    }
+}
+
+test "#291 R1 mixed positive and absence element wait confirms across two windows and fails closed" {
+    let base = fake_textedit()
+    let .Some(te) = base.window else { fail std.NotFound {} }
+    let main_win = WindowMeta {
+        window_id: 912, window_title: "Untitled.txt"
+        window_bounds: NormalizedRect { x: 100.0, y: 80.0, width: 1200.0, height: 800.0, coord_space: .LogicalScreen, display_id: "left" }
+        ..te.clone()
+    }
+    let dialog_win = WindowMeta {
+        window_id: 950, window_title: "Export Dialog"
+        window_bounds: NormalizedRect { x: 400.0, y: 200.0, width: 420.0, height: 240.0, coord_space: .LogicalScreen, display_id: "left" }
+        ..te.clone()
+    }
+    let blind_main = WindowMeta { surface_kind: .CanvasGpu, ..main_win.clone() }
+    let budget = SnapshotOptions {}.budget()
+    let done_tree = TreeRead { revision: 50, elements: [fake_element(50, "AXStaticText", "Done", [])], budget: budget }
+    let neutral_tree = TreeRead { revision: 12, elements: [fake_element(10, "AXStaticText", "Sidebar", [])], budget: budget }
+    let loading_tree = TreeRead { revision: 13, elements: [fake_element(11, "AXStaticText", "Loading", [])], budget: budget }
+    let empty_tree = TreeRead { revision: 14, elements: [], budget: budget }
+    let mixed_step = ActionStep {
+        op: .WaitForElement
+        expect: [
+            VerifyPredicate { label_contains: .Some("Done"), exists: .Some(true) }
+            VerifyPredicate { label_contains: .Some("Loading"), gone: .Some(true) }
+        ]
+        timeout_ms: .Some(20)
+    }
+    let target = TargetSelector { kind: .Window, app_bundle_id: .Some("com.apple.TextEdit") }
+
+    // Window 1 satisfies both ("Done" exists, "Loading" gone); window 2 has neither.
+    provide { FakeDesktop.Memory(base.clone()), FakePlatform } {
+        provide { WaitMultiWindows([dialog_win.clone(), main_win.clone()], 0), WaitDualAx(950, done_tree.clone(), 912, neutral_tree) } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let ok = execute_wait_for_target_element(mut r, mut ctx, target, mixed_step.clone())
+            assert ok.outcome == .Confirmed
+            assert ok.new_tree_revision == .Some(50)
+        }
+    }
+
+    // Window 1 satisfies both, but window 2 still shows "Loading" -> must NOT confirm.
+    provide { FakeDesktop.Memory(base.clone()), FakePlatform } {
+        provide { WaitMultiWindows([dialog_win.clone(), main_win.clone()], 0), WaitDualAx(950, done_tree.clone(), 912, loading_tree) } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let blocked = execute_wait_for_target_element(mut r, mut ctx, target, mixed_step.clone())
+            assert blocked.outcome == .Unverifiable
+        }
+    }
+
+    // Window 1 satisfies both, but window 2 is unreadable (AX read error) -> fails closed.
+    provide { FakeDesktop.Memory(base.clone()), FakePlatform } {
+        provide { WaitMultiWindows([dialog_win.clone(), main_win], 0), WaitDualAx(950, done_tree.clone(), 999, empty_tree.clone()) } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let unreadable = execute_wait_for_target_element(mut r, mut ctx, target, mixed_step.clone())
+            assert unreadable.outcome == .Unverifiable && !unreadable.evidence.trustworthy
+        }
+    }
+
+    // Window 1 satisfies both, but window 2 is blind (CanvasGpu / empty tree) -> fails closed.
+    provide { FakeDesktop.Memory(base), FakePlatform } {
+        provide { WaitMultiWindows([dialog_win, blind_main], 0), WaitDualAx(950, done_tree, 912, empty_tree) } {
+            let r = wait_test_registry()
+            let ctx = wait_test_session(fake_manifest("qa"))
+            let blind = execute_wait_for_target_element(mut r, mut ctx, target, mixed_step)
+            assert blind.outcome == .Unverifiable && !blind.evidence.trustworthy
         }
     }
 }

@@ -275,8 +275,8 @@ priv fn has_dotenv_variant(base: str) -> bool {
         return true
     }
     if base == "dotenv" || base == ".dotenv" || base.ends_with(".dotenv")
-        || base.contains(".dotenv.") || base.starts_with("dotenv.")
-        || base.starts_with("dotenv-") || base.starts_with("dotenv_") {
+        || base.contains(".dotenv.") || base.starts_with(".dotenv-")
+        || base.starts_with(".dotenv_") || base.starts_with("dotenv.") {
         return true
     }
     base == "env.local" || base == "env.prod" || base == "env.production"
@@ -2372,6 +2372,26 @@ test "#296 variant dotenv upload filenames are blocked while benign names remain
     ] {
         assert !is_sensitive_upload_path(ok_path)
         assert validate_upload_file_path_syntax(ok_path) == .Ok(ok_path.clone())
+    }
+}
+
+test "#296 R1 benign dotenv-guide and dotenv_notes files are allowed while real dotenv files stay blocked" {
+    let dot = "."
+    let env_seg = "${dot}env"
+    let envrc_seg = "${env_seg}rc"
+    let dev_vars_seg = "${dot}dev${dot}vars"
+    assert validate_upload_file_path_syntax("/Users/demo/Documents/dotenv-guide.pdf")
+        == .Ok("/Users/demo/Documents/dotenv-guide.pdf")
+    assert validate_upload_file_path_syntax("/Users/demo/Documents/dotenv_notes.txt")
+        == .Ok("/Users/demo/Documents/dotenv_notes.txt")
+    for blocked in [
+        "/tmp/p/${env_seg}", "/tmp/p/${env_seg}.local", "/tmp/p/prod${env_seg}.local"
+        "/tmp/p/${env_seg}-prod", "/tmp/p/app${env_seg}", "/tmp/p/${envrc_seg}"
+        "/tmp/p/${dev_vars_seg}", "/tmp/p/${dot}dotenv", "/tmp/p/dotenv"
+        "/tmp/p/foo${dot}dotenv", "/tmp/p/${dot}dotenv.local"
+    ] {
+        assert is_sensitive_upload_path(blocked)
+        assert validate_upload_file_path_syntax(blocked) == .Err(.UnsupportedAction)
     }
 }
 
